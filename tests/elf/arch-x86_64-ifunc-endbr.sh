@@ -22,3 +22,22 @@ EOF
 $CC -B. -no-pie -o $t/exe $t/a.o
 $QEMU $t/exe | grep '^3 3$'
 $OBJDUMP -d -j .plt.got $t/exe | grep -A1 '<foo\$pltgot>:' | grep -w endbr64
+
+# Position-independent code takes the address of a local ifunc with a
+# PC-relative reference to the .plt.got entry.
+cat <<EOF | $CC -fPIE -c -o $t/b.o -xc -
+#include <stdio.h>
+
+static int real_foo(void) { return 3; }
+static void *resolve_foo(void) { return real_foo; }
+int foo(void) __attribute__((ifunc("resolve_foo")));
+
+int main() {
+  int (*volatile fp)(void) = foo;
+  printf("%d %d\n", foo(), fp());
+}
+EOF
+
+$CC -B. -pie -o $t/exe2 $t/b.o
+$QEMU $t/exe2 | grep '^3 3$'
+$OBJDUMP -d -j .plt.got $t/exe2 | grep -A1 '<foo\$pltgot>:' | grep -w endbr64

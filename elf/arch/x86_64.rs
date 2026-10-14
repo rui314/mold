@@ -137,11 +137,12 @@ impl Target for X86_64 {
     }
 
     // A .plt.got entry is used as a function's address if it belongs to an
-    // ifunc in a position-dependent executable, so such an entry starts with
-    // endbr64.
+    // ifunc: it is the ifunc's address in a position-dependent executable,
+    // and position-independent code takes it with a PC-relative reference
+    // to a local ifunc. So such an entry starts with endbr64.
     fn write_pltgot_entry(ctx: &Context<Self>, buf: &mut [u8], sym: &Symbol) {
         let disp = sym.got_pltgot_addr(ctx).wrapping_sub(sym.plt_addr(ctx));
-        if sym.is_pde_ifunc(ctx) {
+        if sym.is_ifunc() {
             const INSN: [u8; 16] = [
                 0xf3, 0x0f, 0x1e, 0xfa, // endbr64
                 0xff, 0x25, 0, 0, 0, 0, // jmp *foo@GOT
