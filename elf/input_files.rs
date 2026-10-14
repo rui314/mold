@@ -34,8 +34,8 @@ use crate::input_sections::{
     SectionList,
 };
 use crate::symbol::{
-    Bins, NEEDS_PLT, Origin, OriginValue, ParallelSymbolAllocator, Symbol, SymbolId, SymbolSlot,
-    SymbolTable, hash_key,
+    Bins, NEEDS_CANONICAL, NEEDS_PLT, Origin, OriginValue, ParallelSymbolAllocator, Symbol,
+    SymbolId, SymbolSlot, SymbolTable, hash_key,
 };
 use bstr::BStr;
 
@@ -2553,7 +2553,11 @@ impl<E: Target> ObjectFile<E> {
                             "{self}: {sym}: .eh_frame CIE record with an external data reference is not supported"
                         );
                     }
-                    sym.add_flags(NEEDS_PLT);
+                    // A CIE refers to a personality routine, which an unwinder
+                    // calls indirectly. In a position-dependent executable, the
+                    // routine's address is then that of its canonical PLT entry,
+                    // which starts with a landing pad for IBT and BTI.
+                    sym.add_flags(if ctx.args.pic { NEEDS_PLT } else { NEEDS_CANONICAL });
                 }
             }
         }
