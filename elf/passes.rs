@@ -1040,6 +1040,26 @@ fn output_name<E: Target>(
         }
     }
 
+    // GCC before 4.4 placed vague linkage definitions in .gnu.linkonce.*
+    // sections instead of COMDAT groups.
+    const LINKONCE: &[(&str, &str)] = &[
+        (".gnu.linkonce.t.", ".text"),
+        (".gnu.linkonce.r.", ".rodata"),
+        (".gnu.linkonce.d.rel.ro.", ".data.rel.ro"),
+        (".gnu.linkonce.d.", ".data"),
+        (".gnu.linkonce.b.", ".bss"),
+        (".gnu.linkonce.s.", ".sdata"),
+        (".gnu.linkonce.sb.", ".sbss"),
+        (".gnu.linkonce.td.", ".tdata"),
+        (".gnu.linkonce.tb.", ".tbss"),
+        (".gnu.linkonce.wi.", ".debug_info"),
+    ];
+    for (prefix, stem) in LINKONCE {
+        if name.starts_with(prefix.as_bytes()) {
+            return BStr::new(stem.as_bytes());
+        }
+    }
+
     // The compiler puts functions that run only at startup, such as
     // constructors of global objects, into .text.startup and those that
     // run only at exit into .text.exit. We keep them out of .text so that
