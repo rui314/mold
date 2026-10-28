@@ -551,12 +551,19 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         }
 
         // The dynamic linker works better with a sorted .rela.dyn section,
-        // so we sort it.
+        // so we sort it. Sorting counts the relative relocations, whose
+        // number .dynamic contains, so we write .dynamic again.
         let reldyn = ctx.reldyn.hdr.shdr;
         if ctx.chunks.contains(&ChunkId::RelDyn) && reldyn.sh_size.get() != 0 {
             let start = reldyn.sh_offset.get() as usize;
             let end = (reldyn.sh_offset.get() + reldyn.sh_size.get()) as usize;
-            chunks::reldyn::sort(&ctx, &mut buf[start..end]);
+            ctx.reldyn.num_relative = chunks::reldyn::sort(&ctx, &mut buf[start..end]);
+
+            if let Some(dynamic) = &ctx.dynamic {
+                let start = dynamic.shdr.sh_offset.get() as usize;
+                let end = start + dynamic.shdr.sh_size.get() as usize;
+                chunks::dynamic::copy_buf(&ctx, &mut buf[start..end]);
+            }
         }
 
         // The final stage reads address ranges, which requires relocated debug

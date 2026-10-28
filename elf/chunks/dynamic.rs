@@ -52,8 +52,11 @@ fn sym_addr_if_defined<E: Target>(ctx: &Context<E>, id: SymbolId) -> Option<u64>
 fn for_each_entry<E: Target>(ctx: &Context<E>, mut define: impl FnMut(u32, u64)) {
     let dynstr = &ctx.dynstr;
     let plt = &ctx.plt;
-    let (rel, relsz, relent) =
-        if E::IS_RELA { (DT_RELA, DT_RELASZ, DT_RELAENT) } else { (DT_REL, DT_RELSZ, DT_RELENT) };
+    let (rel, relsz, relent, relcount) = if E::IS_RELA {
+        (DT_RELA, DT_RELASZ, DT_RELAENT, DT_RELACOUNT)
+    } else {
+        (DT_REL, DT_RELSZ, DT_RELENT, DT_RELCOUNT)
+    };
 
     for dso in &ctx.dsos {
         define(DT_NEEDED, dynstr.find_string(dso.soname));
@@ -91,6 +94,7 @@ fn for_each_entry<E: Target>(ctx: &Context<E>, mut define: impl FnMut(u32, u64))
             define(rel, ctx.reldyn.hdr.shdr.sh_addr.get());
             define(relsz, ctx.reldyn.hdr.shdr.sh_size.get());
             define(relent, size_of::<ElfRel<E>>() as u64);
+            define(relcount, ctx.reldyn.num_relative);
         }
     }
 

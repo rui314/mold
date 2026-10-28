@@ -15,6 +15,10 @@ pub struct RelDynSection<E: Target> {
     pub hdr: ChunkHeader<E>,
     pub android_encoded: Vec<u8>,
     pub keep_android_size: bool,
+
+    /// The number of relative relocations, which `sort` puts first. It
+    /// goes to DT_RELACOUNT.
+    pub num_relative: u64,
 }
 
 impl<E: Target> RelDynSection<E> {
@@ -33,7 +37,7 @@ impl<E: Target> RelDynSection<E> {
         let mut hdr = ChunkHeader::<E>::new(name, ty, SHF_ALLOC as u64);
         hdr.shdr.sh_entsize.set(entsize);
         hdr.shdr.sh_addralign.set(align);
-        Self { hdr, android_encoded: Vec::new(), keep_android_size: false }
+        Self { hdr, android_encoded: Vec::new(), keep_android_size: false, num_relative: 0 }
     }
 }
 
@@ -178,10 +182,12 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
 //   against the same symbol, are sorted by the address in the output
 //   file. This tends to optimize paging and caching when there are two
 //   references from the same page.
-pub fn sort<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
+//
+// Returns the number of relative relocations.
+pub fn sort<E: Target>(ctx: &Context<E>, buf: &mut [u8]) -> u64 {
     // .rela.dyn contains APS2-encoded bytes, not ElfRel entries.
     if ctx.args.pack_dyn_relocs_android {
-        return;
+        return 0;
     }
 
     // We group IFUNC relocations at the end of .rel.dyn because we want to
@@ -198,6 +204,7 @@ pub fn sort<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     };
     let relocs = rels_from_bytes_mut::<E>(buf);
     relocs.par_sort_unstable_by_key(|r| (rank(r.r_type()), r.r_sym(), r.r_offset()));
+    relocs.partition_point(|r| r.r_type() == E::R_RELATIVE) as u64
 }
 
 // Encode dynamic relocations using the Android Packed Relocation format
