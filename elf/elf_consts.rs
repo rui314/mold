@@ -224,6 +224,9 @@ pub const DT_RISCV_VARIANT_CC: u32 = 0x70000001;
 pub const DT_AARCH64_BTI_PLT: u32 = 0x70000001;
 pub const DT_AARCH64_PAC_PLT: u32 = 0x70000003;
 pub const DT_AARCH64_VARIANT_PCS: u32 = 0x70000005;
+pub const DT_X86_64_PLT: u32 = 0x70000000;
+pub const DT_X86_64_PLTSZ: u32 = 0x70000001;
+pub const DT_X86_64_PLTENT: u32 = 0x70000003;
 pub const DT_AUXILIARY: u32 = 0x7ffffffd;
 pub const DT_FILTER: u32 = 0x7fffffff;
 
