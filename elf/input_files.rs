@@ -3208,7 +3208,8 @@ impl<E: Target> SharedFile<E> {
             // Here is how we resolve versioned default symbols. We resolve `foo`
             // and `foo@VERSION` as usual, but with information to forward
             // references to `foo@VERSION` to `foo`. After name resolution, we
-            // visit all symbol references to redirect `foo@VERSION` to `foo`.
+            // visit all symbol references to redirect `foo@VERSION` to `foo`
+            // if `foo` is this file's.
             let (key, alias) = if !has_version {
                 // Unversioned symbol
                 (name, None)
@@ -3641,31 +3642,34 @@ impl<E: Target> SharedFile<E> {
         for i in 0..self.base.elf_syms.len() {
             let esym = &self.base.elf_syms[i];
             let sym_id = self.base.symbols[i];
-            if esym.is_undef() || resolver.skip_dso(sym_id) {
+            if esym.is_undef() {
                 continue;
             }
 
             let rank = symbol_resolution_rank(esym, true, false, self.base.priority);
-            resolver.with_symbol(sym_id, |sym| {
-                if rank < resolver.current_rank(sym) {
-                    sym.set_file(FileId::Dso(id));
-                    sym.clear_origin();
-                    sym.value = esym.st_value();
-                    sym.set_sym_idx(i as u32);
-                    sym.set_esym(esym);
-                    sym.ver_idx = self.versyms[i];
-                    sym.set_weak(true);
-                    sym.set_versioned_default(false);
-                    sym.set_rust(false);
-                }
-            });
+            if !resolver.skip_dso(sym_id) {
+                resolver.with_symbol(sym_id, |sym| {
+                    if rank < resolver.current_rank(sym) {
+                        sym.set_file(FileId::Dso(id));
+                        sym.clear_origin();
+                        sym.value = esym.st_value();
+                        sym.set_sym_idx(i as u32);
+                        sym.set_esym(esym);
+                        sym.ver_idx = self.versyms[i];
+                        sym.set_weak(true);
+                        sym.set_versioned_default(false);
+                        sym.set_rust(false);
+                    }
+                });
+            }
 
             // A symbol with the default version is a special case because,
             // unlike other symbols, the symbol can be referred to by two names,
             // `foo` and `foo@VERSION`. Here, we resolve `foo@VERSION` as a
-            // proxy for `foo`.
+            // proxy for `foo`. It stays one even if `foo` is not ours; see
+            // resolve_default_symver().
             let alias_id = self.symbols2[i];
-            if alias_id != SymbolId::NONE && alias_id != sym_id {
+            if alias_id != SymbolId::NONE && alias_id != sym_id && !resolver.skip_dso(alias_id) {
                 resolver.with_symbol(alias_id, |sym| {
                     if rank < resolver.current_rank(sym) {
                         sym.set_file(FileId::Dso(id));
@@ -3678,6 +3682,27 @@ impl<E: Target> SharedFile<E> {
                 });
             }
         }
+    }
+
+    /// Makes `sym`, a proxy `foo@VERSION` for this file's `foo`, a symbol
+    /// of its own. From now on this file has two symbols for the one in
+    /// its symbol table, `foo` and `foo@VERSION`, as if it defined `foo`
+    /// twice, once with a non-default version.
+    pub fn add_default_symver(&mut self, id: SymbolId, sym: &mut Symbol) {
+        let i = sym.sym_idx() as usize;
+        let esym = self.base.elf_syms[i];
+        sym.clear_origin();
+        sym.value = esym.st_value();
+        sym.set_sym_idx(self.base.symbols.len() as u32);
+        sym.ver_idx = self.versyms[i];
+        sym.set_weak(true);
+        sym.set_versioned_default(false);
+
+        self.base.elf_syms.to_mut().push(esym);
+        self.versyms.push(self.versyms[i]);
+        self.base.symbols.push(id);
+        self.symbols2.push(SymbolId::NONE);
+        self.symbols2[i] = SymbolId::NONE;
     }
 }
 

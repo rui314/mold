@@ -352,25 +352,49 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
 // with an at sign (i.e. `foo@VER1`) refers to a different symbol. When a
 // DSO defines `foo` with the default version, symbol resolution makes
 // `foo@VER1` a proxy for `foo` by marking it versioned_default and setting
-// its origin to `foo`. This function redirects every reference to such a
-// proxy to `foo`.
+// its origin to `foo`.
+//
+// If `foo` was resolved to that DSO, the two names are one symbol, and this
+// function redirects every reference to the proxy to `foo`. Otherwise `foo`
+// is another file's, such as a function that wraps the DSO's and calls it
+// as `foo@VER1`, and the proxy becomes the DSO's symbol of its own, as if
+// its version were not the default.
 fn resolve_default_symver<E: Target>(ctx: &mut Context<E>) {
     let Context { objs, dsos, symbols, .. } = ctx;
-    objs.par_iter_mut().for_each(|file| {
-        let start = file.base.first_global.min(file.base.symbols.len());
-        for id in &mut file.base.symbols[start..] {
-            if symbols[*id].is_versioned_default() {
-                *id = symbols[*id].symbol_origin().unwrap();
-            }
+
+    // Redirects a reference to a proxy, or returns the proxy if `foo` is
+    // another file's.
+    let redirect = |id: &mut SymbolId| {
+        let sym = &symbols[*id];
+        if !sym.is_versioned_default() {
+            return None;
         }
-    });
-    dsos.par_iter_mut().for_each(|file| {
-        for id in &mut file.base.symbols {
-            if symbols[*id].is_versioned_default() {
-                *id = symbols[*id].symbol_origin().unwrap();
-            }
+        let origin = sym.symbol_origin().unwrap();
+        if symbols[origin].file() == sym.file() {
+            *id = origin;
+            return None;
         }
-    });
+        Some(*id)
+    };
+
+    let mut proxies: Vec<SymbolId> = objs
+        .par_iter_mut()
+        .flat_map_iter(|file| {
+            let start = file.base.first_global.min(file.base.symbols.len());
+            file.base.symbols[start..].iter_mut().filter_map(redirect)
+        })
+        .collect();
+    proxies.par_extend(
+        dsos.par_iter_mut().flat_map_iter(|file| file.base.symbols.iter_mut().filter_map(redirect)),
+    );
+
+    for id in proxies {
+        let sym = &mut symbols[id];
+        if sym.is_versioned_default() {
+            let Some(FileId::Dso(dso)) = sym.file() else { unreachable!() };
+            dsos[dso.index()].add_default_symver(id, sym);
+        }
+    }
 }
 
 fn clear_symbol<E: Target>(sym: &mut Symbol) {
@@ -673,9 +697,6 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     // symbol, and then mark reachable objects to decide which files to
     // include in the output.
     resolve_symbols_pass(ctx, &files, false);
-    let t = ctx.timer("resolve_default_symver");
-    resolve_default_symver(ctx);
-    drop(t);
     let t = ctx.timer("mark_live_objects");
     mark_live_objects(ctx);
     drop(t);
@@ -731,6 +752,11 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
 
     // Redo symbol resolution
     resolve_symbols_pass(ctx, &files, true);
+
+    // Only now is it known which file each symbol is resolved to.
+    let t = ctx.timer("resolve_default_symver");
+    resolve_default_symver(ctx);
+    drop(t);
 }
 
 /// Removes unreachable files from the live file lists.
