@@ -931,9 +931,9 @@ point symbol in a script.
   makes them executable. `-z noexecstack` restores the default behavior.
 
 * `-z keep-text-section-prefix`, `-z nokeep-text-section-prefix`:
-  Keep `.text.hot`, `.text.unknown`, `.text.unlikely`, `.text.startup`, and
-  `.text.exit` as separate sections in the final binary instead of merging
-  them into `.text`.
+  Keep `.text.hot`, `.text.unknown`, and `.text.unlikely` as separate
+  sections in the final binary instead of merging them into `.text`.
+  `.text.startup` and `.text.exit` are always kept as separate sections.
 
 * `-z rodynamic`:
   Make the `.dynamic` section read-only.

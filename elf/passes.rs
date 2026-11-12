@@ -1032,9 +1032,7 @@ fn output_name<E: Target>(
     }
 
     if args.z_keep_text_section_prefix {
-        for prefix in
-            [".text.hot.", ".text.unknown.", ".text.unlikely.", ".text.startup.", ".text.exit."]
-        {
+        for prefix in [".text.hot.", ".text.unknown.", ".text.unlikely."] {
             let stem = &prefix[..prefix.len() - 1];
             if name == stem.as_bytes() || name.starts_with(prefix.as_bytes()) {
                 return BStr::new(stem.as_bytes());
@@ -1042,7 +1040,13 @@ fn output_name<E: Target>(
         }
     }
 
+    // The compiler puts functions that run only at startup, such as
+    // constructors of global objects, into .text.startup and those that
+    // run only at exit into .text.exit. We keep them out of .text so that
+    // they are not scattered over it.
     const PREFIXES: &[&str] = &[
+        ".text.startup.",
+        ".text.exit.",
         ".text.",
         ".data.rel.ro.",
         ".data.",
@@ -3358,7 +3362,11 @@ pub fn compute_address_significance<E: Target>(ctx: &Context<E>) {
 //   .rela.dyn
 //   .rela.plt
 //   <readonly data>
-//   <code>
+//   .init
+//   .fini
+//   .text.startup
+//   .text.exit
+//   <other code>
 //   <tdata>
 //   <tbss>
 //   <writable relro data>
@@ -3392,6 +3400,10 @@ pub fn compute_address_significance<E: Target>(ctx: &Context<E>) {
 // requirement. I believe each .note section size is a multiple of its
 // alignment, so by sorting them by alignment, we should be able to
 // avoid a gap between .note sections.
+//
+// .init, .fini, .text.startup and .text.exit contain code that runs
+// only at startup or at exit. They are placed at the beginning of the
+// code so that the loader can page them in together.
 //
 // .toc is placed right after .got for PPC64. The PPC-specific .toc
 // section contains data that may be accessed with a 16-bit offset
@@ -3443,6 +3455,10 @@ fn sort_output_sections_regular<E: Target>(ctx: &mut Context<E>) {
             return -(hdr.shdr.sh_addralign.get() as i64);
         }
         match id {
+            _ if hdr.name == b".init" => -4,
+            _ if hdr.name == b".fini" => -3,
+            _ if hdr.name == b".text.startup" => -2,
+            _ if hdr.name == b".text.exit" => -1,
             ChunkId::Got => 2,
             _ if hdr.name == b".toc" => 3,
             ChunkId::RelroPadding => i64::MAX,
