@@ -1524,6 +1524,16 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
 
     resolve_internal_symbols(ctx);
 
+    // Relocation scanning needs to know which symbols are absolute.
+    evaluate_provides(ctx);
+
+    // Handle --defsym symbols.
+    add_defsym_symbols(ctx);
+}
+
+pub fn add_defsym_symbols<E: Target>(ctx: &mut Context<E>) {
+    let Some(obj_id) = ctx.internal_obj else { return };
+
     // Give synthetic symbols a dummy output section and bind them locally.
     // PROVIDE symbols have their own sections and may be preemptible.
     let provided: HashSet<_> = ctx.provides.iter().map(|p| p.sym).collect();
@@ -1533,9 +1543,6 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
             ctx.set_symbol_output_chunk(id, ChunkId::Symtab).set_imported(false);
         }
     }
-
-    // Relocation scanning needs to know which symbols are absolute.
-    evaluate_provides(ctx);
 
     // Handle --defsym symbols.
     for (i, (name, value)) in ctx.args.defsyms.iter().enumerate() {
@@ -4270,6 +4277,24 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     evaluate_provides(ctx);
 
     // --defsym=sym=value symbols
+    fix_defsym_symbols(ctx);
+
+    // --section-order symbols
+    for i in 0..ctx.args.section_order.len() {
+        let ord = &ctx.args.section_order[i];
+        if let SectionOrder::Symbol(name) = ord {
+            let sym = ctx.symbols.get_or_intern(name);
+            if let Some(first) = first {
+                let _ = ctx.set_symbol_output_chunk(sym, first);
+            }
+        }
+    }
+}
+
+/// Give the --defsym symbols their final value. This is done separately
+/// from `fix_synthetic_symbols` because the relocatable link needs it
+/// without the rest of the linker-synthesized symbols.
+pub fn fix_defsym_symbols<E: Target>(ctx: &mut Context<E>) {
     for (name, value) in &ctx.args.defsyms {
         let sym = ctx.symbols.get_or_intern(name);
         match value {
@@ -4288,17 +4313,6 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
                 s.value = value;
                 s.set_origin_state(origin);
                 s.set_visibility(vis);
-            }
-        }
-    }
-
-    // --section-order symbols
-    for i in 0..ctx.args.section_order.len() {
-        let ord = &ctx.args.section_order[i];
-        if let SectionOrder::Symbol(name) = ord {
-            let sym = ctx.symbols.get_or_intern(name);
-            if let Some(first) = first {
-                let _ = ctx.set_symbol_output_chunk(sym, first);
             }
         }
     }
