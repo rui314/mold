@@ -39,7 +39,7 @@ impl<E: Target> Loaded<E> {
 }
 
 fn get_file_type<E: Target>(ctx: &Context<E>, mf: &MappedFile) -> FileType {
-    filetype::get_file_type(&ctx.args.plugin, mf)
+    filetype::get_file_type(&ctx.args, mf)
 }
 
 /// Returns the target a file was compiled for.
@@ -50,12 +50,12 @@ pub fn get_machine_type<E: Target>(
 ) -> Option<&'static str> {
     match get_file_type(ctx, mf) {
         FileType::Text => crate::linker_script::output_target(ctx, rctx, mf),
-        _ => filetype::get_machine_type(&ctx.args.plugin, &ctx.args.chroot, mf),
+        _ => filetype::get_machine_type(&ctx.args, mf),
     }
 }
 
 fn check_machine_type<E: Target>(ctx: &Context<E>, mf: &'static MappedFile) {
-    let target = filetype::get_machine_type(&ctx.args.plugin, &ctx.args.chroot, mf);
+    let target = filetype::get_machine_type(&ctx.args, mf);
     match target {
         None => fatal!("{}: unknown machine type", mf.name.display()),
         Some(t) if t != ctx.args.emulation => {
@@ -150,7 +150,7 @@ fn read_archive_member<E: Target>(
             let file = new_object_file(ctx, &rctx, mf, archive_name);
             Some(Loaded::Obj(rctx.pos, Box::new(file)))
         }
-        FileType::GccLtoObj | FileType::LlvmBitcode => {
+        FileType::ElfLtoObj | FileType::LlvmBitcode => {
             defer_lto_object(ctx, rctx, mf, archive_name);
             None
         }
@@ -197,7 +197,7 @@ pub fn read_file<E: Target>(
             }
         }
         FileType::Text => Script::new(ctx, rctx, mf).parse_linker_script(),
-        FileType::GccLtoObj | FileType::LlvmBitcode => {
+        FileType::ElfLtoObj | FileType::LlvmBitcode => {
             defer_lto_object(ctx, rctx.clone(), mf, Path::new(""));
         }
         _ => fatal!("{}: unknown file type", mf.name.display()),
@@ -212,7 +212,7 @@ pub fn detect_machine_type<E: Target>(ctx: &Context<E>, jobs: &[ReaderJob]) -> &
         }
         if let Some(mf) = open_file(&ctx.args.chroot, &job.name)
             && get_file_type(ctx, mf) != FileType::Text
-            && let Some(target) = filetype::get_machine_type(&ctx.args.plugin, &ctx.args.chroot, mf)
+            && let Some(target) = filetype::get_machine_type(&ctx.args, mf)
         {
             return target;
         }
@@ -393,7 +393,7 @@ pub fn read_input_files<E: Target>(ctx: &mut Context<E>, jobs: Vec<ReaderJob>) {
                     let file = new_shared_file(ctx_ref, &rctx, mf);
                     loaded.get().push(Loaded::Dso(rctx.pos, Box::new(file)));
                 }
-                FileType::GccLtoObj | FileType::LlvmBitcode => {
+                FileType::ElfLtoObj | FileType::LlvmBitcode => {
                     defer_lto_object(ctx_ref, rctx, mf, Path::new(""));
                 }
                 _ => fatal!("{}: unknown file type", mf.name.display()),

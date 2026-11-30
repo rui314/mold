@@ -4,6 +4,7 @@ use mold_common::archive_file;
 use mold_common::mapped_file::MappedFile;
 
 use crate::arch::{self, Target};
+use crate::cmdline::Args;
 use crate::elf::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,7 +16,7 @@ pub enum FileType {
     Ar,
     ThinAr,
     Text,
-    GccLtoObj,
+    ElfLtoObj,
     LlvmBitcode,
 }
 
@@ -24,8 +25,8 @@ fn is_text_file(data: &[u8]) -> bool {
     data.len() >= 4 && data[..4].iter().all(|&c| is_text(c))
 }
 
-/// Whether an ELF relocatable object is really a GCC LTO object.
-fn is_gcc_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool) -> bool {
+/// Whether an ELF relocatable object is really an LTO object.
+fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> bool {
     let Some(ehdr) = data.get(..size_of::<ElfEhdr<E>>()).map(record_from_bytes::<ElfEhdr<E>>)
     else {
         return false;
@@ -74,7 +75,7 @@ fn is_gcc_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool) -> bool {
     } else {
         ehdr.e_shstrndx.get() as usize
     };
-    let shstrtab_offset = if has_gcc_plugin {
+    let shstrtab_offset = if has_gcc_plugin || llvm_fat {
         shdrs.get(shstrtab_idx).map(|shdr| shdr.sh_offset.get() as usize)
     } else {
         None
@@ -86,9 +87,15 @@ fn is_gcc_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool) -> bool {
         // the LTO linker plugin is available and fall back to regular
         // objects otherwise. A GCC FAT LTO object can be identified by the
         // presence of a `.gnu.lto_.symtab` section.
+        //
+        // LLVM FAT LTO objects are the same kind of file. Their bitcode is
+        // in a `.llvm.lto` section.
         if let Some(offset) = shstrtab_offset {
             let name = mold_common::bytes::cstr_at(data, offset + shdr.sh_name.get() as usize);
-            if name.starts_with(b".gnu.lto_.symtab.") {
+            if has_gcc_plugin && name.starts_with(b".gnu.lto_.symtab.") {
+                return true;
+            }
+            if llvm_fat && name == b".llvm.lto" {
                 return true;
             }
         }
@@ -130,7 +137,7 @@ fn is_gcc_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool) -> bool {
 }
 
 /// Classifies a file by its contents.
-pub fn get_file_type(plugin: &std::path::Path, mf: &MappedFile) -> FileType {
+pub fn get_file_type(args: &Args, mf: &MappedFile) -> FileType {
     let data = mf.data();
     if data.is_empty() {
         return FileType::Empty;
@@ -139,8 +146,14 @@ pub fn get_file_type(plugin: &std::path::Path, mf: &MappedFile) -> FileType {
     // GCC FAT LTO objects can be linked as regular ELF objects. If the active
     // plugin is LLVM's, treat them as regular objects so that we can fall back
     // to native code instead of routing them through GCC LTO handling.
-    let has_gcc_plugin = !plugin.as_os_str().is_empty()
-        && memchr::memmem::find(plugin.as_os_str().as_encoded_bytes(), b"LLVMgold.").is_none();
+    let plugin = args.plugin.as_os_str().as_encoded_bytes();
+    let has_llvm_plugin = memchr::memmem::find(plugin, b"LLVMgold.").is_some();
+    let has_gcc_plugin = !plugin.is_empty() && !has_llvm_plugin;
+
+    // lld uses the bitcode in LLVM FAT LTO objects only if --fat-lto-objects
+    // is given, and GNU ld whenever it has LLVM's plugin. We do what lld does
+    // if the option or its negation is given, and what GNU ld does otherwise.
+    let llvm_fat = args.fat_lto_objects.unwrap_or(has_llvm_plugin);
 
     if data.starts_with(b"\x7fELF") && data.len() >= 20 {
         let is_le = data[EI_DATA as usize] == ELFDATA2LSB as u8;
@@ -153,12 +166,12 @@ pub fn get_file_type(plugin: &std::path::Path, mf: &MappedFile) -> FileType {
 
         if e_type == ET_REL {
             let is_lto = match (is_le, is_32) {
-                (true, true) => is_gcc_lto_obj::<arch::I386>(data, has_gcc_plugin),
-                (true, false) => is_gcc_lto_obj::<arch::X86_64>(data, has_gcc_plugin),
-                (false, true) => is_gcc_lto_obj::<arch::M68k>(data, has_gcc_plugin),
-                (false, false) => is_gcc_lto_obj::<arch::Sparc64>(data, has_gcc_plugin),
+                (true, true) => is_lto_obj::<arch::I386>(data, has_gcc_plugin, llvm_fat),
+                (true, false) => is_lto_obj::<arch::X86_64>(data, has_gcc_plugin, llvm_fat),
+                (false, true) => is_lto_obj::<arch::M68k>(data, has_gcc_plugin, llvm_fat),
+                (false, false) => is_lto_obj::<arch::Sparc64>(data, has_gcc_plugin, llvm_fat),
             };
-            return if is_lto { FileType::GccLtoObj } else { FileType::ElfObj };
+            return if is_lto { FileType::ElfLtoObj } else { FileType::ElfObj };
         }
         if e_type == ET_DYN {
             return FileType::ElfDso;
@@ -244,16 +257,12 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
 
 // Reads the beginning of a given file and returns its target name
 // (e.g. "x86_64" or "i386").
-pub fn get_machine_type(
-    plugin: &std::path::Path,
-    chroot: &std::path::Path,
-    mf: &'static MappedFile,
-) -> Option<&'static str> {
-    match get_file_type(plugin, mf) {
-        FileType::ElfObj | FileType::ElfDso | FileType::GccLtoObj => get_elf_target(mf.data()),
-        FileType::Ar | FileType::ThinAr => archive_file::read_archive_members(chroot, mf)
+pub fn get_machine_type(args: &Args, mf: &'static MappedFile) -> Option<&'static str> {
+    match get_file_type(args, mf) {
+        FileType::ElfObj | FileType::ElfDso | FileType::ElfLtoObj => get_elf_target(mf.data()),
+        FileType::Ar | FileType::ThinAr => archive_file::read_archive_members(&args.chroot, mf)
             .find(|child| {
-                matches!(get_file_type(plugin, child), FileType::ElfObj | FileType::GccLtoObj)
+                matches!(get_file_type(args, child), FileType::ElfObj | FileType::ElfLtoObj)
             })
             .and_then(|child| get_elf_target(child.data())),
         _ => None,

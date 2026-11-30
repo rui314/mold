@@ -540,6 +540,7 @@ pub struct Args {
     pub z_text: bool,
     pub zero_to_bss: bool,
     pub compress_debug_sections: DebugCompression,
+    pub fat_lto_objects: Option<bool>,
     pub filler: Option<u8>,
     pub spare_dynamic_tags: i64,
     pub spare_program_headers: i64,
@@ -687,6 +688,7 @@ impl Default for Args {
             z_text: false,
             zero_to_bss: false,
             compress_debug_sections: DebugCompression::None,
+            fat_lto_objects: None,
             filler: None,
             spare_dynamic_tags: 5,
             spare_program_headers: 0,
@@ -1752,6 +1754,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.plugin_opt.push(raw_arg.as_encoded_bytes().to_vec());
         } else if let Some(option) = cursor.read_lto_option() {
             a.plugin_opt.push(option);
+        } else if let Some(value) = cursor.read_switch("--fat-lto-objects", "no-fat-lto-objects") {
+            a.fat_lto_objects = Some(value);
         } else if read_arg!("thread-count") {
             a.thread_count = Some(parse_number("thread-count", arg).max(1) as usize);
         } else if cursor.read_flag("threads") {
