@@ -221,6 +221,11 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) {
     }
     passes::compute_section_sizes(ctx);
     passes::sort_output_sections(ctx);
+    // Merge .BTF/.BTF.ext for multi-input BPF links, baking the insn_off
+    // shift so the output .rel.BTF.ext can be dropped. Runs after offsets are
+    // final and before the reloc sections are created.
+    #[cfg(feature = "btf")]
+    crate::arch::btf::merge_btf_sections(ctx);
     passes::create_output_symtab(ctx);
     chunks::eh_frame::construct(ctx);
     chunks::sframe::construct(ctx);

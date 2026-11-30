@@ -1,0 +1,15 @@
+[package]
+name = "mold-elf-bpfbe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "An internal crate of the mold linker, which instantiates its ELF linker for bpfbe"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+# The `btf` feature pulls in aya-obj for the relocatable `.BTF` merge.
+mold-elf = { workspace = true, features = ["btf"] }

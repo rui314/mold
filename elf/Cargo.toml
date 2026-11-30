@@ -25,5 +25,14 @@ rayon = "1"
 uuid = { version = "1.27", default-features = false, features = ["v4"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
+# BTF merge support (enabled by the `btf` feature; the BPF targets enable it).
+aya-obj = { workspace = true, optional = true }
+object = { workspace = true, optional = true }
+
 [build-dependencies]
 cc = "1"
+
+# BPF relocatable links merge `.BTF`/`.BTF.ext` using aya-obj. Only the BPF
+# targets enable this feature, so the other ELF targets never compile aya-obj.
+[features]
+btf = ["dep:aya-obj", "dep:object"]
