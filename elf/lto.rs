@@ -86,6 +86,7 @@ const LDPT_ADD_SYMBOLS_V2: c_int = 33;
 const LDPT_GET_API_VERSION: c_int = 34;
 
 // Output file types.
+const LDPO_REL: c_int = 0;
 const LDPO_EXEC: c_int = 1;
 const LDPO_DYN: c_int = 2;
 const LDPO_PIE: c_int = 3;
@@ -506,9 +507,11 @@ unsafe fn get_symbols<E: Target>(
         psym.resolution = match sym.file() {
             None => LDPR_UNDEF,
             Some(owner) if owner == this => {
+                // A relocatable output is linked again, with files that
+                // may refer to any of its symbols.
                 if sym.referenced_by_regular_obj() {
                     LDPR_PREVAILING_DEF
-                } else if sym.is_exported() || sym.is_imported() {
+                } else if sym.is_exported() || sym.is_imported() || ctx.args.relocatable {
                     if is_v2 { LDPR_PREVAILING_DEF } else { LDPR_PREVAILING_DEF_IRONLY_EXP }
                 } else {
                     LDPR_PREVAILING_DEF_IRONLY
@@ -626,7 +629,9 @@ fn load_plugin<E: Target>(ctx: &Context<E>) {
 
     // Strings in the transfer vector must outlive the plugin.
     let cstr = |s: &[u8]| CString::new(s).unwrap().into_raw() as *const c_void;
-    let output = if ctx.args.shared {
+    let output = if ctx.args.relocatable {
+        LDPO_REL
+    } else if ctx.args.shared {
         LDPO_DYN
     } else if ctx.args.pie {
         LDPO_PIE
