@@ -11,7 +11,7 @@
 /// harmonic mean of the registers.
 #[derive(Clone)]
 pub struct HyperLogLog {
-    registers: [u8; Self::NUM_REGISTERS],
+    registers: Box<[u8; Self::NUM_REGISTERS]>,
 }
 
 impl HyperLogLog {
@@ -43,7 +43,7 @@ impl HyperLogLog {
 
 impl Default for HyperLogLog {
     fn default() -> Self {
-        Self { registers: [0; Self::NUM_REGISTERS] }
+        Self { registers: Box::new([0; Self::NUM_REGISTERS]) }
     }
 }
 
