@@ -1,13 +1,39 @@
-//! Symbol name demangling for diagnostics.
+//! Symbol name demangling for diagnostics and for matching `extern "C++"`
+//! patterns in version scripts and dynamic lists.
 
 /// Demangles an Itanium C++ ABI symbol name, if `name` is one the
 /// demangler reads: its identifiers are ASCII, so a name with other
 /// bytes stays as it is.
+///
+/// Special names are spelled the way GNU c++filt spells them (e.g.
+/// `vtable for Foo`), since version scripts written for GNU ld and lld
+/// match against that spelling, as in `extern "C++" { vtable*Foo*; }`.
 pub fn demangle_cpp(name: &[u8]) -> Option<String> {
     if !name.starts_with(b"_Z") {
         return None;
     }
-    cpp_demangle::Symbol::new(name).ok()?.demangle().ok()
+    let s = cpp_demangle::Symbol::new(name).ok()?.demangle().ok()?;
+    Some(gnu_special_name(name, &s).unwrap_or(s))
+}
+
+/// Rewrites the special names that cpp_demangle spells differently from
+/// GNU c++filt, or returns None if `s` is not one of them.
+fn gnu_special_name(name: &[u8], s: &str) -> Option<String> {
+    // cpp_demangle writes all thunks as `{virtual override thunk(OFFSETS,
+    // FUNC)}`, where each offset is `{offset(N)}` or `{virtual offset(N, M)}`.
+    let (gnu, open, num_offsets) = match name.get(2..4)? {
+        b"TV" => ("vtable for", "{vtable(", 0),
+        b"TT" => ("VTT for", "{vtt(", 0),
+        b"Th" => ("non-virtual thunk to", "{virtual override thunk(", 1),
+        b"Tv" => ("virtual thunk to", "{virtual override thunk(", 1),
+        b"Tc" => ("covariant return thunk to", "{virtual override thunk(", 2),
+        _ => return None,
+    };
+    let mut rest = s.strip_prefix(open)?.strip_suffix(")}")?;
+    for _ in 0..num_offsets {
+        rest = rest.split_once("}, ")?.1;
+    }
+    Some(format!("{gnu} {rest}"))
 }
 
 /// Demangles a Rust symbol name in either the legacy or the v0 scheme.
@@ -46,6 +72,22 @@ fn legacy_path_end(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpp_special_names_match_gnu() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"_ZTVN4grpc8internal13ClientReactorE", "vtable for grpc::internal::ClientReactor"),
+            (b"_ZTTN3foo3BarE", "VTT for foo::Bar"),
+            (b"_ZTIN3foo3BarE", "typeinfo for foo::Bar"),
+            (b"_ZThn8_N3foo3Bar1fEv", "non-virtual thunk to foo::Bar::f()"),
+            (b"_ZTv0_n24_N3foo3Bar1fEv", "virtual thunk to foo::Bar::f()"),
+            (b"_ZTch0_h8_N3foo3Bar1fEv", "covariant return thunk to foo::Bar::f()"),
+            (b"_ZN3foo3Bar1fEv", "foo::Bar::f()"),
+        ];
+        for (mangled, expected) in cases {
+            assert_eq!(demangle_cpp(mangled).as_deref(), Some(*expected));
+        }
+    }
 
     #[test]
     fn rust_legacy_with_suffix() {
