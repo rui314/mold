@@ -1,6 +1,6 @@
-.\" generated with Ronn-NG/v0.9.1
-.\" http://github.com/apjanke/ronn-ng/tree/0.9.1
-.TH "MOLD" "1" "October 2026" ""
+.\" generated with Ronn-NG/v0.10.1
+.\" http://github.com/apjanke/ronn-ng/tree/0.10.1
+.TH "MOLD" "1" "December 2026" ""
 .SH "NAME"
 \fBmold\fR \- a modern linker
 .SH "SYNOPSIS"
@@ -327,6 +327,9 @@ The \fB\-\-emit\-relocs\fR option instructs the linker to leave relocation secti
 \fB\-\-enable\-new\-dtags\fR, \fB\-\-disable\-new\-dtags\fR
 By default, \fBmold\fR emits \fBDT_RUNPATH\fR for \fB\-\-rpath\fR\. If you pass \fB\-\-disable\-new\-dtags\fR, \fBmold\fR emits \fBDT_RPATH\fR for \fB\-\-rpath\fR instead\.
 .TP
+\fB\-\-error\-rwx\-segments\fR, \fB\-\-no\-error\-rwx\-segments\fR
+Report a segment that is readable, writable and executable as an error instead of a warning\. See \fB\-\-warn\-rwx\-segments\fR\.
+.TP
 \fB\-\-execute\-only\fR
 Traditionally, setting the executable bit to 1 for a memory page implies that the page also becomes readable, which allows machine code to be read as data at runtime\. That is actually what an attacker often does after gaining limited control of a process to find pieces of machine code they can use to gain full control of the process\. As a mitigation, recent processors including some ARM64 ones allow "execute\-only" pages\. If a page is execute\-only, you can call a function there as long as you know its address but can't read it as data\.
 .IP
@@ -467,6 +470,9 @@ Suppress warnings and cancel \fB\-\-fatal\-warnings\fR\.
 .TP
 \fB\-\-warn\-common\fR, \fB\-\-no\-warn\-common\fR
 Warn about common symbols\.
+.TP
+\fB\-\-warn\-rwx\-segments\fR, \fB\-\-no\-warn\-rwx\-segments\fR
+Warn if the output file has a loadable segment that is readable, writable and executable, which is a security risk\. Such a segment is created for a section that is both writable and executable, or by \fB\-\-omagic\fR\. The warning is on by default except on SPARC, where \fB\.plt\fR is such a section\.
 .TP
 \fB\-\-warn\-unresolved\-symbols\fR, \fB\-\-error\-unresolved\-symbols\fR
 Normally, the linker reports an error for unresolved symbols\. The \fB\-\-warn\-unresolved\-symbols\fR option turns it into a warning\. The \fB\-\-error\-unresolved\-symbols\fR option restores the default behavior\.
