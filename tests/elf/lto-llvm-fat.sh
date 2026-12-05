@@ -15,7 +15,8 @@ void hello();
 int main() { hello(); }
 EOF
 
-readelf -SW $t/a.o | grep -F .llvm.lto
+# Old versions of clang accept -ffat-lto-objects and ignore it.
+readelf -SW $t/a.o 2> /dev/null | grep -F .llvm.lto || skip
 
 # With LLVM's plugin, FAT LTO objects are linked as LTO objects: `hello`
 # is inlined into `main` and removed.
