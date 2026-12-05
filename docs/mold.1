@@ -526,7 +526,7 @@ Generate an Intel Indirect Branch Tracking (IBT)\-enabled PLT\. This is the defa
 By default, the pages for the stack area (i\.e\. the pages where local variables reside) are not executable for security reasons\. \fB\-z execstack\fR makes them executable\. \fB\-z noexecstack\fR restores the default behavior\.
 .TP
 \fB\-z keep\-text\-section\-prefix\fR, \fB\-z nokeep\-text\-section\-prefix\fR
-Keep \fB\.text\.hot\fR, \fB\.text\.unknown\fR, \fB\.text\.unlikely\fR, \fB\.text\.startup\fR, and \fB\.text\.exit\fR as separate sections in the final binary instead of merging them into \fB\.text\fR\.
+Keep \fB\.text\.hot\fR, \fB\.text\.unknown\fR, and \fB\.text\.unlikely\fR as separate sections in the final binary instead of merging them into \fB\.text\fR\. \fB\.text\.startup\fR and \fB\.text\.exit\fR are always kept as separate sections\.
 .TP
 \fB\-z rodynamic\fR
 Make the \fB\.dynamic\fR section read\-only\.
