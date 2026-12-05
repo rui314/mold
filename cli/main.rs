@@ -69,6 +69,10 @@ const ELF_TARGETS: &[(&str, LinkFn)] = &[
     ("loongarch64", mold_elf_loongarch64::link),
     #[cfg(feature = "loongarch32")]
     ("loongarch32", mold_elf_loongarch32::link),
+    #[cfg(feature = "bpf")]
+    ("bpf", mold_elf_bpf::link),
+    #[cfg(feature = "bpfbe")]
+    ("bpfbe", mold_elf_bpfbe::link),
 ];
 
 const MACHO_TARGETS: &[(&str, MachoLinkFn)] = &[

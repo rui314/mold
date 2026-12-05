@@ -18,6 +18,8 @@ repository = "https://github.com/rui314/mold"
 # these versions equal to the workspace version above.
 [workspace.dependencies]
 libc = "0.2"
+aya-obj = { git = "https://github.com/vadorovsky/aya-obj", branch = "vad/mold" }
+object = { version = "0.40", default-features = false }
 mold-common = { path = "common", version = "=3.0.0" }
 mold-elf = { path = "elf", version = "=3.0.0" }
 mold-elf-x86_64 = { path = "arch/elf-x86_64", version = "=3.0.0" }
@@ -40,6 +42,8 @@ mold-elf-sh4 = { path = "arch/elf-sh4", version = "=3.0.0" }
 mold-elf-sh4be = { path = "arch/elf-sh4be", version = "=3.0.0" }
 mold-elf-loongarch64 = { path = "arch/elf-loongarch64", version = "=3.0.0" }
 mold-elf-loongarch32 = { path = "arch/elf-loongarch32", version = "=3.0.0" }
+mold-elf-bpf = { path = "arch/elf-bpf", version = "=3.0.0" }
+mold-elf-bpfbe = { path = "arch/elf-bpfbe", version = "=3.0.0" }
 mold-macho = { path = "macho", version = "=3.0.0" }
 mold-macho-arm64 = { path = "arch/macho-arm64", version = "=3.0.0" }
 mold-macho-x86_64 = { path = "arch/macho-x86_64", version = "=3.0.0" }

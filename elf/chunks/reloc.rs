@@ -163,6 +163,7 @@ pub fn copy_buf<E: Target>(
                 && (!E::IS_RELA || E::FAMILY == Family::Sh4)
                 && let Some(osec_buf) = osec_buf.as_deref_mut()
             {
+                // Rewrite the addend at the relocated location.
                 let loc = (isec.offset() + rel.r_offset()) as usize;
                 E::write_addend(&mut osec_buf[loc..], addend, rel);
             }

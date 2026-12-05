@@ -406,6 +406,14 @@ impl<E: Target> Context<E> {
         self.objs[id.file().index()].sections.input(id.index())
     }
 
+    /// A mutable reference to the input section at the given id. Used by the
+    /// BPF relocatable BTF merge to detach a section's relocation table once
+    /// its relocations have been baked into the merged output section.
+    #[inline]
+    pub fn input_section_mut(&mut self, id: InputSectionId) -> &mut InputSection<E> {
+        self.objs[id.file().index()].sections.input_mut(id.index())
+    }
+
     /// Formats an input section for diagnostics.
     pub fn section_display(&self, r: SectionRef) -> impl fmt::Display + '_ {
         let file = &self.objs[r.file.index()];

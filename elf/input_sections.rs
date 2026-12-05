@@ -684,6 +684,14 @@ impl<E: Target> InputSection<E> {
         (self.relsec_idx != NO_RELSEC).then_some(self.relsec_idx)
     }
 
+    /// Detaches the section's relocation table, making `rels()` return an
+    /// empty slice. Used by the BPF relocatable BTF merge, which bakes the
+    /// `.rel.BTF.ext` insn_off shifts into the merged `.BTF.ext` and so no
+    /// longer needs the relocation records.
+    pub fn clear_relsec(&mut self) {
+        self.relsec_idx = NO_RELSEC;
+    }
+
     #[inline]
     pub fn has_relocations(&self) -> bool {
         self.flags.load(Ordering::Relaxed) & HAS_RELOCS != 0
@@ -1717,6 +1725,23 @@ impl<E: Target> SectionList<E> {
     #[inline]
     pub(crate) fn input(&self, index: usize) -> &InputSection<E> {
         &self.inputs[index]
+    }
+
+    /// The dense input sections, in insertion order. Used to enumerate every
+    /// section of a file by its dense index, independent of the section
+    /// header index mapping. Only used by the BPF relocatable BTF merge.
+    #[cfg(feature = "btf")]
+    #[inline]
+    pub(crate) fn inputs(&self) -> &[InputSection<E>] {
+        &self.inputs
+    }
+
+    /// A mutable reference to the section at the given dense index. Used by
+    /// the BPF relocatable BTF merge to detach a section's relocation table
+    /// once its relocations have been baked into the merged output section.
+    #[inline]
+    pub(crate) fn input_mut(&mut self, index: usize) -> &mut InputSection<E> {
+        &mut self.inputs[index]
     }
 
     /// The number of section indices.
