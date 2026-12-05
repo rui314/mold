@@ -585,6 +585,10 @@ point symbol in a script.
   By default, `mold` emits `DT_RUNPATH` for `--rpath`. If you pass
   `--disable-new-dtags`, `mold` emits `DT_RPATH` for `--rpath` instead.
 
+* `--error-rwx-segments`, `--no-error-rwx-segments`:
+  Report a segment that is readable, writable and executable as an error
+  instead of a warning. See `--warn-rwx-segments`.
+
 * `--execute-only`:
   Traditionally, setting the executable bit to 1 for a memory page implies
   that the page also becomes readable, which allows machine code to be read
@@ -815,6 +819,12 @@ point symbol in a script.
 
 * `--warn-common`, `--no-warn-common`:
   Warn about common symbols.
+
+* `--warn-rwx-segments`, `--no-warn-rwx-segments`:
+  Warn if the output file has a loadable segment that is readable, writable
+  and executable, which is a security risk. Such a segment is created for a
+  section that is both writable and executable, or by `--omagic`. The
+  warning is on by default except on SPARC, where `.plt` is such a section.
 
 * `--warn-unresolved-symbols`, `--error-unresolved-symbols`:
   Normally, the linker reports an error for unresolved symbols.

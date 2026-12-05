@@ -1629,6 +1629,32 @@ pub fn check_arm64_feature_errors<E: Target>(ctx: &Context<E>) {
     }
 }
 
+// A segment that is both writable and executable is a security risk, so
+// GNU ld warns about a PT_LOAD with all of the read, write and execute
+// permissions unless it has no size. --no-warn-rwx-segments turns the
+// warning off and --error-rwx-segments turns it into an error. We do the
+// same. Such a segment comes from a section that is writable and
+// executable or from --omagic. GNU ld also reports an executable PT_TLS,
+// which we never create.
+pub fn check_rwx_segments<E: Target>(ctx: &Context<E>) {
+    let Some(phdr) = &ctx.phdr else { return };
+    if !ctx.args.warn_rwx_segments {
+        return;
+    }
+
+    let is_rwx = |p: &ElfPhdr<E>| {
+        p.p_type() == PT_LOAD && p.p_flags() == (PF_R | PF_W | PF_X) && p.p_memsz() != 0
+    };
+    if phdr.phdrs.iter().any(is_rwx) {
+        let output = ctx.args.output.display();
+        if ctx.args.error_rwx_segments {
+            error!("{output} has a LOAD segment with RWX permissions");
+        } else {
+            warn!("{output} has a LOAD segment with RWX permissions");
+        }
+    }
+}
+
 pub fn print_dependencies<E: Target>(ctx: &Context<E>) {
     ReportOutput::Stdout.with_writer("--print-dependencies", |out| {
         writeln!(
