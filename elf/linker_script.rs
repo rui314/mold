@@ -3,8 +3,8 @@
 //! script to include a "real" libc.so file. Therefore, we need to
 //! support a (very limited) subset of the linker script language.
 //!
-//! The supported subset also includes `OUTPUT_FORMAT`, symbol assignments,
-//! version scripts and dynamic lists.
+//! The supported subset also includes `OUTPUT_FORMAT`, `PROVIDE`,
+//! `PROVIDE_HIDDEN`, symbol assignments, version scripts and dynamic lists.
 
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,7 @@ use crate::cmdline::{DefsymValue, ReaderContext};
 use crate::context::Context;
 use crate::elf::*;
 use crate::reader;
+use crate::symbol::SymbolId;
 
 /// A version script pattern.
 #[derive(Clone, Debug)]
@@ -36,6 +37,25 @@ pub struct DynamicPattern {
     pub pattern: &'static [u8],
     pub source: &'static Path,
     pub is_cpp: bool,
+}
+
+/// A simple linker script value expression.
+#[derive(Clone, Debug)]
+pub enum Expr {
+    Num(u64),
+    Addr(&'static [u8]),
+    Sizeof(&'static [u8]),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+}
+
+/// A `PROVIDE` or `PROVIDE_HIDDEN` symbol assignment from a linker script.
+#[derive(Clone, Debug)]
+pub struct Provide {
+    pub name: &'static [u8],
+    pub expr: Expr,
+    pub hidden: bool,
+    pub defined: Option<SymbolId>,
 }
 
 pub struct Script<'a, E: Target> {
@@ -315,6 +335,28 @@ impl<'a, E: Target> Script<'a, E> {
                 tok = self.skip(&tok[1..], "{");
                 tok = self.read_version_script(tok);
                 tok = self.skip(tok, "}");
+            } else if t == b"PROVIDE" || t == b"PROVIDE_HIDDEN" {
+                let hidden = t == b"PROVIDE_HIDDEN";
+                tok = self.skip(&tok[1..], "(");
+                let Some(&name) = tok.first() else {
+                    fatal!("{}: expected symbol name, but got EOF", self.mf.name.display());
+                };
+                if matches!(name, b"(" | b")" | b"=" | b";") {
+                    self.error(name, "expected symbol name");
+                }
+                tok = self.skip(&tok[1..], "=");
+                let expr;
+                (expr, tok) = self.parse_expr(tok);
+                tok = self.skip(tok, ")");
+                if tok.first() == Some(&&b";"[..]) {
+                    tok = &tok[1..];
+                }
+                self.ctx.provides.push(Provide {
+                    name: unquote(name),
+                    expr,
+                    hidden,
+                    defined: None,
+                });
             } else if let [name, b"=", value, b";", rest @ ..] = tok {
                 let name = unquote(name).to_vec();
                 let value = DefsymValue::Symbol(unquote(value).to_vec());
@@ -499,6 +541,61 @@ impl<'a, E: Target> Script<'a, E> {
             self.error(t, "trailing garbage token");
         }
         result
+    }
+
+    /// Parses an expression supporting binary `+` and `-` chains.
+    fn parse_expr<'t>(&self, tok: &'t [&'static [u8]]) -> (Expr, &'t [&'static [u8]]) {
+        let (mut lhs, mut rest) = self.parse_primary(tok);
+        while let Some(&op @ (b"+" | b"-")) = rest.first() {
+            let (rhs, next) = self.parse_primary(&rest[1..]);
+            lhs = if op == b"+" {
+                Expr::Add(Box::new(lhs), Box::new(rhs))
+            } else {
+                Expr::Sub(Box::new(lhs), Box::new(rhs))
+            };
+            rest = next;
+        }
+        (lhs, rest)
+    }
+
+    /// Parses a primary term: `(expr)`, `ADDR(sec)`, `SIZEOF(sec)`, or an integer literal.
+    fn parse_primary<'t>(&self, tok: &'t [&'static [u8]]) -> (Expr, &'t [&'static [u8]]) {
+        let Some(&t) = tok.first() else {
+            fatal!("{}: unexpected EOF in expression", self.mf.name.display());
+        };
+
+        if t == b"(" {
+            let (expr, rest) = self.parse_expr(&tok[1..]);
+            let rest = self.skip(rest, ")");
+            return (expr, rest);
+        }
+
+        if t == b"ADDR" || t == b"SIZEOF" {
+            let rest = self.skip(&tok[1..], "(");
+            let Some(&sec) = rest.first() else {
+                fatal!("{}: expected section name, but got EOF", self.mf.name.display());
+            };
+            if sec == b")" {
+                self.error(sec, "expected section name");
+            }
+            let rest = self.skip(&rest[1..], ")");
+            let name = unquote(sec);
+            let expr = if t == b"ADDR" { Expr::Addr(name) } else { Expr::Sizeof(name) };
+            return (expr, rest);
+        }
+
+        let (digits, radix) = match t.strip_prefix(b"0x").or_else(|| t.strip_prefix(b"0X")) {
+            Some(hex) => (hex, 16),
+            None => (t, 10),
+        };
+        if let Ok(s) = std::str::from_utf8(digits)
+            && !s.starts_with('+')
+            && let Ok(val) = u64::from_str_radix(s, radix)
+        {
+            return (Expr::Num(val), &tok[1..]);
+        }
+
+        self.error(t, "malformed expression");
     }
 }
 
