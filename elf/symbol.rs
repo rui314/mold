@@ -718,6 +718,13 @@ impl Symbol {
     }
 
     #[inline]
+    pub fn clear_write_to_symtab(&self) {
+        if self.write_to_symtab() {
+            self.flags.fetch_and(!WRITE_TO_SYMTAB, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
     pub fn clear_flags(&self) {
         self.flags.fetch_and(WRITE_TO_SYMTAB, Ordering::Relaxed);
     }

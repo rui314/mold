@@ -2675,10 +2675,10 @@ impl<E: Target> ObjectFile<E> {
         for i in self.base.first_global..self.base.elf_syms.len() {
             let sym_id = self.base.symbols[i];
             let sym = &ctx.symbols[sym_id];
-            if sym.file() == Some(file_id)
-                && is_alive(sym)
-                && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab())
-            {
+            if sym.file() != Some(file_id) {
+                continue;
+            }
+            if is_alive(sym) && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab()) {
                 plan.strtab_size += sym.name().len() as u64 + 1;
                 // Global symbols can be demoted to local symbols based on visibility,
                 // version scripts etc.
@@ -2690,6 +2690,10 @@ impl<E: Target> ObjectFile<E> {
                     plan.num_global_symtab += 1;
                 }
                 sym.set_write_to_symtab();
+            } else {
+                // --retain-symbols-file pre-sets write_to_symtab before GC, so
+                // clear it for symbols that are not planned for .symtab.
+                sym.clear_write_to_symtab();
             }
         }
         plan
@@ -3400,14 +3404,18 @@ impl<E: Target> SharedFile<E> {
         for i in 0..self.base.symbols.len() {
             let sym_id = self.base.symbols[i];
             let sym = &ctx.symbols[sym_id];
-            if sym.file() == Some(FileId::Dso(id))
-                && (sym.is_imported() || sym.is_exported())
+            if sym.file() != Some(FileId::Dso(id)) {
+                continue;
+            }
+            if (sym.is_imported() || sym.is_exported())
                 && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab())
             {
                 plan.strtab_size += sym.name().len() as u64 + 1;
                 plan.output_sym_indices[i] = plan.num_global_symtab as i32;
                 plan.num_global_symtab += 1;
                 sym.set_write_to_symtab();
+            } else {
+                sym.clear_write_to_symtab();
             }
         }
         plan
