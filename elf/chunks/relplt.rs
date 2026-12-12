@@ -8,7 +8,8 @@ use crate::elf::*;
 // .rel.plt contains relocation information for .plt.
 pub fn new_header<E: Target>() -> ChunkHeader<E> {
     let (name, ty) = if E::IS_RELA { (".rela.plt", SHT_RELA) } else { (".rel.plt", SHT_REL) };
-    let mut hdr = ChunkHeader::<E>::new(name, ty, SHF_ALLOC as u64);
+    let flags = if E::IS_SPARC { SHF_ALLOC } else { SHF_ALLOC | SHF_INFO_LINK };
+    let mut hdr = ChunkHeader::<E>::new(name, ty, flags as u64);
     let entsize = size_of::<ElfRel<E>>() as u64;
     hdr.shdr.sh_entsize.set(entsize);
     hdr.shdr.sh_addralign.set(E::WORD_SIZE as u64);
