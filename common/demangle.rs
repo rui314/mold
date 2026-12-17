@@ -48,6 +48,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpp_special_names_match_gnu() {
+        let cases: &[(&[u8], &str)] = &[
+            (b"_ZTVN4grpc8internal13ClientReactorE", "vtable for grpc::internal::ClientReactor"),
+            (b"_ZTTN3foo3BarE", "VTT for foo::Bar"),
+            (b"_ZTIN3foo3BarE", "typeinfo for foo::Bar"),
+            (b"_ZThn8_N3foo3Bar1fEv", "non-virtual thunk to foo::Bar::f()"),
+            (b"_ZTv0_n24_N3foo3Bar1fEv", "virtual thunk to foo::Bar::f()"),
+            (b"_ZTch0_h8_N3foo3Bar1fEv", "covariant return thunk to foo::Bar::f()"),
+            (b"_ZN3foo3Bar1fEv", "foo::Bar::f()"),
+        ];
+        for (mangled, expected) in cases {
+            assert_eq!(demangle_cpp(mangled).as_deref(), Some(*expected));
+        }
+    }
+
+    #[test]
     fn rust_legacy_with_suffix() {
         assert_eq!(demangle_rust(b"_ZN2ns7versionEv").as_deref(), Some("ns::versionv"));
         assert_eq!(demangle_rust(b"_ZN3foo3barE").as_deref(), Some("foo::bar"));
