@@ -33,3 +33,22 @@ not grep -w unreferenced $t/log
 readelf --dyn-syms -W $t/b.so > $t/log2
 grep -w provided $t/log2
 not grep -w hidden_sym $t/log2
+
+# Only the default-visibility definition can be preempted by the executable.
+cat <<EOF > $t/script.ld
+PROVIDE(provided = ADDR(.text));
+PROVIDE_HIDDEN(hidden_sym = ADDR(.text));
+EOF
+
+cat <<EOF | $CC -o $t/c.o -c -xc -
+char provided, hidden_sym;
+void *use1(void);
+void *use2(void);
+int main() {
+  return use1() != &provided || use2() == &hidden_sym;
+}
+EOF
+
+$CC -B. -shared -o $t/d.so $t/a.o -T $t/script.ld
+$CC -B. -o $t/exe $t/c.o $t/d.so -Wl,-E
+$QEMU $t/exe

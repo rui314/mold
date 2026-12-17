@@ -1511,11 +1511,12 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
 
     resolve_internal_symbols(ctx);
 
-    // Make all synthetic symbols relative ones by associating them with
-    // a dummy output section.
+    // Give synthetic symbols a dummy output section and bind them locally.
+    // PROVIDE symbols have their own sections and may be preemptible.
+    let provided: HashSet<_> = ctx.provides.iter().filter_map(|p| p.defined).collect();
     for i in 0..ctx.objs[obj_id.index()].base.symbols.len() {
         let id = ctx.objs[obj_id.index()].base.symbols[i];
-        if ctx.symbols[id].file() == Some(FileId::Obj(obj_id)) {
+        if ctx.symbols[id].file() == Some(FileId::Obj(obj_id)) && !provided.contains(&id) {
             ctx.set_symbol_output_chunk(id, ChunkId::Symtab).set_imported(false);
         }
     }
