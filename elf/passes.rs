@@ -4193,7 +4193,13 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     start(ctx, ctx.syms.global_offset_table, Some(got), 0);
 
     // _PROCEDURE_LINKAGE_TABLE_. We need this on SPARC.
-    start(ctx, ctx.syms.procedure_linkage_table, Some(ChunkId::Plt), 0);
+    if ctx.plt.hdr.shndx != 0 {
+        start(ctx, ctx.syms.procedure_linkage_table, Some(ChunkId::Plt), 0);
+    } else if let Some(sym) = ctx.syms.procedure_linkage_table {
+        // An empty .plt has section index 0 (SHN_UNDEF). Make the
+        // symbol absolute so it doesn't appear to be undefined.
+        ctx.symbols[sym].clear_origin();
+    }
 
     // _TLS_MODULE_BASE_. This symbol is used to obtain the address of
     // the TLS block in the TLSDESC model. I believe GCC and Clang don't
