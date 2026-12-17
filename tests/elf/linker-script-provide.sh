@@ -12,6 +12,7 @@ EOF
 cat <<'EOF' > $t/script.ld
 PROVIDE(foo = 0x999);
 PROVIDE(provided = 0x40 + (0x10 - 0xe));
+PROVIDE(provided = ADDR(.nonexistent));
 PROVIDE_HIDDEN(hidden_sym = 0x43);
 PROVIDE(unreferenced = ADDR(.nonexistent));
 EOF

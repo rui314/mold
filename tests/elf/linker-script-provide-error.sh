@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-cat <<EOF | $CC -o $t/a.o -c -xc -
+cat <<EOF | $CC -o $t/a.o -c -xc -fPIC -
 #include <stdio.h>
 
 int data_var = 1;
@@ -20,6 +20,8 @@ not $CC -B. -o $t/exe $t/a.o -T $t/s1.ld 2>&1 |
 # .copyrel exists prior to compute_section_headers() and is dropped when empty
 echo 'PROVIDE_HIDDEN(sym = ADDR(.copyrel));' > $t/s2.ld
 not $CC -B. -o $t/exe $t/a.o -T $t/s2.ld 2>&1 |
+  grep "ADDR() referenced non-existent section: .copyrel"
+./mold -shared --noinhibit-exec -o $t/b.so $t/a.o -T $t/s2.ld 2>&1 |
   grep "ADDR() referenced non-existent section: .copyrel"
 
 echo 'PROVIDE_HIDDEN(sym = ADDR(.text) + ADDR(.data));' > $t/s3.ld

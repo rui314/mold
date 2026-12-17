@@ -12,9 +12,10 @@ use mold_common::bytes::{display, os_str};
 use mold_common::mapped_file::{MappedFile, apply_chroot, must_open_file};
 use mold_common::mem::leak_bytes;
 use mold_common::path::clean_path;
-use mold_common::{fatal, warn};
+use mold_common::{error, fatal, warn};
 
 use crate::arch::Target;
+use crate::chunks::ChunkId;
 use crate::cmdline::{DefsymValue, ReaderContext};
 use crate::context::Context;
 use crate::elf::*;
@@ -49,13 +50,66 @@ pub enum Expr {
     Sub(Box<Self>, Box<Self>),
 }
 
+impl Expr {
+    /// Returns the section the expression is relative to (None for an
+    /// absolute expression) and its value.
+    pub fn evaluate<E: Target>(&self, ctx: &Context<E>) -> Result<(Option<ChunkId>, u64), ()> {
+        let find = |name: &[u8]| {
+            ctx.chunks.iter().copied().find(|&c| !c.is_header() && ctx.chunk_header(c).name == name)
+        };
+
+        match self {
+            Expr::Num(val) => Ok((None, *val)),
+            Expr::Sizeof(name) => {
+                let size = find(name).map_or(0, |c| ctx.chunk_header(c).shdr.sh_size.get());
+                Ok((None, size))
+            }
+            Expr::Addr(name) => {
+                let Some(c) = find(name) else {
+                    error!(
+                        "linker script: ADDR() referenced non-existent section: {}",
+                        display(name)
+                    );
+                    return Err(());
+                };
+                Ok((Some(c), ctx.chunk_header(c).shdr.sh_addr.get()))
+            }
+            Expr::Add(lhs, rhs) => {
+                let (a, x) = lhs.evaluate(ctx)?;
+                let (b, y) = rhs.evaluate(ctx)?;
+                if let (Some(a), Some(b)) = (a, b) {
+                    error!(
+                        "linker script: invalid addition of two section-relative values: {} and {}",
+                        ctx.chunk_header(a).name,
+                        ctx.chunk_header(b).name
+                    );
+                    return Err(());
+                }
+                Ok((a.or(b), x.wrapping_add(y)))
+            }
+            Expr::Sub(lhs, rhs) => {
+                let (a, x) = lhs.evaluate(ctx)?;
+                let (b, y) = rhs.evaluate(ctx)?;
+                if let (None, Some(c)) = (a, b) {
+                    error!(
+                        "linker script: invalid subtraction of section-relative value: {}",
+                        ctx.chunk_header(c).name
+                    );
+                    return Err(());
+                }
+                let section = if b.is_some() { None } else { a };
+                Ok((section, x.wrapping_sub(y)))
+            }
+        }
+    }
+}
+
 /// A `PROVIDE` or `PROVIDE_HIDDEN` symbol assignment from a linker script.
 #[derive(Clone, Debug)]
 pub struct Provide {
-    pub name: &'static [u8],
+    pub sym: SymbolId,
     pub expr: Expr,
     pub hidden: bool,
-    pub defined: Option<SymbolId>,
 }
 
 pub struct Script<'a, E: Target> {
@@ -339,7 +393,6 @@ impl<'a, E: Target> Script<'a, E> {
                 if self.ctx.args.relocatable {
                     self.error(t, "not supported with -r");
                 }
-                let hidden = t == b"PROVIDE_HIDDEN";
                 tok = self.skip(&tok[1..], "(");
                 let Some(&name) = tok.first() else {
                     fatal!("{}: expected symbol name, but got EOF", self.mf.name.display());
@@ -348,18 +401,10 @@ impl<'a, E: Target> Script<'a, E> {
                     self.error(name, "expected symbol name");
                 }
                 tok = self.skip(&tok[1..], "=");
-                let expr;
-                (expr, tok) = self.parse_expr(tok);
-                tok = self.skip(tok, ")");
-                if tok.first() == Some(&&b";"[..]) {
-                    tok = &tok[1..];
-                }
-                self.ctx.provides.push(Provide {
-                    name: unquote(name),
-                    expr,
-                    hidden,
-                    defined: None,
-                });
+                let (expr, rest) = self.parse_expr(tok);
+                tok = self.skip(rest, ")");
+                let sym = self.ctx.symbols.intern(unquote(name));
+                self.ctx.provides.push(Provide { sym, expr, hidden: t == b"PROVIDE_HIDDEN" });
             } else if let [name, b"=", value, b";", rest @ ..] = tok {
                 let name = unquote(name).to_vec();
                 let value = DefsymValue::Symbol(unquote(value).to_vec());

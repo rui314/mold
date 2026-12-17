@@ -42,7 +42,7 @@ use crate::input_files::{
     resolved_symbol_rank, symbol_resolution_rank,
 };
 use crate::input_sections::{InputSection, InputSectionId, SectionRef};
-use crate::linker_script::{Expr, VersionPattern};
+use crate::linker_script::VersionPattern;
 use crate::symbol::{
     Bins, NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC,
     NEEDS_TLSGD, Symbol, SymbolId, is_c_identifier,
@@ -1513,7 +1513,7 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
 
     // Give synthetic symbols a dummy output section and bind them locally.
     // PROVIDE symbols have their own sections and may be preemptible.
-    let provided: HashSet<_> = ctx.provides.iter().filter_map(|p| p.defined).collect();
+    let provided: HashSet<_> = ctx.provides.iter().map(|p| p.sym).collect();
     for i in 0..ctx.objs[obj_id.index()].base.symbols.len() {
         let id = ctx.objs[obj_id.index()].base.symbols[i];
         if ctx.symbols[id].file() == Some(FileId::Obj(obj_id)) && !provided.contains(&id) {
@@ -1521,9 +1521,8 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    // Attach PROVIDE'd symbols to their target output sections (or mark them
-    // absolute) before relocation scanning.
-    let has_provide_error = set_provide_chunks(ctx);
+    // Relocation scanning needs to know which symbols are absolute.
+    evaluate_provides(ctx);
 
     // Handle --defsym symbols.
     for (i, (name, value)) in ctx.args.defsyms.iter().enumerate() {
@@ -1555,41 +1554,25 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
             DefsymValue::Addr(_) => ctx.symbols[sym1].clear_origin(),
         }
     }
-
-    if has_provide_error {
-        mold_common::error::checkpoint();
-    }
 }
 
-/// Defines symbols `PROVIDE`'d or `PROVIDE_HIDDEN`'d by linker scripts when
-/// they are referenced and not already defined by an input object.
+/// PROVIDE defines a symbol only if it is referenced and no input object
+/// defines it. Keep just the definitions we need to evaluate after layout.
 pub fn add_provided_symbols<E: Target>(ctx: &mut Context<E>) {
+    ctx.provides.retain(|p| !matches!(ctx.symbols[p.sym].file(), Some(FileId::Obj(_))));
     if ctx.provides.is_empty() {
         return;
     }
-    let obj_id = ctx.internal_obj.unwrap();
     let _t = ctx.timer("add_provided_symbols");
 
-    let mut candidates = HashSet::new();
-    for prov in &ctx.provides {
-        let sym = ctx.symbols.intern(prov.name);
-        if !matches!(ctx.symbols[sym].file(), Some(FileId::Obj(_))) {
-            candidates.insert(sym);
-        }
-    }
-    if candidates.is_empty() {
-        return;
-    }
-
-    let candidates_ref = &candidates;
-    let mut referenced: HashSet<SymbolId> = ctx
+    let candidates: HashSet<_> = ctx.provides.iter().map(|p| p.sym).collect();
+    let mut referenced: HashSet<_> = ctx
         .objs
         .par_iter()
-        .filter(|file| file.id() != obj_id)
         .flat_map_iter(|file| {
             (file.base.first_global..file.base.elf_syms.len()).filter_map(|i| {
                 let id = file.base.symbols[i];
-                (file.base.elf_syms[i].is_undef() && candidates_ref.contains(&id)).then_some(id)
+                (file.base.elf_syms[i].is_undef() && candidates.contains(&id)).then_some(id)
             })
         })
         .collect();
@@ -1599,124 +1582,50 @@ pub fn add_provided_symbols<E: Target>(ctx: &mut Context<E>) {
         DefsymValue::Addr(_) => None,
     });
     for name in ctx.args.undefined.iter().chain(&ctx.args.require_defined).chain(defsym_refs) {
-        if let Some(id) = ctx.symbols.lookup(name)
-            && candidates.contains(&id)
-        {
+        if let Some(id) = ctx.symbols.lookup(name) {
             referenced.insert(id);
         }
     }
-    if referenced.is_empty() {
-        return;
-    }
 
-    let obj = &mut ctx.objs[obj_id.index()];
-    for prov in &mut ctx.provides {
-        let sym = ctx.symbols.lookup(prov.name).unwrap();
-        if !referenced.remove(&sym) {
-            continue;
-        }
-
+    // If multiple PROVIDEs name the same symbol, the first one wins.
+    ctx.provides.retain(|p| referenced.remove(&p.sym));
+    let obj = &mut ctx.objs[ctx.internal_obj.unwrap().index()];
+    for p in &ctx.provides {
         let mut esym = ElfSym::<E>::default();
         esym.set_st_value(0xdeadbeef);
         esym.set_st_shndx(SHN_ABS);
         esym.set_type(STT_NOTYPE);
         esym.set_bind(STB_GLOBAL);
-        esym.set_visibility(if prov.hidden { STV_HIDDEN } else { STV_DEFAULT });
-
-        if prov.hidden {
-            ctx.symbols[sym].merge_visibility(STV_HIDDEN);
+        esym.set_visibility(if p.hidden { STV_HIDDEN } else { STV_DEFAULT });
+        if p.hidden {
+            ctx.symbols[p.sym].merge_visibility(STV_HIDDEN);
         }
-
-        obj.base.symbols.push(sym);
+        obj.base.symbols.push(p.sym);
         obj.base.elf_syms.to_mut().push(esym);
-        prov.defined = Some(sym);
     }
-
     resolve_internal_symbols(ctx);
 }
 
-fn set_provide_chunks<E: Target>(ctx: &mut Context<E>) -> bool {
-    let mut has_error = false;
+fn evaluate_provides<E: Target>(ctx: &mut Context<E>) {
+    if ctx.provides.is_empty() {
+        return;
+    }
     for i in 0..ctx.provides.len() {
-        let Some(sym) = ctx.provides[i].defined else {
+        let p = &ctx.provides[i];
+        let sym = p.sym;
+        let Ok((chunk, value)) = p.expr.evaluate(ctx) else {
+            // With --noinhibit-exec, keep the binding used to scan relocations.
+            ctx.symbols[sym].value = 0;
             continue;
         };
-        match expr_chunk(ctx, &ctx.provides[i].expr) {
-            Ok(Some(chunk)) => {
-                ctx.set_symbol_output_chunk(sym, chunk);
-            }
-            Ok(None) => ctx.symbols[sym].clear_origin(),
-            Err(()) => has_error = true,
+        if let Some(chunk) = chunk {
+            ctx.set_symbol_output_chunk(sym, chunk);
+        } else {
+            ctx.symbols[sym].clear_origin();
         }
+        ctx.symbols[sym].value = value;
     }
-    has_error
-}
-
-fn find_expr_chunk<E: Target>(ctx: &Context<E>, name: &[u8]) -> Option<ChunkId> {
-    ctx.chunks.iter().copied().find(|&c| !c.is_header() && ctx.chunk_header(c).name == name)
-}
-
-/// Analyzes a linker script expression to determine which output chunk it is
-/// relative to, `None` if it evaluates to an absolute value, or `Err(())` if
-/// invalid.
-fn expr_chunk<E: Target>(ctx: &Context<E>, expr: &Expr) -> Result<Option<ChunkId>, ()> {
-    match expr {
-        Expr::Num(_) | Expr::Sizeof(_) => Ok(None),
-        Expr::Addr(sec_name) => match find_expr_chunk(ctx, sec_name) {
-            Some(chunk) => Ok(Some(chunk)),
-            None => {
-                error!(
-                    "linker script: ADDR() referenced non-existent section: {}",
-                    mold_common::bytes::display(sec_name)
-                );
-                Err(())
-            }
-        },
-        Expr::Add(lhs, rhs) => {
-            let l = expr_chunk(ctx, lhs);
-            let r = expr_chunk(ctx, rhs);
-            match (l?, r?) {
-                (Some(lc), Some(rc)) => {
-                    error!(
-                        "linker script: invalid addition of two section-relative values: {} and {}",
-                        ctx.chunk_header(lc).name,
-                        ctx.chunk_header(rc).name
-                    );
-                    Err(())
-                }
-                (l, r) => Ok(l.or(r)),
-            }
-        }
-        Expr::Sub(lhs, rhs) => {
-            let l = expr_chunk(ctx, lhs);
-            let r = expr_chunk(ctx, rhs);
-            match (l?, r?) {
-                (Some(_), Some(_)) => Ok(None),
-                (l, None) => Ok(l),
-                (None, Some(rc)) => {
-                    error!(
-                        "linker script: invalid subtraction of section-relative value: {}",
-                        ctx.chunk_header(rc).name
-                    );
-                    Err(())
-                }
-            }
-        }
-    }
-}
-
-fn evaluate_expr<E: Target>(ctx: &Context<E>, expr: &Expr) -> u64 {
-    match expr {
-        Expr::Num(val) => *val,
-        Expr::Addr(sec_name) => {
-            find_expr_chunk(ctx, sec_name).map_or(0, |c| ctx.chunk_header(c).shdr.sh_addr.get())
-        }
-        Expr::Sizeof(sec_name) => {
-            find_expr_chunk(ctx, sec_name).map_or(0, |c| ctx.chunk_header(c).shdr.sh_size.get())
-        }
-        Expr::Add(lhs, rhs) => evaluate_expr(ctx, lhs).wrapping_add(evaluate_expr(ctx, rhs)),
-        Expr::Sub(lhs, rhs) => evaluate_expr(ctx, lhs).wrapping_sub(evaluate_expr(ctx, rhs)),
-    }
+    mold_common::error::checkpoint();
 }
 
 pub fn apply_section_align<E: Target>(ctx: &mut Context<E>) {
@@ -4344,17 +4253,8 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    // Evaluate PROVIDE'd symbols. Re-resolve output chunks in case an empty
-    // synthetic section was removed by compute_section_headers().
-    let has_provide_error = set_provide_chunks(ctx);
-    for i in 0..ctx.provides.len() {
-        if let Some(sym) = ctx.provides[i].defined {
-            ctx.symbols[sym].value = evaluate_expr(ctx, &ctx.provides[i].expr);
-        }
-    }
-    if has_provide_error {
-        mold_common::error::checkpoint();
-    }
+    // Re-evaluate now that addresses are known and empty sections are gone.
+    evaluate_provides(ctx);
 
     // --defsym=sym=value symbols
     for (name, value) in &ctx.args.defsyms {
