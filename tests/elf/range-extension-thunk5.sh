@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-[ $MACHINE = sh4 ] && skip
+case $MACHINE in
+  arm* | aarch64* | ppc*) ;;
+  *) skip ;;
+esac
 
 # Regression test for https://github.com/rui314/mold/issues/1538.
 #
