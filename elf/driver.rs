@@ -237,6 +237,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Create .bss sections for common symbols.
     passes::convert_common_symbols(&mut ctx);
 
+    // Define symbols PROVIDE'd by linker scripts.
+    passes::add_provided_symbols(&mut ctx);
+
     // Apply version scripts.
     passes::apply_version_script(&mut ctx);
 

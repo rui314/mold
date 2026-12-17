@@ -43,7 +43,7 @@ use crate::input_files::{FileId, FileList, InputFile, ObjId, ObjectFile, SharedF
 use crate::input_sections::{
     FragmentRef, InputSection, InputSectionId, SectionFragment, SectionRef,
 };
-use crate::linker_script::{DynamicPattern, VersionPattern};
+use crate::linker_script::{DynamicPattern, Provide, VersionPattern};
 use crate::symbol::{Bins, Symbol, SymbolChunkId, SymbolId, SymbolSlot, SymbolTable};
 
 // Keep immutable and mutable chunk lookups in the same static match.
@@ -258,6 +258,7 @@ pub struct Context<E: Target> {
     pub undef_errors: Mutex<HashMap<SymbolId, Vec<String>>>,
 
     pub version_patterns: Vec<VersionPattern>,
+    pub provides: Vec<Provide>,
     pub dynamic_list_patterns: Vec<DynamicPattern>,
     pub default_version: u16,
 
@@ -355,6 +356,7 @@ impl<E: Target> Context<E> {
             has_textrel: AtomicBool::new(false),
             undef_errors: Mutex::new(HashMap::new()),
             version_patterns: Vec::new(),
+            provides: Vec::new(),
             dynamic_list_patterns: Vec::new(),
             default_version: crate::elf::VER_NDX_UNSPECIFIED as u16,
             symver_aliases: Vec::new(),
