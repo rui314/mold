@@ -1450,7 +1450,7 @@ impl<E: Target> ObjectFile<E> {
 
             // Handle --wrap option
             if esym.is_undef() && !args.wrap.is_empty() {
-                if let Some(real) = name.strip_prefix(b"__real_")
+                if let Some(real) = key.strip_prefix(b"__real_")
                     && args.wrap.contains(real)
                 {
                     key = &key[7..];
