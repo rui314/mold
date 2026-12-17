@@ -2765,7 +2765,7 @@ impl<E: Target> ObjectFile<E> {
                 if sym.is_local(ctx) {
                     block.push_local::<E>(ctx, sym);
                 } else {
-                    block.push_global::<E>(ctx, sym);
+                    block.push_global(ctx, sym, &[sym.name()]);
                 }
             }
         }
@@ -2862,26 +2862,8 @@ impl<'a> SymtabBlock<'a> {
         self.locals.push::<E>(esym, xindex);
     }
 
-    pub fn push_global<E: Target>(&mut self, ctx: &Context<E>, sym: &Symbol) {
-        let st_name = self.add_string(&[sym.name().as_ref()]);
-        let (esym, xindex) = crate::chunks::symtab::to_output_esym(ctx, sym, st_name);
-        self.globals.push::<E>(esym, xindex);
-    }
-
-    /// Adds a global symbol named `name@version`, or just `name` if
-    /// `version` is empty.
-    pub fn push_versioned_global<E: Target>(
-        &mut self,
-        ctx: &Context<E>,
-        sym: &Symbol,
-        version: &[u8],
-    ) {
-        let name = sym.name().as_ref();
-        let st_name = if version.is_empty() {
-            self.add_string(&[name])
-        } else {
-            self.add_string(&[name, b"@", version])
-        };
+    pub fn push_global<E: Target>(&mut self, ctx: &Context<E>, sym: &Symbol, name: &[&[u8]]) {
+        let st_name = self.add_string(name);
         let (esym, xindex) = crate::chunks::symtab::to_output_esym(ctx, sym, st_name);
         self.globals.push::<E>(esym, xindex);
     }
@@ -3409,6 +3391,16 @@ impl<E: Target> SharedFile<E> {
         })
     }
 
+    // Like GNU ld, include the symbol version in .symtab so that nm shows foo@VER.
+    fn symtab_name(ctx: &Context<E>, sym: &Symbol) -> [&'static [u8]; 3] {
+        let ver = sym.version(ctx);
+        if sym.ver_idx as u32 > VER_NDX_LAST_RESERVED && !ver.is_empty() {
+            [sym.name(), b"@", ver]
+        } else {
+            [sym.name(), b"", b""]
+        }
+    }
+
     pub fn plan_symtab(&self, ctx: &Context<E>, id: DsoId) -> SymtabPlan {
         let mut plan = SymtabPlan {
             output_sym_indices: vec![-1; self.base.elf_syms.len()],
@@ -3422,11 +3414,8 @@ impl<E: Target> SharedFile<E> {
                 && (sym.is_imported() || sym.is_exported())
                 && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab())
             {
-                plan.strtab_size += sym.name().len() as u64 + 1;
-                let version = symtab_version(ctx, sym);
-                if !version.is_empty() {
-                    plan.strtab_size += version.len() as u64 + 1;
-                }
+                let name = Self::symtab_name(ctx, sym);
+                plan.strtab_size += name.iter().map(|s| s.len() as u64).sum::<u64>() + 1;
                 plan.output_sym_indices[i] = plan.num_global_symtab as i32;
                 plan.num_global_symtab += 1;
                 sym.set_write_to_symtab();
@@ -3439,17 +3428,10 @@ impl<E: Target> SharedFile<E> {
         for &sym_id in &self.base.symbols {
             let sym = &ctx.symbols[sym_id];
             if sym.file() == Some(FileId::Dso(id)) && sym.write_to_symtab() {
-                block.push_versioned_global::<E>(ctx, sym, symtab_version(ctx, sym));
+                block.push_global(ctx, sym, &Self::symtab_name(ctx, sym));
             }
         }
     }
-}
-
-/// The version a DSO symbol is bound to. Like GNU ld, we name such a symbol
-/// `name@version` in .symtab, so that nm and friends show which version the
-/// output uses.
-fn symtab_version<E: Target>(ctx: &Context<E>, sym: &Symbol) -> &'static [u8] {
-    if sym.ver_idx as u32 > VER_NDX_LAST_RESERVED { sym.version(ctx) } else { b"" }
 }
 
 // Symbols with higher priorities overwrite symbols with lower priorities.
