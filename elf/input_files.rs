@@ -2675,11 +2675,15 @@ impl<E: Target> ObjectFile<E> {
         for i in self.base.first_global..self.base.elf_syms.len() {
             let sym_id = self.base.symbols[i];
             let sym = &ctx.symbols[sym_id];
+            // A reference to foo and a definition of foo@@VER in the same
+            // file share a Symbol. With -r, emit only the selected entry.
             if sym.file() == Some(file_id)
+                && (!ctx.args.relocatable || sym.sym_idx() as usize == i)
                 && is_alive(sym)
                 && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab())
             {
-                plan.strtab_size += sym.name().len() as u64 + 1;
+                let suffix = self.symtab_suffix(ctx, i);
+                plan.strtab_size += (sym.name().len() + suffix.len() + 1) as u64;
                 // Global symbols can be demoted to local symbols based on visibility,
                 // version scripts etc.
                 if sym.is_local(ctx) {
@@ -2693,6 +2697,16 @@ impl<E: Target> ObjectFile<E> {
             }
         }
         plan
+    }
+
+    // Keep the version suffix for the next link. --wrap may have changed
+    // the name preceding it.
+    fn symtab_suffix(&self, ctx: &Context<E>, i: usize) -> &'static [u8] {
+        if !ctx.args.relocatable {
+            return b"";
+        }
+        let name = self.base.symbol_name_in(i);
+        &name[crate::symbol::name_len(name)..]
     }
 
     // Returns true if any of the file's .debug_info sections contains a
@@ -2750,9 +2764,7 @@ impl<E: Target> ObjectFile<E> {
     }
 
     /// Produces this file's block of the output symbol table.
-    pub fn populate_symtab(&self, ctx: &Context<E>, id: ObjId, block: &mut SymtabBlock<'_>) {
-        let id = FileId::Obj(id);
-
+    pub fn populate_symtab(&self, ctx: &Context<E>, block: &mut SymtabBlock<'_>) {
         for i in 1..self.base.first_global.min(self.base.symbols.len()) {
             let sym = &ctx.symbols[self.base.symbols[i]];
             if sym.write_to_symtab() && self.base.output_sym_indices[i] >= 0 {
@@ -2761,11 +2773,11 @@ impl<E: Target> ObjectFile<E> {
         }
         for i in self.base.first_global..self.base.elf_syms.len() {
             let sym = &ctx.symbols[self.base.symbols[i]];
-            if sym.file() == Some(id) && sym.write_to_symtab() {
+            if self.base.output_sym_indices[i] >= 0 {
                 if sym.is_local(ctx) {
                     block.push_local::<E>(ctx, sym);
                 } else {
-                    block.push_global(ctx, sym, &[sym.name()]);
+                    block.push_global(ctx, sym, &[sym.name(), self.symtab_suffix(ctx, i)]);
                 }
             }
         }
