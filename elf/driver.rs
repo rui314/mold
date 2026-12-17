@@ -527,9 +527,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     }
 
     // At this point, both memory and file layouts are fixed.
-
-    // Report a segment that is both writable and executable.
+    passes::check_section_overlaps(&ctx);
     passes::check_rwx_segments(&ctx);
+    error::checkpoint();
 
     let t = ctx.timer("update_reldyn");
     chunks::reldyn::update_shdr(&mut ctx);

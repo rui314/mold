@@ -1633,6 +1633,34 @@ pub fn check_arm64_feature_errors<E: Target>(ctx: &Context<E>) {
     }
 }
 
+// --section-start can place a section anywhere, including inside another
+// section. Check only the final layout, as relaxation can shrink sections.
+pub fn check_section_overlaps<E: Target>(ctx: &Context<E>) {
+    if ctx.args.section_start.is_empty() {
+        return;
+    }
+
+    let mut chunks = chunks::loadable_chunks(ctx);
+    chunks.retain(|&id| ctx.chunk_header(id).shdr.sh_size.get() != 0);
+
+    for &[a, b] in chunks.array_windows() {
+        let a = ctx.chunk_header(a);
+        let b = ctx.chunk_header(b);
+        let start = a.shdr.sh_addr.get();
+        let end = start + a.shdr.sh_size.get();
+        let next = b.shdr.sh_addr.get();
+        if next < end {
+            error!(
+                "section {} [{start:#x}, {end:#x}) overlaps section {} [{next:#x}, {:#x})",
+                a.name,
+                b.name,
+                next + b.shdr.sh_size.get()
+            );
+            return;
+        }
+    }
+}
+
 // A segment that is both writable and executable is a security risk, so
 // GNU ld warns about a PT_LOAD with all of the read, write and execute
 // permissions unless it has no size. --no-warn-rwx-segments turns the
@@ -3795,11 +3823,6 @@ fn set_file_offsets<E: Target>(ctx: &mut Context<E>) -> u64 {
             if next.sh_flags.get() & SHF_ALLOC as u64 == 0 || next.sh_type.get() == SHT_NOBITS {
                 break;
             }
-            // If --section-start is given, addresses may not increase
-            // monotonically.
-            if next.sh_addr.get() < first.sh_addr.get() {
-                break;
-            }
             let prev = ctx.chunk_header(ctx.chunks[i - 1]).shdr;
             // This section requires larger alignment, so we need to adjust
             // the offset to ensure offset % align == vaddr % align.
@@ -3808,11 +3831,10 @@ fn set_file_offsets<E: Target>(ctx: &mut Context<E>) -> u64 {
             {
                 break;
             }
-            // If --section-start is given, there may be a large gap between
-            // sections. We don't want to allocate disk space for a gap if
-            // one exists.
-            let gap = next.sh_addr.get() - prev.sh_addr.get() - prev.sh_size.get();
-            if gap >= page_size {
+            // --section-start can move the address backwards or leave a
+            // large gap that we don't want to allocate disk space for.
+            let end = prev.sh_addr.get() + prev.sh_size.get();
+            if next.sh_addr.get() < end || next.sh_addr.get() - end >= page_size {
                 break;
             }
         }

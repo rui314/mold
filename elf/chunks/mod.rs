@@ -365,6 +365,23 @@ pub fn to_phdr_flags<E: Target>(ctx: &Context<E>, id: ChunkId) -> u32 {
     PF_R | if write { PF_W } else { 0 } | if exec { PF_X } else { 0 }
 }
 
+// The ELF spec requires PT_LOAD segments to be sorted by virtual
+// address. TLS BSS sections occupy no space in these segments.
+pub fn loadable_chunks<E: Target>(ctx: &Context<E>) -> Vec<ChunkId> {
+    let is_tbss = |id: ChunkId| {
+        let shdr = &ctx.chunk_header(id).shdr;
+        shdr.sh_type.get() == SHT_NOBITS && shdr.sh_flags.get() & SHF_TLS as u64 != 0
+    };
+    let mut chunks: Vec<ChunkId> = ctx
+        .chunks
+        .iter()
+        .copied()
+        .filter(|&id| ctx.chunk_header(id).is_alloc() && !is_tbss(id))
+        .collect();
+    chunks.sort_by_key(|&id| ctx.chunk_header(id).shdr.sh_addr.get());
+    chunks
+}
+
 fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
     let mut vec: Vec<ElfPhdr<E>> = Vec::new();
 
@@ -403,25 +420,8 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
     };
 
     let is_bss = |id: ChunkId| ctx.chunk_header(id).shdr.sh_type.get() == SHT_NOBITS;
-    let is_tbss = |id: ChunkId| {
-        let shdr = &ctx.chunk_header(id).shdr;
-        shdr.sh_type.get() == SHT_NOBITS && shdr.sh_flags.get() & SHF_TLS as u64 != 0
-    };
     let is_note = |id: ChunkId| ctx.chunk_header(id).shdr.sh_type.get() == SHT_NOTE;
-
-    // When we are creating PT_LOAD segments, we consider only
-    // the following chunks.
-    let mut chunks: Vec<ChunkId> = ctx
-        .chunks
-        .iter()
-        .copied()
-        .filter(|&id| ctx.chunk_header(id).is_alloc() && !is_tbss(id))
-        .collect();
-
-    // The ELF spec says that "loadable segment entries in the program
-    // header table appear in ascending order, sorted on the p_vaddr
-    // member".
-    chunks.sort_by_key(|&id| ctx.chunk_header(id).shdr.sh_addr.get());
+    let chunks = loadable_chunks(ctx);
 
     // Create a PT_PHDR for the program header itself.
     if let Some(phdr) = &ctx.phdr
