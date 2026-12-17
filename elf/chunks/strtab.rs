@@ -43,7 +43,10 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
         file.base.strtab_offset = offset;
         offset += file.base.strtab_size;
     }
-    let size = if offset == 1 { 0 } else { offset };
+
+    // Once .strtab has a section index, keep its initial null byte even
+    // if removing thunks eliminated the last name.
+    let size = if offset == 1 && ctx.strtab.shndx == 0 { 0 } else { offset };
     ctx.strtab.shdr.sh_size.set(size);
 }
 

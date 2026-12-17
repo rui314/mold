@@ -56,6 +56,10 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     ctx.symtab.shdr.sh_info.set(first_global);
     ctx.symtab.shdr.sh_link.set(ctx.strtab.shndx);
     ctx.symtab.shdr.sh_size.set(size);
+
+    if let Some(shndx) = &mut ctx.symtab_shndx {
+        shndx.shdr.sh_size.set(nsyms as u64 * 4);
+    }
 }
 
 /// Writes `.symtab`, `.strtab` and `.symtab_shndx`.

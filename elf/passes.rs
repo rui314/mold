@@ -4006,11 +4006,6 @@ pub fn compute_section_headers<E: Target>(ctx: &mut Context<E>) {
         let id = ctx.chunks[i];
         chunks::update_shdr(ctx, id);
     }
-
-    if let Some(symtab_shndx) = &mut ctx.symtab_shndx {
-        let n = ctx.symtab.shdr.sh_size.get() / size_of::<ElfSym<E>>() as u64;
-        symtab_shndx.shdr.sh_size.set(n * 4);
-    }
 }
 
 // Assign virtual addresses and file offsets to output sections.

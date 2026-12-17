@@ -27,7 +27,7 @@ use rayon::prelude::*;
 
 use crate::arch::{Family, Target};
 use crate::chunks::output_section::OutputSection;
-use crate::chunks::{ChunkId, OutputSectionId};
+use crate::chunks::{self, ChunkId, OutputSectionId};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_sections::{InputSection, InputSectionId};
@@ -556,6 +556,15 @@ pub fn remove_redundant_thunks<E: Target>(ctx: &mut Context<E>) {
         let osec = &mut ctx.output_sections[id.index()];
         osec.hdr.shdr.sh_size.set(offset);
         osec.thunks = thunks;
+    }
+
+    // Reclaim the space reserved for the removed thunks in .symtab and .strtab.
+    if !ctx.args.strip_all {
+        for id in sections {
+            chunks::output_section::compute_symtab_size(ctx, id);
+        }
+        chunks::symtab::update_shdr(ctx);
+        chunks::strtab::update_shdr(ctx);
     }
 }
 
