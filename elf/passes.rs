@@ -1013,7 +1013,10 @@ fn output_name<E: Target>(
     name: &'static BStr,
     flags: u64,
 ) -> &'static BStr {
-    if args.relocatable && !args.relocatable_merge_sections {
+    // With -r, pass .gnu.linkonce.* section names through unchanged
+    // even if --relocatable-merge-sections is specified.
+    if args.relocatable && (!args.relocatable_merge_sections || name.starts_with(b".gnu.linkonce."))
+    {
         return name;
     }
     if !args.unique.is_empty() && args.unique.find(name) != -1 {
@@ -1066,6 +1069,16 @@ fn output_name<E: Target>(
         ".sbss.",
         ".srodata.",
         ".gnu.build.attributes.",
+        ".gnu.linkonce.t.",
+        ".gnu.linkonce.r.",
+        ".gnu.linkonce.d.rel.ro.",
+        ".gnu.linkonce.d.",
+        ".gnu.linkonce.b.",
+        ".gnu.linkonce.s.",
+        ".gnu.linkonce.sb.",
+        ".gnu.linkonce.td.",
+        ".gnu.linkonce.tb.",
+        ".gnu.linkonce.wi.",
     ];
     for prefix in PREFIXES {
         let stem = &prefix[..prefix.len() - 1];
