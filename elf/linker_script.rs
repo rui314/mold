@@ -336,6 +336,9 @@ impl<'a, E: Target> Script<'a, E> {
                 tok = self.read_version_script(tok);
                 tok = self.skip(tok, "}");
             } else if t == b"PROVIDE" || t == b"PROVIDE_HIDDEN" {
+                if self.ctx.args.relocatable {
+                    self.error(t, "not supported with -r");
+                }
                 let hidden = t == b"PROVIDE_HIDDEN";
                 tok = self.skip(&tok[1..], "(");
                 let Some(&name) = tok.first() else {

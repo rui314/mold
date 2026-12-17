@@ -33,3 +33,8 @@ not $CC -B. -o $t/exe $t/a.o -T $t/s4.ld 2>&1 |
 echo 'PROVIDE_HIDDEN(sym = 0x+10);' > $t/s5.ld
 not $CC -B. -o $t/exe $t/a.o -T $t/s5.ld 2>&1 |
   grep "malformed expression"
+
+for op in PROVIDE PROVIDE_HIDDEN; do
+  echo "$op(sym = ADDR(.text));" > $t/s6.ld
+  not ./mold -r -o $t/b.o $t/a.o -T $t/s6.ld 2>&1 | grep 'not supported with -r'
+done
