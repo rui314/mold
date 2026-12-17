@@ -17,7 +17,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The simulator platforms, by their names in target triples and in
 /// simctl's runtime list.
@@ -219,7 +219,13 @@ impl Device {
         // fresh devices longer), stalling the first tests past their
         // timeout. bootstatus -b boots a device that is shut down and
         // returns once it has finished booting.
+        let start = Instant::now();
         simctl(&["bootstatus", &udid, "-b"])?;
+        eprintln!(
+            "mold-tests: the {} device took {:.1?} to boot",
+            runtime.version,
+            start.elapsed()
+        );
         Ok(Self { udid, _slot: slot })
     }
 }

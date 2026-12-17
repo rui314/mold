@@ -34,6 +34,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # A simulator device's first boot migrates its data and takes
+      # minutes on the hosted runners, a later one seconds. Keep the
+      # runner's devices between runs, restored before anything starts
+      # CoreSimulator, which reads them, and saved after the tests, when
+      # the device is shut down, whether they pass or not. A new runner
+      # image starts afresh.
+      - id: simulator-image
+        run: echo "key=${ImageVersion:-none}-$(sw_vers | shasum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - id: simulator-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/Library/Developer/CoreSimulator/Devices
+          key: simulator-devices-${{ steps.simulator-image.outputs.key }}
+
       # The unit tests, then the shell tests with twice the harness's
       # default timeout, as mold's CI gives its slow configurations more:
       # here the simulator's tests are slow, lldb's above all, whose lldb
@@ -44,6 +58,13 @@ jobs:
       - run: |
           cargo test --locked -p mold --no-default-features --features macho-arm64,macho-x86_64 \
             --test integration -- --timeout 120
+
+      - name: Save the simulator devices
+        if: ${{ !cancelled() && steps.simulator-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ~/Library/Developer/CoreSimulator/Devices
+          key: simulator-devices-${{ steps.simulator-image.outputs.key }}
 
       # The harness reports only which tests failed; each test's log
       # and its output directory are kept under the target directory.
