@@ -2656,6 +2656,7 @@ impl<E: Target> ObjectFile<E> {
                     let isec = ctx.input_section(section);
                     isec.is_alive() || self.merge_info(isec.shndx as usize).is_some()
                 }
+                _ if sym.is_undef() => !ctx.args.gc_sections || sym.is_gc_marked(),
                 _ => true,
             }
         };

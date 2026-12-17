@@ -11,7 +11,7 @@ use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::{FileId, ObjectFile};
 use crate::input_sections::{InputSection, SectionRef};
-use crate::symbol::{OriginValue, SymbolId, is_c_identifier};
+use crate::symbol::{OriginValue, Symbol, SymbolId, is_c_identifier};
 
 fn should_keep<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>) -> bool {
     let ty = isec.sh_type(file);
@@ -62,20 +62,30 @@ fn mark_section<E: Target>(isec: &InputSection<E>) -> bool {
     isec.is_alive() && isec.visit()
 }
 
+// Return the section to visit, or mark the target directly if it has
+// no section for the garbage collector to visit.
+fn visit_symbol<'a, E: Target>(ctx: &'a Context<E>, sym: &Symbol) -> Option<&'a InputSection<E>> {
+    match (sym.origin(), sym.file()) {
+        (OriginValue::InputSection(section), _) => return Some(ctx.input_section(section)),
+        (OriginValue::Fragment(frag), _) => ctx.fragment(frag).set_alive(),
+        (_, Some(FileId::Dso(id))) => {
+            ctx.dsos[id.index()].base.mark_reachable();
+            sym.set_imported_shared();
+        }
+        (_, None) => sym.set_gc_marked_shared(),
+        _ => {}
+    }
+    None
+}
+
 fn collect_root_set<'a, E: Target>(ctx: &'a Context<E>) -> Vec<&'a InputSection<E>> {
     let _t = ctx.timer("collect_root_set");
 
     let enqueue_symbol = |id: SymbolId, out: &mut Vec<&'a InputSection<E>>| {
-        let sym = &ctx.symbols[id];
-        match sym.origin() {
-            OriginValue::Fragment(frag) => ctx.fragment(frag).set_alive(),
-            OriginValue::InputSection(section) => {
-                let isec = ctx.input_section(section);
-                if mark_section(isec) {
-                    out.push(isec);
-                }
-            }
-            _ => {}
+        if let Some(isec) = visit_symbol(ctx, &ctx.symbols[id])
+            && mark_section(isec)
+        {
+            out.push(isec);
         }
     };
 
@@ -107,7 +117,7 @@ fn collect_root_set<'a, E: Target>(ctx: &'a Context<E>) -> Vec<&'a InputSection<
             // Add sections containing gc root or exported symbols
             for &id in &file.base.symbols {
                 let sym = &ctx.symbols[id];
-                if sym.file() == Some(file_id) && (sym.gc_root() || sym.is_exported()) {
+                if sym.file() == Some(file_id) && (sym.is_gc_marked() || sym.is_exported()) {
                     enqueue_symbol(id, &mut roots);
                 }
             }
@@ -158,9 +168,8 @@ fn visit_section<'scope, E: Target>(
     // We want to keep associated .eh_frame records.
     for fde in isec.fdes(file) {
         for rel in fde.rels(file).iter().skip(1) {
-            if let Some(target) =
-                ctx.symbols[file.base.symbols[rel.r_sym() as usize]].input_section_ref(ctx)
-            {
+            let sym = &ctx.symbols[file.base.symbols[rel.r_sym() as usize]];
+            if let Some(target) = visit_symbol(ctx, sym) {
                 mark(target);
             }
         }
@@ -168,20 +177,8 @@ fn visit_section<'scope, E: Target>(
 
     for rel in isec.rels(file) {
         let sym = &ctx.symbols[file.base.symbols[rel.r_sym() as usize]];
-        if let Some(FileId::Dso(dso)) = sym.file() {
-            ctx.dsos[dso.index()].base.mark_reachable();
-            continue;
-        }
-        // A symbol can refer to either a section fragment or an input section.
-        match sym.origin() {
-            OriginValue::Fragment(frag) => {
-                ctx.fragment(frag).set_alive();
-                continue;
-            }
-            OriginValue::InputSection(section) => {
-                mark(ctx.input_section(section));
-            }
-            _ => {}
+        if let Some(target) = visit_symbol(ctx, sym) {
+            mark(target);
         }
 
         // A reference to __start_<name> or __stop_<name> keeps every
@@ -191,6 +188,8 @@ fn visit_section<'scope, E: Target>(
         // of marking the sections one by one.
         if let Some(name) = start_stop_name(sym.name())
             && let Some(sections) = map.get(name)
+            && !matches!(sym.file(), Some(FileId::Dso(_)))
+            && sym.fragment().is_none()
         {
             // Mark targets in parallel. mark_section returns true only for
             // newly marked sections, which the batch visitor must then visit

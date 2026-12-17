@@ -423,8 +423,9 @@ const VERSIONED_DEFAULT: u16 = 1 << 8;
 // compute_import_export().
 const SHARES_DYNSYM: u16 = 1 << 9;
 
-// For --gc-sections
-const GC_ROOT: u16 = 1 << 10;
+// Set on GC roots before marking and on undefined symbols reached
+// while marking. Defined symbols live or die with their sections.
+const GC_MARK: u16 = 1 << 10;
 
 // For LTO. True if the symbol is referenced by a regular object (as
 // opposed to an IR object).
@@ -478,7 +479,7 @@ symbol_bits! {
     is_wrapped, set_wrapped: WRAPPED;
     is_versioned_default, set_versioned_default: VERSIONED_DEFAULT;
     shares_dynsym, set_shares_dynsym: SHARES_DYNSYM;
-    gc_root, set_gc_root: GC_ROOT;
+    is_gc_marked, set_gc_marked: GC_MARK;
     referenced_by_regular_obj, set_referenced_by_regular_obj: REFERENCED_BY_REGULAR_OBJ;
     comdat_claimed_by_ir, set_comdat_claimed_by_ir: COMDAT_CLAIMED_BY_IR;
     is_fragment_dummy, set_fragment_dummy: FRAGMENT_DUMMY;
@@ -691,6 +692,11 @@ impl Symbol {
     #[inline]
     pub fn set_exported_shared(&self) {
         self.set_bits_shared(EXPORTED);
+    }
+
+    #[inline]
+    pub fn set_gc_marked_shared(&self) {
+        self.set_bits_shared(GC_MARK);
     }
 
     #[inline]

@@ -296,7 +296,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
     // their sections under --gc-sections; so does the entry point.
     for name in ctx.args.undefined.iter().chain(&ctx.args.require_defined) {
         let id = ctx.symbols.get_or_intern(name);
-        ctx.symbols[id].set_gc_root(true);
+        ctx.symbols[id].set_gc_marked(true);
         if let Some(file) = ctx.symbols[id].file() {
             ctx.file(file).set_reachable(true);
         }
@@ -304,7 +304,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
     // The ELF header and .dynamic refer to the entry point and the --init
     // and --fini functions.
     for id in [ctx.syms.entry, ctx.syms.init, ctx.syms.fini] {
-        ctx.symbols[id].set_gc_root(true);
+        ctx.symbols[id].set_gc_marked(true);
     }
 
     if !ctx.args.undefined_glob.is_empty() {
@@ -323,7 +323,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
         for id in roots {
             let file = ctx.symbols[id].file().unwrap();
             ctx.file(file).set_reachable(true);
-            ctx.symbols[id].set_gc_root(true);
+            ctx.symbols[id].set_gc_marked(true);
         }
     }
 
@@ -2620,6 +2620,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
                     if esym.is_weak() { " weak" } else { "" }
                 );
             }
+            let is_imported = is_imported && (!ctx.args.gc_sections || sym.is_gc_marked());
             let default_version = ctx.default_version;
             let is_rust = ctx.objs[obj_id.index()].is_rust_obj;
             let sym = &mut ctx.symbols[id];
@@ -3256,9 +3257,12 @@ pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
         for (i, &id) in file.base.global_symbols().iter().enumerate() {
             let sym = &ctx.symbols[id];
 
-            // If we are using a symbol in a DSO, we need to import it.
+            // With --gc-sections, import DSO symbols as we visit live
+            // sections. Only GC roots need to be imported here.
             if let Some(FileId::Dso(_)) = sym.file() {
-                sym.set_imported_shared();
+                if !ctx.args.gc_sections || sym.is_gc_marked() {
+                    sym.set_imported_shared();
+                }
 
                 // Shared symbols remain weak only if every undefined
                 // reference is weak. Fragment dummies have no ElfSym.
