@@ -113,7 +113,7 @@ fn symidx_addend<'a, E: Target>(
                     + isec.rel_addend(rel),
             );
         }
-    } else if !sym.write_to_symtab()
+    } else if !sym.is_in_symtab(ctx)
         && !sym.input_section_ref(ctx).is_some_and(|isec| isec.is_icf_removed())
     {
         return (0, 0);

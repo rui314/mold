@@ -299,8 +299,6 @@ const SYMBOL_LOCKED: u8 = 1 << 0;
 const SYMBOL_SKIP_DSO: u8 = 1 << 1;
 
 const NO_AUX: u32 = u32::MAX;
-const WRITE_TO_SYMTAB: u8 = 1 << 7; // for --strip-all and the like
-const NEEDS_MASK: u8 = !WRITE_TO_SYMTAB;
 
 const VISIBILITY_MASK: u8 = 0b11;
 const SYMBOL_STATE_SHIFT: u32 = 2;
@@ -443,6 +441,8 @@ const FRAGMENT_DUMMY: u16 = 1 << 13;
 /// legacy-mangled name is demangled.
 const RUST: u16 = 1 << 14;
 
+const RETAINED: u16 = 1 << 15; // for --retain-symbols-file
+
 /// Defines a getter and a setter for each of the packed attributes.
 macro_rules! symbol_bits {
     ($($get:ident, $set:ident: $bit:ident;)*) => {
@@ -483,6 +483,7 @@ symbol_bits! {
     comdat_claimed_by_ir, set_comdat_claimed_by_ir: COMDAT_CLAIMED_BY_IR;
     is_fragment_dummy, set_fragment_dummy: FRAGMENT_DUMMY;
     is_rust, set_rust: RUST;
+    is_retained, set_retained: RETAINED;
 }
 
 impl Symbol {
@@ -669,12 +670,11 @@ impl Symbol {
 
     #[inline]
     pub fn flags(&self) -> u8 {
-        self.flags.load(Ordering::Relaxed) & NEEDS_MASK
+        self.flags.load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn add_flags(&self, flags: u8) {
-        debug_assert_eq!(flags & WRITE_TO_SYMTAB, 0);
         mold_common::parallel::atomic_or(&self.flags, flags);
     }
 
@@ -708,18 +708,8 @@ impl Symbol {
     }
 
     #[inline]
-    pub fn write_to_symtab(&self) -> bool {
-        self.flags.load(Ordering::Relaxed) & WRITE_TO_SYMTAB != 0
-    }
-
-    #[inline]
-    pub fn set_write_to_symtab(&self) {
-        mold_common::parallel::atomic_or(&self.flags, WRITE_TO_SYMTAB);
-    }
-
-    #[inline]
     pub fn clear_flags(&self) {
-        self.flags.fetch_and(WRITE_TO_SYMTAB, Ordering::Relaxed);
+        self.flags.store(0, Ordering::Relaxed);
     }
 
     /// Marks the symbol, returning true if it wasn't marked yet. Once the
@@ -731,15 +721,15 @@ impl Symbol {
         // while an atomic RMW can easily take hundreds on x86. Another thread
         // has often marked the symbol already, so doing an optimistic early
         // test tends to improve performance in the ~20% ballpark.
-        if self.flags.load(Ordering::Relaxed) & NEEDS_MASK != 0 {
+        if self.is_marked() {
             return false;
         }
-        self.flags.fetch_or(1, Ordering::Relaxed) & NEEDS_MASK == 0
+        self.flags.fetch_or(1, Ordering::Relaxed) == 0
     }
 
     #[inline]
     pub fn is_marked(&self) -> bool {
-        self.flags.load(Ordering::Relaxed) & NEEDS_MASK != 0
+        self.flags() != 0
     }
 
     #[inline]
@@ -1213,6 +1203,12 @@ impl Symbol {
             }
         }
         mold_common::fatal!("range extension thunk out of range: {}", self);
+    }
+
+    /// Whether this symbol was assigned an entry in .symtab.
+    pub fn is_in_symtab<E: Target>(&self, ctx: &Context<E>) -> bool {
+        let Some(file) = self.file() else { return false };
+        ctx.file(file).output_sym_indices.get(self.sym_idx() as usize).is_some_and(|&i| i >= 0)
     }
 
     /// The symbol's index in the output symbol table.

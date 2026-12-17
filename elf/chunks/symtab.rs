@@ -181,7 +181,7 @@ pub fn copy_buf<E: Target>(
     work.into_par_iter().for_each(|(writer, mut block)| match writer {
         Writer::Chunk(id) => chunks::populate_symtab(ctx, id, &mut block),
         Writer::Obj(id) => ctx.objs[id.index()].populate_symtab(ctx, &mut block),
-        Writer::Dso(id) => ctx.dsos[id.index()].populate_symtab(ctx, id, &mut block),
+        Writer::Dso(id) => ctx.dsos[id.index()].populate_symtab(ctx, &mut block),
     });
 }
 

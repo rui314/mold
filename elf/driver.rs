@@ -122,7 +122,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     if let Some(names) = &ctx.args.retain_symbols_file {
         for name in names {
             let id = ctx.symbols.get_or_intern(name);
-            ctx.symbols[id].set_write_to_symtab();
+            ctx.symbols[id].set_retained(true);
         }
     }
     for name in &ctx.args.trace_symbol {

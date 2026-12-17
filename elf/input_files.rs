@@ -404,7 +404,6 @@ pub struct InputFile<E: Target> {
     pub strtab_offset: u64,
     pub strtab_size: u64,
 
-    // For --emit-relocs
     // Output symbol table index (relative to the file's block) of each
     // symbol, or -1 if not written.
     pub output_sym_indices: Vec<i32>,
@@ -2673,7 +2672,6 @@ impl<E: Target> ObjectFile<E> {
                     plan.strtab_size += sym.name().len() as u64 + 1;
                     plan.output_sym_indices[i] = plan.num_local_symtab as i32;
                     plan.num_local_symtab += 1;
-                    sym.set_write_to_symtab();
                 }
             }
         }
@@ -2687,7 +2685,7 @@ impl<E: Target> ObjectFile<E> {
             if sym.file() == Some(file_id)
                 && (!ctx.args.relocatable || sym.sym_idx() as usize == i)
                 && is_alive(sym)
-                && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab())
+                && (ctx.args.retain_symbols_file.is_none() || sym.is_retained())
             {
                 let suffix = self.symtab_suffix(ctx, i);
                 plan.strtab_size += (sym.name().len() + suffix.len() + 1) as u64;
@@ -2700,7 +2698,6 @@ impl<E: Target> ObjectFile<E> {
                     plan.output_sym_indices[i] = plan.num_global_symtab as i32;
                     plan.num_global_symtab += 1;
                 }
-                sym.set_write_to_symtab();
             }
         }
         plan
@@ -2773,14 +2770,13 @@ impl<E: Target> ObjectFile<E> {
     /// Produces this file's block of the output symbol table.
     pub fn populate_symtab(&self, ctx: &Context<E>, block: &mut SymtabBlock<'_>) {
         for i in 1..self.base.first_global.min(self.base.symbols.len()) {
-            let sym = &ctx.symbols[self.base.symbols[i]];
-            if sym.write_to_symtab() && self.base.output_sym_indices[i] >= 0 {
-                block.push_local::<E>(ctx, sym);
+            if self.base.output_sym_indices[i] >= 0 {
+                block.push_local::<E>(ctx, &ctx.symbols[self.base.symbols[i]]);
             }
         }
         for i in self.base.first_global..self.base.elf_syms.len() {
-            let sym = &ctx.symbols[self.base.symbols[i]];
             if self.base.output_sym_indices[i] >= 0 {
+                let sym = &ctx.symbols[self.base.symbols[i]];
                 if sym.is_local(ctx) {
                     block.push_local::<E>(ctx, sym);
                 } else {
@@ -3423,22 +3419,21 @@ impl<E: Target> SharedFile<E> {
             let sym = &ctx.symbols[sym_id];
             if sym.file() == Some(FileId::Dso(id))
                 && (sym.is_imported() || sym.is_exported())
-                && (ctx.args.retain_symbols_file.is_none() || sym.write_to_symtab())
+                && (ctx.args.retain_symbols_file.is_none() || sym.is_retained())
             {
                 let name = Self::symtab_name(ctx, sym);
                 plan.strtab_size += name.iter().map(|s| s.len() as u64).sum::<u64>() + 1;
                 plan.output_sym_indices[i] = plan.num_global_symtab as i32;
                 plan.num_global_symtab += 1;
-                sym.set_write_to_symtab();
             }
         }
         plan
     }
 
-    pub fn populate_symtab(&self, ctx: &Context<E>, id: DsoId, block: &mut SymtabBlock<'_>) {
-        for &sym_id in &self.base.symbols {
-            let sym = &ctx.symbols[sym_id];
-            if sym.file() == Some(FileId::Dso(id)) && sym.write_to_symtab() {
+    pub fn populate_symtab(&self, ctx: &Context<E>, block: &mut SymtabBlock<'_>) {
+        for (i, &sym_id) in self.base.symbols.iter().enumerate() {
+            if self.base.output_sym_indices[i] >= 0 {
+                let sym = &ctx.symbols[sym_id];
                 block.push_global(ctx, sym, &Self::symtab_name(ctx, sym));
             }
         }
