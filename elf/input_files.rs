@@ -2003,19 +2003,15 @@ impl<E: Target> ObjectFile<E> {
                 continue;
             }
 
-            let shndx = (!esym.is_abs()).then(|| self.shndx_from(i, esym.st_shndx()));
-
-            // A section symbol can be in SHN_ABS, in which case it has
-            // no section to take a name from.
-            let name: &'static [u8] = if esym.st_type() != STT_SECTION {
-                self.base.symbol_name_in(i)
-            } else if let Some(shndx) = shndx {
+            // shndx_from maps SHN_ABS to the null section.
+            let shndx = self.shndx_from(i, esym.st_shndx());
+            let name: &'static [u8] = if esym.st_type() == STT_SECTION {
                 match self.section(shndx) {
                     Some(isec) => isec.name(self),
                     None => self.base.section_name(shndx),
                 }
             } else {
-                b""
+                self.base.symbol_name_in(i)
             };
 
             let mut sym = Symbol::new(BStr::new(name));
@@ -2024,9 +2020,7 @@ impl<E: Target> ObjectFile<E> {
             sym.set_sym_idx(i as u32);
             sym.set_esym(esym);
             sym.set_rust(self.is_rust_obj);
-            if let Some(shndx) = shndx
-                && let Some(section) = self.section_id(shndx)
-            {
+            if let Some(section) = self.section_id(shndx) {
                 sym.set_input_section(section);
             }
             slots[next].write(sym);
