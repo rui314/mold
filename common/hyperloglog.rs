@@ -11,10 +11,8 @@
 /// harmonic mean of the registers.
 #[derive(Clone)]
 pub struct HyperLogLog {
-    // Boxed because `HyperLogLog` is returned by value across recursive Rayon
-    // `fold`/`reduce` joins (including nested parallel iterators in merged-section
-    // resolution); storing 2 KiB inline on the stack can overflow Rayon's 2 MiB
-    // worker stacks on large links.
+    // Returning a 2 KiB HyperLogLog by value through recursive Rayon joins
+    // can overflow a worker thread's stack.
     registers: Box<[u8; Self::NUM_REGISTERS]>,
 }
 
@@ -47,8 +45,7 @@ impl HyperLogLog {
 
 impl Default for HyperLogLog {
     fn default() -> Self {
-        let registers = vec![0; Self::NUM_REGISTERS].into_boxed_slice().try_into().unwrap();
-        Self { registers }
+        Self { registers: vec![0; Self::NUM_REGISTERS].try_into().unwrap() }
     }
 }
 
@@ -75,8 +72,6 @@ mod tests {
 
     #[test]
     fn small_on_stack() {
-        // Keep HyperLogLog pointer-sized so recursive Rayon fold/reduce joins
-        // don't blow worker thread stacks.
         assert_eq!(size_of::<HyperLogLog>(), size_of::<usize>());
     }
 }
