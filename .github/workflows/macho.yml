@@ -19,7 +19,7 @@ jobs:
     # so they need a macOS host. An arm64 runner covers both targets:
     # the harness runs every test natively and again under Rosetta.
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
