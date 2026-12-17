@@ -795,7 +795,9 @@ pub struct ObjectFile<E: Target> {
     pub lto_comdat_signatures: Vec<Option<SymbolId>>,
     pub lto_comdat_discarded: Vec<bool>,
 
-    // Target-specific member
+    // Target-specific members
+    /// Section index of .gnu.attributes.
+    pub gnu_attributes: Option<u32>,
     pub riscv_attributes: RiscvAttributes,
     /// `.got2` for PPC32.
     pub got2: Option<u32>,
@@ -1137,6 +1139,7 @@ impl<E: Target> ObjectFile<E> {
             lto_comdat_keys: Vec::new(),
             lto_comdat_signatures: Vec::new(),
             lto_comdat_discarded: Vec::new(),
+            gnu_attributes: None,
             riscv_attributes: RiscvAttributes::default(),
             got2: None,
             symtab_shndx: &[],
@@ -1753,6 +1756,13 @@ impl<E: Target> ObjectFile<E> {
 
                     // Ignore sections specified by --discard-section.
                     if !args.discard_section.is_empty() && args.discard_section.contains(name) {
+                        continue;
+                    }
+
+                    if sh_type == SHT_GNU_ATTRIBUTES
+                        && crate::chunks::gnu_attributes::supported::<E>()
+                    {
+                        self.gnu_attributes = Some(i as u32);
                         continue;
                     }
 

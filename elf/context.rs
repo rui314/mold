@@ -21,6 +21,7 @@ use crate::chunks::copyrel::CopyrelSection;
 use crate::chunks::dynstr::DynstrSection;
 use crate::chunks::dynsym::DynsymSection;
 use crate::chunks::eh_frame_hdr::EhFrameHdrSection;
+use crate::chunks::gnu_attributes::GnuAttributesSection;
 use crate::chunks::gnu_debuglink::GnuDebuglinkSection;
 use crate::chunks::gnu_hash::GnuHashSection;
 use crate::chunks::got::GotSection;
@@ -84,6 +85,7 @@ macro_rules! chunk_header {
             ChunkId::BuildId => &$($mutable)? $ctx.buildid.$borrow().expect("chunk does not exist").hdr,
             ChunkId::NotePackage => &$($mutable)? $ctx.note_package,
             ChunkId::NoteProperty => &$($mutable)? $ctx.note_property.$borrow().expect("chunk does not exist").hdr,
+            ChunkId::GnuAttributes => &$($mutable)? $ctx.gnu_attributes.$borrow().expect("chunk does not exist").hdr,
             ChunkId::RiscvAttributes => &$($mutable)? $ctx.riscv_attributes.$borrow().expect("chunk does not exist").hdr,
             ChunkId::ArmExidx => &$($mutable)? $ctx.arm_exidx.$borrow().expect("chunk does not exist").hdr,
             ChunkId::Ppc64SaveRestore => $ctx
@@ -238,6 +240,7 @@ pub struct Context<E: Target> {
 
     // Target-specific context members
     pub note_property: Option<NotePropertySection<E>>,
+    pub gnu_attributes: Option<GnuAttributesSection<E>>,
     pub riscv_attributes: Option<RiscvAttributesSection<E>>,
     pub arm_exidx: Option<crate::chunks::arm_exidx::ArmExidxSection<E>>,
     pub ppc64_save_restore: Option<ChunkHeader<E>>,
@@ -343,6 +346,7 @@ impl<E: Target> Context<E> {
             verdef: None,
             buildid: None,
             note_property: None,
+            gnu_attributes: None,
             riscv_attributes: None,
             arm_exidx: None,
             ppc64_save_restore: None,

@@ -17,6 +17,7 @@ pub mod dynsym;
 pub mod eh_frame;
 pub mod eh_frame_hdr;
 pub mod eh_frame_reloc;
+pub mod gnu_attributes;
 pub mod gnu_debuglink;
 pub mod gnu_hash;
 pub mod got;
@@ -113,6 +114,7 @@ pub enum ChunkId {
     BuildId,
     NotePackage,
     NoteProperty,
+    GnuAttributes,
     RiscvAttributes,
     ArmExidx,
     Ppc64SaveRestore,
@@ -781,6 +783,7 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::BuildId => build_id::copy_buf(ctx, buf),
         ChunkId::NotePackage => note_package::copy_buf(ctx, buf),
         ChunkId::NoteProperty => note_property::copy_buf(ctx, buf),
+        ChunkId::GnuAttributes => gnu_attributes::copy_buf(ctx, buf),
         ChunkId::RiscvAttributes => riscv_attributes::copy_buf(ctx, buf),
         ChunkId::ArmExidx => arm_exidx::copy_buf(ctx, buf),
         ChunkId::Ppc64SaveRestore => ppc64_save_restore::copy_buf(ctx, buf),

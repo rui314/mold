@@ -113,6 +113,7 @@ fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.note_property = Some(NotePropertySection::<E>::new());
         ctx.chunks.push(ChunkId::NoteProperty);
     }
+    chunks::gnu_attributes::create(ctx);
     if E::IS_RISCV {
         ctx.riscv_attributes = Some(RiscvAttributesSection::new());
         ctx.chunks.push(ChunkId::RiscvAttributes);
