@@ -33,6 +33,7 @@
 use std::collections::HashMap;
 
 use mold_common::bits::align_to;
+use mold_common::error;
 
 use crate::arch::{Family, Target};
 use crate::chunks::comdat_group::ComdatGroupSection;
@@ -169,9 +170,8 @@ fn create_comdat_group_sections<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-/// Unresolved undefined symbols in the -r mode are simply propagated to an
-/// output file as undefined symbols. This function guarantees that
-/// unresolved undefined symbols belong to some input file.
+/// Pick an input file for each undefined symbol in the output. A symbol
+/// is weak only if all references to it are weak.
 fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("r_claim_unresolved_symbols");
     for file in &ctx.objs {
@@ -183,10 +183,22 @@ fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
             }
             let id = file.base.symbols[i];
             let sym = &ctx.symbols[id];
-            if let Some(owner) = sym.file()
-                && (!sym.is_undef() || ctx.file(owner).priority <= priority)
-            {
-                continue;
+            if let Some(owner) = sym.file() {
+                if !sym.is_undef() {
+                    continue;
+                }
+                if (sym.st_type() == STT_TLS) != (esym.st_type() == STT_TLS) {
+                    error!(
+                        "TLS attribute mismatch: {sym}\n>>> referenced in {} as {}\n>>> referenced in {file} as {}",
+                        ctx.file_display(owner),
+                        stt_to_string(sym.st_type()),
+                        stt_to_string(esym.st_type())
+                    );
+                }
+                let rank = (sym.is_undef_weak(), ctx.file(owner).priority);
+                if rank <= (esym.is_weak(), priority) {
+                    continue;
+                }
             }
             let sym = &mut ctx.symbols[id];
             sym.set_file(FileId::Obj(file.id()));
@@ -196,6 +208,7 @@ fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
             sym.set_esym(esym);
         }
     }
+    error::checkpoint();
 }
 
 /// Set output section in-file offsets. Output section memory addresses
@@ -219,7 +232,7 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) {
 
     // Check --defsym targets before we give undefined symbols a file.
     passes::prepare_defsyms(ctx);
-    mold_common::error::checkpoint();
+    error::checkpoint();
     passes::evaluate_defsyms(ctx);
     claim_unresolved_symbols(ctx);
     if ctx.note_property.is_some() {
@@ -238,7 +251,7 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) {
     let mut output = crate::driver::open_output_file(&ctx.args, filesize, 0o666, false);
     crate::driver::copy_chunks(ctx, output.buf());
     output.close();
-    mold_common::error::checkpoint();
+    error::checkpoint();
 
     if let Some(output) = &ctx.args.map {
         crate::mapfile::print_map(ctx, output);
