@@ -788,9 +788,8 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     parse_symbol_version(ctx);
     compute_import_export(ctx);
 
-    // If multiple IR object files define the same symbol, the LTO backend
-    // would choose one of them randomly instead of reporting an error.
-    // So we need to check for duplicate symbols before doing LTO.
+    // Check for duplicate symbols before LTO, as the LTO backend may
+    // silently discard an IR definition in favor of another definition.
     if !ctx.args.allow_multiple_definition {
         check_duplicate_symbols(ctx);
     }
@@ -1976,11 +1975,12 @@ pub fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
             if file.is_lto_input() && file.lto_comdat_discarded[i] {
                 continue;
             }
-            // Skip if one side is an LTO IR object and the other is not.
-            // The LTO backend resolves conflicts between IR and regular objects
-            // on its own; only IR-vs-IR duplicates need to be caught here.
+            // An archive member extracted before LTO may no longer be
+            // needed afterwards. In that case, check for conflicts between
+            // IR and regular objects only after LTO.
             if let FileId::Obj(o) = owner
                 && ctx.objs[o.index()].is_lto_input() != file.is_lto_input()
+                && (file.base.as_needed || ctx.objs[o.index()].base.as_needed)
             {
                 continue;
             }
