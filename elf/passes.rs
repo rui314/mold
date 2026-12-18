@@ -42,7 +42,7 @@ use crate::input_files::{
     resolved_symbol_rank, symbol_resolution_rank,
 };
 use crate::input_sections::{InputSection, InputSectionId, SectionRef};
-use crate::linker_script::VersionPattern;
+use crate::linker_script::{VersionPattern, has_wildcard};
 use crate::symbol::{
     Bins, NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC,
     NEEDS_TLSGD, Symbol, SymbolId, is_c_identifier,
@@ -3063,7 +3063,6 @@ pub fn apply_version_script<E: Target>(ctx: &mut Context<E>) {
     let mut patterns: Vec<&VersionPattern> = ctx.version_patterns.iter().collect();
     patterns.sort_by_key(|p| p.ver_idx as u32 != VER_NDX_LOCAL);
 
-    let has_wildcard = |s: &[u8]| s.iter().any(|&c| matches!(c, b'*' | b'?' | b'['));
     let mut priority = 0;
     for (i, v) in patterns.iter().enumerate() {
         if i > 0 && v.ver_idx != patterns[i - 1].ver_idx {
@@ -3361,7 +3360,7 @@ pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
             }
             continue;
         }
-        if p.pattern.iter().any(|&c| matches!(c, b'*' | b'?' | b'[')) {
+        if has_wildcard(p.pattern) {
             if !matcher.add(p.pattern, 1) {
                 fatal!(
                     "{}: invalid dynamic list entry: {}",
