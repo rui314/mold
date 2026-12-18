@@ -202,6 +202,10 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     passes::remove_unreachable_files(&mut ctx);
     drop(t);
 
+    if E::FAMILY == Family::Arm32 {
+        passes::check_arm_vfp_args(&ctx);
+    }
+
     // Building .gdb_index is split into three stages because the required data
     // becomes available at different points in the link. Compilation units and
     // public names depend only on input sections, so read them now in a

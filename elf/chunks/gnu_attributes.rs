@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use mold_common::error;
-use mold_common::leb128::{encode_uleb, read_uleb};
+use mold_common::leb128::encode_uleb;
 
 use crate::arch::{Family, Target};
 use crate::chunks::{ChunkHeader, ChunkId};
 use crate::context::Context;
 use crate::elf::*;
-use crate::input_files::FileId;
+use crate::input_files::{FileId, parse_attributes};
 
 #[derive(Debug)]
 pub struct GnuAttributesSection<E: Target> {
@@ -20,49 +20,6 @@ pub struct GnuAttributesSection<E: Target> {
 pub fn supported<E: Target>() -> bool {
     E::IS_PPC64
         || matches!(E::FAMILY, Family::Ppc32 | Family::S390x | Family::Sparc64 | Family::M68k)
-}
-
-fn parse<E: Target>(
-    data: &'static [u8],
-    mut add: impl FnMut(u64, u64, &'static [u8]),
-) -> Option<()> {
-    fn uleb(p: &mut &[u8]) -> Option<u64> {
-        p.iter().any(|b| b & 0x80 == 0).then(|| read_uleb(p))
-    }
-
-    let mut data = data.strip_prefix(b"A")?;
-    while !data.is_empty() {
-        // Older versions of mold concatenated entire .gnu.attributes
-        // sections, repeating the format byte before each vendor record.
-        if data.starts_with(b"A") && data.get(5..9) == Some(b"gnu\0") {
-            data = &data[1..];
-        }
-
-        let size = E::read_u32(data.get(..4)?) as usize;
-        let vendor = data.get(4..size)?;
-        data = &data[size..];
-        let Some(mut sub) = vendor.strip_prefix(b"gnu\0") else { continue };
-        while !sub.is_empty() {
-            let kind = sub[0];
-            let size = E::read_u32(sub.get(1..5)?) as usize;
-            let mut p = sub.get(5..size)?;
-            sub = &sub[size..];
-            if kind != ELF_TAG_FILE as u8 {
-                continue;
-            }
-            // Even tags have an integer, odd tags a string. Tag_compatibility has both.
-            while !p.is_empty() {
-                let tag = uleb(&mut p)?;
-                let val = if tag % 2 == 0 { uleb(&mut p)? } else { 0 };
-                let mut s: &[u8] = &[];
-                if tag % 2 == 1 || tag == 32 {
-                    (s, p) = p.split_at(p.iter().position(|&b| b == 0)? + 1);
-                }
-                add(tag, val, s);
-            }
-        }
-    }
-    Some(())
 }
 
 // Zero means unspecified. SPARC hardware capabilities are bit masks.
@@ -101,7 +58,7 @@ pub fn create<E: Target>(ctx: &mut Context<E>) {
 
     let mut attrs = BTreeMap::new();
     let mut read = |file: FileId, data| {
-        let result = parse::<E>(data, |tag, val, s| {
+        let result = parse_attributes::<E>(data, b"gnu\0", |tag, val, s| {
             // PowerPC DSOs can provide multiple long double ABIs.
             if file.is_dso() && (E::IS_PPC64 || E::FAMILY == Family::Ppc32) && tag == 4 {
                 return;

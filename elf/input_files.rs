@@ -797,6 +797,7 @@ pub struct ObjectFile<E: Target> {
     // Target-specific members
     /// Section index of .gnu.attributes.
     pub gnu_attributes: Option<u32>,
+    pub arm_vfp_args: Option<u8>,
     pub riscv_attributes: RiscvAttributes,
     /// `.got2` for PPC32.
     pub got2: Option<u32>,
@@ -870,6 +871,58 @@ pub fn display_file<'a>(filename: &'a str, archive_name: &'a Path) -> impl fmt::
 
 fn is_debug_section<E: Target>(shdr: &ElfShdr<E>, name: &[u8]) -> bool {
     shdr.sh_flags.get() & SHF_ALLOC as u64 == 0 && name.starts_with(b".debug_")
+}
+
+/// Read file attributes for a given vendor from .ARM.attributes or .gnu.attributes.
+pub fn parse_attributes<E: Target>(
+    data: &'static [u8],
+    vendor: &[u8],
+    mut add: impl FnMut(u64, u64, &'static [u8]),
+) -> Option<()> {
+    fn uleb(p: &mut &[u8]) -> Option<u64> {
+        p.iter().any(|b| b & 0x80 == 0).then(|| read_uleb(p))
+    }
+
+    let mut data = data.strip_prefix(b"A")?;
+    while !data.is_empty() {
+        // Older versions of mold concatenated entire .gnu.attributes
+        // sections, repeating the format byte before each vendor record.
+        if data.starts_with(b"A") && data.get(5..9) == Some(b"gnu\0") {
+            data = &data[1..];
+        }
+
+        let size = E::read_u32(data.get(..4)?) as usize;
+        let record = data.get(4..size)?;
+        data = &data[size..];
+        let Some(mut sub) = record.strip_prefix(vendor) else { continue };
+        while !sub.is_empty() {
+            let kind = sub[0];
+            let size = E::read_u32(sub.get(1..5)?) as usize;
+            let mut p = sub.get(5..size)?;
+            sub = &sub[size..];
+            if kind != ELF_TAG_FILE as u8 {
+                continue;
+            }
+            while !p.is_empty() {
+                let tag = uleb(&mut p)?;
+
+                // Even tags have an integer and odd tags a string, except
+                // for ARM tags below 32. Tag_compatibility (32) has both.
+                let string = if vendor == b"aeabi\0" && tag < 32 {
+                    matches!(tag, 4 | 5)
+                } else {
+                    tag % 2 == 1
+                };
+                let val = if string { 0 } else { uleb(&mut p)? };
+                let mut s: &[u8] = &[];
+                if string || tag == 32 {
+                    (s, p) = p.split_at(p.iter().position(|&b| b == 0)? + 1);
+                }
+                add(tag, val, s);
+            }
+        }
+    }
+    Some(())
 }
 
 /// The type and the value of each property in the contents of a
@@ -1139,6 +1192,7 @@ impl<E: Target> ObjectFile<E> {
             lto_comdat_signatures: Vec::new(),
             lto_comdat_discarded: Vec::new(),
             gnu_attributes: None,
+            arm_vfp_args: None,
             riscv_attributes: RiscvAttributes::default(),
             got2: None,
             symtab_shndx: &[],
@@ -1551,6 +1605,27 @@ impl<E: Target> ObjectFile<E> {
         }
     }
 
+    fn read_arm_attributes(&mut self, data: &'static [u8]) {
+        let mut fp_model = 0;
+        let mut vfp_args = 0;
+        let result = parse_attributes::<E>(data, b"aeabi\0", |tag, val, _| match tag {
+            23 => fp_model = val, // Tag_ABI_FP_number_model
+            28 => vfp_args = val, // Tag_ABI_VFP_args
+            _ => {}
+        });
+        if result.is_none() {
+            error!("{self}: malformed .ARM.attributes section");
+            return;
+        }
+
+        // An omitted Tag_ABI_VFP_args means soft or softfp. Ignore files
+        // that don't use floating point (e.g. most assembly files) or
+        // explicitly accept both calling conventions (3).
+        if fp_model != 0 && vfp_args != 3 {
+            self.arm_vfp_args = Some(vfp_args as u8);
+        }
+    }
+
     // AArch64 build attributes. GCC 16 records -mbranch-protection in them
     // instead of in .note.gnu.property. Tag N of the aeabi_feature_and_bits
     // subsection corresponds to bit N of GNU_PROPERTY_AARCH64_FEATURE_1_AND,
@@ -1664,7 +1739,9 @@ impl<E: Target> ObjectFile<E> {
                 self.read_arm64_attributes(contents);
                 continue;
             }
-            if E::IS_ARM && sh_type == SHT_ARM_ATTRIBUTES {
+            if E::FAMILY == Family::Arm32 && sh_type == SHT_ARM_ATTRIBUTES {
+                let contents = self.base.section_contents_from_shdr(shdr);
+                self.read_arm_attributes(contents);
                 continue;
             }
             if E::IS_RISCV && sh_type == SHT_RISCV_ATTRIBUTES {

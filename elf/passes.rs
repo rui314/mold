@@ -1695,6 +1695,21 @@ pub fn check_cet_errors<E: Target>(ctx: &Context<E>) {
     }
 }
 
+pub fn check_arm_vfp_args<E: Target>(ctx: &Context<E>) {
+    let mut first = None;
+    for file in &ctx.objs {
+        let Some(args) = file.arm_vfp_args else { continue };
+        let (other, prev) = *first.get_or_insert((file, args));
+        if args != prev {
+            error!(
+                "{file} and {other} use incompatible floating-point ABIs \
+                 (Tag_ABI_VFP_args: {args} vs {prev})"
+            );
+            return;
+        }
+    }
+}
+
 pub fn check_arm64_feature_errors<E: Target>(ctx: &Context<E>) {
     let has_feature = |file: &ObjectFile<E>, feature: u32| {
         file.gnu_properties
