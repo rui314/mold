@@ -223,11 +223,15 @@ fn is_in_sysroot<E: Target>(ctx: &Context<E>, path: &Path) -> bool {
     if ctx.args.sysroot.as_os_str().is_empty() {
         return true;
     }
+
+    // The script may be a symlink to a file outside the sysroot.
+    // Canonicalize only the directory containing it.
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let sysroot = apply_chroot(&ctx.args.chroot, &ctx.args.sysroot);
-    let (Ok(path), Ok(sysroot)) = (path.canonicalize(), sysroot.canonicalize()) else {
+    let (Ok(dir), Ok(sysroot)) = (dir.canonicalize(), sysroot.canonicalize()) else {
         return false;
     };
-    path != sysroot && path.starts_with(&sysroot)
+    dir.starts_with(sysroot)
 }
 
 /// Opens a file named by a script, retaining the pathname's original bytes.

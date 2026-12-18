@@ -25,3 +25,15 @@ $CC -B. -o $t/exe $t/c.o -Wl,--sysroot=$t/ $t/foo/bar/b.script
 
 # Without --sysroot, an absolute path is not searched for in library paths.
 not ./mold -o $t/exe -L$t $t/c.o $t/foo/bar/b.script |& grep 'cannot open /foo/bar/libfoo.a'
+
+# A script in the sysroot may be a symlink to a file outside it.
+echo 'INPUT(/bar/libfoo.a)' > $t/backing.script
+ln -sf ../../backing.script $t/foo/bar/libscript.so
+$CC -B. -o $t/exe $t/c.o -Wl,--sysroot=$t/foo -L$t/foo/bar -lscript
+$CC -B. -o $t/exe $t/c.o -Wl,--sysroot=$t/foo $t/foo/bar/libscript.so
+
+# A missing input in the sysroot must not fall back to the host copy.
+obj=$(realpath $t/a.o)
+echo "INPUT($obj)" > $t/backing.script
+not ./mold --sysroot=$t/foo -o $t/exe $t/c.o $t/foo/bar/libscript.so |&
+  grep -F "cannot open $t/foo$obj"
