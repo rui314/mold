@@ -273,6 +273,9 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
         // Undefined symbol, or symbol defined in a DSO
         esym.set_st_shndx(SHN_UNDEF);
         esym.set_st_size(0);
+        if ctx.args.relocatable {
+            esym.set_visibility(sym.visibility());
+        }
         if sym.is_canonical() {
             esym.set_st_value(sym.plt_addr(ctx));
         }
