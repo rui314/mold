@@ -846,9 +846,7 @@ impl<E: Target> InputSection<E> {
         }
 
         let isec = sym.input_section_ref(ctx);
-        let discarded = sym.file().is_none() && sym.name().is_empty() && !sym.is_fragment_dummy();
-        let discarded =
-            discarded && std::ptr::eq(sym, &raw const ctx.symbols[SymbolId::DISCARDED_COMDAT]);
+        let discarded = sym.file().is_none() && !sym.is_fragment_dummy();
 
         // Setting a tombstone is a special feature for a dead debug section.
         match isec {
@@ -906,10 +904,15 @@ impl<E: Target> InputSection<E> {
         let sym_id = file.base.symbols[sym_idx];
         let sym = &ctx.symbols[sym_id];
 
-        // A global symbol in a discarded COMDAT group should resolve to the
-        // corresponding symbol in the prevailing group. If it does not, the
-        // object files violate the One Definition Rule.
+        // A global symbol in a discarded COMDAT group normally resolves
+        // to the corresponding symbol in the prevailing group.
         if sym.file().is_none() && sym_id != SymbolId::DISCARDED_COMDAT {
+            // GCC and Clang may put different symbols in the same COMDAT
+            // group. If debug info refers to a symbol missing from the
+            // prevailing group, write a tombstone as we do for locals.
+            if !self.is_alloc() && self.name(file).starts_with(b".debug_") {
+                return false;
+            }
             self.report_discarded_comdat(ctx, file, rel, sym);
             return true;
         }
