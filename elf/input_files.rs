@@ -1976,23 +1976,27 @@ impl<E: Target> ObjectFile<E> {
         }
     }
 
-    // Relocations are usually sorted by r_offset in relocation tables,
-    // but for some reason RISC-V and LoongArch do not always follow that
-    // convention. We expect them to be sorted, so sort them if necessary.
+    // We sort relocations by offset to match them to .eh_frame and
+    // .sframe records in a single pass. On RISC-V and LoongArch, we
+    // sort relocations in all allocated sections for linker relaxation.
     fn sort_relocations(&mut self) {
-        if E::IS_RISCV || E::IS_LOONGARCH {
-            let sections: Vec<u32> = self
-                .input_sections()
-                .filter(|isec| {
-                    isec.is_alive()
-                        && isec.is_alloc()
-                        && !isec.rels(self).iter().map(|r| r.r_offset()).is_sorted()
-                })
+        let is_sorted =
+            |isec: &InputSection<E>| isec.rels(self).iter().map(|r| r.r_offset()).is_sorted();
+        let sections: Vec<u32> = if E::IS_RISCV || E::IS_LOONGARCH {
+            self.input_sections()
+                .filter(|isec| isec.is_alive() && isec.is_alloc() && !is_sorted(isec))
                 .map(|isec| isec.shndx)
-                .collect();
-            for shndx in sections {
-                self.rels_mut(shndx).sort_by_key(|r| r.r_offset());
-            }
+                .collect()
+        } else {
+            self.eh_frame_sections
+                .iter()
+                .chain(&self.sframe_sections)
+                .copied()
+                .filter(|&i| !is_sorted(self.section_at(i)))
+                .collect()
+        };
+        for shndx in sections {
+            self.rels_mut(shndx).sort_by_key(|r| r.r_offset());
         }
     }
 
