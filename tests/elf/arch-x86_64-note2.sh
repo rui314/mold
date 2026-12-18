@@ -28,4 +28,8 @@ EOF
 
 ./mold -o $t/exe $t/a.o $t/b.o $t/c.o $t/d.o
 
-readelf --segments $t/exe | grep -F '01     .note.a .note.c .note.b'
+readelf -W --segments $t/exe > $t/log
+grep -F '01     .note.a .note.c' $t/log
+grep -F '02     .note.b' $t/log
+grep -E 'NOTE .* 0x8$' $t/log
+grep -E 'NOTE .* 0x4$' $t/log

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-# Adjacent SHT_NOTE sections with the same flags must share one PT_NOTE
-# segment. The merging loop once examined ctx.chunks with an index into a
+# Adjacent SHT_NOTE sections with the same flags and alignment must share
+# one PT_NOTE. The merging loop once examined ctx.chunks with an index into a
 # filtered, address-sorted copy of it. The two vectors differ when the ELF
 # and program headers are not memory-mapped, which is the case if
 # --section-order doesn't mention EHDR and PHDR, and each note then got

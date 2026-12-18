@@ -436,15 +436,21 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
         define(&mut vec, PT_INTERP, PF_R, &osec.shdr);
     }
 
-    // Create a PT_NOTE for SHF_NOTE sections.
+    // Readers use p_align to find the next note, so notes with
+    // different alignments need separate PT_NOTE segments.
     let mut i = 0;
     while i < chunks.len() {
         let first = chunks[i];
         i += 1;
         if is_note(first) {
             let flags = to_phdr_flags(ctx, first);
-            define(&mut vec, PT_NOTE, flags, &ctx.chunk_header(first).shdr);
-            while i < chunks.len() && is_note(chunks[i]) && to_phdr_flags(ctx, chunks[i]) == flags {
+            let shdr = &ctx.chunk_header(first).shdr;
+            define(&mut vec, PT_NOTE, flags, shdr);
+            while i < chunks.len()
+                && is_note(chunks[i])
+                && to_phdr_flags(ctx, chunks[i]) == flags
+                && ctx.chunk_header(chunks[i]).shdr.sh_addralign == shdr.sh_addralign
+            {
                 append(&mut vec, &ctx.chunk_header(chunks[i]).shdr);
                 i += 1;
             }

@@ -3582,12 +3582,8 @@ pub fn compute_address_significance<E: Target>(ctx: &Context<E>) {
 // other debug sections, so we create it after completing other parts
 // of the output file and append it to the very end of the file.
 //
-// A PT_NOTE segment will contain multiple .note sections if they exist,
-// but there's no way to represent a gap between .note sections.
-// Therefore, we sort .note sections by decreasing alignment
-// requirement. I believe each .note section size is a multiple of its
-// alignment, so by sorting them by alignment, we should be able to
-// avoid a gap between .note sections.
+// Sort .note sections by alignment so that those with the same
+// alignment are adjacent and can share a PT_NOTE segment.
 //
 // .init, .fini, .text.startup and .text.exit contain code that runs
 // only at startup or at exit. They are placed at the beginning of the

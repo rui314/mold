@@ -37,5 +37,6 @@ grep -E '.note.baz\s+NOTE.+000008 00   A  0   0  8' $t/log1
 grep -E '.note.nonalloc\s+NOTE.+000008 00      0   0  1' $t/log1
 
 readelf --segments $t/exe > $t/log2
-grep -F '01     .note.baz .note.foo .note.bar' $t/log2
+grep -F '01     .note.baz .note.foo' $t/log2
+grep -F '02     .note.bar' $t/log2
 not grep 'NOTE.*0x0000000000000000 0x0000000000000000' $t/log2
