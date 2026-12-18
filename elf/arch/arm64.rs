@@ -383,7 +383,12 @@ impl<const LE: bool> Target for Arm64Target<LE> {
                 }
                 R_AARCH64_TLSGD_ADR_PAGE21 => sym.add_flags(NEEDS_TLSGD),
                 R_AARCH64_TLSDESC_CALL => scan_tlsdesc(ctx, sym),
-                R_AARCH64_TLSLE_MOVW_TPREL_G2
+                R_AARCH64_TLSLE_MOVW_TPREL_G0
+                | R_AARCH64_TLSLE_MOVW_TPREL_G0_NC
+                | R_AARCH64_TLSLE_MOVW_TPREL_G1
+                | R_AARCH64_TLSLE_MOVW_TPREL_G1_NC
+                | R_AARCH64_TLSLE_MOVW_TPREL_G2
+                | R_AARCH64_TLSLE_ADD_TPREL_HI12
                 | R_AARCH64_TLSLE_ADD_TPREL_LO12
                 | R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
                 | R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC
@@ -419,11 +424,6 @@ impl<const LE: bool> Target for Arm64Target<LE> {
                 | R_AARCH64_PREL32
                 | R_AARCH64_PREL64
                 | R_AARCH64_TLSGD_ADD_LO12_NC
-                | R_AARCH64_TLSLE_MOVW_TPREL_G0
-                | R_AARCH64_TLSLE_MOVW_TPREL_G0_NC
-                | R_AARCH64_TLSLE_MOVW_TPREL_G1
-                | R_AARCH64_TLSLE_MOVW_TPREL_G1_NC
-                | R_AARCH64_TLSLE_ADD_TPREL_HI12
                 | R_AARCH64_TLSDESC_ADR_PAGE21
                 | R_AARCH64_TLSDESC_LD64_LO12
                 | R_AARCH64_TLSDESC_ADD_LO12 => {}

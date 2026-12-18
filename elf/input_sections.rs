@@ -1267,6 +1267,12 @@ pub fn check_tlsle<E: Target>(
             rel.type_name::<E>(),
             sym
         );
+    } else if sym.is_imported() {
+        error!(
+            "{}: relocation {} can not be used against imported TLS symbol `{sym}`",
+            isec.display(&ctx.objs[isec.file.index()]),
+            rel.type_name::<E>()
+        );
     }
 }
 

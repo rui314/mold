@@ -393,16 +393,14 @@ where
                 R_RISCV_TLS_GD_HI20 => sym.add_flags(NEEDS_TLSGD),
                 R_RISCV_TLSDESC_HI20 => scan_tlsdesc(ctx, sym),
                 R_RISCV_32_PCREL | R_RISCV_PCREL_HI20 => scan_pcrel(ctx, isec, sym, &rel),
-                R_RISCV_TPREL_HI20 => check_tlsle(ctx, isec, sym, &rel),
+                R_RISCV_TPREL_HI20 | R_RISCV_TPREL_LO12_I | R_RISCV_TPREL_LO12_S
+                | R_RISCV_TPREL_ADD => check_tlsle(ctx, isec, sym, &rel),
                 R_RISCV_BRANCH
                 | R_RISCV_JAL
                 | R_RISCV_PCREL_LO12_I
                 | R_RISCV_PCREL_LO12_S
                 | R_RISCV_LO12_I
                 | R_RISCV_LO12_S
-                | R_RISCV_TPREL_LO12_I
-                | R_RISCV_TPREL_LO12_S
-                | R_RISCV_TPREL_ADD
                 | R_RISCV_TLSDESC_LOAD_LO12
                 | R_RISCV_TLSDESC_ADD_LO12
                 | R_RISCV_TLSDESC_CALL

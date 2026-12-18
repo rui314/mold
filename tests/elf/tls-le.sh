@@ -27,3 +27,6 @@ $QEMU $t/exe1 | grep '3 5 3 5'
 
 $CC -B. -o $t/exe2 $t/a.o $t/b.o -Wl,-no-relax
 $QEMU $t/exe2 | grep '3 5 3 5'
+
+$CC -B. -shared -o $t/b.so $t/b.o
+not $CC -B. -o $t/exe3 $t/a.o $t/b.so |& grep 'against imported TLS symbol `foo`'
