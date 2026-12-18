@@ -26,10 +26,10 @@ readelf --section-groups $t/b.o | grep debug_macro || skip
 readelf --section-groups $t/d.o > $t/log
 [ $(grep -c '^COMDAT group section .* \[wm4\.a\.h\.' $t/log) = 2 ]
 
-# Each SHF_GROUP section must be a member of a group.
+# The sections with SHF_GROUP must be exactly those listed in SHT_GROUP.
 readelf -SW $t/d.o | grep -E ' [A-Za-z]*G[A-Za-z]* +[0-9]+ +[0-9]+ +[0-9]+$' |
   sed -E 's/^ *\[ *([0-9]+)\].*/\1/' > $t/flagged
-while read i; do grep -E "^ +\[ +$i\] " $t/log; done < $t/flagged
+sed -nE 's/^ *\[ *([0-9]+)\].*/\1/p' $t/log | sort -n | diff $t/flagged -
 
 $CC -B. -o $t/exe $t/d.o
 $QEMU $t/exe

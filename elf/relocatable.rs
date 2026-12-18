@@ -165,6 +165,10 @@ fn create_comdat_group_sections<E: Target>(ctx: &mut Context<E>) {
         }
     }
     for sec in sections {
+        for &member in &sec.members {
+            let flags = &mut ctx.chunk_header_mut(member).shdr.sh_flags;
+            flags.set(flags.get() | SHF_GROUP as u64);
+        }
         ctx.comdat_group_sections.push(sec);
         ctx.chunks.push(ChunkId::ComdatGroup(ctx.comdat_group_sections.len() as u32 - 1));
     }

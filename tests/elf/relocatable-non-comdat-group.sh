@@ -29,11 +29,10 @@ readelf --section-groups $t/a.o | grep '^group section .* \[grp\]'
 readelf --section-groups $t/c.o > $t/log
 grep '^group section .* \[grp\] contains 3 sections' $t/log
 
-# Each SHF_GROUP section must be a member of a group.
+# The sections with SHF_GROUP must be exactly those listed in SHT_GROUP.
 readelf -SW $t/c.o | grep -E ' [A-Za-z]*G[A-Za-z]* +[0-9]+ +[0-9]+ +[0-9]+$' |
   sed -E 's/^ *\[ *([0-9]+)\].*/\1/' > $t/flagged
-[ -s $t/flagged ]
-while read i; do grep -E "^ +\[ +$i\] " $t/log; done < $t/flagged
+sed -nE 's/^ *\[ *([0-9]+)\].*/\1/p' $t/log | sort -n | diff $t/flagged -
 
 $CC -B. -o $t/exe $t/b.o $t/c.o
 $QEMU $t/exe | grep '^42$'
