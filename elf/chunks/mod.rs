@@ -273,7 +273,7 @@ fn write_ehdr<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     ehdr.e_machine.set(E::E_MACHINE as u16);
     ehdr.e_version.set(EV_CURRENT);
     ehdr.e_entry.set(entry_addr(ctx));
-    ehdr.e_flags.set(E::eflags(ctx));
+    ehdr.e_flags.set(ctx.e_flags);
     ehdr.e_ehsize.set(size_of::<ElfEhdr<E>>() as u16);
 
     // If e_shstrndx is too large, a dummy value is stored in e_shstrndx,

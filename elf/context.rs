@@ -191,6 +191,7 @@ pub struct Context<E: Target> {
 
     pub internal_obj: Option<ObjId>,
 
+    pub e_flags: u32,
     pub output_sections: Vec<OutputSection<E>>,
     pub merged_sections: Vec<MergedSection<E>>,
     pub reloc_sections: Vec<RelocSection<E>>,
@@ -321,6 +322,7 @@ impl<E: Target> Context<E> {
             dso_sonames: HashSet::new(),
             lto_file_priority: 100,
             internal_obj: None,
+            e_flags: 0,
             output_sections: Vec::new(),
             merged_sections: Vec::new(),
             reloc_sections: Vec::new(),

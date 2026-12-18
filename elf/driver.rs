@@ -202,6 +202,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     passes::remove_unreachable_files(&mut ctx);
     drop(t);
 
+    // Computing e_flags also checks ABI compatibility, even when
+    // --oformat=binary suppresses the ELF header.
+    ctx.e_flags = E::eflags(&ctx);
     if E::FAMILY == Family::Arm32 {
         passes::check_arm_vfp_args(&ctx);
     }

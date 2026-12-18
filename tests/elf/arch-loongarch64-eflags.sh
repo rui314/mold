@@ -14,7 +14,9 @@ for opt in -shared -r; do
 
   ./mold $opt -o $t/out $t/s.o
   readelf -h $t/out | grep -E 'Flags: +0x41'
+done
 
+for opt in -shared -r --oformat=binary; do
   not ./mold $opt -o $t/out $t/d.o $t/s.o 2> $t/log
   grep 'incompatible floating-point ABI' $t/log
 done
