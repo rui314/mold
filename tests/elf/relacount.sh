@@ -10,4 +10,4 @@ EOF
 
 $CC -B. -shared -o $t/b.so $t/a.o
 count=$(readelf -W --relocs $t/b.so | grep -Ec 'R_[A-Z0-9_]+_RELATIVE')
-readelf -W --dynamic $t/b.so | grep -Eq "\(REL(A)?COUNT\) +$count\$"
+readelf -W --dynamic $t/b.so | grep -E "\(REL(A)?COUNT\) +$count\$"

@@ -8,7 +8,7 @@ cat <<EOF | clang ${TRIPLE:+--target=$TRIPLE} -c -o $t/a.o -fdata-sections -xc -
 const int x[4] = {1, 2, 3, 4};
 const int y[4] = {1, 2, 3, 4};
 EOF
-readelf -S $t/a.o | grep -q llvm_addrsig || skip
+readelf -S $t/a.o | grep llvm_addrsig || skip
 
 cat <<EOF | $CC -c -o $t/b.o -xc -
 #include <stdio.h>
