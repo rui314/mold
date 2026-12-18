@@ -785,7 +785,6 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     // The compiler backend needs to know how symbols are resolved, so
     // compute symbol visibility, import/export bits, etc. early.
     apply_version_script(ctx);
-    parse_symbol_version(ctx);
     compute_import_export(ctx);
 
     // Check for duplicate symbols before LTO, as the LTO backend may
@@ -3125,9 +3124,9 @@ pub fn apply_version_script<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-pub fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
+fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
     let args = &ctx.args;
-    if !args.shared {
+    if !args.shared && args.version_definitions.is_empty() {
         return;
     }
     let _t = ctx.timer("parse_symbol_version");
@@ -3164,6 +3163,9 @@ pub fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
         let file = &ctx.objs[obj.index()];
         let file_id = FileId::Obj(obj);
         let id = file.base.symbols[i];
+        if !args.shared && !ctx.symbols[id].is_exported() {
+            continue;
+        }
 
         // Match VERSION part of symbol foo@VERSION with version definitions.
         let name = file.base.symbol_name_in(i);
@@ -3182,6 +3184,13 @@ pub fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
             continue;
         }
         let Some(&ver_idx) = verdefs.get(ver) else {
+            // Static libraries such as libaio.a may contain .symver directives
+            // whose versions are defined only when building the shared library.
+            // In an executable, export such symbols without a version.
+            if !args.shared {
+                ctx.symbols[id].ver_idx = VER_NDX_GLOBAL as u16;
+                continue;
+            }
             error!(
                 "{}: symbol {} has undefined version {}",
                 file,
@@ -3209,6 +3218,7 @@ pub fn parse_symbol_version<E: Target>(ctx: &mut Context<E>) {
                     || (v2 & !VERSYM_HIDDEN) == (ver_idx as u32 & !VERSYM_HIDDEN)
                 {
                     ctx.symbols[id2].ver_idx = VER_NDX_LOCAL as u16;
+                    ctx.symbols[id2].set_exported(false);
                 }
 
                 // If they are one definition, as `.symver foo, foo@VERSION`
@@ -3264,9 +3274,7 @@ fn is_protected<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
     }
 }
 
-pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
-    let _t = ctx.timer("compute_import_export");
-
+fn mark_dynamic_symbols<E: Target>(ctx: &mut Context<E>) {
     // If we are creating an executable, we want to export symbols referenced
     // by DSOs unless they are explicitly marked as local by a version script.
     if !ctx.args.shared {
@@ -3391,6 +3399,20 @@ pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
                 handle_match(sym);
             }
         });
+    }
+}
+
+pub fn compute_import_export<E: Target>(ctx: &mut Context<E>) {
+    let _t = ctx.timer("compute_import_export");
+
+    // In a shared object, .symver can cause a symbol to be exported.
+    // In an executable, it only applies to symbols we'd export anyway.
+    if ctx.args.shared {
+        parse_symbol_version(ctx);
+        mark_dynamic_symbols(ctx);
+    } else {
+        mark_dynamic_symbols(ctx);
+        parse_symbol_version(ctx);
     }
 
     // A `foo` that is not exported may still have its definition exported

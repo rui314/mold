@@ -250,9 +250,6 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Apply version scripts.
     passes::apply_version_script(&mut ctx);
 
-    // Parse symbol version suffixes (e.g. "foo@ver1").
-    passes::parse_symbol_version(&mut ctx);
-
     // Set is_imported and is_exported bits for each symbol.
     passes::compute_import_export(&mut ctx);
 
