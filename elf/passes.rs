@@ -1360,10 +1360,12 @@ pub fn create_internal_file<E: Target>(ctx: &mut Context<E>) {
     for (name, _) in &ctx.args.defsyms {
         add(&mut ctx.symbols, &mut obj, name);
     }
-    // Add --section-order symbols
-    for order in &ctx.args.section_order {
-        if let SectionOrder::Symbol(name) = order {
-            add(&mut ctx.symbols, &mut obj, name);
+    // --section-order symbols get their values during address assignment.
+    if !ctx.args.relocatable {
+        for order in &ctx.args.section_order {
+            if let SectionOrder::Symbol(name) = order {
+                add(&mut ctx.symbols, &mut obj, name);
+            }
         }
     }
 
@@ -1536,8 +1538,11 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
 
     // Relocation scanning needs to know which symbols are absolute.
     evaluate_provides(ctx);
+    prepare_defsyms(ctx);
+}
 
-    // Handle --defsym symbols.
+/// Set the type of each --defsym alias and mark absolute symbols.
+pub fn prepare_defsyms<E: Target>(ctx: &mut Context<E>) {
     for (i, (name, value)) in ctx.args.defsyms.iter().enumerate() {
         let sym1 = ctx.symbols.get_or_intern(name);
         match value {
@@ -1550,7 +1555,15 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
                     error!("--defsym: undefined symbol: {}", ctx.symbols[sym2]);
                     continue;
                 }
+
+                // With -r, a common symbol's value is its alignment.
+                if ctx.args.relocatable && ctx.symbols[sym2].is_common() {
+                    error!("--defsym: cannot alias common symbol {} with -r", ctx.symbols[sym2]);
+                    continue;
+                }
+
                 let sym2_esym = ctx.symbols[sym2].esym(ctx);
+                let obj_id = ctx.internal_obj.unwrap();
                 let obj = &mut ctx.objs[obj_id.index()];
                 let esym = &mut obj.base.elf_syms.to_mut()[i + 1];
                 esym.set_type(sym2_esym.st_type());
@@ -4273,8 +4286,21 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
 
     // Re-evaluate now that addresses are known and empty sections are gone.
     evaluate_provides(ctx);
+    evaluate_defsyms(ctx);
 
-    // --defsym=sym=value symbols
+    // --section-order symbols
+    for i in 0..ctx.args.section_order.len() {
+        let ord = &ctx.args.section_order[i];
+        if let SectionOrder::Symbol(name) = ord {
+            let sym = ctx.symbols.get_or_intern(name);
+            if let Some(first) = first {
+                let _ = ctx.set_symbol_output_chunk(sym, first);
+            }
+        }
+    }
+}
+
+pub fn evaluate_defsyms<E: Target>(ctx: &mut Context<E>) {
     for (name, value) in &ctx.args.defsyms {
         let sym = ctx.symbols.get_or_intern(name);
         match value {
@@ -4293,17 +4319,6 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
                 s.value = value;
                 s.set_origin_state(origin);
                 s.set_visibility(vis);
-            }
-        }
-    }
-
-    // --section-order symbols
-    for i in 0..ctx.args.section_order.len() {
-        let ord = &ctx.args.section_order[i];
-        if let SectionOrder::Symbol(name) = ord {
-            let sym = ctx.symbols.get_or_intern(name);
-            if let Some(first) = first {
-                let _ = ctx.set_symbol_output_chunk(sym, first);
             }
         }
     }

@@ -179,7 +179,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     passes::apply_exclude_libs(&mut ctx);
 
     // Create a dummy file containing linker-synthesized symbols.
-    if !ctx.args.relocatable {
+    if !ctx.args.relocatable || !ctx.args.defsyms.is_empty() {
         let t = ctx.timer("create_internal_file");
         passes::create_internal_file(&mut ctx);
         drop(t);

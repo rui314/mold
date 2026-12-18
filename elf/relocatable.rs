@@ -216,6 +216,11 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) {
     passes::create_output_sections(ctx);
     split_link_order_sections(ctx);
     create_synthetic_sections(ctx);
+
+    // Check --defsym targets before we give undefined symbols a file.
+    passes::prepare_defsyms(ctx);
+    mold_common::error::checkpoint();
+    passes::evaluate_defsyms(ctx);
     claim_unresolved_symbols(ctx);
     if ctx.note_property.is_some() {
         chunks::note_property::construct(ctx);
