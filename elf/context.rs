@@ -187,6 +187,9 @@ pub struct Context<E: Target> {
     /// only be checked if the set of libraries is complete.
     pub dso_sonames: HashSet<&'static [u8]>,
 
+    // Archive definitions that preempted IR definitions (LDPR_PREEMPTED_REG).
+    pub lto_archive_defs: Mutex<Vec<(ObjId, u32)>>,
+
     pub lto_file_priority: u32,
 
     pub internal_obj: Option<ObjId>,
@@ -320,6 +323,7 @@ impl<E: Target> Context<E> {
             pending_files: Vec::new(),
             lto_jobs: Mutex::new(Vec::new()),
             dso_sonames: HashSet::new(),
+            lto_archive_defs: Mutex::new(Vec::new()),
             lto_file_priority: 100,
             internal_obj: None,
             e_flags: 0,

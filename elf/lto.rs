@@ -524,7 +524,15 @@ unsafe fn get_symbols<E: Target>(
                     (true, true) => LDPR_RESOLVED_IR,
                     (true, false) => LDPR_PREEMPTED_IR,
                     (false, true) => LDPR_RESOLVED_EXEC,
-                    (false, false) => LDPR_PREEMPTED_REG,
+                    (false, false) => {
+                        // If the compiler replaces its definition with a reference,
+                        // we want it to resolve to the same archive member after LTO.
+                        let obj = &ctx.objs[owner.index()];
+                        if obj.base.as_needed && !obj.is_lto_input() && !sym.is_common() {
+                            ctx.lto_archive_defs.lock().unwrap().push((owner, sym.sym_idx()));
+                        }
+                        LDPR_PREEMPTED_REG
+                    }
                 }
             }
         };

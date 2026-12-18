@@ -486,6 +486,17 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_
             }
         }
     });
+
+    // The compiler may replace a preempted IR definition with a reference.
+    // Resolve that symbol as if its archive member were already extracted.
+    // mark_live_objects will extract the member if it is still needed.
+    if !only_reachable {
+        for (id, i) in std::mem::take(ctx.lto_archive_defs.get_mut().unwrap()) {
+            let file = &objs[id.index()];
+            let i = i as usize;
+            file.resolve_symbol(&resolver, id, i, file.base.symbols[i], false);
+        }
+    }
 }
 
 /// Runs the rare retry of symbol resolution for hidden symbols, ignoring DSO

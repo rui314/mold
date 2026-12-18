@@ -3675,7 +3675,7 @@ impl<E: Target> ObjectFile<E> {
 
     // Makes this file's i'th symbol the definition of the global symbol it
     // refers to if it is the best one seen so far.
-    fn resolve_symbol(
+    pub(crate) fn resolve_symbol(
         &self,
         resolver: &SymbolResolver<'_, E>,
         id: ObjId,
