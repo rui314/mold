@@ -84,6 +84,7 @@ use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::{ObjectFile, display_file};
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -766,10 +767,11 @@ fn read_relocations<E: Target>(file: &ObjectFile<E>, shndx: u32) -> Vec<Relocati
     relocations
 }
 
-/// Returns the relocation at `offset`, if any.
-fn find_relocation(relocations: &[Relocation], offset: u64) -> Option<&Relocation> {
-    let i = relocations.partition_point(|rel| rel.offset < offset);
-    relocations.get(i).filter(|rel| rel.offset == offset)
+/// On 32-bit big-endian targets, GCC may relocate just the low 32 bits
+/// of a DWARF64 offset, four bytes into the field.
+fn find_relocation(relocations: &[Relocation], field: Range<usize>) -> Option<&Relocation> {
+    let i = relocations.partition_point(|rel| rel.offset < field.start as u64);
+    relocations.get(i).filter(|rel| rel.offset < field.end as u64)
 }
 
 /// Collects the sections that DIEs of type units refer to by offset. An object
@@ -824,15 +826,15 @@ fn find_die<E: Target>(
     hdr: &UnitHeader,
     offset: u64,
 ) -> Option<(Die, Vec<Die>)> {
-    // A value read at `pos` is a section offset left to a relocation, if any.
-    let relocated = |relocations: &[Relocation], pos: usize, val: u64| {
-        find_relocation(relocations, pos as u64).map_or(val, |rel| rel.value)
+    let relocated = |relocations: &[Relocation], field: Range<usize>, val: u64| {
+        find_relocation(relocations, field).map_or(val, |rel| rel.value)
     };
 
     // The abbreviation offset follows the unit length, the version, the unit
     // type and the address size.
-    let abbrev_pos = start + if hdr.offset_size == 8 { 16 } else { 8 };
-    let abbrev_offset = relocated(&input.relocations, abbrev_pos, hdr.abbrev_offset);
+    let size = hdr.offset_size as usize;
+    let pos = start + if size == 8 { 16 } else { 8 };
+    let abbrev_offset = relocated(&input.relocations, pos..pos + size, hdr.abbrev_offset);
     let mut str_offsets_base = 0;
 
     let mut r = Reader::<E>::new(input.contents, start + hdr.header_size as usize);
@@ -863,7 +865,8 @@ fn find_die<E: Target>(
             let val = if form == DW_FORM_implicit_const as u64 {
                 abbrev.sleb() as u64
             } else {
-                relocated(&input.relocations, pos, read_scalar::<E>(&mut r, form, hdr.offset_size))
+                let val = read_scalar::<E>(&mut r, form, hdr.offset_size);
+                relocated(&input.relocations, pos..r.pos, val)
             };
             match name as u32 {
                 DW_AT_name => name_attr = Some((form as u32, pos, val)),
@@ -882,9 +885,9 @@ fn find_die<E: Target>(
                 Some(Reader::<E>::new(secs.str, offset as usize).cstr())
             }
             Some((DW_FORM_strx | DW_FORM_strx1..=DW_FORM_strx4, _, index)) => {
-                let entry = (str_offsets_base + index * hdr.offset_size as u64) as usize;
+                let entry = (str_offsets_base + index * size as u64) as usize;
                 let offset = Reader::<E>::new(secs.str_offsets, entry).offset(hdr.offset_size);
-                let offset = relocated(&secs.str_offsets_relocations, entry, offset);
+                let offset = relocated(&secs.str_offsets_relocations, entry..entry + size, offset);
                 Some(Reader::<E>::new(secs.str, offset as usize).cstr())
             }
             _ => None,
@@ -997,10 +1000,10 @@ fn read_debug_units<E: Target>(file: &GdbInputFile, file_idx: u32) -> FileUnits 
 /// units live in separate COMDAT contributions with the same section name.
 fn pubnames_unit<'a>(
     input: &PubnamesInput,
-    field_offset: u64,
+    field: Range<usize>,
     units: &'a mut FileUnits,
 ) -> Option<&'a mut Vec<NameRecord>> {
-    let rel = find_relocation(&input.relocations, field_offset)?;
+    let rel = find_relocation(&input.relocations, field)?;
     let key = (rel.shndx, rel.value);
 
     // Units are appended in input section and contribution offset order, so both
@@ -1024,21 +1027,16 @@ fn read_pubnames<E: Target>(file: &GdbInputFile, units: &mut FileUnits) {
         let mut pos = 0;
         while pos < contents.len() {
             let mut r = Reader::<E>::new(contents, pos);
-            let (set_size, offset_size, field_offset) = if r.u32() == u32::MAX {
-                // Header of one GNU pubnames or pubtypes set in DWARF64 format.
-                let size = r.u64();
-                (size + 12, 8, pos as u64 + 14)
-            } else {
-                // Header of one GNU pubnames or pubtypes set in DWARF32 format.
-                r.pos = pos;
-                let size = r.u32() as u64;
-                (size + 4, 4, pos as u64 + 6)
-            };
+            let size = r.u32();
+            let (set_size, offset_size) =
+                if size == u32::MAX { (r.u64() + 12, 8) } else { (size as u64 + 4, 4) };
             r.u16(); // version
+            let start = r.pos;
             r.offset(offset_size); // debug_info_offset
+            let field = start..r.pos;
             r.offset(offset_size); // debug_info_size
 
-            let Some(names) = pubnames_unit(input, field_offset, units) else {
+            let Some(names) = pubnames_unit(input, field, units) else {
                 fatal!(
                     "{}: corrupted debug_info_offset",
                     display_file(&file.filename, file.archive_name)

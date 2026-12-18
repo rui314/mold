@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-on_qemu && skip
 [ $MACHINE = riscv64 -o $MACHINE = riscv32 -o $MACHINE = sparc64 ] && skip
-command -v gdb >& /dev/null || skip
 
 test_cflags -gdwarf-5 -g -gdwarf64 || skip
 
@@ -66,6 +64,11 @@ $CC -B. -shared -o $t/e.so $t/a.o $t/b.o $t/c.o $t/d.o
 
 $CC -B. -shared -o $t/f.so $t/a.o $t/b.o $t/c.o $t/d.o -Wl,--gdb-index
 readelf -WS $t/f.so 2> /dev/null | grep -F .gdb_index
+
+# Cross builds can still check that the linker reads DWARF64 offsets.
+# Only the backtrace test needs a native debugger.
+on_qemu && exit 0
+command -v gdb >& /dev/null || skip
 
 cat <<EOF | $CC -c -o $t/g.o -fPIC -g -ggnu-pubnames -gdwarf-5 -xc - -gz
 void fn1();
