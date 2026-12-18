@@ -36,11 +36,13 @@ use mold_common::bits::align_to;
 use mold_common::error;
 
 use crate::arch::{Family, Target};
+use crate::chunks::build_id::BuildIdSection;
 use crate::chunks::comdat_group::ComdatGroupSection;
 use crate::chunks::note_property::NotePropertySection;
 use crate::chunks::output_section::{self, OutputSection};
 use crate::chunks::riscv_attributes::RiscvAttributesSection;
 use crate::chunks::{self, ChunkId, OutputSectionId};
+use crate::cmdline::BuildId;
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::FileId;
@@ -110,6 +112,10 @@ fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
         ChunkId::Symtab,
         ChunkId::Shstrtab,
     ]);
+    if !matches!(ctx.args.build_id, BuildId::None) {
+        ctx.buildid = Some(BuildIdSection::new());
+        ctx.chunks.push(ChunkId::BuildId);
+    }
     if E::IS_X86 || E::FAMILY == Family::Arm64 {
         ctx.note_property = Some(NotePropertySection::<E>::new());
         ctx.chunks.push(ChunkId::NoteProperty);
@@ -254,6 +260,7 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) {
     let filesize = set_osec_offsets(ctx);
     let mut output = crate::driver::open_output_file(&ctx.args, filesize, 0o666, false);
     crate::driver::copy_chunks(ctx, output.buf());
+    passes::write_build_id(ctx, &mut output);
     output.close();
     error::checkpoint();
 

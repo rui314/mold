@@ -4360,9 +4360,12 @@ pub fn compress_debug_sections<E: Target>(ctx: &mut Context<E>) {
 
 // BLAKE3 is a cryptographic hash function just like SHA256.
 // We use it instead of SHA256 because it's faster.
-pub fn write_build_id<E: Target>(ctx: &mut Context<E>, buf: &mut [u8], is_mmapped: bool) {
-    let _t = ctx.timer("write_build_id");
-    let contents: Vec<u8> = match &ctx.args.build_id {
+pub fn write_build_id<E: Target>(ctx: &mut Context<E>, output: &mut OutputFile) {
+    let Some(sec) = &mut ctx.buildid else { return };
+    let _t = ctx.timers.start("write_build_id");
+    let is_mmapped = output.is_mmapped();
+    let buf = output.buf();
+    sec.contents = match &ctx.args.build_id {
         BuildId::Hex(value) => value.clone(),
         BuildId::Hash(size) => {
             const SHARD: usize = 4 * 1024 * 1024; // 4 MiB
@@ -4396,8 +4399,7 @@ pub fn write_build_id<E: Target>(ctx: &mut Context<E>, buf: &mut [u8], is_mmappe
         BuildId::Uuid => uuid::Uuid::new_v4().into_bytes().to_vec(),
         BuildId::None => unreachable!(),
     };
-    ctx.buildid.as_mut().unwrap().contents = contents;
-    let hdr = ctx.buildid.as_ref().unwrap().hdr.shdr;
+    let hdr = sec.hdr.shdr;
     let start = hdr.sh_offset.get() as usize;
     let end = (hdr.sh_offset.get() + hdr.sh_size.get()) as usize;
     build_id::copy_buf(ctx, &mut buf[start..end]);

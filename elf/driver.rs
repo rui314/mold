@@ -587,10 +587,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         // The .note.gnu.build-id section contains a cryptographic hash of the
         // entire output file. Now that we have written everything except the
         // build ID, we can compute it.
-        if ctx.buildid.is_some() {
-            let is_mmapped = output.is_mmapped();
-            passes::write_build_id(&mut ctx, output.buf(), is_mmapped);
-        }
+        passes::write_build_id(&mut ctx, &mut output);
         if ctx.gnu_debuglink.is_some() {
             passes::write_gnu_debuglink(&mut ctx, output.buf());
         }

@@ -23,3 +23,6 @@ readelf -n $t/exe6 | grep 'GNU.*0x00000020.*NT_GNU_BUILD_ID'
 
 $CC -B. -o $t/exe7 $t/a.o -Wl,-build-id=0xdeadbeefdeadbeef
 readelf -n $t/exe7 | grep 'Build ID: deadbeefdeadbeef'
+
+./mold -r --build-id=0xdeadbeef -o $t/b.o $t/a.o
+readelf -n $t/b.o | grep 'Build ID: deadbeef'
