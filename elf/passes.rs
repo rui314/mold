@@ -3889,8 +3889,8 @@ fn set_virtual_addresses_by_order<E: Target>(ctx: &mut Context<E>) {
 // Returns the smallest integer N that satisfies N >= val and
 // N % align == skew % align.
 //
-// A section's file offset must be congruent to its virtual address modulo
-// the page size. We use this function to satisfy that requirement.
+// For an allocated section, the file offset and virtual address must be
+// congruent modulo both the page size and the section alignment.
 fn align_with_skew(val: u64, align: u64, skew: u64) -> u64 {
     val + (skew.wrapping_sub(val) & (align - 1))
 }
@@ -3898,73 +3898,24 @@ fn align_with_skew(val: u64, align: u64, skew: u64) -> u64 {
 // Assign file offsets to output sections.
 fn set_file_offsets<E: Target>(ctx: &mut Context<E>) -> u64 {
     let page_size = ctx.args.page_size;
-    let mut fileoff = 0u64;
-    let mut i = 0;
-
-    while i < ctx.chunks.len() {
-        let first = ctx.chunk_header(ctx.chunks[i]).shdr;
-        if first.sh_flags.get() & SHF_ALLOC as u64 == 0 {
-            fileoff = align_to(fileoff, first.sh_addralign.get());
-            ctx.chunk_header_mut(ctx.chunks[i]).shdr.sh_offset.set(fileoff);
-            fileoff += first.sh_size.get();
-            i += 1;
-            continue;
-        }
-        if first.sh_type.get() == SHT_NOBITS {
-            ctx.chunk_header_mut(ctx.chunks[i]).shdr.sh_offset.set(fileoff);
-            i += 1;
+    let mut offset = 0;
+    for i in 0..ctx.chunks.len() {
+        let shdr = &mut ctx.chunk_header_mut(ctx.chunks[i]).shdr;
+        if shdr.sh_type.get() == SHT_NOBITS {
+            shdr.sh_offset.set(offset);
             continue;
         }
 
-        if first.sh_addralign.get() > page_size {
-            fileoff = align_to(fileoff, first.sh_addralign.get());
+        let align = shdr.sh_addralign.get();
+        offset = if shdr.sh_flags.get() & SHF_ALLOC as u64 != 0 {
+            align_with_skew(offset, page_size.max(align), shdr.sh_addr.get())
         } else {
-            fileoff = align_with_skew(fileoff, page_size, first.sh_addr.get());
-        }
-
-        // Assign ALLOC sections contiguous file offsets as long as they
-        // are contiguous in memory.
-        loop {
-            let shdr = ctx.chunk_header(ctx.chunks[i]).shdr;
-            let offset = fileoff + shdr.sh_addr.get() - first.sh_addr.get();
-            ctx.chunk_header_mut(ctx.chunks[i]).shdr.sh_offset.set(offset);
-            i += 1;
-            if i >= ctx.chunks.len() {
-                break;
-            }
-            let next = ctx.chunk_header(ctx.chunks[i]).shdr;
-            if next.sh_flags.get() & SHF_ALLOC as u64 == 0 || next.sh_type.get() == SHT_NOBITS {
-                break;
-            }
-            let prev = ctx.chunk_header(ctx.chunks[i - 1]).shdr;
-            // This section requires larger alignment, so we need to adjust
-            // the offset to ensure offset % align == vaddr % align.
-            if next.sh_addralign.get() > page_size
-                && next.sh_addralign.get() > prev.sh_addralign.get()
-            {
-                break;
-            }
-            // --section-start can move the address backwards or leave a
-            // large gap that we don't want to allocate disk space for.
-            let end = prev.sh_addr.get() + prev.sh_size.get();
-            if next.sh_addr.get() < end || next.sh_addr.get() - end >= page_size {
-                break;
-            }
-        }
-
-        let last = ctx.chunk_header(ctx.chunks[i - 1]).shdr;
-        fileoff = last.sh_offset.get() + last.sh_size.get();
-
-        while i < ctx.chunks.len() {
-            let shdr = ctx.chunk_header(ctx.chunks[i]).shdr;
-            if shdr.sh_flags.get() & SHF_ALLOC as u64 == 0 || shdr.sh_type.get() != SHT_NOBITS {
-                break;
-            }
-            ctx.chunk_header_mut(ctx.chunks[i]).shdr.sh_offset.set(fileoff);
-            i += 1;
-        }
+            align_to(offset, align)
+        };
+        shdr.sh_offset.set(offset);
+        offset += shdr.sh_size.get();
     }
-    fileoff
+    offset
 }
 
 // Remove debug sections from ctx.chunks and save them to ctx.debug_chunks.
@@ -4549,24 +4500,7 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     // Recompute section header contents since we have added debug sections
     compute_section_headers(ctx);
 
-    // Assign file offsets to sections
-    let page_size = ctx.args.page_size;
-    let mut fileoff = 0;
-    for i in 0..ctx.chunks.len() {
-        let id = ctx.chunks[i];
-        let shdr = &mut ctx.chunk_header_mut(id).shdr;
-        if shdr.sh_type.get() == SHT_NOBITS {
-            shdr.sh_offset.set(fileoff);
-        } else if shdr.sh_flags.get() & SHF_ALLOC as u64 != 0 {
-            fileoff = align_with_skew(fileoff, page_size, shdr.sh_addr.get());
-            shdr.sh_offset.set(fileoff);
-            fileoff += shdr.sh_size.get();
-        } else {
-            fileoff = align_to(fileoff, shdr.sh_addralign.get());
-            shdr.sh_offset.set(fileoff);
-            fileoff += shdr.sh_size.get();
-        }
-    }
+    let fileoff = set_file_offsets(ctx);
 
     // The program header keeps its size, since the placeholders' addresses
     // were laid out around it.
