@@ -1,7 +1,8 @@
 #!/bin/bash -x
+set -eo pipefail
 
 apt-get update
-apt-get install -y wget xz-utils
+apt-get install -y curl wget xz-utils
 
 # Install a 32-bit RISC-V toolchain
 mkdir /rv32
@@ -30,9 +31,19 @@ done
 wget -O /usr/local/bin/qemu-loongarch64 --progress=dot:mega https://github.com/loongson/build-tools/releases/download/2025.06.06/qemu-loongarch64
 chmod 755 /usr/local/bin/qemu-loongarch64
 
+# Download to a file so curl can restart an interrupted transfer.
+install_bootlin_toolchain() {
+  local dir=$1 arch=$2
+  local url=https://toolchains.bootlin.com/downloads/releases/toolchains/$arch/tarballs
+  mkdir "$dir"
+  curl -fsSL --retry 3 --retry-all-errors --connect-timeout 90 \
+    -o "$dir/toolchain.tar.xz" "$url/$arch--glibc--stable-2024.05-1.tar.xz"
+  tar -C "$dir" --strip-components=1 -xf "$dir/toolchain.tar.xz"
+  rm "$dir/toolchain.tar.xz"
+}
+
 # Install ARM32 big-endian toolchain
-mkdir /armeb
-wget -O- --progress=dot:mega https://toolchains.bootlin.com/downloads/releases/toolchains/armebv7-eabihf/tarballs/armebv7-eabihf--glibc--stable-2024.05-1.tar.xz | tar -C /armeb --strip-components=1 --xz -xf -
+install_bootlin_toolchain /armeb armebv7-eabihf
 
 ln -sf /armeb/armeb-buildroot-linux-gnueabihf/sysroot /usr/armeb-linux-gnueabihf
 echo '/armeb/bin/armeb-linux-gcc -L/usr/armeb-linux-gnu "$@"' > /usr/bin/armeb-linux-gnueabihf-gcc
@@ -44,8 +55,7 @@ for i in objdump objcopy strip; do
 done
 
 # Install ARM64 big-endian toolchain
-mkdir /aarch64be
-wget -O- --progress=dot:mega https://toolchains.bootlin.com/downloads/releases/toolchains/aarch64be/tarballs/aarch64be--glibc--stable-2024.05-1.tar.xz | tar -C /aarch64be --strip-components=1 --xz -xf -
+install_bootlin_toolchain /aarch64be aarch64be
 
 ln -sf /aarch64be/aarch64_be-buildroot-linux-gnu/sysroot /usr/aarch64_be-linux-gnu
 echo '/aarch64be/bin/aarch64_be-linux-gcc -L/usr/aarch64_be-linux-gnu "$@"' > /usr/bin/aarch64_be-linux-gnu-gcc
@@ -57,8 +67,7 @@ for i in objdump objcopy strip; do
 done
 
 # Install SH4 big-endian toolchain
-mkdir /sh4aeb
-wget -O- --progress=dot:mega https://toolchains.bootlin.com/downloads/releases/toolchains/sh-sh4aeb/tarballs/sh-sh4aeb--glibc--stable-2024.05-1.tar.xz | tar -C /sh4aeb --strip-components=1 --xz -xf -
+install_bootlin_toolchain /sh4aeb sh-sh4aeb
 
 ln -sf /sh4aeb/sh4aeb-buildroot-linux-gnu/sysroot /usr/sh4aeb-linux-gnu
 echo '/sh4aeb/bin/sh4aeb-linux-gcc -L/usr/sh4aeb-linux-gnu "$@"' > /usr/bin/sh4aeb-linux-gnu-gcc
