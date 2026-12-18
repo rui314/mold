@@ -393,10 +393,9 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
         phdr.set_p_flags(flags);
         phdr.set_p_align(shdr.sh_addralign.get());
         if shdr.sh_type.get() == SHT_NOBITS {
-            // p_offset indicates the in-file start offset and is not
-            // significant for segments with zero on-file size. We still want to
-            // keep it congruent with the virtual address modulo page size
-            // because some loaders (at least FreeBSD's) are picky about it.
+            // llvm-objcopy rejects p_offset past EOF even when p_filesz
+            // is zero. Keep it congruent with p_vaddr modulo the page
+            // size for loaders that check it, such as FreeBSD's.
             phdr.set_p_offset(shdr.sh_addr.get() % ctx.args.page_size);
         } else {
             phdr.set_p_offset(shdr.sh_offset.get());
@@ -460,32 +459,28 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
         let flags = to_phdr_flags(ctx, first);
         let first_shdr = &ctx.chunk_header(first).shdr;
         define(&mut vec, PT_LOAD, flags, first_shdr);
+        let phdr = vec.last_mut().unwrap();
         if !ctx.args.nmagic && !ctx.args.omagic {
-            let last = vec.last_mut().unwrap();
-            let align = last.p_align().max(ctx.args.page_size);
-            last.set_p_align(align);
+            phdr.set_p_align(phdr.p_align().max(ctx.args.page_size));
         }
 
-        // Add contiguous ALLOC sections as long as they have the same
-        // section flags and there's no on-disk gap in between.
-        if !is_bss(first) {
-            while i < chunks.len()
-                && !is_bss(chunks[i])
-                && to_phdr_flags(ctx, chunks[i]) == flags
-                && {
-                    let shdr = &ctx.chunk_header(chunks[i]).shdr;
-                    let offset = shdr.sh_offset.get();
-                    let addr = shdr.sh_addr.get();
-                    offset.wrapping_sub(first_shdr.sh_offset.get())
-                        == addr.wrapping_sub(first_shdr.sh_addr.get())
+        // Sections in a PT_LOAD share the same difference between
+        // virtual addresses and file offsets. BSS must come last.
+        let base = phdr.p_vaddr().wrapping_sub(phdr.p_offset());
+        while i < chunks.len() && to_phdr_flags(ctx, chunks[i]) == flags {
+            let shdr = &ctx.chunk_header(chunks[i]).shdr;
+            if is_bss(chunks[i]) {
+                // BSS occupies no file space. Its alignment may raise
+                // p_align, so p_vaddr and p_offset must still be congruent.
+                if !base.is_multiple_of(shdr.sh_addralign.get().max(1)) {
+                    break;
                 }
+            } else if is_bss(chunks[i - 1])
+                || shdr.sh_addr.get().wrapping_sub(shdr.sh_offset.get()) != base
             {
-                append(&mut vec, &ctx.chunk_header(chunks[i]).shdr);
-                i += 1;
+                break;
             }
-        }
-        while i < chunks.len() && is_bss(chunks[i]) && to_phdr_flags(ctx, chunks[i]) == flags {
-            append(&mut vec, &ctx.chunk_header(chunks[i]).shdr);
+            append(&mut vec, shdr);
             i += 1;
         }
     }
