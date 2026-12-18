@@ -28,6 +28,21 @@ fn should_keep<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>) -> bool 
         || name.starts_with(b".fini")
 }
 
+// With -fpatchable-function-entry, GCC and Clang emit a table of patch
+// sites for each code section. The table's sh_link points to the code.
+fn patchable_function<'a, E: Target>(
+    file: &'a ObjectFile<E>,
+    isec: &InputSection<E>,
+) -> Option<&'a InputSection<E>> {
+    if isec.sh_flags & SHF_LINK_ORDER as u64 == 0
+        || isec.name(file) != b"__patchable_function_entries"
+    {
+        return None;
+    }
+    let shdr = file.shdr(isec.shndx as usize);
+    file.section(shdr.sh_link.get() as usize)
+}
+
 /// Sections whose names are valid C identifiers can be referenced via
 /// __start_<name>/__stop_<name> symbols, which the linker synthesizes.
 /// Such sections must be kept alive only if such a marker symbol is
@@ -42,7 +57,11 @@ fn build_start_stop_map<'a, E: Target>(ctx: &'a Context<E>) -> StartStopMap<'a, 
         .flat_map_iter(|file| {
             file.input_sections()
                 .filter(|isec| {
-                    isec.is_alive() && isec.is_alloc() && is_c_identifier(isec.name(file))
+                    // Referencing the patch table must not keep every function alive.
+                    isec.is_alive()
+                        && isec.is_alloc()
+                        && is_c_identifier(isec.name(file))
+                        && patchable_function(file, isec).is_none()
                 })
                 .map(|isec| {
                     let name: &'static [u8] = isec.name(file);
@@ -263,11 +282,15 @@ fn sweep<E: Target>(ctx: &Context<E>) {
         .flat_map_iter(|file| {
             let mut removed = Vec::new();
             for isec in file.input_sections() {
-                if isec.is_alive() && !isec.is_visited() {
-                    file.kill_section(isec.shndx as usize);
-                    if report {
-                        removed.push(SectionRef { file: isec.file, shndx: isec.shndx });
-                    }
+                if !isec.is_alive() || isec.is_visited() {
+                    continue;
+                }
+                if patchable_function(file, isec).is_some_and(InputSection::is_visited) {
+                    continue;
+                }
+                file.kill_section(isec.shndx as usize);
+                if report {
+                    removed.push(isec.section_ref());
                 }
             }
             removed
