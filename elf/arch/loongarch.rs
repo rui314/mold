@@ -288,6 +288,29 @@ where
         loongarch_rel_to_string(r_type)
     }
 
+    fn eflags(ctx: &Context<Self>) -> u32 {
+        let mut first = None;
+        for file in &ctx.objs {
+            // Data-only objects created by objcopy may have e_flags == 0.
+            if !file.input_sections().any(|s| s.sh_flags & SHF_EXECINSTR as u64 != 0) {
+                continue;
+            }
+
+            // We don't support the stack-based relocations of object ABI v0.
+            let flags = file.base.e_flags;
+            if flags & EF_LOONGARCH_OBJABI_MASK != EF_LOONGARCH_OBJABI_V1 {
+                error!("{file}: unsupported LoongArch object ABI version (e_flags = {flags:#x})");
+                continue;
+            }
+
+            let other = *first.get_or_insert(file);
+            if (flags ^ other.base.e_flags) & EF_LOONGARCH_ABI_MODIFIER_MASK != 0 {
+                error!("{file} and {other} use incompatible floating-point ABIs");
+            }
+        }
+        first.map_or(0, |file| file.base.e_flags)
+    }
+
     fn plt_entry_offset(_ctx: &Context<Self>, idx: u32) -> u64 {
         32 + idx as u64 * 16
     }
