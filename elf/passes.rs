@@ -1089,7 +1089,7 @@ fn output_name<E: Target>(
     name
 }
 
-fn output_section_key<E: Target>(
+fn output_name_and_type<E: Target>(
     args: &crate::cmdline::Args,
     isec: &crate::input_sections::InputSection<E>,
     name: &'static BStr,
@@ -1116,7 +1116,7 @@ fn output_section_key<E: Target>(
     (name, canonicalize_type::<E>(name, sh_type))
 }
 
-type OutputSectionKey = (&'static BStr, u32);
+type OutputSectionKey = (&'static BStr, u32, bool);
 
 /// One file's contribution to an output section while members are gathered.
 #[derive(Default)]
@@ -1170,6 +1170,11 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
     let ctors_in_init_array = has_ctors_and_init_array(ctx);
     let first_new = ctx.output_sections.len();
 
+    let mut clear_flags = SHF_MERGE | SHF_STRINGS | SHF_COMPRESSED;
+    if !ctx.args.relocatable {
+        clear_flags |= SHF_GNU_RETAIN;
+    }
+
     // Keep a cache per worker so it is reused across Rayon jobs. Each mutex
     // is locked once per file, without contention between workers.
     // It makes a noticeable difference if we have millions of input sections.
@@ -1201,8 +1206,7 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
                     } else {
                         shdrs[isec.shndx as usize].sh_type.get()
                     };
-                    let sh_flags = isec.sh_flags
-                        & !(SHF_MERGE | SHF_STRINGS | SHF_COMPRESSED | SHF_GNU_RETAIN) as u64;
+                    let sh_flags = isec.sh_flags & !(clear_flags as u64);
 
                     if args.relocatable && sh_flags & SHF_GROUP as u64 != 0 {
                         // COMDAT group members keep their own output sections
@@ -1218,13 +1222,16 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
                         continue;
                     }
 
-                    let key =
-                        output_section_key::<E>(args, isec, name, sh_type, ctors_in_init_array);
+                    // With -r, keep retained sections separate so the next
+                    // link can discard other sections of the same name.
+                    let (name, ty) =
+                        output_name_and_type::<E>(args, isec, name, sh_type, ctors_in_init_array);
+                    let key = (name, ty, sh_flags & SHF_GNU_RETAIN as u64 != 0);
                     let cached = cache.entry(key).or_insert_with(|| {
                         let mut shared = shared.lock().unwrap();
                         let (map, sections) = &mut *shared;
                         let section = *map.entry(key).or_insert_with(|| {
-                            sections.push(OutputSection::<E>::new(key.0, key.1));
+                            sections.push(OutputSection::<E>::new(name, ty));
                             OutputSectionId::new(sections.len() as u32 - 1)
                         });
                         CachedOutputSection { section, file: None, group: 0 }
