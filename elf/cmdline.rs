@@ -920,20 +920,21 @@ fn parse_section_order(arg: &[u8]) -> Vec<SectionOrder> {
 }
 
 fn parse_defsym_value(s: &[u8]) -> DefsymValue {
-    if let Some(hex) = s.strip_prefix(b"0x").or_else(|| s.strip_prefix(b"0X")) {
-        let Some(v) =
-            std::str::from_utf8(hex).ok().and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        else {
-            fatal!("-defsym: not a number: {}", display(s));
-        };
-        return DefsymValue::Addr(v);
-    }
-    if !s.is_empty() && s.iter().all(u8::is_ascii_digit) {
-        let s = std::str::from_utf8(s).unwrap();
-        let value = s.parse().unwrap_or_else(|_| fatal!("-defsym: not a number: {s}"));
-        return DefsymValue::Addr(value);
-    }
-    DefsymValue::Symbol(s.to_vec())
+    let (negative, digits) = if let Some(rest) = s.strip_prefix(b"-") {
+        (true, rest)
+    } else {
+        (false, s.strip_prefix(b"+").unwrap_or(s))
+    };
+    let value = if let Some(hex) = digits.strip_prefix(b"0x").or_else(|| digits.strip_prefix(b"0X"))
+    {
+        std::str::from_utf8(hex).ok().and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    } else if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+        std::str::from_utf8(digits).unwrap().parse::<u64>().ok()
+    } else {
+        return DefsymValue::Symbol(s.to_vec());
+    };
+    let value = value.unwrap_or_else(|| fatal!("-defsym: not a number: {}", display(s)));
+    DefsymValue::Addr(if negative { value.wrapping_neg() } else { value })
 }
 
 // Versions 6.11 and 6.12 of the Linux kernel do not return ETXTBSY for
