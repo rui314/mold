@@ -100,8 +100,9 @@ fn is_ld64(argv0: &OsStr) -> bool {
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     if args.first().is_some_and(|argv0| is_ld64(argv0)) {
+        let archs = MACHO_TARGETS.iter().map(|&(name, _)| name);
         let link = |target: &str, parsed| link_fn(MACHO_TARGETS, target)(parsed);
-        mold_macho::driver::main(args, link);
+        mold_macho::driver::main(args, archs, link);
         std::process::exit(0);
     }
 

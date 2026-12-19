@@ -10,11 +10,15 @@ grep "$banner" $t/v.txt
 # Xcode runs `ld -version_details` before the first link and needs JSON
 # with an ld64 "version" and the supported "architectures".
 check_json() {
-  python3 - $1 <<'EOF'
+  python3 - "$1" "$ARCH" "$t/v.txt" <<'EOF'
 import json, re, sys
 d = json.load(open(sys.argv[1]))
 assert re.fullmatch(r"\d+(\.\d+)*", d["version"]), d
-assert "arm64" in d["architectures"] and "x86_64" in d["architectures"], d
+assert sys.argv[2] in d["architectures"], d
+banner = open(sys.argv[3]).read()
+if banner.startswith("mold-macho "):
+    archs = re.search(r"configured to support archs: (.*)", banner)[1].split()
+    assert d["architectures"] == archs, d
 EOF
 }
 $mold -version_details > $t/details.json

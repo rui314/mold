@@ -37,18 +37,20 @@ pub static VERSION_BANNER: LazyLock<String> = LazyLock::new(|| {
     }
 });
 
-/// Prints the -v banner on stderr, where ld-prime prints its own: the
-/// version, then the supported targets, as ld-prime lists them.
-pub fn print_version() {
-    eprintln!("{}", *VERSION_BANNER);
-    eprintln!("configured to support archs: arm64 x86_64");
-}
-
-/// Prints the -version_details JSON on stdout, as ld-prime does.
-pub fn print_version_details() {
-    println!(
-        "{{\n\t\"version\": \"{LD64_COMPAT_VERSION}\",\n\t\"architectures\": [\n\t\t\"arm64\",\n\t\t\"x86_64\"\n\t]\n}}"
-    );
+/// Build systems probe the linker with -v or -version_details. With
+/// no inputs -v takes precedence, otherwise print both if requested.
+fn print_version(args: &Args, archs: &[&str]) {
+    if args.verbose {
+        eprintln!("{}", *VERSION_BANNER);
+        eprintln!("configured to support archs: {}", archs.join(" "));
+    }
+    if args.version_details && (!args.verbose || !args.inputs.is_empty()) {
+        let details = serde_json::json!({
+            "version": LD64_COMPAT_VERSION,
+            "architectures": archs,
+        });
+        println!("{details:#}");
+    }
 }
 
 /// An input in command line order. Paths keep the bytes they were given
@@ -1877,7 +1879,10 @@ fn initial_args() -> Args {
 /// symbols, segments and sections are bytes, UTF-8 or not, as the
 /// inputs' are. Arguments that are text by nature (versions, numbers,
 /// the -undefined treatment) must be UTF-8.
-pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
+pub fn parse_args(
+    cmdline: &[Cow<'_, OsStr>],
+    archs: impl Iterator<Item = &'static str>,
+) -> ParsedArgs {
     let mut args = initial_args();
     let mut st = ParseState::default();
 
@@ -2631,8 +2636,13 @@ pub fn parse_args(cmdline: &[Cow<'_, OsStr>]) -> ParsedArgs {
     if let Some(triple) = &st.target_triple {
         apply_target_triple(&mut args, triple);
     }
-    if args.inputs.is_empty() {
-        exit_without_inputs(&args);
+    if args.verbose || args.version_details {
+        print_version(&args, &archs.collect::<Vec<_>>());
+        if args.inputs.is_empty() {
+            std::process::exit(0);
+        }
+    } else if args.inputs.is_empty() {
+        fatal!("no object files specified");
     }
     // Without -arch, the first object file names the architecture;
     // without -platform_version (or the like), the objects name the
@@ -2728,22 +2738,6 @@ fn apply_target_triple(args: &mut Args, triple: &str) {
     args.platform_minos = minos;
     args.platform_sdk = encode_version(0, 0, 0);
     args.arch = Some(triple_arch(arch, triple));
-}
-
-/// `ld -v` with nothing to link just reports the version; build
-/// systems and configure scripts probe the linker that way. mold
-/// does the same for -v/--version with no inputs. So does
-/// -version_details, unless -v comes with it.
-fn exit_without_inputs(args: &Args) -> ! {
-    if args.verbose {
-        print_version();
-        std::process::exit(0);
-    }
-    if args.version_details {
-        print_version_details();
-        std::process::exit(0);
-    }
-    fatal!("no object files specified");
 }
 
 /// Refuses an iOS deployment target older than 4.3, the first iOS to
@@ -3898,17 +3892,10 @@ const STANDARD_FRAMEWORK_DIRS: &[&str] = &["/Library/Frameworks", "/System/Libra
 
 /// Settles the library and framework search paths, once the options
 /// are checked, as ld-prime does: the -L (-F) directories, then, unless
-/// -Z, the default ones (see search_dirs). -v prints the banner here and
-/// -version_details its JSON; then either prints the paths on stderr,
-/// as ld-prime does.
+/// -Z, the default ones (see search_dirs). Both -v and -version_details
+/// print the paths on stderr, as ld-prime does.
 pub fn set_search_paths<E: Target>(ctx: &mut Context<E>) {
     let args = &mut ctx.args;
-    if args.verbose {
-        crate::cmdline::print_version();
-    }
-    if args.version_details {
-        crate::cmdline::print_version_details();
-    }
     args.library_paths = search_dirs(args, &args.library_paths, STANDARD_LIBRARY_DIRS);
     args.framework_paths = search_dirs(args, &args.framework_paths, STANDARD_FRAMEWORK_DIRS);
     if args.verbose || args.version_details {

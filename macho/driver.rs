@@ -22,11 +22,15 @@ pub use crate::cmdline::ParsedArgs;
 /// Runs the linker with the given command line. A link that fails exits
 /// in the middle (see mold_common::error::checkpoint).
 ///
-/// `link_for_target` links for a named target; the executable provides
-/// it, as the targets are instantiated in crates of their own.
-pub fn main(argv: Vec<OsString>, link_for_target: impl Fn(&str, ParsedArgs)) {
+/// The executable provides the list of architectures built in and
+/// `link_for_target` to link for one of them.
+pub fn main(
+    argv: Vec<OsString>,
+    archs: impl Iterator<Item = &'static str>,
+    link_for_target: impl Fn(&str, ParsedArgs),
+) {
     let cmdline = mold_common::response_file::expand_response_files(argv, true);
-    let parsed = cmdline::parse_args(&cmdline);
+    let parsed = cmdline::parse_args(&cmdline, archs);
     link_for_target(parsed.arch(), parsed)
 }
 
