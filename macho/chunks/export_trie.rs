@@ -9,6 +9,7 @@
 //! symbol has there.
 
 use mold_common::leb128::{uleb_size, write_uleb};
+use mold_common::warn;
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -194,12 +195,19 @@ fn exports<E: Target>(
         .filter_map(|&id| {
             let sym = &ctx.symbols[id];
             if let Some(&target) = ctx.indirect_aliases.get(&id) {
-                let same_name = ctx.symbols[target].name() == sym.name();
-                let Some(FileId::Dylib(_)) = ctx.symbols[target].file() else {
+                let target = &ctx.symbols[target];
+                let Some(FileId::Dylib(idx)) = target.file() else {
                     return None;
                 };
-                let ordinal = ctx.symbols[target].bind_ordinal(ctx) as u32;
-                let name = if same_name { b"" } else { ctx.symbols[target].name() };
+                // A re-export names a load command even when references
+                // in this image bind by flat lookup or to the image itself.
+                let ordinal = ctx.dylibs.get(idx as usize).map_or(0, |d| d.dylib_idx);
+                if ordinal <= 0 {
+                    warn!("cannot re-export '{sym}': no dylib load command for '{target}'");
+                    return None;
+                }
+                let ordinal = ordinal as u32;
+                let name = if target.name() == sym.name() { b"" } else { target.name() };
                 return Some((sym.name(), Export::Reexport { ordinal, name }));
             }
             // The kind bits tell a client linker (and dyld) that the
