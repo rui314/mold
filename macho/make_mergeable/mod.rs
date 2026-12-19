@@ -267,8 +267,17 @@ impl<'a, E: Target> Builder<'a, E> {
                 continue;
             }
             let debug = self.add_debug_record(obj);
+            // Group the object's symbols by subsection once. Scanning
+            // all symbols for each entry's label and aliases would be
+            // quadratic. Keep aliases in symbol table order.
+            let mut syms: Vec<usize> = (0..obj.sym_subsecs.len())
+                .filter(|&i| obj.sym_subsecs[i] != crate::symbol::NONE)
+                .collect();
+            syms.sort_by_key(|&i| obj.sym_subsecs[i]);
             for &id in &obj.subsecs {
-                self.add_isec_entry(obj, id, debug);
+                let start = syms.partition_point(|&i| obj.sym_subsecs[i] < id);
+                let len = syms[start..].partition_point(|&i| obj.sym_subsecs[i] == id);
+                self.add_isec_entry(obj, id, debug, &syms[start..start + len]);
             }
             self.add_absolute_entries(obj_idx);
             self.add_tentative_defs(obj_idx, debug);
@@ -306,7 +315,7 @@ impl<'a, E: Target> Builder<'a, E> {
 
     /// A live subsection's entry (its records', if it is a list of
     /// them), and those of its aliases.
-    fn add_isec_entry(&mut self, obj: &ObjectFile, id: u32, debug: u16) {
+    fn add_isec_entry(&mut self, obj: &ObjectFile, id: u32, debug: u16, syms: &[usize]) {
         let ctx = self.ctx;
         let isec = &ctx.isecs[id];
         if !isec.is_alive() {
@@ -315,7 +324,7 @@ impl<'a, E: Target> Builder<'a, E> {
         let hdr = isec.hdr(obj);
         if isec.replacement != NO_REPLACEMENT {
             if isec.is_icf_removed() {
-                self.add_folded_function(obj, id, debug);
+                self.add_folded_function(obj, id, debug, syms);
             }
             return;
         }
@@ -327,7 +336,7 @@ impl<'a, E: Target> Builder<'a, E> {
         // aliases.
         let literal = merges_by_content(hdr);
         let record = crate::input_files::is_record_list(hdr, obj.subsections_via_symbols);
-        let label = if record { None } else { isec.label_index(ctx) };
+        let label = if record { None } else { isec.label_index(ctx, syms.iter().copied()) };
         let (content_type, custom) = self.content_type(hdr);
         let mut entry = match label {
             Some(i) => named_entry(ctx, obj, i, content_type, debug),
@@ -357,7 +366,7 @@ impl<'a, E: Target> Builder<'a, E> {
             self.sym_entry.insert(obj.symbols[i], To::Entry(entry_idx));
         }
         if !record && !literal {
-            self.add_aliases(obj, id, label, entry_idx, debug);
+            self.add_aliases(obj, id, label, entry_idx, debug, syms);
         }
     }
 
@@ -368,9 +377,11 @@ impl<'a, E: Target> Builder<'a, E> {
     /// an exported Swift function folded so. Its other symbols are
     /// aliases of that alias; its target is filled in once every entry
     /// is made.
-    fn add_folded_function(&mut self, obj: &ObjectFile, id: u32, debug: u16) {
+    fn add_folded_function(&mut self, obj: &ObjectFile, id: u32, debug: u16, syms: &[usize]) {
         let ctx = self.ctx;
-        let Some(label) = ctx.isecs[id as usize].label_index(ctx) else { return };
+        let Some(label) = ctx.isecs[id as usize].label_index(ctx, syms.iter().copied()) else {
+            return;
+        };
         let sym_id = obj.symbols[label];
         // Another object's definition may have won this label.
         if ctx.symbols[sym_id].input_section() != Some(id) {
@@ -383,7 +394,7 @@ impl<'a, E: Target> Builder<'a, E> {
         let idx = self.push_entry(alias, None);
         self.folded.push((idx, id));
         self.sym_entry.insert(sym_id, To::Entry(idx));
-        self.add_aliases(obj, id, Some(label), idx, debug);
+        self.add_aliases(obj, id, Some(label), idx, debug, syms);
     }
 
     /// The bytes of a subsection: the image's where the link put it
@@ -415,24 +426,20 @@ impl<'a, E: Target> Builder<'a, E> {
         label: Option<usize>,
         entry: u32,
         debug: u16,
+        syms: &[usize],
     ) {
         let ctx = self.ctx;
         let isec = &ctx.isecs[id];
         let start = isec.input_addr as u64;
         let end = start + isec.size as u64;
-        let syms = (0..obj.mach_syms.len()).filter(|&i| {
-            let n = &obj.mach_syms[i];
-            Some(i) != label
-                && !n.is_stab()
-                && n.ty() == N_SECT
-                && n.sect as u32 == isec.shndx + 1
-                && (start..end.max(start + 1)).contains(&n.value.get())
-                && !crate::input_sections::is_private_label(ctx.symbols[obj.symbols[i]].name())
-        });
-        for i in syms {
+        for &i in syms {
             let sym_id = obj.symbols[i];
             let sym = &ctx.symbols[sym_id];
-            if sym.input_section() != Some(id) {
+            if Some(i) == label
+                || sym.input_section() != Some(id)
+                || obj.mach_syms[i].value.get() >= end.max(start + 1)
+                || crate::input_sections::is_private_label(sym.name())
+            {
                 continue;
             }
             let (scope, kind) = linkage(ctx, &obj.mach_syms[i], sym_id);

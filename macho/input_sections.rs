@@ -534,16 +534,20 @@ impl InputSection {
     /// entries so).
     pub fn label<E: Target>(&self, ctx: &Context<E>) -> Option<&'static [u8]> {
         let obj = &ctx.objs[self.file as usize];
-        self.label_index(ctx).map(|i| ctx.symbols[obj.symbols[i]].name())
+        self.label_index(ctx, 0..obj.mach_syms.len()).map(|i| ctx.symbols[obj.symbols[i]].name())
     }
 
     /// The index in its object's symbol table of the symbol that names
     /// this subsection (see label).
-    pub fn label_index<E: Target>(&self, ctx: &Context<E>) -> Option<usize> {
+    pub fn label_index<E: Target>(
+        &self,
+        ctx: &Context<E>,
+        indices: impl Iterator<Item = usize> + Clone,
+    ) -> Option<usize> {
         use crate::input_files::has_merged_subsecs;
         let obj = &ctx.objs[self.file as usize];
         let key = Some(self.label_key());
-        let labels = (0..obj.mach_syms.len())
+        let labels = indices
             .filter(|&i| msym_label_key(&obj.mach_syms[i]) == key)
             .map(|i| (i, &obj.mach_syms[i], ctx.symbols[obj.symbols[i]].name()));
         let merged = has_merged_subsecs(self.hdr(obj));
