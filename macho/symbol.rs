@@ -799,9 +799,8 @@ impl Default for SymbolAux {
 ///
 /// The name map is sharded by a hash of the name, following mold's
 /// symbol table: keys carry their xxh3 hash, computed in parallel
-/// while files are staged, the maps hash by passing that value
-/// through, and gather resolves a whole link's worth of names
-/// with the shards processed in parallel.
+/// while files are staged, and gather resolves a whole link's worth
+/// of names with the shards processed in parallel.
 #[derive(Debug)]
 pub struct SymbolTable {
     shards: Vec<ShardMap>,
@@ -865,11 +864,14 @@ impl hashbrown::Equivalent<Key> for Query<'_> {
 }
 
 #[derive(Default)]
-struct PassThroughHasher(u64);
+struct ShardHasher(u64);
 
-impl std::hash::Hasher for PassThroughHasher {
+impl std::hash::Hasher for ShardHasher {
     fn finish(&self) -> u64 {
-        self.0
+        // The low bits already selected the shard and are constant
+        // within it. As in ELF, fold in the next bits to spread keys
+        // across buckets and keep the high bits for hashbrown's tags.
+        self.0 ^ (self.0 >> NUM_SHARDS.trailing_zeros())
     }
     fn write(&mut self, _: &[u8]) {
         unreachable!("keys hash by their precomputed hash")
@@ -879,7 +881,7 @@ impl std::hash::Hasher for PassThroughHasher {
     }
 }
 
-type ShardMap = hashbrown::HashMap<Key, SymbolId, std::hash::BuildHasherDefault<PassThroughHasher>>;
+type ShardMap = hashbrown::HashMap<Key, SymbolId, std::hash::BuildHasherDefault<ShardHasher>>;
 
 impl Default for SymbolTable {
     fn default() -> Self {
@@ -1071,6 +1073,23 @@ impl std::ops::IndexMut<usize> for SymbolTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hash::Hasher;
+
+    #[test]
+    fn shard_hash_distributes_buckets_and_lookup_tags() {
+        let mut buckets = std::collections::HashSet::new();
+        let mut tags = std::collections::HashSet::new();
+        for i in 0..128 {
+            let hash = (i << 57) | (i * NUM_SHARDS as u64 + 1);
+            assert_eq!(shard_of(hash), 1);
+            let mut hasher = ShardHasher::default();
+            hasher.write_u64(hash);
+            buckets.insert(hasher.finish() & 63);
+            tags.insert(hasher.finish() >> 57);
+        }
+        assert_eq!(buckets.len(), 64);
+        assert_eq!(tags.len(), 128);
+    }
 
     /// C++ template instantiations produce symbol names tens of
     /// thousands of bytes long (ClickHouse's exceed 65535); the cached
