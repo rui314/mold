@@ -1,6 +1,9 @@
 //! Input file type detection, and the architectures of thin and
 //! universal (fat) files.
 
+use mold_common::endian::{read_ub32, read_ub64};
+use mold_common::fatal;
+
 use crate::arch::Target;
 use crate::macho::*;
 use crate::mapped_file::MappedFile;
@@ -81,7 +84,7 @@ pub fn get_file_type(mf: &MappedFile) -> FileType {
         };
     }
     // A universal file's header is big-endian.
-    if data.len() >= size_of::<MachHeader>() && data.starts_with(&FAT_MAGIC.to_be_bytes()) {
+    if data.len() >= 8 && matches!(read_ub32(data), FAT_MAGIC | FAT_MAGIC_64) {
         return FileType::Fat;
     }
     FileType::Unknown
@@ -127,25 +130,45 @@ pub fn is_subtype_mismatch<E: Target>(mf: &MappedFile) -> bool {
         && arch_name(hdr.cputype.get(), hdr.cpusubtype.get()) != "arm64e"
 }
 
-/// A fat (universal) file's slices: each one's CPU type, subtype, file
-/// offset and size. Fat headers are big-endian.
-fn fat_arches(mf: &MappedFile) -> impl Iterator<Item = (u32, u32, usize, usize)> + '_ {
+struct FatArch {
+    cputype: u32,
+    name: &'static str,
+    data: &'static [u8],
+}
+
+/// A universal file holds a big-endian table of slices. lipo -fat64
+/// widens the file offsets and sizes to 64 bits and adds a reserved
+/// word to each entry, regardless of the architectures in the file.
+fn fat_arches(mf: &MappedFile) -> impl Iterator<Item = FatArch> + '_ {
     let data = mf.data();
-    let read_be32 = |off: usize| u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
-    (0..read_be32(4) as usize).map(move |i| {
-        let off = 8 + i * 20;
-        (
-            read_be32(off),
-            read_be32(off + 4),
-            read_be32(off + 8) as usize,
-            read_be32(off + 12) as usize,
-        )
+    let wide = read_ub32(data) == FAT_MAGIC_64;
+    let entsize = if wide { 32 } else { 20 };
+    let count = read_ub32(&data[4..]) as usize;
+    // ld-prime accepts up to 16 architectures in either format.
+    if count > 16 {
+        fatal!("fat file has too many slices ({count}) in '{}'", mf.name.display());
+    }
+    if count > (data.len() - 8) / entsize {
+        fatal!("slice headers extend beyond end of file in '{}'", mf.name.display());
+    }
+    data[8..].chunks_exact(entsize).take(count).map(move |ent| {
+        let cputype = read_ub32(ent);
+        let name = arch_name(cputype, read_ub32(&ent[4..]));
+        let (off, size) = if wide {
+            (read_ub64(&ent[8..]), read_ub64(&ent[16..]))
+        } else {
+            (u64::from(read_ub32(&ent[8..])), u64::from(read_ub32(&ent[12..])))
+        };
+        if off > data.len() as u64 || size > data.len() as u64 - off {
+            fatal!("{name} slice extends beyond end of file in '{}'", mf.name.display());
+        }
+        FatArch { cputype, name, data: &data[off as usize..(off + size) as usize] }
     })
 }
 
 /// The architectures a fat file has slices for.
 pub fn fat_arch_names(mf: &MappedFile) -> Vec<&'static str> {
-    fat_arches(mf).map(|(cputype, cpusubtype, _, _)| arch_name(cputype, cpusubtype)).collect()
+    fat_arches(mf).map(|arch| arch.name).collect()
 }
 
 /// The slice of a fat file the link takes (see takes_arch), if any: the
@@ -157,28 +180,28 @@ pub fn fat_slice<E: Target>(
     args: &crate::cmdline::Args,
     mf: &'static MappedFile,
 ) -> Option<&'static MappedFile> {
-    let slices: Vec<_> = fat_arches(mf).collect();
-    let (_, _, off, size) = slices
-        .iter()
-        .find(|&&(cputype, cpusubtype, _, _)| arch_name(cputype, cpusubtype) == E::NAME)
-        .or_else(|| {
-            slices.iter().find(|&&(cputype, cpusubtype, off, _)| {
-                let filetype = MachHeader::parse(&mf.data()[off..]).filetype;
-                !args.dylib_subtypes_must_match
-                    && takes_arch::<E>(filetype.get(), cputype, cpusubtype)
-            })
+    let (_, data) = fat_arches(mf)
+        .filter(|s| s.cputype == E::CPUTYPE && !s.data.is_empty())
+        .filter_map(|s| {
+            let rank = if s.name == E::NAME {
+                0
+            } else if !args.dylib_subtypes_must_match
+                && get_macho_filetype(s.data) == Some(MH_DYLIB)
+            {
+                1
+            } else if args.allow_sub_type_mismatches && s.name != "arm64e" {
+                2
+            } else {
+                return None;
+            };
+            Some((rank, s.data))
         })
-        .or_else(|| {
-            slices.iter().find(|&&(cputype, cpusubtype, _, _)| {
-                args.allow_sub_type_mismatches
-                    && cputype == E::CPUTYPE
-                    && arch_name(cputype, cpusubtype) != "arm64e"
-            })
-        })
-        .copied()?;
+        .min_by_key(|&(rank, _)| rank)?;
     let mut name = std::ffi::OsString::from(&mf.name);
     name.push(format!("(for architecture {})", E::NAME));
-    Some(mf.slice(name.into(), off, size))
+    // Only archive members have a parent, even when the archive
+    // itself is a slice. A universal object is an ordinary object.
+    Some(Box::leak(Box::new(MappedFile { name: name.into(), data, parent: None, mtime: None })))
 }
 
 /// Splits the name fat_slice gives a fat file's slice into the file's

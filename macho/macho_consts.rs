@@ -3,6 +3,7 @@
 // Magic numbers
 pub const MH_MAGIC_64: u32 = 0xfeed_facf;
 pub const FAT_MAGIC: u32 = 0xcafe_babe;
+pub const FAT_MAGIC_64: u32 = 0xcafe_babf;
 
 // CPU types
 pub const CPU_TYPE_I386: u32 = 7;

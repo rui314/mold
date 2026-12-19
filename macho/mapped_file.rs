@@ -154,17 +154,6 @@ impl MappedFile {
         Self::open_impl(path).unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
     }
 
-    /// Returns a view of a slice of this fat file.
-    pub fn slice(&'static self, name: PathBuf, start: usize, size: usize) -> &'static Self {
-        assert!(start <= self.size() && size <= self.size() - start);
-        Box::leak(Box::new(Self {
-            name,
-            data: &self.data[start..start + size],
-            parent: Some(self),
-            mtime: None,
-        }))
-    }
-
     /// Returns a member of this archive, named "archive(member)" as ld64
     /// reports it, with the modification time its header records.
     pub fn member(&'static self, member: &Member) -> &'static Self {
