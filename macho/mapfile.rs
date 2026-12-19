@@ -282,6 +282,11 @@ impl<'a> TraceInputs<'a> {
                     entry.2.push(ctx.symbols[sym].name());
                 }
             }
+            for &(alias, _) in &obj.aliases {
+                if ctx.symbols[alias].is_extern() {
+                    entry.2.push(ctx.symbols[alias].name());
+                }
+            }
         }
         let mut archives = Vec::new();
         let mut unused_archives = Vec::new();

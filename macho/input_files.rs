@@ -20,7 +20,7 @@ use crate::macho::*;
 use crate::mapped_file::MappedFile;
 use crate::objc::ObjcRef;
 use crate::reader::{loader_rpath, resolve_dylib_ref};
-use crate::symbol::{Symbol, SymbolId};
+use crate::symbol::{Symbol, SymbolId, SymbolTable};
 use crate::tapi;
 use crate::tapi::{LdDirectives, LdSymbols, MovedExport, interpret_ld_symbols};
 
@@ -221,6 +221,8 @@ pub struct ObjectFile {
     pub first_global: Option<u32>,
     /// The symbol slot for each MachSym.
     pub symbols: Vec<SymbolId>,
+    /// N_INDR definitions and the names they stand for.
+    pub aliases: Box<[(SymbolId, SymbolId)]>,
     /// LC_DATA_IN_CODE entries: (file offset in the object, length,
     /// kind).
     pub dice: Vec<(u32, u16, u16)>,
@@ -267,6 +269,7 @@ impl ObjectFile {
             mach_syms: std::borrow::Cow::Borrowed(&[]),
             first_global: None,
             symbols: Vec::new(),
+            aliases: Box::default(),
             dice: Vec::new(),
             loh: Vec::new(),
         }
@@ -371,7 +374,15 @@ impl ObjectFile {
                     ctx.isecs[kept].sect_idx(ctx)
                 }
                 None if msym.ty() == N_ABS && crate::dead_strip::is_live_definition(ctx, sym) => 0,
+                None if msym.ty() == N_INDR && relocatable => 0,
                 None => continue,
+            };
+            // Resolved aliases take their target's kind. A -r link
+            // fills in unresolved N_INDR entries after string layout.
+            let n_type = if msym.ty() == N_INDR {
+                (n_type & !N_TYPE) | if sect == 0 { N_ABS } else { N_SECT }
+            } else {
+                n_type
             };
             let msym = if relocatable {
                 use crate::relocatable::{section_desc, sym_addr};
@@ -385,7 +396,7 @@ impl ObjectFile {
                     value: U64::new(sym_addr(ctx, sym_id)),
                 }
             } else {
-                MachSym { n_type: msym.ty(), ..local_msym(sect, 0) }
+                MachSym { n_type: n_type & N_TYPE, ..local_msym(sect, 0) }
             };
             let name = local_symbol_name(sym.name());
             out.push(LocalSymbol { name, msym, hidden, sym: Some(sym_id) });
@@ -1254,6 +1265,9 @@ pub struct StagedObject {
     local_names: Vec<&'static [u8]>,
     /// External names and their hashes in input order, ready for gather.
     pub globals: Vec<(&'static [u8], u64)>,
+    /// Each N_INDR's symbol index and target name. Its n_value is a
+    /// string table offset, not an index into the object's symbols.
+    aliases: Vec<(usize, &'static [u8])>,
     /// The object's unwind info: a record per function (from
     /// __compact_unwind, or made for a function that has only an FDE),
     /// and the CIEs and FDEs of its __eh_frame.
@@ -1550,6 +1564,7 @@ pub fn stage_object<E: Target>(
         first_global,
         local_names: Vec::new(),
         globals: Vec::new(),
+        aliases: Vec::new(),
         unwind: Vec::new(),
         cies: Vec::new(),
         fdes: Vec::new(),
@@ -1878,12 +1893,19 @@ impl StagedObject {
             self.local_names.reserve_exact(i as usize);
             self.globals.reserve_exact(self.mach_syms.len() - i as usize);
         }
-        for msym in self.mach_syms.iter() {
+        for (i, msym) in self.mach_syms.iter().enumerate() {
             let name = symbol_name(strtab, msym);
             if msym.is_stab() || !msym.is_extern() {
                 self.local_names.push(name);
             } else {
                 self.globals.push((name, crate::symbol::hash_key(name)));
+            }
+            if msym.ty() == N_INDR && !msym.is_stab() {
+                let target = string_at(strtab, msym.value.get() as usize);
+                if target.is_empty() {
+                    fatal!("{}: invalid target of alias {}", self.mf.name.display(), display(name));
+                }
+                self.aliases.push((i, target));
             }
         }
     }
@@ -2088,7 +2110,9 @@ impl StagedObject {
     /// The object file a rebased staged object becomes, once its
     /// subsections, unwind records, CIEs and FDEs have moved to the
     /// global arenas.
-    fn into_object_file(self, symbols: Vec<crate::symbol::SymbolId>) -> ObjectFile {
+    fn into_object_file(self, symbols: Vec<SymbolId>, table: &mut SymbolTable) -> ObjectFile {
+        let aliases =
+            self.aliases.into_iter().map(|(i, name)| (symbols[i], table.intern(name))).collect();
         ObjectFile {
             mf: self.mf,
             is_reachable: self.alive,
@@ -2107,6 +2131,7 @@ impl StagedObject {
             mach_syms: self.mach_syms,
             first_global: self.first_global,
             symbols,
+            aliases,
             origin: ObjectOrigin::Regular,
             dice: self.dice,
             loh: self.loh,
@@ -2312,7 +2337,7 @@ pub fn integrate_objects<E: Target>(
     append_in_parallel(&mut ctx.fdes, staged.iter_mut().map(|st| std::mem::take(&mut st.fdes)));
 
     for (st, syms) in staged.into_iter().zip(syms_of) {
-        ctx.objs.push(st.into_object_file(syms));
+        ctx.objs.push(st.into_object_file(syms, &mut ctx.symbols));
     }
 }
 
@@ -2377,7 +2402,7 @@ fn integrate_object<E: Target>(ctx: &mut Context<E>, mut staged: StagedObject) -
     ctx.unwind_records.append(&mut staged.unwind);
     ctx.cies.append(&mut staged.cies);
     ctx.fdes.append(&mut staged.fdes);
-    ctx.objs.push(staged.into_object_file(syms));
+    ctx.objs.push(staged.into_object_file(syms, &mut ctx.symbols));
     obj_idx
 }
 
@@ -2389,11 +2414,15 @@ pub fn parse_object<E: Target>(ctx: &mut Context<E>, mf: &'static MappedFile) ->
     integrate_object(ctx, staged)
 }
 
+fn symbol_name(strtab: &'static [u8], msym: &MachSym) -> &'static [u8] {
+    string_at(strtab, msym.stroff.get() as usize)
+}
+
 /// Extracts one NUL-terminated name from a string table: its bytes, any
 /// but NUL, as ld-prime takes a symbol name, UTF-8 or not. The NUL scan
 /// goes through memchr, which is vectorized.
-fn symbol_name(strtab: &'static [u8], msym: &MachSym) -> &'static [u8] {
-    let rest = strtab.get(msym.stroff.get() as usize..).unwrap_or_default();
+fn string_at(strtab: &[u8], offset: usize) -> &[u8] {
+    let rest = strtab.get(offset..).unwrap_or_default();
     memchr::memchr(0, rest).map_or(rest, |len| &rest[..len])
 }
 
@@ -4046,10 +4075,10 @@ impl ObjectFile {
         }
         let is_weak = msym.desc.get() & N_WEAK_DEF != 0;
         let class: u64 = match msym.ty() {
-            N_SECT | N_ABS if self.is_reachable && !is_weak => 0,
-            N_SECT | N_ABS if self.is_reachable => 1,
-            N_SECT | N_ABS if !is_weak => 2,
-            N_SECT | N_ABS => 3,
+            N_SECT | N_ABS | N_INDR if self.is_reachable && !is_weak => 0,
+            N_SECT | N_ABS | N_INDR if self.is_reachable => 1,
+            N_SECT | N_ABS | N_INDR if !is_weak => 2,
+            N_SECT | N_ABS | N_INDR => 3,
             N_UNDF if msym.is_common() && self.is_reachable => 4,
             N_UNDF if msym.is_common() => 5,
             _ => return None,
@@ -4109,10 +4138,11 @@ impl ObjectFile {
 
         let file = FileId::Obj(obj_idx as u32);
         match msym.ty() {
-            N_ABS => {
+            N_ABS | N_INDR => {
                 sym.set_file(file);
                 sym.set_input_section(None);
-                sym.value = msym.value.get();
+                // An alias gets its address once its target is known.
+                sym.value = if msym.ty() == N_ABS { msym.value.get() } else { 0 };
             }
             N_SECT => {
                 let Some((isec, off)) = self.symbol_subsec(isecs, i) else {
@@ -4215,6 +4245,7 @@ impl ObjectFile {
                 msym.desc.get() & (N_NO_DEAD_STRIP | REFERENCED_DYNAMICALLY) != 0,
             );
             match msym.ty() {
+                N_INDR => sym.set_file(file),
                 N_ABS => {
                     sym.set_file(file);
                     sym.set_input_section(None);
@@ -4260,7 +4291,7 @@ impl ObjectFile {
             }
             let sym = &ctx.symbols[sym_id];
             let Some(FileId::Obj(owner)) = sym.file() else { continue };
-            if owner as usize == obj_idx && !sym.is_alias() {
+            if owner as usize == obj_idx && !sym.is_command_line_alias() {
                 continue;
             }
             let Some(winner) = sym.input_section() else { continue };

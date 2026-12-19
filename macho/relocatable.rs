@@ -1141,9 +1141,11 @@ fn create_output_symtab<E: Target>(ctx: &Context<E>) -> RSymtab {
     });
     table.strx_of = strx_of.into_iter().map(AtomicU32::into_inner).collect();
     table.set_stabs(ctx, stabs, stabs_start, strtab_end);
+    let index_of_sym: Vec<u32> = index_of_sym.into_iter().map(AtomicU32::into_inner).collect();
+    crate::chunks::symtab::make_indirect_aliases(ctx, &mut table, &index_of_sym);
     drop(t);
 
-    RSymtab { table, index_of_sym: index_of_sym.into_iter().map(AtomicU32::into_inner).collect() }
+    RSymtab { table, index_of_sym }
 }
 
 /// The symbols `pred` takes, in symbol order, found on all cores. The

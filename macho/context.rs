@@ -209,8 +209,8 @@ pub struct Context<E: Target> {
     /// A DOF section for each provider of DTrace probes the image has
     /// sites of (see dtrace::create_dof_sections).
     pub dof_sections: Vec<crate::dtrace::DofSection>,
-    /// The imported target of each -alias and selective re-export.
-    /// Emitted as N_INDR symbols and re-export trie entries.
+    /// Aliases and selective re-exports whose targets are imports (or
+    /// still undefined in a -r link). Emitted as N_INDR symbols.
     pub indirect_aliases: hashbrown::HashMap<SymbolId, SymbolId>,
     /// The symbols export lists would re-export that a library the
     /// image re-exports whole exports already (see

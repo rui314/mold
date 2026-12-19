@@ -150,7 +150,7 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, only_alive: bool, ranki
         for (_, alias) in &ctx.args.aliases {
             if let Some(id) = ctx.symbols.lookup(alias) {
                 best[id as usize].store(0, Ordering::Relaxed);
-                ctx.symbols[id].set_alias(true);
+                ctx.symbols[id].set_command_line_alias(true);
             }
         }
     }
@@ -218,6 +218,11 @@ fn collect_references<E: Target>(ctx: &Context<E>, only_alive: bool) -> Referenc
                     refs.strong[sym_id as usize].store(true, Ordering::Relaxed);
                 }
             }
+        }
+        // N_INDR names its target directly. It need not have an
+        // accompanying undefined symbol even though clang emits one.
+        for &(_, target) in &obj.aliases {
+            refs.used[target as usize].store(true, Ordering::Relaxed);
         }
     });
 
@@ -514,7 +519,7 @@ fn claim_new_dylibs<E: Target>(ctx: &mut Context<E>, first: usize) {
     let exporters = first_exporters(dylibs, &ctx.symbols.syms, &order);
     ctx.symbols.syms.par_iter_mut().enumerate().for_each(|(i, sym)| {
         let key = exporters[i].load(Ordering::Relaxed);
-        if key == u32::MAX || !sym.is_used() || sym.is_defined() || sym.is_alias() {
+        if key == u32::MAX || !sym.is_used() || sym.is_defined() || sym.is_command_line_alias() {
             return;
         }
         import_from_dylib(sym, dylibs, &providers, order[(key & !WEAK_EXPORT) as usize]);
@@ -616,6 +621,10 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
                 continue;
             }
             load_owner(ctx, sym_id, &mut queue);
+        }
+        for i in 0..ctx.objs[obj_idx].aliases.len() {
+            let target = ctx.objs[obj_idx].aliases[i].1;
+            load_owner(ctx, target, &mut queue);
         }
     }
 }
@@ -1611,18 +1620,19 @@ fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Du
                 let (msym, sym_id) = (&obj.mach_syms[i], obj.symbols[i]);
                 if msym.is_stab()
                     || !msym.is_extern()
-                    || !matches!(msym.ty(), N_SECT | N_ABS)
+                    || !matches!(msym.ty(), N_SECT | N_ABS | N_INDR)
                     || msym.desc.get() & N_WEAK_DEF != 0
                     || !matches!(ctx.symbols[sym_id].file(), Some(FileId::Obj(owner))
-                        if owner as usize != obj_idx || ctx.symbols[sym_id].is_alias())
+                        if owner as usize != obj_idx || ctx.symbols[sym_id].is_command_line_alias())
                 {
                     return None;
                 }
                 let isec = obj.symbol_subsec(&ctx.isecs, i);
-                // Only the winning absolute definition can be referenced.
+                // Of definitions without a section only the winner
+                // can be referenced.
                 let live = match isec {
                     Some((i, _)) => ctx.isecs[i].is_alive(),
-                    None => !stripped || msym.ty() != N_ABS,
+                    None => !stripped || msym.ty() == N_SECT,
                 };
                 Some((sym_id, obj_idx, live))
             })
@@ -1667,7 +1677,7 @@ fn report_duplicates<E: Target>(ctx: &Context<E>, dups: Vec<Duplicate>) {
             continue;
         }
         let sym = &ctx.symbols[dup.sym];
-        let winner = if sym.is_alias() {
+        let winner = if sym.is_command_line_alias() {
             "-alias on the command line".to_string()
         } else {
             name(dup.winner)
@@ -1815,7 +1825,7 @@ fn unresolved_symbols<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
             let sym = &ctx.symbols[id];
             sym.is_used()
                 && !sym.is_defined()
-                && !sym.is_alias()
+                && !sym.is_command_line_alias()
                 && !crate::dtrace::is_dtrace_symbol(sym.name())
         })
         .collect()
@@ -1910,6 +1920,9 @@ fn first_referencers<E: Target>(ctx: &Context<E>) -> hashbrown::HashMap<SymbolId
                 map.entry(sym_id).or_insert(obj_idx);
             }
         }
+        for &(_, target) in &obj.aliases {
+            map.entry(target).or_insert(obj_idx);
+        }
     }
     map
 }
@@ -1953,7 +1966,9 @@ fn referenced_symbols<E: Target>(ctx: &Context<E>) -> Vec<std::sync::atomic::Ato
             referenced[id as usize].store(true, Ordering::Relaxed);
         }
     }
-    for id in crate::dead_strip::initial_undefines(ctx) {
+    for id in
+        crate::dead_strip::initial_undefines(ctx).chain(ctx.indirect_aliases.values().copied())
+    {
         referenced[id as usize].store(true, Ordering::Relaxed);
     }
     referenced
@@ -4569,79 +4584,87 @@ fn define_header_symbol<E: Target>(
     }
 }
 
-/// -alias gives an existing definition a second name: the new symbol
-/// shares the original's subsection and offset, so it lands at the same
-/// address and is exported alongside it. Apple uses aliases to publish
-/// compatibility names (e.g. libSystem's dozens of $VARIANT names)
-/// without touching the source. An undefined base is reported with the
-/// other undefined symbols. Dead stripping keeps the base (see
-/// dead_strip::initial_undefines) but drops an alias nothing exports or
-/// refers to. A tentative definition gets its subsection only in
-/// convert_common_symbols, so add the aliases after that.
+/// N_INDR and -alias give a definition another name at the same
+/// address. Wait for convert_common_symbols to allocate the storage
+/// for tentative definitions before copying their locations.
 pub fn add_aliases<E: Target>(ctx: &mut Context<E>) -> Vec<SymbolId> {
-    if ctx.args.aliases.is_empty() {
-        return Vec::new();
-    }
-    let internal = ctx.internal_obj.unwrap() as u32;
-    let mut bases: hashbrown::HashMap<_, _> =
-        ctx.args.aliases.iter().map(|(base, alias)| (alias.as_slice(), base.as_slice())).collect();
-    let mut path = Vec::new();
     let mut aliases = Vec::new();
-    for (existing, new) in &ctx.args.aliases {
-        // An alias may name another alias in either order. Follow the
-        // chain to its definition and shorten it for later lookups.
-        let mut base = existing.as_slice();
-        while let Some(&next) = bases.get(base) {
-            if path.len() == bases.len() {
-                fatal!("cycle in -alias involving '{}'", display(base));
+    let mut bases = hashbrown::HashMap::new();
+    for (i, obj) in ctx.objs.iter().enumerate().filter(|(_, obj)| obj.is_reachable) {
+        for &(alias, target) in &obj.aliases {
+            if ctx.symbols[alias].file() == Some(FileId::Obj(i as u32)) {
+                aliases.push(alias);
+                bases.insert(alias, target);
             }
-            path.push(base);
-            base = next;
         }
-        for name in path.drain(..) {
-            bases.insert(name, base);
+    }
+    if !ctx.args.relocatable {
+        for (existing, new) in &ctx.args.aliases {
+            let dst = ctx.symbols.lookup(new);
+            // Avoid interning a name just to drop it in finish_aliases.
+            if dst.is_none()
+                && crate::dead_strip::strips_dead_code(ctx)
+                && !crate::dead_strip::keeps_export(ctx, new)
+            {
+                continue;
+            }
+            let dst = dst
+                .unwrap_or_else(|| ctx.symbols.intern(mold_common::mem::leak_bytes(new.clone())));
+            if ctx.symbols[dst].is_defined() {
+                continue;
+            }
+            ctx.symbols[dst].set_command_line_alias(true);
+            let src = ctx.symbols.lookup(existing).unwrap();
+            if bases.insert(dst, src).is_none() {
+                aliases.push(dst);
+            }
         }
-        let Some(src) = ctx.symbols.lookup(base).filter(|&id| ctx.symbols[id].is_defined()) else {
-            continue;
-        };
-        let dst = ctx.symbols.lookup(new);
-        // If no input even names this alias and it cannot be a root,
-        // avoid interning it just to discard it in finish_aliases.
-        if dst.is_none()
-            && crate::dead_strip::strips_dead_code(ctx)
-            && !crate::dead_strip::keeps_export(ctx, new)
-        {
-            continue;
+    }
+
+    let mut path = Vec::new();
+    for &dst in &aliases {
+        // Aliases may name each other in either order. Shorten each
+        // chain as we go so a long chain takes linear time.
+        let mut src = dst;
+        while let Some(&next) = bases.get(&src) {
+            if path.len() == bases.len() {
+                let kind =
+                    if ctx.symbols[src].is_command_line_alias() { "-alias" } else { "N_INDR" };
+                fatal!("cycle in {kind} involving '{}'", display(ctx.symbols[src].name()));
+            }
+            path.push(src);
+            src = next;
         }
-        let dst =
-            dst.unwrap_or_else(|| ctx.symbols.intern(mold_common::mem::leak_bytes(new.clone())));
-        if ctx.symbols[dst].is_defined() {
-            continue;
+        for id in path.drain(..) {
+            bases.insert(id, src);
         }
-        ctx.symbols[dst].set_alias(true);
-        aliases.push(dst);
-        if ctx.symbols[src].is_imported() {
-            // An alias of a dylib symbol is an indirect symbol
-            // (N_INDR) whose export trie entry re-exports the dylib's
-            // symbol under the new name; nothing here has an address.
-            // ld64 does this for Xcode's
-            // `-alias _NSExtensionMain ___debug_main_executable_dylib_entry_point`.
-            let sym = &mut ctx.symbols[dst];
-            sym.set_file(FileId::Obj(internal));
-            sym.set_input_section(None);
-            sym.value = 0;
-            sym.set_extern(true);
-            ctx.indirect_aliases.insert(dst, src);
-        } else {
-            let (file, isec, value) = {
-                let s = &ctx.symbols[src];
-                (s.file(), s.input_section(), s.value)
-            };
-            let sym = &mut ctx.symbols[dst];
-            sym.set_file(file.expect("alias of a defined symbol"));
+
+        // Retain an input definition's owner for duplicate checks.
+        // Command-line aliases take their base's owner, or the internal
+        // object for an import. An undefined -alias base is itself an
+        // initial undefined, reported with the other undefined symbols.
+        let base = &ctx.symbols[src];
+        let (file, isec, value) = (base.file(), base.input_section(), base.value);
+        let sym = &mut ctx.symbols[dst];
+        if let Some(FileId::Obj(owner)) = file {
+            if sym.is_command_line_alias() {
+                sym.set_file(FileId::Obj(owner));
+                sym.set_extern(true);
+            }
             sym.set_input_section(isec);
             sym.value = value;
-            sym.set_extern(true);
+        } else {
+            // An alias of an import has no address: re-export the name
+            // and bind references to the import. A -r link also keeps
+            // an unresolved alias for the next link.
+            if sym.is_command_line_alias() {
+                if file.is_none() {
+                    continue;
+                }
+                sym.set_file(FileId::Obj(ctx.internal_obj.unwrap() as u32));
+                sym.set_extern(true);
+            }
+            ctx.indirect_aliases.insert(dst, src);
         }
     }
     aliases
@@ -4649,31 +4672,34 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) -> Vec<SymbolId> {
 
 /// An alias shares its base's address, but the base being live does
 /// not keep the alias. Wait for dead stripping to mark live references
-/// before dropping unused names or redirecting references to imports.
-pub fn finish_aliases<E: Target>(ctx: &mut Context<E>, aliases: Vec<SymbolId>) {
+/// before dropping unused names. Return whether any references may
+/// need redirecting to an import after checking duplicate definitions.
+pub fn finish_aliases<E: Target>(ctx: &mut Context<E>, aliases: Vec<SymbolId>) -> bool {
     let mut redirect = false;
     for id in aliases {
         let sym = &ctx.symbols[id];
-        if sym.is_used() {
-            redirect |= ctx.indirect_aliases.contains_key(&id);
-        } else if crate::dead_strip::strips_dead_code(ctx)
-            && (sym.is_private_extern() || !crate::dead_strip::keeps_export(ctx, sym.name()))
+        if crate::dead_strip::strips_dead_code(ctx)
+            && !sym.is_used()
+            && !crate::dead_strip::is_symbol_root(ctx, sym)
         {
             ctx.symbols[id].clear_file();
             ctx.symbols[id].set_input_section(None);
             ctx.indirect_aliases.remove(&id);
+        } else if let Some(&target) = ctx.indirect_aliases.get(&id) {
+            // A relocation may name a definition in the same object,
+            // even when there is no N_UNDF for it anywhere in the link.
+            redirect = true;
+            ctx.symbols[target].mark_used();
         }
     }
-    if redirect {
-        redirect_import_aliases(ctx);
-    }
+    redirect
 }
 
 /// An N_INDR publishes a name but has no address. Bind references in
 /// this image to the import itself, so they use its stub, GOT entry and
 /// dyld bind name. Relocations go through the object's symbol table,
 /// while unwind records already hold their personality's symbol id.
-fn redirect_import_aliases<E: Target>(ctx: &mut Context<E>) {
+pub fn redirect_import_aliases<E: Target>(ctx: &mut Context<E>) {
     let aliases = &ctx.indirect_aliases;
     let redirect = |id: &mut SymbolId| {
         if let Some(&target) = aliases.get(id) {
@@ -4681,10 +4707,10 @@ fn redirect_import_aliases<E: Target>(ctx: &mut Context<E>) {
         }
     };
     ctx.objs.par_iter_mut().filter(|obj| obj.is_reachable).for_each(|obj| {
-        for i in obj.global_range() {
-            if obj.mach_syms[i].is_undef() {
-                redirect(&mut obj.symbols[i]);
-            }
+        let range =
+            if obj.aliases.is_empty() { obj.global_range() } else { 0..obj.mach_syms.len() };
+        for id in &mut obj.symbols[range] {
+            redirect(id);
         }
     });
     for rec in &mut ctx.unwind_records {

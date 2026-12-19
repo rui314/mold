@@ -121,7 +121,7 @@ enum Why {
 
 /// Whether a symbol makes its subsection a root: a no-dead-strip
 /// symbol, or an export dead stripping keeps.
-fn is_symbol_root<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
+pub(crate) fn is_symbol_root<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
     sym.no_dead_strip()
         || (sym.is_extern()
             && !sym.is_private_extern()
@@ -278,25 +278,37 @@ pub fn native_refs_before_lto<E: Target>(
         (0..ctx.isecs.len()).into_par_iter().map(|i| ctx.isecs.resolve(i)).collect();
     let is_root = |id: SymbolId, sym: &Symbol| sym.no_dead_strip() || exported(id);
     let mut roots = collect_root_set(ctx, &redirects, is_root, None);
+    let mut enqueue = |id: SymbolId| {
+        if let Some(isec) = ctx.symbols[id].input_section()
+            && ctx.isecs[redirects[isec as usize]].visit()
+        {
+            roots.push(redirects[isec as usize]);
+        }
+    };
     for module in &ctx.lto_modules {
         let obj = &ctx.objs[module.obj];
         if !obj.is_reachable {
             continue;
         }
         for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
-            if msym.ty() == N_UNDF
-                && let Some(isec) = ctx.symbols[id].input_section()
-                && ctx.isecs[redirects[isec as usize]].visit()
-            {
-                roots.push(redirects[isec as usize]);
+            if msym.ty() == N_UNDF {
+                enqueue(id);
             }
+        }
+    }
+    // An N_INDR has no address yet. Its target may be bitcode itself,
+    // or native code whose references the walk must follow.
+    let mut refs: Vec<AtomicBool> =
+        (0..ctx.symbols.syms.len()).map(|_| AtomicBool::new(false)).collect();
+    for obj in ctx.objs.iter().filter(|obj| obj.is_reachable) {
+        for &(_, target) in &obj.aliases {
+            *refs[target as usize].get_mut() = true;
+            enqueue(target);
         }
     }
     mark(ctx, &redirects, &roots);
     mark_live_support(ctx, &redirects, None);
 
-    let refs: Vec<AtomicBool> =
-        (0..ctx.symbols.syms.len()).map(|_| AtomicBool::new(false)).collect();
     ctx.isecs.par_iter().enumerate().for_each(|(id, isec)| {
         if !isec.is_visited() {
             return;

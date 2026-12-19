@@ -981,12 +981,12 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
             if msym.is_stab() || !msym.is_extern() {
                 continue;
             }
-            let defined = matches!(msym.ty(), N_SECT | N_ABS);
+            let defined = matches!(msym.ty(), N_SECT | N_ABS | N_INDR);
             let lost = || ctx.symbols[sym_id].file() != Some(FileId::Obj(i as u32));
             let mut flag = match (msym.ty(), thin[i]) {
                 (N_UNDF, Some(true)) => THIN_REF,
                 (N_UNDF, Some(false)) => MERGED_REF,
-                (N_SECT | N_ABS, None) => NATIVE_DEF,
+                (N_SECT | N_ABS | N_INDR, None) => NATIVE_DEF,
                 (N_ABS, Some(true)) if lost() => THIN_REF,
                 (N_ABS, Some(false)) if lost() => MERGED_REF,
                 _ => 0,
@@ -1038,7 +1038,7 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
         for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
             if msym.is_common()
                 || (msym.ty() == N_ABS
-                    && (ctx.symbols[id].is_alias()
+                    && (ctx.symbols[id].is_command_line_alias()
                         || flags[id as usize].load(Ordering::Relaxed) & NATIVE_DEF != 0))
             {
                 roots.push(ctx.symbols[id].name());

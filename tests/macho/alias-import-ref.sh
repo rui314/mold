@@ -50,4 +50,15 @@ if is_mold; then
   $CC --ld-path=$mold -o $t/entry $t/dummy.o $t/liba.dylib \
     -Wl,-dead_strip,-alias,_start,_main
   $RUN $t/entry
+
+  # A reference to a displaced weak definition in the same object
+  # also has to bind to the import, even without an undefined entry.
+  cat <<EOF2 | $CC -c -xc - -o $t/weak.o
+__attribute__((weak)) int alt(void) { return 0; }
+int main(void) { return alt() != 33; }
+EOF2
+  for opt in '' -Wl,-dead_strip; do
+    $CC --ld-path=$mold -o $t/weak $t/weak.o $t/liba.dylib $opt -Wl,-alias,_foo,_alt
+    $RUN $t/weak
+  done
 fi

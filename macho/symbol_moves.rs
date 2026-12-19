@@ -322,7 +322,8 @@ fn subsec_named<'a, E: Target>(
         return Some(Subsec { isec: Some(isec), segment: b"__DATA", content, tlv_template: false });
     }
     if msym.is_stab()
-        || !matches!(msym.ty(), N_SECT | N_ABS)
+        || !(matches!(msym.ty(), N_SECT | N_ABS)
+            || (msym.ty() == N_INDR && sym.input_section().is_some()))
         || sym.file() != Some(FileId::Obj(obj as u32))
         || (!msym.is_extern() && !should_write_to_local_symtab(sym.name()))
     {

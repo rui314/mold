@@ -912,11 +912,12 @@ pub fn create_output_symtab<E: Target>(
     undefs.par_iter().enumerate().for_each(|(k, &id)| {
         entry_of[id].store((nlocal + nglobals + k) as u32, Ordering::Relaxed);
     });
-    data.output_sym_indices = entry_of.into_iter().map(AtomicU32::into_inner).collect();
+    let indices: Vec<u32> = entry_of.into_iter().map(AtomicU32::into_inner).collect();
     data.strx_of = strx_of.into_iter().map(AtomicU32::into_inner).collect();
     data.set_stabs(ctx, planned, stabs_start, strtab_end);
 
-    make_indirect_aliases(ctx, &mut data);
+    make_indirect_aliases(ctx, &mut data, &indices);
+    data.output_sym_indices = indices;
     drop(t);
 
     data
@@ -1068,26 +1069,29 @@ fn msym_library_ordinal<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u8 {
     }
 }
 
-/// Makes each alias of an imported symbol an N_INDR entry whose value
-/// is the string-table offset of the name it stands for: the string of
-/// the import's own entry. (ld-prime writes the name again after the
-/// alias's.) The slot is detached from the symbol so copy_symtab leaves
-/// `value` alone.
-fn make_indirect_aliases<E: Target>(ctx: &Context<E>, data: &mut SymtabSection) {
+/// Makes each alias of an imported or undefined symbol an N_INDR
+/// entry. Its value is the string-table offset of its target's name,
+/// shared with the target's own entry. Detach the slot from the
+/// symbol so copy_symtab leaves `value` alone.
+pub(crate) fn make_indirect_aliases<E: Target>(
+    ctx: &Context<E>,
+    data: &mut SymtabSection,
+    indices: &[u32],
+) {
     let (stabs_start, nstabs) = (data.stabs_start, data.nstabs);
     let entry = |index: u32| {
         let index = index as usize;
         if index < stabs_start { index } else { index - nstabs }
     };
     for (&alias, &target) in &ctx.indirect_aliases {
-        let a = data.output_sym_indices[alias as usize];
-        let t = data.output_sym_indices[target as usize];
+        let a = indices[alias as usize];
+        let t = indices[target as usize];
         if a == u32::MAX || t == u32::MAX {
             continue;
         }
         let target_strx = data.entries[entry(t)].0.stroff;
         let ent = &mut data.entries[entry(a)];
-        ent.0.n_type = N_INDR | N_EXT;
+        ent.0.n_type = N_INDR | (ent.0.n_type & !N_TYPE);
         ent.0.sect = 0;
         ent.0.desc.set(0);
         ent.0.value.set(target_strx.get() as u64);

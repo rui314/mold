@@ -117,6 +117,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     // normal one when the option is given, the logic is implemented to a
     // separate file.
     if ctx.args.relocatable {
+        passes::add_aliases(&mut ctx);
         passes::print_implicit_trace(&ctx);
         passes::check_duplicate_symbols(&ctx);
         passes::check_removed_swift_metadata_refs(&ctx);
@@ -163,7 +164,6 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     // Merge the initializers, literals and Objective-C references, and
     // add the symbols and sections the linker synthesizes.
     passes::check_initializers(&ctx);
-    passes::convert_init_offsets(&mut ctx);
     timed!("merge_literals", {
         passes::merge_literals(&mut ctx);
         objc::coalesce_objc_refs(&mut ctx);
@@ -171,6 +171,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     timed!("add_synthetic_symbols", passes::add_synthetic_symbols(&mut ctx));
     timed!("convert_common_symbols", passes::convert_common_symbols(&mut ctx));
     let aliases = passes::add_aliases(&mut ctx);
+    passes::convert_init_offsets(&mut ctx);
     timed!("create_objc_msgsend_stubs", objc::create_objc_msgsend_stubs(&mut ctx));
 
     // Decide what the image exports.
@@ -189,7 +190,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     if dead_strip::strips_dead_code(&ctx) {
         timed!("dead_strip", dead_strip::strip_dead_code(&mut ctx));
     }
-    passes::finish_aliases(&mut ctx, aliases);
+    let redirect_aliases = passes::finish_aliases(&mut ctx, aliases);
     timed!("create_dof_sections", crate::dtrace::create_dof_sections(&mut ctx));
 
     // Report the errors resolution and dead stripping leave.
@@ -201,6 +202,9 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     mold_common::error::checkpoint();
     passes::check_duplicate_symbols(&ctx);
     mold_common::error::checkpoint();
+    if redirect_aliases {
+        passes::redirect_import_aliases(&mut ctx);
+    }
     passes::check_poisoned_symbols(&ctx);
     mold_common::error::checkpoint();
     passes::warn_unused_dylibs(&ctx);
