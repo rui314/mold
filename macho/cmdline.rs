@@ -665,6 +665,8 @@ pub struct Args {
     pub ignore_optimization_hints: bool,
     /// Run the linker in a child process to hide exit latency.
     pub fork: bool,
+    /// Number of linker workers, or zero for Rayon's default.
+    pub thread_count: usize,
     /// -print_statistics: report pass timings and sizes to stderr;
     /// mold's --perf.
     pub perf: bool,
@@ -1790,8 +1792,8 @@ fn read_api_list(path: &Path) -> ApiList {
 
 /// An option no other arm of parse_args names: one with its argument
 /// joined to its name (-lfoo, -weak-lfoo, -L<dir>, -F<dir>),
-/// -debug_snapshot with its mode, an optimization level, or an unknown
-/// one.
+/// -debug_snapshot with its mode, a thread count, an optimization
+/// level, or an unknown one.
 fn read_joined_option(cur: &mut ArgCursor, args: &mut Args, raw: &[u8]) {
     if let Some(&(prefix, kind)) =
         JOINED_LIBRARY_OPTIONS.iter().find(|(prefix, _)| raw.starts_with(prefix.as_bytes()))
@@ -1815,6 +1817,13 @@ fn read_joined_option(cur: &mut ArgCursor, args: &mut Args, raw: &[u8]) {
         if !matches!(mode, b"" | b"minimal") {
             fatal!("unknown debug snapshot mode: {}", display(mode));
         }
+    } else if let Some((opt, n)) = mold_common::bytes::split_once(raw, b'=')
+        && matches!(opt, b"-threads" | b"--threads" | b"-thread-count" | b"--thread-count")
+    {
+        args.thread_count = display(n)
+            .parse::<usize>()
+            .unwrap_or_else(|_| fatal!("invalid argument for {}", display(opt)))
+            .max(1);
     } else if raw.starts_with(b"-O") {
         // An optimization level, which clang passes on from its own
         // command line (-O2, -Ofast, -Og, ...). ld-prime takes -O
@@ -2500,6 +2509,11 @@ pub fn parse_args(
             // Process options, as in the ELF linker.
             b"--fork" | b"-fork" => args.fork = true,
             b"--no-fork" | b"-no-fork" => args.fork = false,
+            b"--threads" | b"-threads" => args.thread_count = 0,
+            b"--no-threads" | b"-no-threads" => args.thread_count = 1,
+            b"--thread-count" | b"-thread-count" => {
+                args.thread_count = cur.next_decimal::<usize>(name).max(1);
+            }
 
             // Diagnostics, reports and traces.
             b"-w" => mold_common::error::set_suppress_warnings(true),

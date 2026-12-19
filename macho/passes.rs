@@ -5609,7 +5609,7 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
     if ctx.args.perf {
         ctx.timers.print(&mut std::io::stderr());
         eprintln!(
-            "  objects: {} alive of {}; dylibs: {}; output: {} bytes",
+            "  objects: {} alive of {}; dylibs: {}; output: {} bytes; workers: {}",
             ctx.objs
                 .iter()
                 .enumerate()
@@ -5618,6 +5618,7 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
             ctx.objs.len() - 1,
             ctx.dylibs.len(),
             ctx.output_size,
+            rayon::current_num_threads(),
         );
     }
 }

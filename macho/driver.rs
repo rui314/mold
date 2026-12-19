@@ -56,6 +56,14 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     mold_common::subprocess::install_signal_handler();
     mold_common::error::install_panic_hook();
 
+    // As in the ELF linker, let the calling thread do its share of
+    // each parallel pass. A one-worker link needs no other thread.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(ctx.args.thread_count)
+        .use_current_thread()
+        .build_global()
+        .unwrap_or_else(|err| mold_common::fatal!("failed to build linker thread pool: {err}"));
+
     // Runs a pass under a -print_statistics timer.
     macro_rules! timed {
         ($name:literal, $e:expr) => {{

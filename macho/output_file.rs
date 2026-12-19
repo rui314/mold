@@ -19,8 +19,8 @@
 //! kernel's page-cache and drive path, not by our CPU work, so a byte
 //! range is handed to writer threads as soon as nothing will modify it
 //! again, while the symbol table, the page hashes and the signature are
-//! still being produced on the other cores; finish() waits for the last
-//! block.
+//! still being produced on the other cores. close() waits for the last
+//! block, or writes the ranges itself with --no-threads.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -167,7 +167,8 @@ pub struct OutputFile {
     len: usize,
     tx: Option<Sender<(usize, usize)>>,
     threads: Vec<JoinHandle<io::Result<()>>>,
-    /// The partial pages at queued ranges' ends, written by finish().
+    /// Partial pages, or all queued ranges with --no-threads, written
+    /// by close().
     edges: Mutex<Vec<(usize, usize)>>,
 }
 
@@ -194,7 +195,8 @@ impl OutputFile {
         let (tx, rx) = channel::<(usize, usize)>();
         let rx = Arc::new(Mutex::new(rx));
         let shared = SharedBuf { ptr: buf, len };
-        let threads = (0..WRITERS)
+        let writers = if rayon::current_num_threads() == 1 { 0 } else { WRITERS };
+        let threads = (0..writers)
             .map(|_| {
                 let file = Arc::clone(&file);
                 let rx = Arc::clone(&rx);
@@ -228,10 +230,14 @@ impl OutputFile {
     /// must be final.
     pub fn queue(&self, off: usize, len: usize) {
         debug_assert!(off + len <= self.len);
+        if self.threads.is_empty() {
+            self.edges.lock().unwrap().push((off, len));
+            return;
+        }
         let tx = self.tx.as_ref().unwrap();
         let end = off + len;
         // The whole pages go to the writers; the partial ones at either
-        // end wait for finish(), since a neighboring range may still be
+        // end wait for close(), since a neighboring range may still be
         // written into the same pages.
         let lo = off.next_multiple_of(PAGE).min(end);
         let hi = (end / PAGE * PAGE).max(lo);
@@ -246,7 +252,7 @@ impl OutputFile {
         let mut pos = lo;
         while pos < hi {
             let n = BLOCK.min(hi - pos);
-            // A closed channel means a writer failed; finish() reports it.
+            // A closed channel means a writer failed. close() reports it.
             let _ = tx.send((pos, n));
             pos += n;
         }
