@@ -4,7 +4,9 @@
 #![allow(non_upper_case_globals)]
 
 mod output;
+mod prefix;
 
+use crate::arch::Target;
 use crate::chunks::OutputSectionId;
 use std::ops::Range;
 
@@ -59,4 +61,65 @@ impl Sections {
             (".debug_addr", &mut self.addr),
         ]
     }
+}
+
+fn read32<E: Target>(data: &[u8], offset: usize) -> Option<u32> {
+    Some(E::read_u32(data.get(offset..)?.get(..4)?))
+}
+
+// A contribution's format controls its section offsets and initial
+// length, independently of the target's address size.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum Format {
+    #[default]
+    Dwarf32,
+    Dwarf64,
+}
+
+impl Format {
+    fn len_size(self) -> usize {
+        match self {
+            Self::Dwarf32 => 4,
+            Self::Dwarf64 => 12,
+        }
+    }
+
+    fn offset_size(self) -> usize {
+        match self {
+            Self::Dwarf32 => 4,
+            Self::Dwarf64 => 8,
+        }
+    }
+
+    fn read<E: Target>(self, data: &[u8], at: usize) -> Option<usize> {
+        match self {
+            Self::Dwarf32 => Some(read32::<E>(data, at)? as usize),
+            Self::Dwarf64 => usize::try_from(E::read_u64(data.get(at..)?.get(..8)?)).ok(),
+        }
+    }
+}
+
+// The length excludes the initial length field itself. Values in the
+// reserved range are invalid except for the DWARF64 escape.
+fn contribution<E: Target>(data: &[u8], min: usize) -> Option<(Format, usize)> {
+    let (fmt, len) = match read32::<E>(data, 0)? {
+        u32::MAX => (Format::Dwarf64, Format::Dwarf64.read::<E>(data, 4)?),
+        0xfffffff0.. => return None,
+        n => (Format::Dwarf32, n as usize),
+    };
+    let size = fmt.len_size().checked_add(len)?;
+    (len >= min && size <= data.len()).then_some((fmt, size))
+}
+
+// Section offsets can exceed 4 GiB. Keep CU-relative DIE offsets and
+// the per-CU index narrow, even for DWARF64.
+fn unit_size<E: Target>(data: &[u8]) -> Option<(Format, usize)> {
+    let (fmt, size) = contribution::<E>(data, 0)?;
+    let body = &data[fmt.len_size()..size];
+    (size <= u32::MAX as usize
+        && body.len() >= 5 + fmt.offset_size()
+        && E::read_u16(body) == 5
+        && body[2] == crate::elf::DW_UT_compile as u8
+        && matches!(body[3], 4 | 8))
+    .then_some((fmt, size))
 }
