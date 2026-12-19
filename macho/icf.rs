@@ -425,7 +425,12 @@ const KEY: [u8; 16] = *b"mold-macho-icf!!";
 /// instead). Every candidate is in __TEXT,__text, so unlike mold's the
 /// section flags are left out: ld-prime folds functions whose sections
 /// differ only in attributes such as S_ATTR_NO_DEAD_STRIP.
-fn compute_digest<E: Target>(ctx: &Context<E>, cand_index: &[usize], id: usize) -> Digest {
+fn compute_digest<E: Target>(
+    ctx: &Context<E>,
+    cand_index: &[usize],
+    id: usize,
+    edges: &mut Vec<u32>,
+) -> Digest {
     let isec = &ctx.isecs[id];
     let mut h = SipHash13_128::new(&KEY);
     h.update(&isec.size.to_ne_bytes());
@@ -440,7 +445,10 @@ fn compute_digest<E: Target>(ctx: &Context<E>, cand_index: &[usize], id: usize) 
         // A candidate edge contributes nothing to the base; the
         // rounds fold in the target's evolving digest.
         match edge {
-            Edge::Candidate(_) => h.update(b"c"),
+            Edge::Candidate(i) => {
+                h.update(b"c");
+                edges.push(i as u32);
+            }
             Edge::Isec(i, v) => {
                 h.update(b"i");
                 h.update(&i.to_ne_bytes());
@@ -511,90 +519,66 @@ fn hash_dwarf_cfi<E: Target>(ctx: &Context<E>, h: &mut SipHash13_128, fde: &FdeR
     hash_record(h, &buf[4..]);
 }
 
-/// Calls `f` with the candidate index of each candidate that candidate
-/// `id` references.
-fn for_each_edge<E: Target>(
-    ctx: &Context<E>,
-    cand_index: &[usize],
-    id: usize,
-    mut f: impl FnMut(u32),
-) {
-    let obj = ctx.isecs[id].file as usize;
-    for rel in ctx.isecs[id].rels(&ctx.objs[obj]) {
-        if let Edge::Candidate(c) = edge_target(ctx, cand_index, obj, rel).0 {
-            f(c as u32);
-        }
-    }
-}
+/// Keep the edges of consecutive candidates together. A block is
+/// large enough to amortize allocation and small enough to distribute
+/// the work of hashing the candidates across cores.
+const BLOCK_SIZE: usize = 256;
 
-/// The candidate edges in CSR form: candidate i's edges are
-/// values[indices[i]..indices[i + 1]]. The propagation loop is the hot
-/// path; a single contiguous array keeps it cache-friendly, where a
-/// Vec<Vec<u32>> would chase one heap allocation per candidate.
+/// The candidate edges of one block in CSR form. The edges of its
+/// ith candidate are values[indices[i]..indices[i + 1]].
 struct Edges {
     values: Vec<u32>,
     indices: Vec<u32>,
 }
 
-/// Builds the graph whose vertices are the candidates and whose edges
-/// are their references to other candidates, as mold's gather_edges.
-fn gather_edges<E: Target>(ctx: &Context<E>, cand_index: &[usize], candidates: &[usize]) -> Edges {
-    // Count the outgoing edges of each vertex and turn the counts into
-    // starting indices with a prefix sum. The extra entry at the end
-    // makes indices[i + 1] valid for every vertex.
-    let mut indices = vec![0u32; candidates.len() + 1];
-    indices[..candidates.len()]
-        .par_iter_mut()
-        .zip(candidates)
-        .for_each(|(count, &id)| for_each_edge(ctx, cand_index, id, |_| *count += 1));
-    let mut sum = 0u32;
-    for count in &mut indices {
-        let next = sum.checked_add(*count).expect("too many ICF edges");
-        *count = sum;
-        sum = next;
-    }
-
-    let mut values = vec![0; *indices.last().unwrap() as usize];
-    // Split at vertex boundaries so each task owns a disjoint slice of
-    // the edge array.
-    rayon::iter::split((0..candidates.len(), values.as_mut_slice()), |(range, out)| {
-        if range.len() <= 1 {
-            return ((range, out), None);
-        }
-        let mid = range.start + range.len() / 2;
-        let (left, right) = out.split_at_mut((indices[mid] - indices[range.start]) as usize);
-        ((range.start..mid, left), Some((mid..range.end, right)))
-    })
-    .for_each(|(range, out)| {
-        let mut i = 0;
-        for vertex in range {
-            for_each_edge(ctx, cand_index, candidates[vertex], |edge| {
-                out[i] = edge;
-                i += 1;
-            });
-        }
-    });
-
-    Edges { values, indices }
+/// Gather candidate edges while hashing the relocations so each
+/// target is looked up just once. The propagation rounds use the
+/// blocks directly, without copying the edges into a single array.
+fn compute_digests<E: Target>(
+    ctx: &Context<E>,
+    cand_index: &[usize],
+    candidates: &[usize],
+) -> (Vec<Digest>, Vec<Edges>) {
+    let mut digests = vec![Digest::default(); candidates.len()];
+    let edges = digests
+        .par_chunks_mut(BLOCK_SIZE)
+        .zip(candidates.par_chunks(BLOCK_SIZE))
+        .map(|(block, ids)| {
+            let mut values = Vec::new();
+            let mut indices = Vec::with_capacity(ids.len() + 1);
+            indices.push(0);
+            for (digest, &id) in block.iter_mut().zip(ids) {
+                *digest = compute_digest(ctx, cand_index, id, &mut values);
+                indices.push(u32::try_from(values.len()).expect("too many ICF edges"));
+            }
+            Edges { values, indices }
+        })
+        .collect();
+    (digests, edges)
 }
 
-/// Computes the next-round digest of each vertex by hashing its current
-/// digest and the current digests of the vertices it refers to, so its
-/// nth-round digest is a hash of its unfolding into a tree of depth n.
-/// Content is hashed exactly once, in compute_digest; a round mixes
-/// only fixed-size digests, through SipHash's aligned 8-byte
-/// fast path, so a round is cheap however many rounds are needed.
-fn propagate(cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &Edges) {
-    next.par_iter_mut().enumerate().for_each(|(i, out)| {
-        let mut h = SipHash13_128::new(&KEY);
-        cur[i].update(&mut h);
-        let begin = edges.indices[i] as usize;
-        let end = edges.indices[i + 1] as usize;
-        for &j in &edges.values[begin..end] {
-            cur[j as usize].update(&mut h);
-        }
-        *out = finish_digest(h);
-    });
+/// Hash the current digest of each vertex and those of the vertices
+/// it refers to. A vertex without outgoing edges never needs another
+/// hash: compute_digest already included all of its references.
+fn propagate(cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &[Edges]) {
+    next.par_chunks_mut(BLOCK_SIZE).zip(cur.par_chunks(BLOCK_SIZE)).zip(edges).for_each(
+        |((out, block), edges)| {
+            for (i, digest) in out.iter_mut().enumerate() {
+                let begin = edges.indices[i] as usize;
+                let end = edges.indices[i + 1] as usize;
+                if begin == end {
+                    *digest = block[i];
+                    continue;
+                }
+                let mut h = SipHash13_128::new(&KEY);
+                block[i].update(&mut h);
+                for &j in &edges.values[begin..end] {
+                    cur[j as usize].update(&mut h);
+                }
+                *digest = finish_digest(h);
+            }
+        },
+    );
     std::mem::swap(cur, next);
 }
 
@@ -661,30 +645,32 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
     t.stop();
 
     let mut t = ctx.timer("icf-rounds");
-    let mut digests: Vec<Digest> =
-        candidates.par_iter().map(|&id| compute_digest(ctx, &cand_index, id)).collect();
-    let edges = gather_edges(ctx, &cand_index, &candidates);
+    let (mut digests, edges) = compute_digests(ctx, &cand_index, &candidates);
 
-    // Refine until the number of equivalence classes stops growing, as
-    // mold does. Counting the classes costs about as much as a
-    // propagation, so propagate three times per count (mold's ratio).
-    // count_num_classes inserts every digest into the reused DigestMap,
-    // which counts distinct digests and elects each class's leader in
-    // one pass, so no sort is needed here or afterward. Classes only
-    // ever split, so the count is monotone and the loop terminates.
+    // Classes can only split. Stop if each function already has a
+    // unique digest, or no function refers to another candidate.
     let mut map = DigestMap::new(candidates.len());
-    let mut scratch = vec![Digest::default(); digests.len()];
-    let mut num_classes = usize::MAX;
-    loop {
-        propagate(&mut digests, &mut scratch, &edges);
-        propagate(&mut digests, &mut scratch, &edges);
-        propagate(&mut digests, &mut scratch, &edges);
-
-        let n = count_num_classes(&digests, &mut map);
-        if n == num_classes {
-            break;
+    let mut num_classes = count_num_classes(&digests, &mut map);
+    if num_classes == candidates.len() {
+        return;
+    }
+    if edges.iter().any(|block| !block.values.is_empty()) {
+        // Counting the classes costs about as much as a propagation,
+        // so propagate three times per count (mold's ratio).
+        let mut scratch = vec![Digest::default(); digests.len()];
+        loop {
+            propagate(&mut digests, &mut scratch, &edges);
+            propagate(&mut digests, &mut scratch, &edges);
+            propagate(&mut digests, &mut scratch, &edges);
+            let n = count_num_classes(&digests, &mut map);
+            if n == candidates.len() {
+                return;
+            }
+            if n == num_classes {
+                break;
+            }
+            num_classes = n;
         }
-        num_classes = n;
     }
     t.stop();
 

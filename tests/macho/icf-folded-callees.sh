@@ -12,3 +12,22 @@ int main() { return mid<1>(1) + mid<2>(2) != 10; }
 EOF
 $CXX --ld-path=$mold -o $t/exe $t/a.o
 $RUN $t/exe
+
+# A difference at a leaf must propagate through every caller, including
+# callers in another batch of candidates. Only three distinct chains
+# should remain.
+awk 'BEGIN {
+  for (i = 0; i < 60; i++)
+    printf "int f0_%d(void) { return %d; }\n", i, i%3
+  for (n = 1; n <= 8; n++)
+    for (i = 0; i < 60; i++)
+      printf "int f%d_%d(void) { return f%d_%d(); }\n", n, i, n-1, i
+  print "int main(void) {"
+  for (i = 0; i < 60; i++)
+    printf "  if (f8_%d() != %d) return 1;\n", i, i%3
+  print "  return 0; }"
+}' | $CC -fvisibility=hidden -O0 -c -xc - -o $t/chains.o
+$CC --ld-path=$mold -o $t/chains $t/chains.o -Wl,-deduplicate
+$RUN $t/chains
+nm $t/chains > $t/nm
+[ "$(awk '/ _f8_/ {print $1}' $t/nm | sort -u | wc -l)" -eq 3 ]
