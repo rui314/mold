@@ -47,3 +47,26 @@ EOF2
 
 [ "$(layout $t/a.dylib)" = '0 4 - _alpha _al _bar _foobar _foo _fo _sym_a _sym_b _sym_ _zeta _' ]
 [ "$(layout $t/b.dylib)" = '0 12 - afirst mid zfirst' ]
+
+# A trie large enough to write in parallel, with child offsets of
+# different ULEB widths. Check the names and addresses dyld sees
+# against the symbol table.
+python3 - <<'EOF2' | $CC -c -xassembler - -o $t/large.o
+print('.data')
+for i in range(4096):
+    name = f'_item_{i}_with_a_long_suffix'
+    print(f'.globl {name}\n{name}: .long {i}')
+EOF2
+$CC --ld-path=$mold -shared -o $t/large.dylib $t/large.o
+dyld_info -exports $t/large.dylib > $t/exports
+python3 - $t/large.dylib $t/exports <<'EOF2'
+import macho, sys
+syms = {s.name: s.value for s in macho.MachO(sys.argv[1]).symbols() if s.name.startswith(b'_item_')}
+exports = {}
+for line in open(sys.argv[2], 'rb'):
+    if b'_item_' in line:
+        addr, name = line.split()
+        exports[name] = int(addr, 16)
+assert len(syms) == 4096
+assert exports == syms
+EOF2

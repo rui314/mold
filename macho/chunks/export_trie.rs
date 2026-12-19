@@ -75,12 +75,34 @@ struct TrieNode {
     children: Vec<(&'static [u8], Self)>,
     /// The exported symbol ending here, if any.
     export: Option<Export>,
-    /// Pre-order index, assigned by number_nodes; lets the later passes
-    /// name a child by index without a pointer hash map.
-    index: u32,
-    /// Node count of this subtree (including this node), so that
-    /// number_nodes can hand every subtree a disjoint slot range.
-    size: u32,
+    /// Byte range of this node in the output, excluding its children.
+    offset: u32,
+    end: u32,
+}
+
+impl TrieNode {
+    /// A node follows its children, so their offsets have known ULEB
+    /// widths. The root comes first instead and ld-prime reserves the
+    /// maximum width (5 bytes for a u32) for each of its child offsets.
+    fn encoded_size(&self, root: bool) -> u32 {
+        let terminal = self.export.map_or(0, Export::terminal_size);
+        let mut size = uleb_size(terminal as u64) + terminal + 1;
+        for (label, child) in &self.children {
+            let width = if root { 5 } else { uleb_size(child.offset as u64) };
+            size += label.len() + 1 + width;
+        }
+        size as u32
+    }
+
+    /// Lay out a subtree in post-order and return the next free offset.
+    fn place(&mut self, mut off: u32) -> u32 {
+        for (_, child) in &mut self.children {
+            off = child.place(off);
+        }
+        self.offset = off;
+        self.end = off + self.encoded_size(false);
+        self.end
+    }
 }
 
 /// Builds the subtrie for a sorted run of names that all share their
@@ -108,7 +130,10 @@ fn build_trie(names: &[(&'static [u8], Export)], depth: usize) -> TrieNode {
         rest = &rest[n..];
     }
     let build_child = |group: &&[(&'static [u8], Export)]| {
-        let first = group[0].0;
+        let (first, export) = group[0];
+        if group.len() == 1 {
+            return (&first[depth..], TrieNode { export: Some(export), ..Default::default() });
+        }
         let last = group[group.len() - 1].0;
         let common =
             depth + first[depth..].iter().zip(&last[depth..]).take_while(|(a, b)| a == b).count();
@@ -126,9 +151,8 @@ fn build_trie(names: &[(&'static [u8], Export)], depth: usize) -> TrieNode {
 /// symbols. It is a radix tree; each node holds an optional terminal
 /// payload (flags and the symbol's image-relative address, both ULEB128)
 /// and edges labeled with NUL-terminated string fragments pointing at
-/// child nodes by ULEB128 offset within the trie. The nodes are laid out
-/// in ld-prime's order (see place_nodes), then the trie is padded to 8
-/// bytes.
+/// child nodes by ULEB128 offset within the trie. The root comes first,
+/// followed by its subtrees in label order, then padding to 8 bytes.
 pub fn encode_export_trie<E: Target>(ctx: &Context<E>, sorted_globals: &[SymbolId]) -> Vec<u8> {
     // An image no dyld loads has no one to look its symbols up:
     // ld-prime writes no trie at all, even with the dyld info
@@ -144,10 +168,15 @@ pub fn encode_export_trie<E: Target>(ctx: &Context<E>, sorted_globals: &[SymbolI
     }
 
     let mut root = build_trie(&exports, 0);
-    let nodes = number_nodes(&mut root);
-    let placement = place_nodes(&nodes);
-    let mut buf = write_nodes(&nodes, &placement);
-    buf.resize(buf.len().next_multiple_of(8), 0);
+    let root_size = root.encoded_size(true);
+    let mut size = root_size;
+    for (_, child) in &mut root.children {
+        size = child.place(size);
+    }
+    let mut buf = vec![0; (size as usize).next_multiple_of(8)];
+    let (header, subtrees) = buf[..size as usize].split_at_mut(root_size as usize);
+    write_node(&root, header);
+    write_children(&root.children, root_size, subtrees);
     buf
 }
 
@@ -195,146 +224,31 @@ fn exports<E: Target>(
         .collect()
 }
 
-/// Numbers the trie's nodes in pre-order (TrieNode::index), sorting each
-/// node's children by label, and returns them in that order. Two
-/// parallel passes in mold's prefix-sum shape: count every subtree, then
-/// each subtree stores its pre-order run into its own disjoint slot
-/// range of one preallocated array - no appending or copying, and the
-/// pre-order index is simply the slot number. Fan-out happens at nodes
-/// with many children (the second level: every Mach-O name starts with
-/// '_', so the root has one child).
-fn number_nodes(root: &mut TrieNode) -> Vec<&TrieNode> {
-    const FANOUT: usize = 8;
-    fn count(node: &mut TrieNode) -> u32 {
-        node.children.sort_by(|a, b| a.0.cmp(b.0));
-        let below: u32 = if node.children.len() >= FANOUT {
-            node.children.par_iter_mut().map(|(_, c)| count(c)).sum()
-        } else {
-            node.children.iter_mut().map(|(_, c)| count(c)).sum()
-        };
-        node.size = 1 + below;
-        node.size
+/// The children of a node occupy consecutive ranges of the output.
+/// Split large runs between threads, writing small subtrees in order.
+fn write_children(children: &[(&[u8], TrieNode)], mut start: u32, mut buf: &mut [u8]) {
+    if buf.len() >= 64 * 1024 && children.len() > 1 {
+        let (left, right) = children.split_at(children.len() / 2);
+        let mid = left.last().unwrap().1.end;
+        let (a, b) = buf.split_at_mut((mid - start) as usize);
+        rayon::join(|| write_children(left, start, a), || write_children(right, mid, b));
+        return;
     }
-    // The nodes as raw pointers until every index is stamped, which
-    // borrows them mutably.
-    struct Slots(*mut *const TrieNode);
-    unsafe impl Sync for Slots {}
-    fn fill(node: &mut TrieNode, base: u32, slots: &Slots) {
-        node.index = base;
-        // SAFETY: every subtree owns [base, base+size), the ranges are
-        // disjoint by construction of the prefix sums below, and the
-        // array holds exactly root.size slots.
-        unsafe { *slots.0.add(base as usize) = node };
-        if node.children.len() >= FANOUT {
-            let mut b = base + 1;
-            let bases: Vec<u32> = node
-                .children
-                .iter()
-                .map(|(_, c)| {
-                    let x = b;
-                    b += c.size;
-                    x
-                })
-                .collect();
-            node.children.par_iter_mut().zip(bases).for_each(|((_, c), cb)| fill(c, cb, slots));
-        } else {
-            let mut b = base + 1;
-            for (_, c) in &mut node.children {
-                fill(c, b, slots);
-                b += c.size;
-            }
-        }
+
+    for (_, node) in children {
+        let subtree = buf.split_off_mut(..(node.end - start) as usize).unwrap();
+        let (kids, dst) = subtree.split_at_mut((node.offset - start) as usize);
+        write_children(&node.children, start, kids);
+        write_node(node, dst);
+        start = node.end;
     }
-    let total = count(root) as usize;
-    let mut nodes: Vec<*const TrieNode> = vec![std::ptr::null(); total];
-    fill(root, 0, &Slots(nodes.as_mut_ptr()));
-    // SAFETY: fill stored a pointer to every node of `root`, which
-    // stays borrowed, and unchanged, as long as the references live.
-    nodes.into_iter().map(|p| unsafe { &*p }).collect()
-}
-
-/// Where place_nodes puts the nodes: each one's offset and size, by
-/// pre-order index, the nodes in file order, and the trie's size.
-struct Placement {
-    offs: Vec<u32>,
-    sizes: Vec<u32>,
-    order: Vec<u32>,
-    total: u32,
-}
-
-/// Places the trie's nodes, given in pre-order, as ld-prime lays them
-/// out. The root comes first, with room for each child offset at its
-/// widest (5 bytes, a u32's ULEB128) since it is written before its
-/// children are placed; the unused bytes stay zero after its last edge.
-/// The other nodes follow in post-order, a node after its subtrees, so
-/// its children's offsets and thus its own size are known when it is
-/// placed.
-fn place_nodes(nodes: &[&TrieNode]) -> Placement {
-    // Each node's size apart from its child-offset ULEBs, and the
-    // pre-order indices of its children: a pure per-node map.
-    let (fixed, kids): (Vec<usize>, Vec<Vec<u32>>) = nodes
-        .par_iter()
-        .map(|node| {
-            let terminal_size = node.export.map_or(0, Export::terminal_size);
-            let mut f = uleb_size(terminal_size as u64) + terminal_size + 1;
-            let mut k = Vec::with_capacity(node.children.len());
-            for (label, child) in &node.children {
-                f += label.len() + 1;
-                k.push(child.index);
-            }
-            (f, k)
-        })
-        .unzip();
-
-    let mut offs = vec![0u32; nodes.len()];
-    let mut sizes = vec![0u32; nodes.len()];
-    let mut order = Vec::with_capacity(nodes.len());
-    sizes[0] = (fixed[0] + 5 * kids[0].len()) as u32;
-    order.push(0);
-    let mut off = sizes[0];
-    // An explicit stack of (node, next child to visit): tries of long
-    // mangled names nest deeply.
-    let mut stack: Vec<(usize, usize)> = Vec::new();
-    for &top in &kids[0] {
-        stack.push((top as usize, 0));
-        while let Some(&(node, next)) = stack.last() {
-            if let Some(&child) = kids[node].get(next) {
-                stack.last_mut().unwrap().1 += 1;
-                stack.push((child as usize, 0));
-                continue;
-            }
-            stack.pop();
-            let edges: usize = kids[node].iter().map(|&c| uleb_size(offs[c as usize] as u64)).sum();
-            offs[node] = off;
-            sizes[node] = (fixed[node] + edges) as u32;
-            order.push(node as u32);
-            off += sizes[node];
-        }
-    }
-    Placement { offs, sizes, order, total: off }
-}
-
-/// Writes the placed nodes, each on a core of its own into its slice of
-/// the trie: on a big Rust debug link the trie is tens of MB.
-fn write_nodes(nodes: &[&TrieNode], placement: &Placement) -> Vec<u8> {
-    let mut buf = vec![0u8; placement.total as usize];
-    // The nodes' slices, cut off one after another in file order.
-    let mut rest = buf.as_mut_slice();
-    let slices: Vec<(&TrieNode, &mut [u8])> = (placement.order.iter())
-        .map(|&i| {
-            let size = placement.sizes[i as usize] as usize;
-            (nodes[i as usize], rest.split_off_mut(..size).unwrap())
-        })
-        .collect();
-    slices.into_par_iter().for_each(|(node, dst)| write_node(node, &placement.offs, dst));
-    buf
 }
 
 /// Writes a node: its terminal - its size, then the export's flags and
 /// address, or a re-export's flags, ordinal and name - or a 0, then the
 /// count of its edges, each a NUL-terminated label and the child's
-/// offset in `offs`.
-fn write_node(node: &TrieNode, offs: &[u32], dst: &mut [u8]) {
+/// offset in the trie.
+fn write_node(node: &TrieNode, dst: &mut [u8]) {
     let mut p = 0;
     match node.export {
         Some(export @ Export::Addr { flags, addr }) => {
@@ -363,8 +277,8 @@ fn write_node(node: &TrieNode, offs: &[u32], dst: &mut [u8]) {
         p += label.len();
         dst[p] = 0;
         p += 1;
-        p += write_uleb(&mut dst[p..], offs[child.index as usize] as u64);
+        p += write_uleb(&mut dst[p..], child.offset as u64);
     }
     // The root's unused reserved offset bytes stay zero.
-    debug_assert!(if node.index == 0 { p <= dst.len() } else { p == dst.len() });
+    debug_assert!(if node.offset == 0 { p <= dst.len() } else { p == dst.len() });
 }
