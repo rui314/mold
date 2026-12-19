@@ -881,16 +881,7 @@ pub fn has_lto_obj<E: Target>(ctx: &Context<E>) -> bool {
 pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     let objects = crate::lto::run_plugin(ctx);
     retire_bitcode_placeholders(ctx);
-
-    for crate::lto::LtoObject { name, mtime, data } in objects {
-        // An output of x86_64h bitcode is an x86_64h object: ld-prime
-        // warns of it in an x86_64 link as of an input.
-        let mf = MappedFile::from_bytes(name, mold_common::mem::leak_bytes(data), mtime);
-        if !crate::reader::is_foreign(ctx, mf) {
-            let i = input_files::parse_object(ctx, mf);
-            ctx.objs[i].origin = ObjectOrigin::LtoOutput;
-        }
-    }
+    crate::reader::load_lto_objects(ctx, objects);
 }
 
 /// A single LTO output can contain definitions from both hidden

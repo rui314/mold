@@ -1192,7 +1192,7 @@ fn read_file<E: Target>(
 /// warning - an archive member too, whether the link needs it or not.
 /// -allow_sub_type_mismatches has it take one of another subtype with
 /// a warning instead.
-pub(crate) fn is_foreign<E: Target>(ctx: &Context<E>, mf: &MappedFile) -> bool {
+fn is_foreign<E: Target>(ctx: &Context<E>, mf: &MappedFile) -> bool {
     let Some(arch) = filetype::foreign_arch::<E>(mf) else { return false };
     if ctx.args.allow_sub_type_mismatches && filetype::is_subtype_mismatch::<E>(mf) {
         let name = filetype::without_fat_arch(path_bytes(&mf.name));
@@ -1440,6 +1440,24 @@ fn collect_archive_members<E: Target>(
                 mf.name.display()
             ),
         }
+    }
+}
+
+/// Feed the objects libLTO compiled back through the regular reader.
+/// ThinLTO can return a whole batch of them.
+pub fn load_lto_objects<E: Target>(ctx: &mut Context<E>, objects: Vec<crate::lto::LtoObject>) {
+    let mut pending = Vec::with_capacity(objects.len());
+    for crate::lto::LtoObject { name, mtime, data } in objects {
+        let mf = MappedFile::from_bytes(name, mold_common::mem::leak_bytes(data), mtime);
+        if !is_foreign(ctx, mf) {
+            let priority = ctx.next_priority();
+            pending.push(PendingObject { mf, alive: true, hidden: false, priority });
+        }
+    }
+    let first = ctx.objs.len();
+    load_pending(ctx, pending);
+    for obj in &mut ctx.objs[first..] {
+        obj.origin = input_files::ObjectOrigin::LtoOutput;
     }
 }
 

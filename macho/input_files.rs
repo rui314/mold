@@ -1234,7 +1234,7 @@ pub(crate) fn standard_section_flags(segname: &[u8], sectname: &[u8]) -> Option<
 
 /// An object file parsed in isolation: all cross-references are local
 /// indices, so staging runs in parallel across files with no shared
-/// state; `integrate_object` rebases them into the global arenas.
+/// state. `integrate_objects` rebases them into the global arenas.
 /// `stage_object` builds it; the fields mean what ObjectFile's do.
 pub struct StagedObject {
     pub mf: &'static MappedFile,
@@ -2288,8 +2288,7 @@ fn arena_bases<E: Target>(ctx: &Context<E>, staged: &[StagedObject]) -> Vec<Aren
 /// arena_bases), so the rebasing of indices - the actual work - runs on
 /// all cores, and so does moving the rebased vectors into the global
 /// arenas. `ids` are the symbols interned for the batch's globals, in
-/// object order. Subsections, unwind records, CIEs and FDEs end up
-/// where integrate_object, one object at a time, would put them.
+/// object order.
 pub fn integrate_objects<E: Target>(
     ctx: &mut Context<E>,
     mut staged: Vec<StagedObject>,
@@ -2387,33 +2386,6 @@ fn append_in_parallel<T: Send>(v: &mut Vec<T>, parts: impl Iterator<Item = Vec<T
     });
     // SAFETY: every slot of the ranges was written above.
     unsafe { v.set_len(old_len + lens.iter().sum::<usize>()) };
-}
-
-/// Appends a staged object to the global arenas, rebasing its local
-/// indices and interning its symbol names: integrate_objects for a
-/// batch of one, done serially.
-fn integrate_object<E: Target>(ctx: &mut Context<E>, mut staged: StagedObject) -> usize {
-    let obj_idx = ctx.objs.len();
-    let first_local = ctx.symbols.syms.len();
-    ctx.symbols.syms.extend(staged.local_names.iter().map(|name| Symbol::new(name)));
-    let globals = staged.globals.iter().map(|&(name, _)| ctx.symbols.intern(name));
-    let syms = staged.symbol_ids(first_local, globals);
-    staged.set_unwind_ranges(ctx.unwind_records.len());
-    staged.rebase(obj_idx, ctx.isecs.len(), ctx.cies.len(), ctx.fdes.len(), &syms);
-    ctx.isecs.append(&mut staged.isecs);
-    ctx.unwind_records.append(&mut staged.unwind);
-    ctx.cies.append(&mut staged.cies);
-    ctx.fdes.append(&mut staged.fdes);
-    ctx.objs.push(staged.into_object_file(syms, &mut ctx.symbols));
-    obj_idx
-}
-
-/// Parses one object and adds it to the link immediately, as a live one.
-pub fn parse_object<E: Target>(ctx: &mut Context<E>, mf: &'static MappedFile) -> usize {
-    let priority = ctx.next_priority();
-    let kept_fdes = KeptFdes::of(&ctx.args);
-    let staged = stage_object::<E>(mf, true, false, priority, ctx.args.relocatable, kept_fdes);
-    integrate_object(ctx, staged)
 }
 
 fn symbol_name(strtab: &'static [u8], msym: &MachSym) -> &'static [u8] {
