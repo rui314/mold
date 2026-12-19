@@ -107,6 +107,9 @@ pub struct Context<E: Target> {
     /// Files already loaded, so a library named twice (command line
     /// plus auto-link) is read once.
     pub visited_files: std::collections::HashSet<std::path::PathBuf>,
+    /// Files a library option named, including auto-link options,
+    /// distinct from the files read through -filelist.
+    pub named_libraries: hashbrown::HashSet<&'static std::path::Path>,
     /// Under -dependency_info, the files of the libraries loaded as
     /// another's re-exports, as found (see load_reexports).
     pub reexport_files: Vec<std::path::PathBuf>,
@@ -267,6 +270,7 @@ impl<E: Target> Context<E> {
             lto_objs: 0..0,
             lto_inputs: Vec::new(),
             visited_files: std::collections::HashSet::new(),
+            named_libraries: hashbrown::HashSet::new(),
             reexport_files: Vec::new(),
             missing_files: Default::default(),
             processed_linker_options: std::collections::HashSet::new(),

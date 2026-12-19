@@ -205,7 +205,12 @@ pub fn read_input_files<E: Target>(ctx: &mut Context<E>) {
             Ok(mf) if matches!(arg, InputArg::BundleLoader(_)) => {
                 load_bundle_loader(ctx, mf, rc, &mut queue)
             }
-            Ok(mf) => read_file(ctx, mf, rc, &mut queue),
+            Ok(mf) => {
+                if matches!(arg, InputArg::Library(..)) {
+                    ctx.named_libraries.insert(&mf.name);
+                }
+                read_file(ctx, mf, rc, &mut queue);
+            }
             Err(e) => error!("{}", unreadable_file(&path, &e)),
         }
     }
@@ -226,19 +231,11 @@ fn warn_duplicate_libraries<E: Target>(ctx: &Context<E>) {
         return;
     }
     let mut seen = std::collections::HashSet::new();
-    let mut seen_files = std::collections::HashSet::new();
     let mut dups = std::collections::BTreeSet::new();
     for arg in &ctx.args.inputs {
         let name = match arg {
             InputArg::Library(_, LibraryName::Framework(_)) => continue,
             InputArg::Library(kind, name) if !seen.insert((kind, name)) => name.as_os_str(),
-            InputArg::File(path) | InputArg::Listed(path)
-                if !seen_files.insert(path)
-                    && MappedFile::open(path)
-                        .is_some_and(|mf| get_file_type(mf) == FileType::Archive) =>
-            {
-                path.as_os_str()
-            }
             _ => continue,
         };
         dups.insert(format!("'{}'", name.display()));
@@ -1109,18 +1106,37 @@ fn read_file<E: Target>(
     rc: ReaderContext,
     out: &mut Vec<PendingObject>,
 ) {
-    // A library may be named more than once, on the command line and by
-    // auto-link options; load each file once, as its first naming says
-    // (the first that isn't a public re-export's, for a dylib). An
-    // object file, though, loads as often as it is named, as in
-    // ld-prime: twice over, its globals are duplicate definitions.
-    let ty = get_file_type(mf);
-    let object = matches!(ty, FileType::Object | FileType::LlvmBitcode);
-    if !ctx.visited_files.insert(mf.name.clone()) && !object {
-        name_again(ctx, mf, rc, out);
-        return;
+    let path = mf.name.as_path();
+    let first = ctx.visited_files.insert(mf.name.clone());
+    let (mf, ty) = match get_file_type(mf) {
+        FileType::Fat => match filetype::fat_slice::<E>(&ctx.args, mf) {
+            Some(slice) => (slice, get_file_type(slice)),
+            None => {
+                if first {
+                    input_files::warn_fat_missing_arch(ctx, mf);
+                }
+                return;
+            }
+        },
+        ty => (mf, ty),
+    };
+
+    // An object loads each time it is named. So does an archive in
+    // a -filelist, independently of any library option for the same
+    // file. library_namings has already combined repeated library
+    // options. An auto-link option loads an archive only if no other
+    // library option has. Apply these rules to the selected slice.
+    match ty {
+        FileType::Object | FileType::LlvmBitcode => {}
+        FileType::Archive => {
+            if rc.autolinked && !ctx.named_libraries.insert(path) {
+                return;
+            }
+        }
+        _ if !first => return,
+        _ => {}
     }
-    if !matches!(ty, FileType::Archive | FileType::Fat) {
+    if ty != FileType::Archive {
         input_files::trace_file(ctx, path_bytes(&mf.name));
     }
     if matches!(ty, FileType::Object | FileType::Dylib) && is_foreign(ctx, mf) {
@@ -1154,31 +1170,11 @@ fn read_file<E: Target>(
         FileType::Dylib if rc.merge => merge_dylib(ctx, mf, out),
         FileType::Tapi | FileType::Dylib => load_dylib(ctx, mf, rc),
         FileType::Archive => collect_archive_members(ctx, mf, rc, out),
-        FileType::Fat => match filetype::fat_slice::<E>(&ctx.args, mf) {
-            Some(slice) => read_file(ctx, slice, rc, out),
-            None => input_files::warn_fat_missing_arch(ctx, mf),
-        },
         FileType::LlvmBitcode => {
             crate::lto::read_lto_object(ctx, mf, true);
         }
         FileType::Empty => {}
         _ => refuse_file(mf),
-    }
-}
-
-/// A file named again: a library (or a universal file) is loaded once,
-/// but -force_load of an archive named before loads its members all the
-/// same.
-fn name_again<E: Target>(
-    ctx: &mut Context<E>,
-    mf: &'static MappedFile,
-    rc: ReaderContext,
-    out: &mut [PendingObject],
-) {
-    if rc.force_load && ctx.force_loaded.insert(mf.name.clone()) {
-        for p in out.iter_mut().filter(|p| p.mf.parent.is_some_and(|a| a.name == mf.name)) {
-            p.alive = true;
-        }
     }
 }
 

@@ -31,3 +31,12 @@ $CC --ld-path=$mold $t/main.o -Wl,-force_load,$t/libmixed.a -o $t/forced
 $RUN $t/forced > $t/log
 printf 'constructor\n3\n' > $t/expected
 cmp $t/log $t/expected
+
+# -force_load of an archive already in a file list still loads its
+# bitcode members, even those not needed for symbol resolution.
+lipo -create $t/libunused.a -output $t/libfat.a
+for lib in libunused.a libfat.a; do
+  echo $t/$lib > $t/list
+  $CC --ld-path=$mold $t/empty.o -Wl,-filelist,$t/list,-force_load,$t/$lib -o $t/forced
+  $RUN $t/forced | grep -x constructor
+done

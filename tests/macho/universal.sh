@@ -17,8 +17,30 @@ int main() {
 }
 EOF
 
-$CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o
+> $t/trace
+$CC --ld-path=$mold -o $t/exe $t/fat.o $t/b.o -Wl,-why_load,-trace_file,$t/trace 2> $t/log
 $RUN $t/exe | grep 'Hello world'
+
+# A universal object loads each time it is named. Only archive
+# members belong in the archive trace and the -why_load report.
+not grep -Fq 'fat.o' $t/log
+not grep -Fq 'fat.o' $t/trace
+not $CC --ld-path=$mold -o $t/exe $t/fat.o $t/b.o $t/fat.o 2> $t/dup
+grep -q 'duplicate symbol' $t/dup
+grep -q '_hello' $t/dup
+
+# -force_load takes effect even if a file list also names the
+# archive. With -all_load, both occurrences load the member.
+ar rcs $t/liba.a $t/a.o
+lipo -create $t/liba.a -output $t/libfat.a
+echo $t/libfat.a > $t/list
+echo 'int main() {}' | $CC -o $t/main.o -c -xc -
+$CC --ld-path=$mold -o $t/forced $t/main.o -Wl,-filelist,$t/list,-force_load,$t/libfat.a
+nm $t/forced | grep -q ' T _hello$'
+not $CC --ld-path=$mold -o $t/dup-exe $t/main.o -Wl,-filelist,$t/list,-force_load,$t/libfat.a \
+  -Wl,-all_load 2> $t/dup
+grep -q 'duplicate symbol' $t/dup
+grep -q '_hello' $t/dup
 
 # ld-prime names an object of a fat file in a diagnostic by the fat
 # file's real path, and a member of a fat archive by the archive's,
