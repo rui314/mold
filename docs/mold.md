@@ -528,6 +528,21 @@ point symbol in a script.
 * `--no-build-id`:
   Synonym for `--build-id=none`.
 
+* `--compact-debug`:
+  Reduce the size of DWARF 5 debug information at the cost of extra
+  link time. mold uses shorter encodings for DIE references and offsets
+  and drops address ranges for discarded code.
+  The result is standard DWARF and can also be compressed with
+  `--compress-debug-sections`. This option treats address zero as a marker
+  for discarded code. Use it only if your program has no code at address zero.
+
+  Compaction supports DWARF32 and DWARF64 compilation units smaller
+  than 4 GiB. Each unit retains its input format.
+  mold can leave some or all of the debug information unchanged if it
+  encounters unsupported input or if compaction would increase its size.
+  If mold skips an object file, references from that file to debug
+  information moved in other object files can become invalid.
+
 * `--compress-debug-sections`=[ `zlib` | `zlib-gabi` | `zlib:`_N_ | `zstd` | `zstd:`_N_ | `none` ]:
   Compress DWARF debug info (`.debug_*` sections) using the zlib or zstd
   compression algorithm. `zlib-gabi` is an alias for `zlib`. `zlib:`_N_

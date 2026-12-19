@@ -428,6 +428,10 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // DWARF64. This is to mitigate the possibility of a relocation overflow.
     passes::sort_debug_info_sections(&mut ctx);
 
+    // Group the inputs we cannot compact at the start of each debug
+    // section. compact::run needs final symbol addresses and runs later.
+    let debug = if ctx.args.compact_debug { crate::compact::prepare(&mut ctx) } else { None };
+
     // Type vectors identify compilation units by their order in the output
     // .debug_info section. That order is now fixed, so build the table while the
     // remaining layout passes continue. This stage stops scaling after about 12
@@ -515,6 +519,14 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
 
     // Beyond this point, you can assume that symbol addresses, including
     // their GOT or PLT addresses, have correct final values.
+
+    // Re-encode the relocated DWARF before any optional compression.
+    // Only non-allocated sections change size, so we can update file
+    // offsets without invalidating the symbol addresses we just used.
+    let compacted = debug.and_then(|mut s| crate::compact::run(&mut ctx, &mut s));
+    if compacted.is_some() {
+        filesize = passes::set_osec_offsets(&mut ctx);
+    }
 
     // If --compress-debug-sections is given, compress .debug_* sections
     // using zlib or zstd.

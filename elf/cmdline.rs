@@ -91,6 +91,7 @@ Options:
                               Use colors in diagnostics
   --color-diagnostics         Alias for --color-diagnostics=auto
     --no-color-diagnostics    Alias for --color-diagnostics=never
+  --compact-debug             Reduce the size of DWARF 5 debug information
   --compress-debug-sections=[none,zlib,zlib:0,...,zlib:9,zstd,zstd:1,...,zstd:22]
                               Compress .debug_* sections
   --dc                        Ignored
@@ -539,6 +540,7 @@ pub struct Args {
     pub z_start_stop_visibility_protected: bool,
     pub z_text: bool,
     pub zero_to_bss: bool,
+    pub compact_debug: bool,
     pub compress_debug_sections: DebugCompression,
     pub fat_lto_objects: Option<bool>,
     pub filler: Option<u8>,
@@ -687,6 +689,7 @@ impl Default for Args {
             z_start_stop_visibility_protected: false,
             z_text: false,
             zero_to_bss: false,
+            compact_debug: false,
             compress_debug_sections: DebugCompression::None,
             fat_lto_objects: None,
             filler: None,
@@ -1496,6 +1499,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.execute_only = true;
         } else if cursor.read_flag("zero-to-bss") {
             a.zero_to_bss = true;
+        } else if cursor.read_flag("compact-debug") {
+            a.compact_debug = true;
         } else if read_arg!("compress-debug-sections") {
             a.compress_debug_sections = match arg {
                 "zlib" | "zlib-gabi" => DebugCompression::Zlib(1),

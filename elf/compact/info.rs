@@ -1,13 +1,19 @@
 //! Re-encode each compilation unit (CU) in two passes. We scan its DIEs
 //! to choose encodings and find references, then read them again as we
 //! write the output. This avoids building a tree of DIEs.
+//!
+//! Workers rewrite CUs in parallel, so the final CU offsets are unknown
+//! until all workers finish. Each worker resolves local references and
+//! records the new positions of DIEs needed by other CUs. Once we know
+//! the layout, we can patch the remaining references.
 use super::abbrev::*;
 use super::expr::{self, Reference};
 use super::index::Index;
-use super::{Format, take, uleb};
+use super::{Format, Section, Sections, take, uleb};
 use crate::arch::Target;
 use crate::elf::*;
 use mold_common::leb128::{overwrite_uleb, uleb_size, write_uleb};
+use rayon::prelude::*;
 
 // In DWARF 5 the version, unit type and address size precede
 // debug_abbrev_offset, the last field of a compile unit header.
@@ -327,4 +333,177 @@ impl<'a> Unit<'a> {
         }
         self.fmt.set_length::<E>(self.data, pos)
     }
+}
+
+// All CU offsets are now known. Resolve references from both .debug_info
+// and .debug_loclists.
+fn fix_references<E: Target>(
+    units: &mut [Unit],
+    targets: &Offsets,
+    loclists: &mut Section,
+    prefix: usize,
+) -> Option<()> {
+    let resolve = |old: usize| {
+        if old < prefix {
+            return Some(old);
+        }
+        let i = targets.binary_search_by_key(&old, |x| x.0).ok()?;
+        Some(targets[i].1)
+    };
+    let mut lists = Vec::new();
+    for u in units {
+        for r in u.absolute.drain(..) {
+            patch::<E>(u.data, r.offset, r.size, r.leb, resolve(r.value)?)?;
+        }
+        for mut r in u.locations.drain(..) {
+            if r.absolute {
+                r.value = resolve(r.value)?
+            }
+            lists.push(r);
+        }
+    }
+    // Two attributes can share the same list. Only accept shared
+    // operands when both uses agree on their new value.
+    lists.sort_unstable_by_key(|r| r.offset);
+    let mut end = loclists.prefix;
+    lists.dedup_by_key(|r| (r.offset, r.value, r.size, r.leb));
+    for r in lists {
+        if r.offset < end {
+            return None;
+        }
+        patch::<E>(&mut loclists.data, r.offset, r.size, r.leb, r.value)?;
+        end = r.offset + r.size as usize;
+    }
+    Some(())
+}
+
+fn write_abbreviations<E: Target>(abbrev: &mut Section, units: &mut [Unit]) -> Option<()> {
+    abbrev.data.truncate(abbrev.prefix);
+    let mut previous = None;
+    for u in units {
+        // LTO often shares one input table among many adjacent CUs.
+        // Preserve that sharing when the edits to the table agree.
+        let pos = u.fmt.abbrev_pos();
+        let source = u.fmt.read::<E>(u.data, pos)?;
+        let offset = match previous {
+            Some((src, off)) if src == source && abbrev.data[off..] == u.table.bytes => off,
+            _ => {
+                let off = abbrev.data.len();
+                abbrev.data.extend_from_slice(&u.table.bytes);
+                previous = Some((source, off));
+                off
+            }
+        };
+        u.fmt.write::<E>(u.data, pos, offset)?;
+    }
+    Some(())
+}
+
+pub(super) fn compact<E: Target>(sec: &mut Sections) -> Option<Vec<(usize, usize)>> {
+    let info = &mut sec.info;
+    let abbrev = &mut sec.abbrev;
+    let original = info.data.len();
+    let mut input = std::mem::take(&mut info.data);
+    let (head, mut data) = input.split_at_mut_checked(info.prefix)?;
+
+    // Split the section at CU boundaries before handing it to workers.
+    let mut inputs = Vec::new();
+    while !data.is_empty() {
+        let offset = original - data.len();
+        let (fmt, size) = super::unit_size::<E>(data)?;
+        let unit = data.split_off_mut(..size)?;
+        inputs.push((offset, fmt, unit));
+    }
+    if inputs.is_empty() {
+        return None;
+    }
+    let scan = Scan { lists: &sec.loclists.data };
+    let mut units = inputs
+        .into_par_iter()
+        .map(|(base, fmt, data)| {
+            let addr_size = data[fmt.len_size() + 3] as usize;
+            let offset = fmt.read::<E>(data, fmt.abbrev_pos())?;
+            let table = Table::parse(abbrev.data.get(offset..)?, addr_size, fmt, data.len())?;
+            let mut u = Unit { base, fmt, addr_size, data, table, ..Unit::default() };
+            u.scan::<E>(&scan)?;
+            Some(u)
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    // Sort by the original .debug_info offset of each target DIE.
+    // All targets in a CU then occupy a contiguous slice, so the worker
+    // rewriting that CU can fill in their new offsets without locking.
+    let mut targets: Vec<_> = units
+        .iter()
+        .flat_map(|u| u.absolute.iter().chain(&u.locations))
+        .filter(|r| r.absolute && r.value >= info.prefix)
+        .map(|r| (r.value, 0))
+        .collect();
+    targets.sort_unstable();
+    targets.dedup();
+
+    units.par_iter_mut().try_for_each(Unit::prepare)?;
+
+    // Give each worker a disjoint slice. A recoded attribute may be
+    // longer even when the whole CU shrinks. Only the bytes actually
+    // written are copied to the output file.
+    let capacity = units.iter().try_fold(info.prefix, |n, u| n.checked_add(u.capacity()))?;
+    if capacity > isize::MAX as usize {
+        return None;
+    }
+    info.data = vec![0; capacity];
+    info.data[..info.prefix].copy_from_slice(head);
+    let mut out = &mut info.data[info.prefix..];
+    let mut rest = targets.as_mut_slice();
+
+    // Each job owns a slice of the output buffer and the reference
+    // targets that fall inside its CU. Keep the slices in input order.
+    struct Job<'a, 'buf> {
+        unit: &'a mut Unit<'buf>,
+        targets: &'a mut Offsets,
+        output: &'buf mut [u8],
+        start: usize,
+    }
+    let mut jobs = Vec::with_capacity(units.len());
+    for unit in &mut units {
+        let end = unit.base + unit.data.len();
+        let n = rest.partition_point(|&(offset, _)| offset < end);
+        let targets = rest.split_off_mut(..n)?;
+        let start = capacity - out.len();
+        let output = out.split_off_mut(..unit.capacity())?;
+        jobs.push(Job { unit, targets, output, start });
+    }
+    if !rest.is_empty() {
+        return None;
+    }
+    jobs.par_iter_mut().try_for_each(|job| {
+        // The unit retains its output slice for patching after layout.
+        let output = std::mem::take(&mut job.output);
+        job.unit.rewrite::<E>(job.targets, output)
+    })?;
+
+    // Each worker writes at job.start in the scratch buffer. Only the
+    // bytes it used count toward the next CU's offset in .debug_info.
+    // Add each CU's final base to the target offsets its worker supplied.
+    let mut map = Vec::with_capacity(jobs.len() + 1);
+    let mut next = info.prefix;
+    if info.prefix != 0 {
+        info.ranges.push(0..info.prefix);
+    }
+    for job in jobs {
+        map.push((job.unit.base, next));
+        for (_, target) in job.targets {
+            *target = target.checked_add(next)?;
+        }
+        let size = job.unit.data.len();
+        info.ranges.push(job.start..job.start + size);
+        next += size;
+    }
+    // Include the section end so consecutive offsets give each CU's
+    // size, even for the last CU.
+    map.push((original, next));
+
+    write_abbreviations::<E>(abbrev, &mut units)?;
+    fix_references::<E>(&mut units, &targets, &mut sec.loclists, info.prefix)?;
+    Some(map)
 }

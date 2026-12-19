@@ -1,6 +1,12 @@
-//! Optional post-relocation DWARF compaction. Partition the input before
-//! relocation so offsets in the untouched prefix remain valid. All edits
-//! are made to scratch buffers, committed together only on success.
+//! Optional DWARF compaction. Before relocation, `prepare` puts the
+//! debug sections we cannot rewrite first. Their offsets will stay
+//! valid as we shrink the rest of each section.
+//!
+//! Once symbol addresses are final, `run` applies relocations to scratch
+//! buffers. We can then read the DWARF just as a debugger would, with
+//! references between sections already resolved. We install all the
+//! rewritten sections together because they refer to one another.
+//! If any step fails, the original chunks can still write the output.
 #![allow(non_upper_case_globals)]
 
 mod abbrev;
@@ -10,11 +16,15 @@ mod info;
 mod lists;
 mod output;
 mod prefix;
+mod ranges;
 
 use crate::arch::Target;
 use crate::chunks::OutputSectionId;
+use crate::context::Context;
 use mold_common::leb128::encode_uleb as write_uleb;
 use std::ops::Range;
+
+pub(crate) use prefix::prepare;
 
 // Scratch space for one debug section. output::load writes the relocated
 // bytes here. If the debug sections shrink overall, output::install moves
@@ -67,6 +77,34 @@ impl Sections {
             (".debug_addr", &mut self.addr),
         ]
     }
+}
+
+/// Installs the rewritten sections only if their combined size shrinks.
+/// Returns the old and new offsets of each rewritten CU in `.debug_info`,
+/// followed by the old and new sizes of the section.
+pub(crate) fn run<E: Target>(
+    ctx: &mut Context<E>,
+    sections: &mut Sections,
+) -> Option<Vec<(usize, usize)>> {
+    let _t = ctx.timer("compact_debug");
+    let load = ctx.timer("relocate_debug_sections");
+    let before = output::load(ctx, sections)?;
+    drop(load);
+    let rewrite = ctx.timer("rewrite_debug_sections");
+    let offsets = compact::<E>(sections)?;
+    drop(rewrite);
+    let after = sections.entries().iter().map(|(_, s)| s.size()).sum::<usize>();
+    if after >= before {
+        return None;
+    }
+    output::install(ctx, sections);
+    Some(offsets)
+}
+
+fn compact<E: Target>(sec: &mut Sections) -> Option<Vec<(usize, usize)>> {
+    let info = info::compact::<E>(sec)?;
+    ranges::aranges::<E>(&mut sec.aranges.data, sec.aranges.prefix, &info)?;
+    Some(info)
 }
 
 fn take<'a>(data: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -166,6 +204,17 @@ fn unit_size<E: Target>(data: &[u8]) -> Option<(Format, usize)> {
     .then_some((fmt, size))
 }
 
+// Offsets in the fixed prefix stay unchanged. Everywhere else we
+// require an exact match. An offset inside a unit can move by a
+// different amount than the unit itself.
+fn lookup(offsets: &[(usize, usize)], old: usize) -> Option<usize> {
+    match offsets.binary_search_by_key(&old, |x| x.0) {
+        Ok(i) => Some(offsets[i].1),
+        Err(0) => Some(old),
+        Err(_) => None,
+    }
+}
+
 // A malformed or unsupported input must allow the ordinary linker to
 // emit its original contents. In particular, do not unwrap a short read.
 #[inline]
@@ -186,4 +235,32 @@ fn uleb(data: &mut &[u8]) -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::X86_64;
+
+    fn section(data: Vec<u8>) -> Section {
+        Section { data, ..Section::default() }
+    }
+
+    fn unit(dies: &[u8]) -> Vec<u8> {
+        let mut data = ((9 + dies.len()) as u32).to_le_bytes().to_vec();
+        data.extend([5, 0, 1, 8, 0, 0, 0, 0]); // version, unit type, address size, abbreviations
+        data.extend(dies);
+        data.push(0);
+        data
+    }
+
+    #[test]
+    fn unsupported_form_aborts_compaction() {
+        let mut s = Sections {
+            info: section(unit(&[1, 0])),
+            abbrev: section(vec![1, 0x11, 1, 3, 0x7e, 0, 0, 0]),
+            ..Sections::default()
+        };
+        assert!(compact::<X86_64>(&mut s).is_none());
+    }
 }
