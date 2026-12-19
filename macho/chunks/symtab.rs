@@ -858,7 +858,7 @@ pub fn create_output_symtab<E: Target>(
     // Undefined (imported) symbols, sorted by name.
     let mut undefs: Vec<usize> =
         (0..classes.len()).into_par_iter().filter(|&i| classes[i] == SymbolClass::Undef).collect();
-    undefs.par_sort_unstable_by_key(|&i| name_sort_key(ctx.symbols[i].name()));
+    undefs.par_sort_by_cached_key(|&i| name_sort_key(ctx.symbols[i].name()));
 
     // Every range's size is known now: the entries and their names are
     // allocated once, and each range is filled in parallel. The names

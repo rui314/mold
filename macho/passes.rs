@@ -5387,7 +5387,7 @@ fn sorted_globals<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
                 && crate::dead_strip::is_live_definition(ctx, sym)
         })
         .collect();
-    globals.par_sort_unstable_by_key(|&id| chunks::symtab::name_sort_key(ctx.symbols[id].name()));
+    globals.par_sort_by_cached_key(|&id| chunks::symtab::name_sort_key(ctx.symbols[id].name()));
     globals
 }
 
