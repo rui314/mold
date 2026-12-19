@@ -13,6 +13,7 @@ mod abbrev;
 mod expr;
 mod index;
 mod info;
+mod line;
 mod lists;
 mod output;
 mod prefix;
@@ -119,7 +120,8 @@ pub(crate) fn run<E: Target>(
 }
 
 fn compact<E: Target>(sec: &mut Sections) -> Option<Vec<(usize, usize)>> {
-    let info = info::compact::<E>(sec)?;
+    let line = line::compact::<E>(&mut sec.line)?;
+    let info = info::compact::<E>(sec, &line)?;
     ranges::aranges::<E>(&mut sec.aranges.data, sec.aranges.prefix, &info)?;
     Some(info)
 }

@@ -298,6 +298,12 @@ fn patch<E: Target>(
 
 type Offsets = [(usize, usize)];
 
+// The scan reads the original DIE operands. The writer uses these
+// tables to translate them to the layout of the other debug sections.
+struct Tables<'a> {
+    line: &'a Offsets,
+}
+
 fn copy(out: &mut [u8], bytes: &[u8]) -> usize {
     out[..bytes.len()].copy_from_slice(bytes);
     bytes.len()
@@ -316,7 +322,12 @@ impl<'a> Unit<'a> {
     /// Writes the CU to `out` and fills in the new CU-relative offsets
     /// of the DIEs listed in `targets`. Once all CU sizes are known, the
     /// caller adds the CU's final offset in `.debug_info`.
-    fn rewrite<E: Target>(&mut self, targets: &mut Offsets, out: &'a mut [u8]) -> Option<()> {
+    fn rewrite<E: Target>(
+        &mut self,
+        tables: &Tables,
+        targets: &mut Offsets,
+        out: &'a mut [u8],
+    ) -> Option<()> {
         // Only now do we know which DIEs other CUs refer to. Each dead
         // range covers a whole subtree that we can skip without decoding.
         let dead = std::mem::take(&mut self.scopes).dead(self.base, targets);
@@ -406,6 +417,15 @@ impl<'a> Unit<'a> {
                         size
                     }
                     DW_FORM_udata if attr.form != attr.output => write_uleb(dst, v),
+                    DW_FORM_sec_offset => {
+                        let old = usize::try_from(v).ok()?;
+                        let new = match attr.name {
+                            DW_AT_stmt_list => super::lookup(tables.line, old)?,
+                            _ => old,
+                        };
+                        self.fmt.write::<E>(dst, 0, new)?;
+                        self.fmt.offset_size()
+                    }
                     _ if !block.is_empty() => {
                         // The length prefix is part of the operand, but
                         // expression offsets start at the first instruction.
@@ -507,7 +527,10 @@ fn write_abbreviations<E: Target>(abbrev: &mut Section, units: &mut [Unit]) -> O
     Some(())
 }
 
-pub(super) fn compact<E: Target>(sec: &mut Sections) -> Option<Vec<(usize, usize)>> {
+pub(super) fn compact<E: Target>(
+    sec: &mut Sections,
+    line: &Offsets,
+) -> Option<Vec<(usize, usize)>> {
     let info = &mut sec.info;
     let abbrev = &mut sec.abbrev;
     let original = info.data.len();
@@ -550,6 +573,7 @@ pub(super) fn compact<E: Target>(sec: &mut Sections) -> Option<Vec<(usize, usize
     targets.sort_unstable();
     targets.dedup();
 
+    let tables = Tables { line };
     units.par_iter_mut().try_for_each(Unit::prepare)?;
 
     // Give each worker a disjoint slice. A recoded attribute may be
@@ -587,7 +611,7 @@ pub(super) fn compact<E: Target>(sec: &mut Sections) -> Option<Vec<(usize, usize
     jobs.par_iter_mut().try_for_each(|job| {
         // The unit retains its output slice for patching after layout.
         let output = std::mem::take(&mut job.output);
-        job.unit.rewrite::<E>(job.targets, output)
+        job.unit.rewrite::<E>(&tables, job.targets, output)
     })?;
 
     // Each worker writes at job.start in the scratch buffer. Only the
