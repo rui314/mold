@@ -38,6 +38,18 @@ for opt in '' -flto -flto=thin; do
   $RUN $t/fromlib | grep 'from archive'
 done
 
+# A common symbol and its alias share the same zero-fill storage.
+echo 'int data, _mh_execute_header; int get(void) { return data; }' |
+  $CC -fcommon -c -xc - -o $t/common.o
+cat <<EOF | $CC -c -xc - -o $t/use.o
+extern int other;
+int get(void);
+int main(void) { other = 42; return get() != 42; }
+EOF
+$CC --ld-path=$mold -o $t/common $t/common.o $t/use.o -Wl,-dead_strip,-alias,_data,_other
+$RUN $t/common
+nm -m $t/common | grep -q '(__TEXT,__text).*external __mh_execute_header$'
+
 # An alias of nothing is an undefined symbol, wanted by the command
 # line. (ld-prime says by the alias in its command-line-aliases-file.)
 not $CC --ld-path=$mold -o $t/exe3 $t/a.o $t/b.o -Wl,-alias,_nonexistent,_official_name 2> $t/log

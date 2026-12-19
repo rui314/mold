@@ -168,6 +168,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     });
     timed!("add_synthetic_symbols", passes::add_synthetic_symbols(&mut ctx));
     timed!("convert_common_symbols", passes::convert_common_symbols(&mut ctx));
+    passes::add_aliases(&mut ctx);
     timed!("create_objc_msgsend_stubs", objc::create_objc_msgsend_stubs(&mut ctx));
 
     // Decide what the image exports.

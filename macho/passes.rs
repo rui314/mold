@@ -4505,8 +4505,7 @@ pub fn warn_redundant_reexports<E: Target>(ctx: &Context<E>) {
     }
 }
 
-/// Defines the symbols the linker itself provides: those of the mach
-/// header, the -alias names and the layout-boundary symbols.
+/// Defines the symbols of the mach header and the layout boundaries.
 pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     let internal = ctx.internal_obj.expect("internal object not created yet") as u32;
     let header_addr = mach_header_addr(ctx);
@@ -4530,7 +4529,6 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     // exported.
     define_header_symbol(ctx, b"___dso_handle", internal, header_addr, false);
 
-    add_aliases(ctx, internal);
     claim_boundary_symbols(ctx, internal);
 }
 
@@ -4560,8 +4558,10 @@ fn define_header_symbol<E: Target>(
 /// without touching the source. An undefined base is reported with the
 /// other undefined symbols. Dead stripping keeps the base (see
 /// dead_strip::initial_undefines) but drops an alias nothing exports or
-/// refers to.
-fn add_aliases<E: Target>(ctx: &mut Context<E>, internal: u32) {
+/// refers to. A tentative definition gets its subsection only in
+/// convert_common_symbols, so add the aliases after that.
+pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
+    let internal = ctx.internal_obj.unwrap() as u32;
     let aliases = std::mem::take(&mut ctx.args.aliases);
     let mut redirect = false;
     for (existing, new) in &aliases {
