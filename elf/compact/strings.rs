@@ -108,7 +108,8 @@ impl Strings {
             encode::<E>(Format::Dwarf32, narrow, sample32, offsets)?,
             encode::<E>(Format::Dwarf64, wide, sample64, offsets)?,
         ];
-        // Allow at least one byte per occurrence when estimating the saving.
+        // Converting DW_FORM_strp to DW_FORM_strx can grow the table.
+        // Skip the conversion if even one-byte indices cannot pay for it.
         if offsets.len() >= len + self.savings {
             return None;
         }

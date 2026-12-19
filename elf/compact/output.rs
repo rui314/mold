@@ -44,6 +44,7 @@ pub(super) fn load<E: Target>(ctx: &Context<E>, sections: &mut Sections) -> Opti
 /// Replaces the original chunks with ones that own the rewritten buffers.
 /// Until this point we can discard the buffers and emit the original sections.
 pub(super) fn install<E: Target>(ctx: &mut Context<E>, sections: &mut Sections) {
+    let mut added = false;
     for (name, sec) in sections.entries() {
         let id = ChunkId::Compacted(ctx.compacted_sections.len() as u32);
         let mut hdr = ChunkHeader::<E>::new(name, SHT_PROGBITS, 0);
@@ -54,7 +55,20 @@ pub(super) fn install<E: Target>(ctx: &mut Context<E>, sections: &mut Sections) 
             let i = ctx.chunks.iter().position(|&c| c == ChunkId::Output(old)).unwrap();
             ctx.chunks[i] = id;
         } else {
-            continue;
+            if sec.data.is_empty() {
+                continue;
+            }
+            // Converting direct string references can create the first
+            // .debug_str_offsets in the link. Append its header so all
+            // existing section indices stay valid.
+            assert_eq!(name, ".debug_str_offsets");
+            hdr.shdr.sh_addralign.set(4);
+            let table = &mut ctx.shdr.as_mut().unwrap().shdr;
+            let size = size_of::<ElfShdr<E>>() as u64;
+            hdr.shndx = (table.sh_size.get() / size) as u32;
+            table.sh_size.set(table.sh_size.get() + size);
+            ctx.chunks.push(id);
+            added = true;
         }
         hdr.shdr.sh_size.set(sec.size() as u64);
         ctx.compacted_sections.push(CompactedSection {
@@ -62,5 +76,13 @@ pub(super) fn install<E: Target>(ctx: &mut Context<E>, sections: &mut Sections) 
             contents: std::mem::take(&mut sec.data),
             ranges: std::mem::take(&mut sec.ranges),
         });
+    }
+
+    // Account for the new section name and its section symbol.
+    if added {
+        chunks::shstrtab::update_shdr(ctx);
+        if ctx.chunks.contains(&ChunkId::Symtab) {
+            chunks::symtab::update_shdr(ctx);
+        }
     }
 }

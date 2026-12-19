@@ -50,12 +50,14 @@ struct Unit<'a> {
     // Each sampled use contributes one .debug_str offset. Repeated
     // offsets tell us which strings should get the shortest indices.
     sample: Vec<usize>,
+    strp: usize,
     strx: usize,
     strx_savings: usize,
     str_base: Option<usize>,
     external_strings: bool,
     // Input abbreviation code of the root DIE. Zero until we see it.
     root: usize,
+    insert_base: bool,
     // Maximum growth of the rewritten CU.
     extra: usize,
 }
@@ -64,6 +66,7 @@ struct Scan<'a> {
     addr: &'a [u8],
     lists: &'a [u8],
     lines: &'a [u8],
+    strings: &'a Strings,
     offsets: &'a [u8],
 }
 
@@ -226,6 +229,14 @@ impl<'a> Unit<'a> {
                             ids.push(usize::try_from(value).ok()?);
                         }
                     }
+                    DW_FORM_strp if depth != 0 => {
+                        let i = usize::try_from(value).ok()?;
+                        sec.strings.mark(self.fmt, i)?;
+                        self.strp += 1;
+                        if sample {
+                            self.sample.push(i);
+                        }
+                    }
                     _ if !block.is_empty() => {
                         let storage = expr::scan::<E>(block, addr_size, self.fmt, |mut r| {
                             if r.absolute {
@@ -358,13 +369,17 @@ fn copy(out: &mut [u8], bytes: &[u8]) -> usize {
 
 impl<'a> Unit<'a> {
     fn prepare(&mut self, strings: bool) -> Option<()> {
-        self.extra += self.table.recode(strings);
+        // A CU using only strp may have no string offset table. When
+        // converting to strx, add the shared table's base to the root DIE.
+        self.insert_base = strings && self.strp != 0 && self.str_base.is_none();
+        self.extra += self.table.recode(self.insert_base.then_some(self.root), strings);
         if strings {
             // A shared index fits in four ULEB bytes. A one-byte index can
             // grow by three bytes. strx_savings accounts for operands that
             // are already wider.
             self.extra += 3 * self.strx - self.strx_savings;
         }
+        self.extra += self.fmt.offset_size() * usize::from(self.insert_base);
         u32::try_from(self.data.len().checked_add(self.extra)?).ok()?;
         Some(())
     }
@@ -467,7 +482,10 @@ impl<'a> Unit<'a> {
                             // tighter of two bounds on growth, one for the
                             // whole CU and one for the span to the target.
                             // A 32-bit ULEB needs at most five bytes.
-                            let span_bound = pos as u64 + (v - old_pos) * 5;
+                            // The root DIE may also gain a string base.
+                            let base_size =
+                                if self.insert_base { self.fmt.offset_size() as u64 } else { 0 };
+                            let span_bound = pos as u64 + (v - old_pos) * 5 + base_size;
                             let cu_bound = v + self.extra as u64;
                             uleb_size(span_bound.min(cu_bound))
                         } else {
@@ -483,10 +501,17 @@ impl<'a> Unit<'a> {
                         size
                     }
                     DW_FORM_strx if shared.is_some() => {
-                        let old_index = usize::try_from(v).ok()?;
-                        let new_index = self
-                            .fmt
-                            .read::<E>(strx_map, old_index.checked_mul(self.fmt.offset_size())?)?;
+                        // strp gives a .debug_str offset directly. For strx,
+                        // look up the old index in the CU's remapped table.
+                        let new_index = if attr.form == DW_FORM_strp {
+                            shared?.index.get(usize::try_from(v).ok()?)? as usize
+                        } else {
+                            let old_index = usize::try_from(v).ok()?;
+                            self.fmt.read::<E>(
+                                strx_map,
+                                old_index.checked_mul(self.fmt.offset_size())?,
+                            )?
+                        };
                         write_uleb(dst, new_index as u64)
                     }
                     DW_FORM_udata if attr.form != attr.output => write_uleb(dst, v),
@@ -513,6 +538,10 @@ impl<'a> Unit<'a> {
                     }
                     _ => copy(dst, bytes),
                 };
+            }
+            if self.insert_base && code == self.root {
+                self.fmt.write::<E>(out, pos, shared?.base)?;
+                pos += self.fmt.offset_size();
             }
         }
 
@@ -587,12 +616,12 @@ fn collect_strings(units: &mut [Unit], mut strings: Strings) -> Option<Strings> 
         if u.external_strings && u.str_base.is_some() {
             return None;
         }
-        used |= u.strx != 0;
+        used |= u.strp + u.strx != 0;
         if let Some(base) = u.str_base {
             strings.bases.push((base, u.fmt));
         }
         strings.sample[u.fmt as usize].append(&mut u.sample);
-        strings.savings += u.strx_savings;
+        strings.savings += (u.fmt.offset_size() - 1) * u.strp + u.strx_savings;
     }
     used.then_some(strings)
 }
@@ -645,6 +674,7 @@ pub(super) fn compact<E: Target>(
         addr: &sec.addr.data,
         lists: &sec.loclists.data,
         lines: &sec.line.data,
+        strings: &strings,
         offsets: &sec.str_offsets.data,
     };
     let count = inputs.len();

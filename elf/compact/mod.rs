@@ -319,6 +319,36 @@ mod tests {
     }
 
     #[test]
+    fn expression_reference_must_fit_its_original_width() {
+        // Inserting str_offsets_base moves the base type by four bytes.
+        // DW_OP_convert cannot grow without changing the expression.
+        for target in [123, 127] {
+            let mut dies = vec![1, 2, 3, 0x31, 0xa8, target];
+            dies.resize(target as usize - 12 - 1, b'x');
+            dies.push(0);
+            dies.extend([3, 0, 0, 0, 0].repeat(5));
+            let mut s = Sections {
+                info: section(unit(&dies)),
+                abbrev: section(vec![
+                    1, 0x11, 1, 0, 0, // compile_unit
+                    2, 0x34, 0, 2, 0x18, 3, 8, 0, 0, // variable: location, name
+                    3, 0x24, 0, 3, 0x0e, 0, 0, // base_type: name (strp)
+                    0,
+                ]),
+                string_size: 2,
+                ..Sections::default()
+            };
+            let result = compact::<X86_64>(&mut s);
+            if target == 123 {
+                result.unwrap();
+                assert_eq!(&s.info.data[19..22], &[0x31, 0xa8, 127]);
+            } else {
+                assert!(result.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn preserve_indices_used_by_macros() {
         let offsets = vec![12, 0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
         let mut s = Sections {
