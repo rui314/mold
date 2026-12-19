@@ -878,7 +878,7 @@ mod tests {
     }
 
     fn mapped(text: &'static str) -> &'static MappedFile {
-        MappedFile::from_bytes("test.tbd".into(), text.as_bytes(), None)
+        MappedFile::from_bytes("test.tbd".into(), text.as_bytes(), 0)
     }
 
     #[test]

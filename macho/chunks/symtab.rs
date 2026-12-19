@@ -608,8 +608,7 @@ pub(crate) fn object_stabs_opening<E: Target>(
     } else {
         cwd.join(&mf.name)
     };
-    let path = crate::filetype::without_fat_arch(path_bytes(&path));
-    let mut oso_name = path.clone();
+    let mut oso_name = crate::filetype::without_fat_arch(path_bytes(&path));
     // -oso_prefix strips a leading path from every N_OSO, so
     // debug builds relocated to another machine (or built in a
     // sandbox) can still find their objects relative to a
@@ -627,17 +626,7 @@ pub(crate) fn object_stabs_opening<E: Target>(
     // an archive member's is its header's, and the LTO object's 0
     // unless -object_path_lto wrote it out. ZERO_AR_DATE, set to
     // anything, or -reproducible zeroes them all.
-    let mtime = if ctx.args.zero_ar_date {
-        0
-    } else if let Some(date) = mf.mtime {
-        date
-    } else {
-        std::fs::metadata(mold_common::bytes::os_str(&path))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs())
-    };
+    let mtime = if ctx.args.zero_ar_date { 0 } else { mf.mtime };
     out.push(Stab::new(
         leak_bytes(oso_name),
         MachSym {

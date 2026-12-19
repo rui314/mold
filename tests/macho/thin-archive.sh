@@ -5,6 +5,7 @@ source "$(dirname "$0")"/common.inc
 is_mold || skip
 mkdir -p $t/obj
 echo 'int answer(void) { return 42; }' | $CC -g -c -xc - -o $t/obj/answer.o
+touch -t 202001020304.05 $t/obj/answer.o
 echo 'int extra(void) { return 7; }' | $CC -c -xc - -o $t/extra.o
 echo 'int answer(void); int main() { return answer() != 42; }' | $CC -c -xc - -o $t/main.o
 
@@ -32,7 +33,8 @@ $CC --ld-path=$mold -o $t/exe $t/main.o $t/lib.a -Wl,-dependency_info,$t/deps,-w
 $RUN $t/exe
 grep -Fq "'_answer' caused load of $t/lib.a(obj/answer.o)" $t/log
 nm -ap $t/exe > $t/nm
-grep -q " OSO .*/$t/obj/answer.o$" $t/nm
+mtime=$(printf '%016x' $(stat -f %m $t/obj/answer.o))
+grep -q "^$mtime .* OSO .*/$t/obj/answer.o$" $t/nm
 not grep -q ' _extra$' $t/nm
 
 # Every external member is an input, even one the link didn't load.

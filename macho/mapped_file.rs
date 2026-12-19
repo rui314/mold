@@ -89,15 +89,22 @@ pub struct MappedFile {
     /// A thin archive stores the path of an external object. The
     /// debugger and the build system need the file itself.
     pub thin_member: Option<&'static Self>,
-    /// The modification time to note for the file in debug stabs when
-    /// it is not the one of a file on disk: an archive member's, as
-    /// its header records it, or 0 for the object LTO compiled in
-    /// memory.
-    pub mtime: Option<u64>,
+    /// Modification time for the N_OSO debug note. Zero for objects
+    /// that only exist in memory.
+    pub mtime: u64,
+}
+
+/// Seconds since the Unix epoch, as recorded in the debug map.
+pub fn modification_time(metadata: &Metadata) -> u64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs())
 }
 
 impl MappedFile {
-    pub fn from_bytes(name: PathBuf, data: &'static [u8], mtime: Option<u64>) -> &'static Self {
+    pub fn from_bytes(name: PathBuf, data: &'static [u8], mtime: u64) -> &'static Self {
         leak(Self { name, data, parent: None, thin_member: None, mtime })
     }
 
@@ -116,7 +123,7 @@ impl MappedFile {
         let cell: &'static OnceLock<&'static [u8]> =
             CONTENTS.lock().unwrap().entry(id).or_insert_with(|| leak(OnceLock::new()));
         let data = *cell.get_or_init(|| read_contents(&file, &metadata, path));
-        let mf = Self::from_bytes(path.to_path_buf(), data, None);
+        let mf = Self::from_bytes(path.to_path_buf(), data, modification_time(&metadata));
         Ok(FILE_CACHE.lock().unwrap().entry(mf.name.as_os_str()).or_insert(mf))
     }
 
@@ -162,13 +169,8 @@ impl MappedFile {
         if !self.data.starts_with(b"!<thin>\n") {
             return rayon::iter::Either::Left(entries.map(move |entry| {
                 let name = self.member_name(entry.name);
-                let mf = Self {
-                    name,
-                    data: entry.data,
-                    parent,
-                    thin_member: None,
-                    mtime: Some(entry.date),
-                };
+                let mf =
+                    Self { name, data: entry.data, parent, thin_member: None, mtime: entry.date };
                 (entry.name, leak(mf))
             }));
         }
@@ -193,7 +195,7 @@ impl MappedFile {
     /// A file the linker made in memory, under the name of the input it
     /// stands for (see mergeable::synthesize_object).
     pub fn synthesized(name: PathBuf, data: Vec<u8>) -> &'static Self {
-        Self::from_bytes(name, leak_bytes(data), None)
+        Self::from_bytes(name, leak_bytes(data), 0)
     }
 
     pub fn size(&self) -> usize {

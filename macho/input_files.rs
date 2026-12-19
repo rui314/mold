@@ -239,7 +239,7 @@ impl ObjectFile {
     /// it and no symbol table of its own; mold's
     /// ObjectFile::internal.
     pub fn internal() -> Self {
-        let mf = MappedFile::from_bytes("<synthesized>".into(), &[], None);
+        let mf = MappedFile::from_bytes("<synthesized>".into(), &[], 0);
         Self {
             sect_hdrs: std::borrow::Cow::Owned(Vec::new()),
             mach_syms: std::borrow::Cow::Owned(Vec::new()),

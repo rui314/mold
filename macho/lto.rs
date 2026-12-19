@@ -34,7 +34,7 @@ use crate::dead_strip::keeps_export;
 use crate::filetype::without_fat_arch;
 use crate::input_files::{FileId, ObjectFile, ObjectOrigin, PlatformVersion, ignore_foreign_file};
 use crate::macho::*;
-use crate::mapped_file::MappedFile;
+use crate::mapped_file::{MappedFile, modification_time};
 use crate::symbol::{Symbol, SymbolId};
 
 // Symbol attribute bits from llvm-c/lto.h
@@ -575,7 +575,7 @@ unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<&'static 
                 continue;
             }
             let data = std::slice::from_raw_parts(buf.buffer.cast::<u8>(), buf.size).to_vec();
-            objects.push(MappedFile::from_bytes(PathBuf::new(), leak_bytes(data), Some(0)));
+            objects.push(MappedFile::synthesized(PathBuf::new(), data));
         }
     }
     objects
@@ -1184,12 +1184,14 @@ fn merged_lto<E: Target>(
             let path = lto_object_path(path);
             // ld-prime keeps the object if it can, saying nothing
             // otherwise.
-            let _ = std::fs::write(&path, &data);
-            MappedFile::from_bytes(path, leak_bytes(data), None)
+            let mtime = std::fs::write(&path, &data)
+                .and_then(|()| std::fs::metadata(&path))
+                .map_or(0, |m| modification_time(&m));
+            MappedFile::from_bytes(path, leak_bytes(data), mtime)
         }
         None => {
             let name = codegen_path(Path::new("/tmp/lto.o"), ctx.lto_inputs.len());
-            MappedFile::from_bytes(name, leak_bytes(data), Some(0))
+            MappedFile::synthesized(name, data)
         }
     }
 }

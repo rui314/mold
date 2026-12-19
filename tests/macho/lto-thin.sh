@@ -44,7 +44,8 @@ $RUN $t/exe2 | grep -q '^8 0$'
 otool -hv $t/objs/1.$ARCH.thinlto.o | grep -q OBJECT
 grep -q "^\[ *[0-9]*\] $t/objs/0.$ARCH.thinlto.o\$" $t/map2
 grep -q "^\[ *[0-9]*\] $t/objs/lto.o\$" $t/map2
-nm -ap $t/exe2 | grep -q " OSO $(pwd)/$t/objs/0.$ARCH.thinlto.o\$"
+mtime=$(printf '%016x' $(stat -f %m $t/objs/0.$ARCH.thinlto.o))
+nm -ap $t/exe2 | grep -q "^$mtime .* OSO $(pwd)/$t/objs/0.$ARCH.thinlto.o\$"
 
 # -save-temps keeps ThinLTO's bitcode at each stage in the directory
 # <output>.thinlto.bcs, and the objects as <output>.<index>.thinlto.o,
