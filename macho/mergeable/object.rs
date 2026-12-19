@@ -114,10 +114,18 @@ impl Section {
 /// Where a symbol of the object being made stands.
 #[derive(Clone, Copy)]
 enum SymPlace {
-    Defined { sect: usize, offset: u64 },
+    Defined {
+        sect: usize,
+        offset: u64,
+    },
     Undefined,
-    Common { size: u64, p2align: u8 },
+    Common {
+        size: u64,
+        p2align: u8,
+    },
     Absolute(u64),
+    /// N_INDR, naming the symbol at this index in Synth::symbols.
+    Indirect(usize),
 }
 
 struct Symbol {
@@ -177,9 +185,7 @@ pub fn synthesize_object<E: Target>(rec: &MergeableRecord, path: &Path) -> Vec<u
     for i in 0..rec.entries.len() {
         s.name_entry(i);
     }
-    for i in 0..rec.entries.len() {
-        s.name_alias(i);
-    }
+    s.name_aliases(path);
     s.name_class_refs();
     for i in 0..rec.entries.len() {
         s.apply_fixups(i, path);
@@ -436,44 +442,71 @@ impl<E: Target> Synth<'_, E> {
         }
     }
 
-    /// Gives an alias its symbol: at its target's place plus the
-    /// addend, an alternate entry there unless at its start, or
-    /// undefined if the target is (__dso_handle, which ld-prime makes
-    /// an alias of segment$start$__TEXT, and which the merging link
-    /// defines afresh).
-    fn name_alias(&mut self, i: usize) {
+    /// An alias can name a later alias. Follow each chain to a symbol
+    /// we have already made and give the aliases their names on the
+    /// way back, so each entry is visited only once.
+    fn name_aliases(&mut self, path: &Path) {
+        let rec = self.rec;
+        let mut pending = Vec::new();
+        for mut i in 0..rec.entries.len() {
+            while let Some(entry) = rec.entries.get(i)
+                && matches!(entry.kind, kind::ALIAS | kind::WEAK_DEF_ALIAS)
+                && self.sym_of[i].is_none()
+            {
+                if pending.len() == rec.entries.len() {
+                    fatal!("{}: cycle in LC_ATOM_INFO aliases", path.display());
+                }
+                let fixups = &rec.fixups[entry.fixups.clone()];
+                let Some(f) = fixups.iter().find(|f| f.kind == fk::ALIAS_OF) else { break };
+                pending.push((i, f));
+                i = f.target as usize;
+            }
+            while let Some((i, f)) = pending.pop() {
+                self.name_alias(i, f);
+            }
+        }
+    }
+
+    /// An alias of a definition takes its place plus the addend. Keep
+    /// an alias of a common or an import as N_INDR: the merging link
+    /// decides where the storage is and which dylib supplies an import.
+    fn name_alias(&mut self, i: usize, f: &Fixup) {
         use kind::*;
         let entry = &self.rec.entries[i];
-        if !matches!(entry.kind, ALIAS | WEAK_DEF_ALIAS) {
-            return;
-        }
         let Some(name) = entry.name else { return };
-        let Some(f) = self.rec.fixups[entry.fixups.clone()].iter().find(|f| f.kind == fk::ALIAS_OF)
-        else {
-            return;
-        };
-        let target = f.target as usize;
-        let Some((sect, offset)) = self.place.get(target).copied().flatten() else {
+        let Some(target) = self.target_sym(f.target) else {
             self.sym_of[i] = Some(self.undefined(name, false));
             return;
         };
         let (n_type, mut desc) = scope_bits(entry.scope);
-        if f.addend != 0 {
-            desc |= N_ALT_ENTRY;
-        }
+        let kind = self.rec.entries[f.target as usize].kind;
+        let imported =
+            matches!(kind, DYLIB_EXPORT | DYLIB_EXPORT_WEAK_DEF | DYLIB_EXPORT_FORCE_LOAD);
+        let place = match self.symbols[target].place {
+            SymPlace::Defined { sect, offset } => {
+                if f.addend != 0 || self.symbols[target].desc & N_ALT_ENTRY != 0 {
+                    desc |= N_ALT_ENTRY;
+                }
+                SymPlace::Defined { sect, offset: offset.wrapping_add_signed(f.addend) }
+            }
+            SymPlace::Absolute(value) => SymPlace::Absolute(value.wrapping_add_signed(f.addend)),
+            SymPlace::Indirect(id) => SymPlace::Indirect(id),
+            SymPlace::Common { .. } => SymPlace::Indirect(target),
+            SymPlace::Undefined if imported => SymPlace::Indirect(target),
+            // ld-prime makes __dso_handle an alias of segment$start$__TEXT.
+            // The merging link defines it afresh.
+            SymPlace::Undefined => {
+                self.sym_of[i] = Some(self.undefined(name, false));
+                return;
+            }
+        };
         if entry.kind == WEAK_DEF_ALIAS {
             desc |= N_WEAK_DEF;
         }
         if entry.no_dead_strip {
             desc |= N_NO_DEAD_STRIP;
         }
-        let offset = offset.wrapping_add_signed(f.addend);
-        self.sym_of[i] = Some(self.add_symbol(Symbol {
-            name: name.to_vec(),
-            place: SymPlace::Defined { sect, offset },
-            n_type,
-            desc,
-        }));
+        self.sym_of[i] = Some(self.add_symbol(Symbol { name: name.to_vec(), place, n_type, desc }));
     }
 
     /// The object address of an entry plus `addend`.
@@ -873,7 +906,7 @@ impl<E: Target> Synth<'_, E> {
         let name = strtab.add(&sym.name);
         let (sect, offset) = match sym.place {
             SymPlace::Common { .. } => return Some((u64::MAX, vec![entry(N_GSYM, name, 0, 0)])),
-            SymPlace::Undefined | SymPlace::Absolute(_) => return None,
+            SymPlace::Undefined | SymPlace::Absolute(_) | SymPlace::Indirect(_) => return None,
             SymPlace::Defined { sect, offset } => (sect, offset),
         };
         let section = &self.sections[sect];
@@ -901,8 +934,8 @@ impl<E: Target> Synth<'_, E> {
     fn symbol_table(&self) -> SymbolTable {
         let kind = |s: &Symbol| match s.place {
             SymPlace::Undefined | SymPlace::Common { .. } => 2,
-            SymPlace::Defined { .. } | SymPlace::Absolute(_) if s.n_type & N_EXT != 0 => 1,
-            SymPlace::Defined { .. } | SymPlace::Absolute(_) => 0,
+            _ if s.n_type & N_EXT != 0 => 1,
+            _ => 0,
         };
         let mut order: Vec<usize> = (0..self.symbols.len()).collect();
         order.sort_by_key(|&i| kind(&self.symbols[i]));
@@ -950,6 +983,10 @@ impl<E: Target> Synth<'_, E> {
             SymPlace::Absolute(value) => {
                 n.n_type |= N_ABS;
                 n.value.set(value);
+            }
+            SymPlace::Indirect(target) => {
+                n.n_type |= N_INDR;
+                n.value.set(table.strtab.add(&self.symbols[target].name) as u64);
             }
         }
         table.index[i] = table.mach_syms.len() as u32;

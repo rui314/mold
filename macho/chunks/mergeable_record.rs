@@ -9,12 +9,16 @@ use crate::arch::Target;
 use crate::chunks::ChunkHeader;
 use crate::context::Context;
 use crate::mergeable::header;
+use crate::symbol::SymbolId;
 
 /// LC_ATOM_INFO's data in __LINKEDIT: the record, but for what depends
 /// on where it lands in the file, filled in as it is copied out.
 #[derive(Debug)]
 pub struct MergeableRecordSection {
     pub hdr: ChunkHeader,
+    /// Each -alias and N_INDR paired with its resolved target, so a
+    /// later link can reconstruct it even when it has no local address.
+    pub aliases: Vec<(SymbolId, SymbolId)>,
     /// The record, with the content offsets of the entries whose bytes
     /// are the image's left to fill.
     pub contents: Vec<u8>,
@@ -29,7 +33,13 @@ impl MergeableRecordSection {
     pub fn new() -> Self {
         let mut hdr = ChunkHeader::linkedit();
         hdr.p2align = 3;
-        Self { hdr, contents: Vec::new(), image_contents: Vec::new(), pool_offset: 0 }
+        Self {
+            hdr,
+            aliases: Vec::new(),
+            contents: Vec::new(),
+            image_contents: Vec::new(),
+            pool_offset: 0,
+        }
     }
 }
 

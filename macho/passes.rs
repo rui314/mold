@@ -4666,6 +4666,9 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) -> Vec<SymbolId> {
             }
             ctx.indirect_aliases.insert(dst, src);
         }
+        if ctx.args.make_mergeable {
+            ctx.mergeable_record.aliases.push((dst, src));
+        }
     }
     aliases
 }

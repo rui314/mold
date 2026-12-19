@@ -63,6 +63,7 @@ pub fn construct<E: Target>(ctx: &mut Context<E>) {
     let mut b = Builder::new(ctx);
     b.add_object_entries();
     let selrefs = b.add_objc_entries();
+    b.add_linker_aliases();
     b.add_object_fixups();
     b.add_objc_fixups(&selrefs);
     b.add_objc_placeholders();
@@ -453,6 +454,34 @@ impl<'a, E: Target> Builder<'a, E> {
             alias.fixups.push(OutFixup::new(0, To::Entry(entry), fk::ALIAS_OF, offset));
             let idx = self.push_entry(alias, None);
             self.sym_entry.insert(sym_id, To::Entry(idx));
+        }
+    }
+
+    /// The aliases defined by -alias or N_INDR have no label in the
+    /// target's subsection. Emit them once all the definitions are
+    /// known, before any relocation needs to name one.
+    fn add_linker_aliases(&mut self) {
+        let ctx = self.ctx;
+        for &(id, target) in &ctx.mergeable_record.aliases {
+            let sym = &ctx.symbols[id];
+            if !sym.is_defined() || !crate::dead_strip::is_live_definition(ctx, sym) {
+                continue;
+            }
+            let scope = if !sym.is_extern() {
+                scope::LOCAL
+            } else if sym.is_private_extern() {
+                scope::HIDDEN
+            } else {
+                scope::GLOBAL
+            };
+            let kind = if sym.is_weak_def() { kind::WEAK_DEF_ALIAS } else { kind::ALIAS };
+            let mut alias = OutEntry::new(scope, kind, ctype::NONE);
+            alias.name = Some(sym.name());
+            alias.no_dead_strip = sym.no_dead_strip();
+            let (to, off) = self.sym_target(target);
+            alias.fixups.push(OutFixup::new(0, to, fk::ALIAS_OF, off));
+            let idx = self.push_entry(alias, None);
+            self.sym_entry.insert(id, To::Entry(idx));
         }
     }
 
