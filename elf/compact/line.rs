@@ -1,8 +1,9 @@
 //! Remove line number sequences for discarded code. DW_LNE_end_sequence
 //! resets the line state machine, so surviving sequences need no rewriting.
 
-use super::{Format, Section, contribution, uleb};
+use super::{Format, Section, byte, contribution, uleb};
 use crate::arch::Target;
+use crate::elf::*;
 use rayon::prelude::*;
 use std::ops::Range;
 
@@ -11,6 +12,48 @@ use std::ops::Range;
 fn split_program<E: Target>(body: &[u8], fmt: Format) -> Option<(&[u8], &[u8])> {
     let len = fmt.read::<E>(body, 4)?;
     body[4 + fmt.offset_size()..].split_at_checked(len)
+}
+
+// The line header can use the CU's string table, including in vendor
+// fields such as DW_LNCT_LLVM_source. Check both format lists before
+// changing the meaning of a string index. Unknown layouts keep the table.
+pub(super) fn independent_strings<E: Target>(table: &[u8]) -> Option<()> {
+    let (fmt, size) = contribution::<E>(table, 2)?;
+    let body = &table[fmt.len_size()..size];
+    if E::read_u16(body) != 5 {
+        return Some(());
+    }
+    let (header, _) = split_program::<E>(body, fmt)?;
+    // Skip five fixed fields, opcode_base and the opcode_base - 1
+    // standard opcode lengths to reach the directory entry format.
+    let mut p = header.get(5 + *header.get(5)? as usize..)?;
+    // In a standard directory table the only field is DW_LNCT_path.
+    if byte(&mut p)? != 1 || uleb(&mut p)? != 1 {
+        return None;
+    }
+    let form = u32::try_from(uleb(&mut p)?).ok()?;
+    let count = usize::try_from(uleb(&mut p)?).ok()?;
+    match form {
+        DW_FORM_line_strp | DW_FORM_strp => p = p.get(count.checked_mul(fmt.offset_size())?..)?,
+        DW_FORM_string => {
+            for _ in 0..count {
+                p = &p[memchr::memchr(0, p)? + 1..];
+            }
+        }
+        _ => return None,
+    }
+    // All files use the same forms. Check the format once, without
+    // visiting individual filenames. An indirect form could hide strx.
+    for _ in 0..byte(&mut p)? {
+        uleb(&mut p)?;
+        if matches!(
+            u32::try_from(uleb(&mut p)?).ok()?,
+            DW_FORM_strx | DW_FORM_strx1..=DW_FORM_strx4 | DW_FORM_indirect
+        ) {
+            return None;
+        }
+    }
+    Some(())
 }
 
 // Collect ranges for one table before moving bytes. An unknown opcode
@@ -166,6 +209,19 @@ mod tests {
     }
 
     const ZERO: &[u8] = &[0, 5, 2, 0, 0, 0, 0];
+
+    #[test]
+    fn indexed_source_in_line_header() {
+        let mut data = table(8, &[]);
+        assert!(super::independent_strings::<X86_64>(&data).is_some());
+        // A directory string, then a second file attribute
+        // DW_LNCT_LLVM_source using DW_FORM_strx1.
+        data.splice(33..38, [1, b'.', 0, 2, 1, 8, 0x81, 0x40, 0x25, 0]);
+        let len = (data.len() - 4) as u32;
+        data[..4].copy_from_slice(&len.to_le_bytes());
+        data[8..12].copy_from_slice(&(len - 8).to_le_bytes());
+        assert!(super::independent_strings::<X86_64>(&data).is_none());
+    }
     const LIVE: &[u8] = &[0, 5, 2, 0, 0, 0, 1];
     const END: &[u8] = &[0, 1, 1];
 

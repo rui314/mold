@@ -19,6 +19,7 @@ mod output;
 mod prefix;
 mod ranges;
 mod scopes;
+mod strings;
 
 use crate::arch::Target;
 use crate::chunks::OutputSectionId;
@@ -80,6 +81,7 @@ pub(crate) struct Sections {
     loclists: Section,
     str_offsets: Section,
     addr: Section,
+    string_size: usize,
 }
 
 impl Sections {
@@ -271,6 +273,64 @@ mod tests {
         data.extend(dies);
         data.push(0);
         data
+    }
+
+    #[test]
+    fn shared_string_table_and_growing_references() {
+        // Both CUs use the same table. Index 128 becomes a two-byte
+        // ULEB before str_offsets_base. This pushes the target of the
+        // forward ref1 over the ULEB boundary, from 127 to 129.
+        let mut dies = vec![1, 128, 8, 0, 0, 0, 2, 127];
+        dies.extend([b'x'; 106]);
+        dies.push(0);
+        assert_eq!(12 + dies.len(), 127);
+        for i in 0..128 {
+            dies.extend([3, i]);
+        }
+        dies.extend([4, 127, 0, 0, 0]);
+        let mut offsets = (4u32 + 4 * 132).to_le_bytes().to_vec();
+        offsets.extend([5, 0, 0, 0]);
+        for i in 0..132u32 {
+            offsets.extend(i.min(128).to_le_bytes());
+        }
+        let mut s = Sections {
+            info: section(unit(&dies).repeat(2)),
+            abbrev: section(vec![
+                1, 0x11, 1, 3, 0x25, 0x72, 0x17, 0, 0, // CU: name (strx1), str_offsets_base
+                2, 0x16, 0, 0x49, 0x11, 3, 8, 0, 0, // typedef: type (ref1), name (string)
+                3, 0x24, 0, 3, 0x25, 0, 0, // base_type: name (strx1)
+                4, 0x0f, 0, 0x49, 0x13, 0, 0, // pointer_type: type (ref4)
+                0,
+            ]),
+            str_offsets: section(offsets),
+            string_size: 129,
+            ..Sections::default()
+        };
+        compact::<X86_64>(&mut s).unwrap();
+        assert_eq!(s.str_offsets.data.len(), 8 + 129 * 4);
+        assert_eq!(read32::<X86_64>(&s.str_offsets.data, 8 + 128 * 4), Some(128));
+        assert_eq!(s.info.ranges.len(), 2);
+        for r in &s.info.ranges {
+            let data = &s.info.data[r.clone()];
+            assert_eq!(&data[12..22], &[1, 0x80, 1, 8, 0, 0, 0, 2, 0x81, 1]);
+            assert_eq!(&data[129..131], &[3, 0]);
+            assert_eq!(&data[data.len() - 4..], &[4, 0x81, 1, 0]);
+        }
+    }
+
+    #[test]
+    fn preserve_indices_used_by_macros() {
+        let offsets = vec![12, 0, 0, 0, 5, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+        let mut s = Sections {
+            // GNU_macros with a data4 operand must not become a skip.
+            abbrev: section(vec![1, 0x11, 1, 0x72, 0x17, 0x99, 0x42, 6, 3, 0x26, 0, 0, 0]),
+            info: section(unit(&[1, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0])),
+            str_offsets: section(offsets.clone()),
+            string_size: 8,
+            ..Sections::default()
+        };
+        compact::<X86_64>(&mut s).unwrap();
+        assert_eq!(s.str_offsets.data, offsets);
     }
 
     #[test]

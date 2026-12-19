@@ -16,6 +16,16 @@ use crate::elf::*;
 pub(super) fn load<E: Target>(ctx: &Context<E>, sections: &mut Sections) -> Option<usize> {
     ctx.shdr.as_ref()?;
     ctx.shstrtab.as_ref()?;
+    // The string index needs the size of .debug_str to bound the
+    // offsets it accepts. The strings themselves stay in place.
+    let mut strings =
+        ctx.chunks.iter().map(|&id| ctx.chunk_header(id)).filter(|hdr| hdr.name == b".debug_str");
+    if let Some(hdr) = strings.next() {
+        if strings.next().is_some() || hdr.is_alloc() || hdr.shdr.sh_type.get() != SHT_PROGBITS {
+            return None;
+        }
+        sections.string_size = usize::try_from(hdr.shdr.sh_size.get()).ok()?;
+    }
     let before = sections
         .entries()
         .into_par_iter()

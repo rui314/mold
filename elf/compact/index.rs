@@ -1,5 +1,5 @@
 //! A set of references during scope tracing, and a map from original byte
-//! offsets to new offsets during rewriting.
+//! offsets to new offsets or string indices during rewriting.
 use std::ops::Range;
 
 // During the scan we only need to ask whether a reference points
@@ -45,6 +45,26 @@ impl Index {
     pub fn new(len: usize) -> Self {
         let n = len.div_ceil(64);
         Self { bits: vec![0; n], first: vec![0; n], values: Vec::with_capacity(len / 10) }
+    }
+
+    // For strings the workers have already marked the .debug_str
+    // offsets in parallel. Number the set bits in offset order so the
+    // mapping is independent of which worker marked each string.
+    pub fn from_bits(bits: Vec<u64>) -> Option<Self> {
+        let mut n = 0usize;
+        let first = bits
+            .iter()
+            .map(|word| {
+                let start = n;
+                n += word.count_ones() as usize;
+                start as u32
+            })
+            .collect();
+        // Shared string indices must fit in four ULEB bytes.
+        if n >= 1 << 28 {
+            return None;
+        }
+        Some(Self { bits, first, values: vec![0; n] })
     }
 
     // Insert offsets in strictly increasing order.

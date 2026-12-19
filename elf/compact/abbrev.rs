@@ -138,7 +138,7 @@ impl Table {
     // the most frequent declarations and keep decls indexed by the
     // original codes so we can still read the input DIEs.
     // Return an upper bound on expansion from codes that became longer.
-    pub fn recode(&mut self) -> usize {
+    pub fn recode(&mut self, strings: bool) -> usize {
         let mut order: Vec<_> = (1..self.decls.len()).collect();
         if order.len() >= 128 {
             order.sort_unstable_by_key(|&i| (Reverse(self.decls[i].count), i));
@@ -153,6 +153,20 @@ impl Table {
             // Count only growth. A shorter code later in the CU cannot
             // reduce the offset of an earlier reference target.
             growth += d.count as usize * uleb_size(new).saturating_sub(uleb_size(old as u64));
+            // The shared table can assign a string a larger index than
+            // the original fixed-width form can hold. Use ULEB128.
+            if strings {
+                for op in &mut d.ops {
+                    let Op::Attr(attr) = op else { continue };
+                    if attr.output != OMIT
+                        && matches!(attr.form, DW_FORM_strx | DW_FORM_strx1..=DW_FORM_strx4)
+                    {
+                        attr.output = DW_FORM_strx;
+                        self.bytes[attr.pos as usize] = attr.output as u8;
+                    }
+                }
+            }
+
             write_uleb(&mut bytes, new);
             bytes.extend_from_slice(&self.bytes[d.body.clone()]);
             bytes.extend([0, 0]);

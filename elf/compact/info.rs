@@ -10,6 +10,7 @@ use super::abbrev::*;
 use super::expr::{self, Reference};
 use super::index::{Bitmap, Index};
 use super::scopes::Scopes;
+use super::strings::{self, Strings};
 use super::{AddressTable, Format, Section, Sections, take, uleb};
 use crate::arch::Target;
 use crate::elf::*;
@@ -46,6 +47,13 @@ struct Unit<'a> {
     // targets can be relative to either this CU or .debug_info.
     locations: Vec<Reference>,
     addresses: AddressTable,
+    // Each sampled use contributes one .debug_str offset. Repeated
+    // offsets tell us which strings should get the shortest indices.
+    sample: Vec<usize>,
+    strx: usize,
+    strx_savings: usize,
+    str_base: Option<usize>,
+    external_strings: bool,
     // Input abbreviation code of the root DIE. Zero until we see it.
     root: usize,
     // Maximum growth of the rewritten CU.
@@ -55,12 +63,14 @@ struct Unit<'a> {
 struct Scan<'a> {
     addr: &'a [u8],
     lists: &'a [u8],
+    lines: &'a [u8],
+    offsets: &'a [u8],
 }
 
 impl<'a> Unit<'a> {
     // Scan every DIE before committing to an output form. One value
     // can change the encoding for all uses of the same abbreviation.
-    fn scan<E: Target>(&mut self, sec: &Scan) -> Option<()> {
+    fn scan<E: Target>(&mut self, sec: &Scan, sample: bool) -> Option<()> {
         let len = self.data.len();
         let addr_size = self.addr_size;
         let mut p = &self.data[self.fmt.header_size()..];
@@ -68,7 +78,9 @@ impl<'a> Unit<'a> {
         // candidate for removal can wait until we know if it survives.
         let mut marked = Bitmap::new(len);
         let mut loc_base = None;
+        let mut stmt_list = None;
         let mut depth = 0usize;
+        let mut ids = Vec::new();
         struct OpenScope {
             index: u32,
             depth: usize,
@@ -138,6 +150,14 @@ impl<'a> Unit<'a> {
                         self.addresses.base = Some(usize::try_from(value).ok()?);
                     }
                     DW_AT_loclists_base => loc_base = Some(usize::try_from(value).ok()?),
+                    DW_AT_str_offsets_base => {
+                        if depth != 0 || self.str_base.is_some() {
+                            return None;
+                        }
+                        self.str_base = Some(usize::try_from(value).ok()?);
+                    }
+                    DW_AT_macros | DW_AT_GNU_macros => self.external_strings = true,
+                    DW_AT_stmt_list => stmt_list = Some(usize::try_from(value).ok()?),
                     DW_AT_low_pc if depth != 0 => {
                         low_zero = match attr.form {
                             DW_FORM_addr => value == 0,
@@ -199,6 +219,13 @@ impl<'a> Unit<'a> {
                         absolute: true,
                         leb: false,
                     }),
+                    DW_FORM_strx | DW_FORM_strx1..=DW_FORM_strx4 => {
+                        self.strx += 1;
+                        self.strx_savings += (width - 1).min(3);
+                        if sample {
+                            ids.push(usize::try_from(value).ok()?);
+                        }
+                    }
                     _ if !block.is_empty() => {
                         let storage = expr::scan::<E>(block, addr_size, self.fmt, |mut r| {
                             if r.absolute {
@@ -257,6 +284,23 @@ impl<'a> Unit<'a> {
             return None;
         }
         self.scopes.mark_referenced(&marked);
+        if self.str_base.is_some()
+            && let Some(off) = stmt_list
+        {
+            // The line table is still at its input offset in the buffer.
+            // Only the output DW_AT_stmt_list needs the new offset.
+            self.external_strings |=
+                super::line::independent_strings::<E>(sec.lines.get(off..)?).is_none();
+        }
+        // A strx can precede DW_AT_str_offsets_base on the root DIE.
+        // Resolve the sampled indices once we have seen all attributes.
+        if self.strx != 0 {
+            let entries = strings::entries::<E>(sec.offsets, self.str_base?, self.fmt)?;
+            for id in ids {
+                self.sample
+                    .push(self.fmt.read::<E>(entries, id.checked_mul(self.fmt.offset_size())?)?);
+            }
+        }
         Some(())
     }
 }
@@ -303,6 +347,8 @@ type Offsets = [(usize, usize)];
 // tables to translate them to the layout of the other debug sections.
 struct Tables<'a> {
     line: &'a Offsets,
+    strings: Option<[strings::Shared; 2]>,
+    offsets: &'a [u8],
 }
 
 fn copy(out: &mut [u8], bytes: &[u8]) -> usize {
@@ -311,8 +357,14 @@ fn copy(out: &mut [u8], bytes: &[u8]) -> usize {
 }
 
 impl<'a> Unit<'a> {
-    fn prepare(&mut self) -> Option<()> {
-        self.extra += self.table.recode();
+    fn prepare(&mut self, strings: bool) -> Option<()> {
+        self.extra += self.table.recode(strings);
+        if strings {
+            // A shared index fits in four ULEB bytes. A one-byte index can
+            // grow by three bytes. strx_savings accounts for operands that
+            // are already wider.
+            self.extra += 3 * self.strx - self.strx_savings;
+        }
         u32::try_from(self.data.len().checked_add(self.extra)?).ok()?;
         Some(())
     }
@@ -333,6 +385,13 @@ impl<'a> Unit<'a> {
         // Only now do we know which DIEs other CUs refer to. Each dead
         // range covers a whole subtree that we can skip without decoding.
         let dead = std::mem::take(&mut self.scopes).dead(self.base, targets);
+        // Strings::build replaced the old table entries with the new indices.
+        let shared = tables.strings.as_ref().map(|s| &s[self.fmt as usize]);
+        let strx_map = if self.strx != 0 && shared.is_some() {
+            strings::entries::<E>(tables.offsets, self.str_base?, self.fmt)?
+        } else {
+            &[]
+        };
         let data = &*self.data;
         let addr_size = self.addr_size;
         // Only this worker needs the full map of old to new DIE offsets.
@@ -423,10 +482,18 @@ impl<'a> Unit<'a> {
                         });
                         size
                     }
+                    DW_FORM_strx if shared.is_some() => {
+                        let old_index = usize::try_from(v).ok()?;
+                        let new_index = self
+                            .fmt
+                            .read::<E>(strx_map, old_index.checked_mul(self.fmt.offset_size())?)?;
+                        write_uleb(dst, new_index as u64)
+                    }
                     DW_FORM_udata if attr.form != attr.output => write_uleb(dst, v),
                     DW_FORM_sec_offset => {
                         let old = usize::try_from(v).ok()?;
                         let new = match attr.name {
+                            DW_AT_str_offsets_base if shared.is_some() => shared?.base,
                             DW_AT_stmt_list => super::lookup(tables.line, old)?,
                             _ => old,
                         };
@@ -512,6 +579,24 @@ fn fix_references<E: Target>(
     Some(())
 }
 
+fn collect_strings(units: &mut [Unit], mut strings: Strings) -> Option<Strings> {
+    // A macro or line table with indexed strings still needs its original
+    // numbering. In this case we can still compact the DIEs.
+    let mut used = false;
+    for u in units {
+        if u.external_strings && u.str_base.is_some() {
+            return None;
+        }
+        used |= u.strx != 0;
+        if let Some(base) = u.str_base {
+            strings.bases.push((base, u.fmt));
+        }
+        strings.sample[u.fmt as usize].append(&mut u.sample);
+        strings.savings += u.strx_savings;
+    }
+    used.then_some(strings)
+}
+
 fn write_abbreviations<E: Target>(abbrev: &mut Section, units: &mut [Unit]) -> Option<()> {
     abbrev.data.truncate(abbrev.prefix);
     let mut previous = None;
@@ -555,15 +640,27 @@ pub(super) fn compact<E: Target>(
     if inputs.is_empty() {
         return None;
     }
-    let scan = Scan { addr: &sec.addr.data, lists: &sec.loclists.data };
+    let strings = Strings::new(sec.string_size);
+    let scan = Scan {
+        addr: &sec.addr.data,
+        lists: &sec.loclists.data,
+        lines: &sec.line.data,
+        offsets: &sec.str_offsets.data,
+    };
+    let count = inputs.len();
+    // Sample up to 32 evenly spaced CUs for string frequencies.
+    let samples = count.min(32);
+    let sample_count = |i: usize| (i * samples + count / 2) / count;
     let mut units = inputs
         .into_par_iter()
-        .map(|(base, fmt, data)| {
+        .enumerate()
+        .map(|(i, (base, fmt, data))| {
             let addr_size = data[fmt.len_size() + 3] as usize;
             let offset = fmt.read::<E>(data, fmt.abbrev_pos())?;
             let table = Table::parse(abbrev.data.get(offset..)?, addr_size, fmt, data.len())?;
             let mut u = Unit { base, fmt, addr_size, data, table, ..Unit::default() };
-            u.scan::<E>(&scan)?;
+            let sample = sample_count(i) != sample_count(i + 1);
+            u.scan::<E>(&scan, sample)?;
             Some(u)
         })
         .collect::<Option<Vec<_>>>()?;
@@ -580,8 +677,13 @@ pub(super) fn compact<E: Target>(
     targets.sort_unstable();
     targets.dedup();
 
-    let tables = Tables { line };
-    units.par_iter_mut().try_for_each(Unit::prepare)?;
+    let strings = collect_strings(&mut units, strings);
+    let mut offsets = Vec::new();
+    let strings = strings.and_then(|s| {
+        s.build::<E>(&mut sec.str_offsets.data, sec.str_offsets.prefix, &mut offsets)
+    });
+    let tables = Tables { line, strings, offsets: &sec.str_offsets.data };
+    units.par_iter_mut().try_for_each(|u| u.prepare(tables.strings.is_some()))?;
 
     // Give each worker a disjoint slice. A recoded attribute may be
     // longer even when the whole CU shrinks. Only the bytes actually
@@ -620,6 +722,10 @@ pub(super) fn compact<E: Target>(
         let output = std::mem::take(&mut job.output);
         job.unit.rewrite::<E>(&tables, job.targets, output)
     })?;
+    if tables.strings.is_some() {
+        // The workers are done using the old tables as index maps.
+        sec.str_offsets.data = offsets;
+    }
 
     // Each worker writes at job.start in the scratch buffer. Only the
     // bytes it used count toward the next CU's offset in .debug_info.
