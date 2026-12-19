@@ -23,6 +23,7 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
 use mold_common::bytes::display;
+use mold_common::mem::leak_bytes;
 use mold_common::path::path_bytes;
 use mold_common::{fatal, warn};
 use rayon::prelude::*;
@@ -433,13 +434,6 @@ unsafe fn set_cache(plugin: &Plugin, cg: *mut c_void, cache: &CacheOptions) {
     }
 }
 
-/// An object ThinLTO compiled a module to: in memory, or written to a
-/// file in the -object_path_lto directory, which libLTO names.
-pub struct ThinObject {
-    pub path: Option<std::path::PathBuf>,
-    pub data: Vec<u8>,
-}
-
 /// Compiles bitcode modules with ThinLTO, which optimizes each on its
 /// own with what a summary of all of them says (importing functions
 /// across modules to inline), into an object per module, as ld-prime
@@ -455,7 +449,7 @@ pub unsafe fn compile_thin(
     preserve: &[&[u8]],
     cross: &[&[u8]],
     opts: &ThinOptions,
-) -> Vec<ThinObject> {
+) -> Vec<&'static MappedFile> {
     let c = |s: &[u8]| CString::new(s).unwrap_or_default();
     // SAFETY: libLTO calls on a code generator created here, with
     // NUL-terminated strings and buffers that outlive the calls.
@@ -555,10 +549,10 @@ fn make_save_temps_dir(output: &Path) {
 
 /// Keeps the objects ThinLTO compiled beside the output, for
 /// -save-temps, as <output>.<index>.thinlto.o.
-fn save_thin_objects(output: &Path, objects: &[ThinObject]) {
+fn save_thin_objects(output: &Path, objects: &[&MappedFile]) {
     for (i, obj) in objects.iter().enumerate() {
         let path = temp_path(output, &format!(".{i}.thinlto.o"));
-        if std::fs::write(&path, &obj.data).is_err() {
+        if std::fs::write(&path, obj.data()).is_err() {
             warn!("unable to write temporary ThinLTO output: {}", path.display());
         }
     }
@@ -569,7 +563,7 @@ fn save_thin_objects(output: &Path, objects: &[ThinObject]) {
 /// # Safety
 ///
 /// `cg` must be a ThinLTO code generator that has run.
-unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<ThinObject> {
+unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<&'static MappedFile> {
     let mut objects = Vec::new();
     // SAFETY: the indices are in range, and each buffer lives as long
     // as the generator.
@@ -581,7 +575,7 @@ unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<ThinObjec
                 continue;
             }
             let data = std::slice::from_raw_parts(buf.buffer.cast::<u8>(), buf.size).to_vec();
-            objects.push(ThinObject { path: None, data });
+            objects.push(MappedFile::from_bytes(PathBuf::new(), leak_bytes(data), Some(0)));
         }
     }
     objects
@@ -594,19 +588,16 @@ unsafe fn thin_object_buffers(plugin: &Plugin, cg: *mut c_void) -> Vec<ThinObjec
 ///
 /// `cg` must be a ThinLTO code generator that has run with a directory
 /// for its objects.
-unsafe fn thin_object_files(plugin: &Plugin, cg: *mut c_void) -> Vec<ThinObject> {
-    let mut objects = Vec::new();
+unsafe fn thin_object_files(plugin: &Plugin, cg: *mut c_void) -> Vec<&'static MappedFile> {
+    let mut paths = Vec::new();
     // SAFETY: the indices are in range, and each path is NUL-terminated.
     unsafe {
         for i in 0..(plugin.thinlto_module_get_num_object_files)(cg) {
             let path = CStr::from_ptr((plugin.thinlto_module_get_object_file)(cg, i));
-            let path = std::path::PathBuf::from(mold_common::bytes::os_str(path.to_bytes()));
-            let data = std::fs::read(&path)
-                .unwrap_or_else(|e| fatal!("cannot read ThinLTO object {}: {}", path.display(), e));
-            objects.push(ThinObject { path: Some(path), data });
+            paths.push(PathBuf::from(mold_common::bytes::os_str(path.to_bytes())));
         }
     }
-    objects
+    paths.into_par_iter().map(MappedFile::must_open).collect()
 }
 
 /// A bitcode file registered for LTO.
@@ -778,7 +769,7 @@ pub fn read_lto_object<E: Target>(
         if !msym.is_extern() && !order_file {
             continue;
         }
-        let name = mold_common::mem::leak_bytes(name.to_vec());
+        let name = leak_bytes(name.to_vec());
         if order_file && (msym.ty() != N_UNDF || msym.is_common()) {
             defined.push(name);
         }
@@ -1069,15 +1060,6 @@ fn exported_before_lto<E: Target>(ctx: &Context<E>, sym: &Symbol, hidable: bool)
     ctx.args.relocatable || (!sym.is_private_extern() && !hidable && keeps_export(ctx, sym.name()))
 }
 
-/// An object LTO compiled, under the name ld-prime gives it (see
-/// thin_lto and merged_lto) and the modification time its debug stab
-/// gets if not the named file's.
-pub struct LtoObject {
-    pub name: PathBuf,
-    pub mtime: Option<u64>,
-    pub data: Vec<u8>,
-}
-
 /// A later round must not overwrite earlier objects that the debug
 /// map still points to. Number its outputs by the first input index.
 fn codegen_path(path: &Path, index: usize) -> PathBuf {
@@ -1092,7 +1074,7 @@ fn codegen_path(path: &Path, index: usize) -> PathBuf {
 /// rest merged into one - for passes::do_lto to put in place of the
 /// bitcode files. Both compilations see the same symbols to preserve.
 /// -flto-codegen-only has ThinLTO compile every module, unoptimized.
-pub fn run_plugin<E: Target>(ctx: &Context<E>) -> Vec<LtoObject> {
+pub fn run_plugin<E: Target>(ctx: &Context<E>) -> Vec<&'static MappedFile> {
     let plugin = ctx.lto_plugin.unwrap();
 
     let mut objects = Vec::new();
@@ -1134,7 +1116,7 @@ fn thin_lto<E: Target>(
     roots: &[&[u8]],
     object_path: Option<&Path>,
     save_temps: Option<&Path>,
-) -> Vec<LtoObject> {
+) -> Vec<&'static MappedFile> {
     let thin_modules: Vec<ThinModule> = modules
         .iter()
         .enumerate()
@@ -1172,14 +1154,7 @@ fn thin_lto<E: Target>(
         codegen_only: ctx.args.lto_codegen_only,
     };
     // SAFETY: the plugin is the library that parsed the modules.
-    let objects = unsafe { compile_thin(plugin, &thin_modules, roots, &cross, &opts) };
-    objects
-        .into_iter()
-        .map(|obj| match obj.path {
-            Some(name) => LtoObject { name, mtime: None, data: obj.data },
-            None => LtoObject { name: PathBuf::new(), mtime: Some(0), data: obj.data },
-        })
-        .collect()
+    unsafe { compile_thin(plugin, &thin_modules, roots, &cross, &opts) }
 }
 
 /// Merges the other modules into one and compiles it to one object.
@@ -1197,7 +1172,7 @@ fn merged_lto<E: Target>(
     roots: &[&[u8]],
     object_path: Option<&Path>,
     save_temps: Option<&Path>,
-) -> LtoObject {
+) -> &'static MappedFile {
     // SAFETY: libLTO calls with handles created by the same library.
     let data = unsafe {
         let cg = create_lto_codegen(ctx, plugin, modules, roots);
@@ -1210,11 +1185,11 @@ fn merged_lto<E: Target>(
             // ld-prime keeps the object if it can, saying nothing
             // otherwise.
             let _ = std::fs::write(&path, &data);
-            LtoObject { name: path, mtime: None, data }
+            MappedFile::from_bytes(path, leak_bytes(data), None)
         }
         None => {
             let name = codegen_path(Path::new("/tmp/lto.o"), ctx.lto_inputs.len());
-            LtoObject { name, mtime: Some(0), data }
+            MappedFile::from_bytes(name, leak_bytes(data), Some(0))
         }
     }
 }

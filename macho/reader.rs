@@ -1435,10 +1435,9 @@ fn collect_archive_members<E: Target>(
 
 /// Feed the objects libLTO compiled back through the regular reader.
 /// ThinLTO can return a whole batch of them.
-pub fn load_lto_objects<E: Target>(ctx: &mut Context<E>, objects: Vec<crate::lto::LtoObject>) {
+pub fn load_lto_objects<E: Target>(ctx: &mut Context<E>, objects: Vec<&'static MappedFile>) {
     let mut pending = Vec::with_capacity(objects.len());
-    for crate::lto::LtoObject { name, mtime, data } in objects {
-        let mf = MappedFile::from_bytes(name, mold_common::mem::leak_bytes(data), mtime);
+    for mf in objects {
         if !is_foreign(ctx, mf) {
             let priority = ctx.next_priority();
             pending.push(PendingObject { mf, alive: true, hidden: false, priority });
