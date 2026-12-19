@@ -303,16 +303,13 @@ pub fn native_refs_before_lto<E: Target>(
         }
         isec.unmark_visited();
         let file = &ctx.objs[isec.file as usize];
+        let mark = |sym: SymbolId| refs[sym as usize].store(true, Ordering::Relaxed);
         for rel in isec.rels(file) {
-            if let RelocTarget::Sym(idx) = rel.target() {
-                refs[file.symbols[idx as usize] as usize].store(true, Ordering::Relaxed);
+            if let Some(sym) = rel.sym(file) {
+                mark(sym);
             }
         }
-        for_each_unwind_edge(ctx, id, |_, sym| {
-            if let Some(sym) = sym {
-                refs[sym as usize].store(true, Ordering::Relaxed);
-            }
-        });
+        for_each_unwind_edge(ctx, id, |_| {}, mark);
     });
     refs
 }
@@ -345,34 +342,37 @@ fn for_each_edge<E: Target>(ctx: &Context<E>, id: usize, mut f: impl FnMut(usize
             RelocTarget::Section(target) => f(target as usize),
         }
     }
-    for_each_unwind_edge(ctx, id, |target, _| f(target));
+    for_each_unwind_edge(ctx, id, f, |_| {});
 }
 
-/// Calls `f` with the LSDAs and the personality routine (and the symbol
-/// naming it) of subsection `id`'s compact-unwind records.
+/// Visit the LSDA and personality subsections and the symbol naming
+/// the personality. A bitcode definition has no subsection before LTO,
+/// but its name must still be passed to libLTO for preservation.
 #[inline]
 fn for_each_unwind_edge<E: Target>(
     ctx: &Context<E>,
     id: usize,
-    mut f: impl FnMut(usize, Option<SymbolId>),
+    mut section: impl FnMut(usize),
+    mut symbol: impl FnMut(SymbolId),
 ) {
     let isec = &ctx.isecs[id];
     let recs = isec.unwind_offset as usize..(isec.unwind_offset + isec.nunwind) as usize;
     for rec in &ctx.unwind_records[recs] {
         if let Some((lsda, _)) = rec.lsda() {
-            f(lsda, None);
+            section(lsda);
         }
         let mut personality = rec.personality();
         if let Some(fde) = rec.fde() {
             if let Some((lsda, _)) = ctx.fdes[fde].lsda {
-                f(lsda as usize, None);
+                section(lsda as usize);
             }
             personality = personality.or(ctx.cies[ctx.fdes[fde].cie as usize].personality);
         }
-        if let Some(p) = personality
-            && let Some(target) = ctx.symbols[p].input_section()
-        {
-            f(target as usize, Some(p));
+        if let Some(p) = personality {
+            symbol(p);
+            if let Some(target) = ctx.symbols[p].input_section() {
+                section(target as usize);
+            }
         }
     }
 }
