@@ -5,6 +5,8 @@
 
 mod abbrev;
 mod expr;
+mod index;
+mod info;
 mod lists;
 mod output;
 mod prefix;
@@ -114,6 +116,27 @@ impl Format {
         match self {
             Self::Dwarf32 => Some(read32::<E>(data, at)? as usize),
             Self::Dwarf64 => usize::try_from(E::read_u64(data.get(at..)?.get(..8)?)).ok(),
+        }
+    }
+
+    fn write<E: Target>(self, data: &mut [u8], at: usize, value: usize) -> Option<()> {
+        let dst = data.get_mut(at..)?.get_mut(..self.offset_size())?;
+        match self {
+            Self::Dwarf32 => E::write_u32(dst, u32::try_from(value).ok()?),
+            Self::Dwarf64 => E::write_u64(dst, value as u64),
+        }
+        Some(())
+    }
+
+    fn set_length<E: Target>(self, data: &mut [u8], total: usize) -> Option<()> {
+        let len = total.checked_sub(self.len_size())?;
+        match self {
+            Self::Dwarf32 if len >= 0xfffffff0 => None,
+            Self::Dwarf32 => self.write::<E>(data, 0, len),
+            Self::Dwarf64 => {
+                data.get_mut(..4)?.fill(0xff);
+                self.write::<E>(data, 4, len)
+            }
         }
     }
 }
