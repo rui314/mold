@@ -45,7 +45,6 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use mold_common::archive_file::members;
 use mold_common::bytes::display;
 use mold_common::path::path_bytes;
 use mold_common::{error, fatal, warn};
@@ -170,16 +169,20 @@ pub fn read_input_files<E: Target>(ctx: &mut Context<E>) {
     let paths: Vec<Option<PathBuf>> = inputs.iter().map(|arg| find_input(ctx, arg)).collect();
     let namings = library_namings(&ctx.args, &inputs, &paths);
 
-    // Read the stubs among the inputs ahead, in parallel (see
-    // prefetch_stubs).
-    let stubs: Vec<&'static MappedFile> = inputs
-        .iter()
-        .zip(&paths)
-        .filter(|(arg, _)| !matches!(arg, InputArg::Library(LibraryKind::Force, _)))
-        .filter_map(|(_, path)| MappedFile::open(path.as_ref()?))
-        .filter(|mf| get_file_type(mf) == FileType::Tapi)
-        .collect();
-    prefetch_stubs(ctx, &stubs);
+    // Open the inputs in parallel and start reading stubs as we find
+    // them. The loop below finds the files in the cache, reports open
+    // errors and assigns priorities in command line order.
+    let seen = Prefetched::default();
+    rayon::scope(|scope| {
+        inputs.par_iter().zip(&paths).for_each(|(arg, path)| {
+            if let Some(path) = path
+                && let Ok(mf) = MappedFile::try_open(path)
+                && !matches!(arg, InputArg::Library(LibraryKind::Force, _))
+            {
+                prefetch_stub(ctx, scope, &seen, mf);
+            }
+        });
+    });
 
     // A library only -possible-l and the like name is a hint: one not
     // found is mentioned only if symbols stay undefined.
@@ -944,18 +947,6 @@ fn check_naming(rc: ReaderContext, framework: bool, name: &OsStr) {
     }
 }
 
-/// Reads the `stubs` on all cores (see input_files::read_stub), and the
-/// stubs of the libraries they re-export, down an SDK's umbrella trees,
-/// so that the serial loop loading them finds every stub read.
-fn prefetch_stubs<E: Target>(ctx: &Context<E>, stubs: &[&'static MappedFile]) {
-    let seen = Prefetched::default();
-    rayon::scope(|scope| {
-        for &mf in stubs {
-            prefetch_stub(ctx, scope, &seen, mf);
-        }
-    });
-}
-
 /// The stubs prefetch_stub has taken up, by the address of their
 /// contents - a stub reached by two paths is one (see MappedFile) - and
 /// the re-exported install names it has looked for.
@@ -1406,8 +1397,7 @@ fn collect_archive_members<E: Target>(
     }
     let alive = rc.force_load || all_load;
     let load_objc = !alive && ctx.args.load_objc && !rc.autolinked;
-    for entry in members(&mf.name, mf.data()) {
-        let member = mf.member(&entry);
+    for (name, member) in mf.members() {
         if let Some(file) = member.thin_member {
             ctx.visited_files.insert(file.name.clone());
         }
@@ -1436,7 +1426,7 @@ fn collect_archive_members<E: Target>(
             }
             _ => fatal!(
                 "archive member '{}' not a mach-o file in '{}'",
-                display(entry.name),
+                display(name),
                 mf.name.display()
             ),
         }

@@ -47,3 +47,8 @@ nm $t/forced | grep -q ' T _extra$'
 mv $t/extra.o $t/away.o
 not $CC --ld-path=$mold -o $t/exe $t/main.o $t/lib.a 2> $t/log
 grep -q "cannot open .*/$t/extra.o" $t/log
+
+# Report the first missing member in archive order.
+mv $t/obj/answer.o $t/away2.o
+not $CC --ld-path=$mold -o $t/exe $t/main.o $t/lib.a 2> $t/log
+grep -Fq "cannot open $t/obj/answer.o" $t/log

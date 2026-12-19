@@ -18,6 +18,13 @@ $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o $t/b.o -Wl,-t > $t/log2
 [ "$(size -m $t/exe | awk '$2 == "__data:" { print $3 }')" = 32 ]
 [ "$(grep -c '/b.o$' $t/log2)" = 1 ]
 
+# Two spellings of a path share the file's contents. Keep their
+# original names and order in the trace, whichever one opened first.
+printf '%s\n' $t/./b.o $t/b.o > $t/list
+$CC --ld-path=$mold -o $t/exe $t/a.o -Wl,-filelist,$t/list,-t > $t/log3
+grep '/b\.o$' $t/log3 > $t/traced
+diff -u $t/list $t/traced
+
 rm -f $t/c.a
 ar rcs $t/c.a $t/b.o
 $CC --ld-path=$mold -o $t/exe $t/a.o -Wl,-force_load,$t/c.a,-force_load,$t/c.a \

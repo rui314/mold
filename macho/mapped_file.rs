@@ -7,14 +7,16 @@
 //! keeps lifetimes out of every data structure that refers to file
 //! contents.
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
-use mold_common::archive_file::Member;
+use hashbrown::HashMap;
+use rayon::prelude::*;
+
+use mold_common::archive_file::members;
 use mold_common::bytes::os_str;
 use mold_common::error::strerror;
 use mold_common::fatal;
@@ -23,9 +25,10 @@ use mold_common::mem::{leak, leak_bytes};
 
 /// Opens are memoized by path: a file named twice (a library on the
 /// command line and in an auto-link option, an archive listed
-/// repeatedly) gets one mapping, which also lets downstream caches key
-/// by data address.
-static FILE_CACHE: Mutex<Option<HashMap<PathBuf, &'static MappedFile>>> = Mutex::new(None);
+/// repeatedly) gets one mapping. Keep the exact spelling for traces
+/// and debug info even when two threads open equivalent paths.
+type Files = HashMap<&'static OsStr, &'static MappedFile>;
+static FILE_CACHE: LazyLock<Mutex<Files>> = LazyLock::new(Mutex::default);
 
 /// The contents of the files opened so far, by file_id: a file reached
 /// by another path shares them, and so do the caches keyed by data
@@ -36,7 +39,7 @@ static FILE_CACHE: Mutex<Option<HashMap<PathBuf, &'static MappedFile>>> = Mutex:
 /// is read by the first to open it while those opening it by another
 /// path wait.
 type Contents = HashMap<FileId, &'static OnceLock<&'static [u8]>>;
-static CONTENTS: Mutex<Option<Contents>> = Mutex::new(None);
+static CONTENTS: LazyLock<Mutex<Contents>> = LazyLock::new(Mutex::default);
 
 /// A file is known by its device and inode, size and modification time
 /// (the inode of a file deleted since may be another's).
@@ -101,7 +104,7 @@ impl MappedFile {
     /// A path that is not a regular file (a framework directory, say)
     /// reads as not found.
     fn open_impl(path: &Path) -> io::Result<&'static Self> {
-        if let Some(&mf) = FILE_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(path) {
+        if let Some(&mf) = FILE_CACHE.lock().unwrap().get(path.as_os_str()) {
             return Ok(mf);
         }
         let file = File::open(path)?;
@@ -110,16 +113,11 @@ impl MappedFile {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         let id = file_id(path, &metadata)?;
-        let cell: &'static OnceLock<&'static [u8]> = CONTENTS
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .entry(id)
-            .or_insert_with(|| leak(OnceLock::new()));
+        let cell: &'static OnceLock<&'static [u8]> =
+            CONTENTS.lock().unwrap().entry(id).or_insert_with(|| leak(OnceLock::new()));
         let data = *cell.get_or_init(|| read_contents(&file, &metadata, path));
         let mf = Self::from_bytes(path.to_path_buf(), data, None);
-        FILE_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), mf);
-        Ok(mf)
+        Ok(FILE_CACHE.lock().unwrap().entry(mf.name.as_os_str()).or_insert(mf))
     }
 
     /// Opens a file, returning `None` if it doesn't exist. Any other
@@ -146,21 +144,50 @@ impl MappedFile {
         Self::open_impl(path).unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
     }
 
-    /// Returns a member named "archive(member)". For a thin archive,
-    /// read the contents from the file named by the member.
-    pub fn member(&'static self, member: &Member) -> &'static Self {
-        let mut name = OsString::from(&self.name);
-        name.push("(");
-        name.push(os_str(member.name));
-        name.push(")");
-        let name = PathBuf::from(name);
+    /// A member goes by "archive(member)" in traces and diagnostics.
+    fn member_name(&self, name: &[u8]) -> PathBuf {
+        let mut path = OsString::from(&self.name);
+        path.push("(");
+        path.push(os_str(name));
+        path.push(")");
+        path.into()
+    }
+
+    /// A regular archive already contains its members. A thin archive
+    /// can name thousands of external files. Open them in parallel,
+    /// keeping the archive's order for diagnostics and symbol resolution.
+    pub fn members(&'static self) -> impl Iterator<Item = (&'static [u8], &'static Self)> {
+        let entries = members(&self.name, self.data());
         let parent = Some(self);
-        if self.data.starts_with(b"!<thin>\n") {
-            let path = self.name.with_file_name(os_str(member.name));
-            let file = Self::must_open(path);
-            return leak(Self { name, parent, thin_member: Some(file), ..*file });
+        if !self.data.starts_with(b"!<thin>\n") {
+            return rayon::iter::Either::Left(entries.map(move |entry| {
+                let name = self.member_name(entry.name);
+                let mf = Self {
+                    name,
+                    data: entry.data,
+                    parent,
+                    thin_member: None,
+                    mtime: Some(entry.date),
+                };
+                (entry.name, leak(mf))
+            }));
         }
-        leak(Self { name, data: member.data, parent, thin_member: None, mtime: Some(member.date) })
+
+        let names: Vec<_> = entries.map(|e| e.name).collect();
+        let files: Vec<_> = names
+            .into_par_iter()
+            .map(|name| {
+                let path = self.name.with_file_name(os_str(name));
+                let file = Self::try_open(&path)
+                    .map_err(|e| format!("cannot open {}: {}", path.display(), strerror(&e)));
+                (name, file)
+            })
+            .collect();
+        rayon::iter::Either::Right(files.into_iter().map(move |(entry, file)| {
+            let file = file.unwrap_or_else(|msg| fatal!("{msg}"));
+            let name = self.member_name(entry);
+            (entry, leak(Self { name, parent, thin_member: Some(file), ..*file }))
+        }))
     }
 
     /// A file the linker made in memory, under the name of the input it
