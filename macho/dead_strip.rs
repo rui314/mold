@@ -572,9 +572,8 @@ fn mark_live_references<E: Target>(ctx: &mut Context<E>) {
 /// a -why_live pattern ("*" wildcards), what keeps it alive: the symbol
 /// and its file, then the subsection whose reference made its subsection
 /// live, and that one's, each a step further indented, up to a root and
-/// why it is one. An import is kept by the first live subsection that
-/// refers to it. Only meaningful under -dead_strip, like ld64's option
-/// of the same name.
+/// why it is one. For an import or absolute symbol that isn't itself
+/// a root, start with the first live subsection that refers to it.
 fn print_why_live<E: Target>(ctx: &Context<E>, redirects: &[usize], why: &[Why]) {
     let matches = |sym: &Symbol| ctx.args.why_live.find(sym.name()) != -1;
     let print_chain = |mut step: Why| {
@@ -597,32 +596,48 @@ fn print_why_live<E: Target>(ctx: &Context<E>, redirects: &[usize], why: &[Why])
         }
     };
 
+    let initial: HashSet<_> = initial_undefines(ctx).collect();
+    let mut seen = HashSet::new();
     for (i, obj) in ctx.objs.iter().enumerate().filter(|(_, obj)| obj.is_reachable) {
         for &id in &obj.symbols {
             let sym = &ctx.symbols[id];
             if sym.file() != Some(FileId::Obj(i as u32)) || !matches(sym) {
                 continue;
             }
-            let Some(isec) = sym.input_section().map(|isec| redirects[isec as usize]) else {
+            let reason = if let Some(isec) = sym.input_section() {
+                let isec = redirects[isec as usize];
+                if !ctx.isecs[isec].is_alive() {
+                    continue;
+                }
+                why[isec]
+            } else if !sym.is_absolute(ctx) {
+                continue;
+            } else if is_symbol_root(ctx, sym) {
+                Why::Root(if sym.no_dead_strip() { Root::Kept } else { Root::Export })
+            } else if initial.contains(&id) {
+                Why::Root(Root::Undefined)
+            } else {
                 continue;
             };
-            if ctx.isecs[isec].is_alive() {
+            if seen.insert(id) {
                 notice!("{} from {}", display(sym.name()), obj.mf.name.display());
-                print_chain(why[isec]);
+                print_chain(reason);
             }
         }
     }
 
-    let mut seen = HashSet::new();
-    for (id, isec) in ctx.isecs.iter().enumerate().filter(|(_, isec)| isec.is_alive()) {
+    for (id, isec) in ctx.isecs.iter().enumerate().filter(|(_, isec)| isec.is_emitted()) {
         let file = &ctx.objs[isec.file as usize];
         for rel in isec.rels(file) {
             let Some(sym_id) = rel.sym(file) else { continue };
             let sym = &ctx.symbols[sym_id];
-            let Some(FileId::Dylib(dylib)) = sym.file() else { continue };
-            if dylib != u32::MAX && matches(sym) && seen.insert(sym_id) {
-                let file = ctx.dylibs[dylib as usize].path.display();
-                notice!("{} from {file}", display(sym.name()));
+            let path = match sym.file() {
+                Some(FileId::Dylib(i)) if i != u32::MAX => &ctx.dylibs[i as usize].path,
+                Some(FileId::Obj(i)) if sym.is_absolute(ctx) => &ctx.objs[i as usize].mf.name,
+                _ => continue,
+            };
+            if matches(sym) && seen.insert(sym_id) {
+                notice!("{} from {}", display(sym.name()), path.display());
                 print_chain(Why::From(id as u32));
             }
         }

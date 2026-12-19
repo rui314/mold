@@ -20,7 +20,8 @@ char *live = &answer;
 char *dead = &unused;
 int main() { return (long)live != 42; }
 EOF
-$CC --ld-path=$mold -o $t/exe $t/main.o $t/defs.o -Wl,-dead_strip,-u,_forced
+$CC --ld-path=$mold -o $t/exe $t/main.o $t/defs.o -Wl,-dead_strip,-u,_forced \
+  -Wl,-why_live,_answer,-why_live,_unused,-why_live,_kept,-why_live,_forced 2> $t/log
 $RUN $t/exe
 nm $t/exe > $t/syms
 grep -q ' A _answer$' $t/syms
@@ -30,6 +31,10 @@ not grep -Eq ' _(unused|local|hidden)$' $t/syms
 dyld_info -exports $t/exe > $t/exports
 grep -q '_answer .*absolute' $t/exports
 not grep -q _unused $t/exports
+grep -A1 '^_answer from .*defs.o$' $t/log | grep -q '^  _live from .*main.o$'
+not grep -q '^_unused from ' $t/log
+grep -q '^_kept from .*defs.o$' $t/log
+grep -q '^_forced from .*defs.o$' $t/log
 
 $CC --ld-path=$mold -o $t/export $t/main.o $t/defs.o -Wl,-dead_strip,-export_dynamic
 nm $t/export > $t/syms
