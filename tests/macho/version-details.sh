@@ -7,6 +7,19 @@ banner='^mold-macho \|PROGRAM:ld'
 $mold -v 2> $t/v.txt
 grep "$banner" $t/v.txt
 
+# A version probe such as is_mold can close its pipe as soon as it
+# sees the first line. Make the early close deterministic.
+if grep -q '^mold-macho ' $t/v.txt; then
+  python3 - "$mold" <<'EOF'
+import os, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+for opt in ("-v", "-version_details", "-help"):
+    subprocess.run([sys.argv[1], opt], stdout=w, stderr=w, check=True)
+os.close(w)
+EOF
+fi
+
 # Xcode runs `ld -version_details` before the first link and needs JSON
 # with an ld64 "version" and the supported "architectures".
 check_json() {

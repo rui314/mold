@@ -14,7 +14,7 @@ use mold_common::bytes::{is_space, lines, os_str, trim_space};
 use mold_common::error::strerror;
 use mold_common::glob::{Glob, GlobBuilder};
 use mold_common::path::path_bytes;
-use mold_common::{fatal, warn};
+use mold_common::{fatal, notice, out, warn};
 
 use crate::arch::Target;
 use crate::context::Context;
@@ -41,15 +41,14 @@ pub static VERSION_BANNER: LazyLock<String> = LazyLock::new(|| {
 /// no inputs -v takes precedence, otherwise print both if requested.
 fn print_version(args: &Args, archs: &[&str]) {
     if args.verbose {
-        eprintln!("{}", *VERSION_BANNER);
-        eprintln!("configured to support archs: {}", archs.join(" "));
+        notice!("{}\nconfigured to support archs: {}", *VERSION_BANNER, archs.join(" "));
     }
     if args.version_details && (!args.verbose || !args.inputs.is_empty()) {
         let details = serde_json::json!({
             "version": LD64_COMPAT_VERSION,
             "architectures": archs,
         });
-        println!("{details:#}");
+        out!("{details:#}");
     }
 }
 
@@ -2507,7 +2506,7 @@ pub fn parse_args(
             b"-fatal_warnings" => mold_common::error::set_fatal_warnings(true),
             b"-demangle" => args.demangle = true,
             b"-help" => {
-                println!("Usage: ld64.mold [options] file...");
+                out!("Usage: ld64.mold [options] file...");
                 mold_common::error::exit_after_cleanup(0);
             }
             b"-v" => args.verbose = true,
