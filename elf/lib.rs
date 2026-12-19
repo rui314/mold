@@ -3,6 +3,9 @@
 pub mod arch;
 pub(crate) mod chunks;
 pub(crate) mod cmdline;
+// The driver enables the compactor once the DWARF reader and writer are in place.
+#[allow(dead_code)]
+mod compact;
 pub(crate) mod context;
 pub mod driver;
 pub mod elf;

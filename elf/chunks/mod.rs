@@ -9,6 +9,7 @@
 pub mod arm_exidx;
 pub mod build_id;
 pub mod comdat_group;
+pub mod compacted;
 pub mod compressed;
 pub mod copyrel;
 pub mod dynamic;
@@ -125,6 +126,7 @@ pub enum ChunkId {
     Merged(MergedSectionId),
     Reloc(u32),
     ComdatGroup(u32),
+    Compacted(u32),
     Compressed(u32),
     /// A section of the main output that a separate debug file lists
     /// without contents.
@@ -796,15 +798,17 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::Merged(id) => merged::write_to(ctx, id, buf),
         ChunkId::Reloc(_) => {}
         ChunkId::ComdatGroup(i) => comdat_group::copy_buf(ctx, i, buf),
+        ChunkId::Compacted(i) => ctx.compacted_sections[i as usize].write_to(buf),
         ChunkId::Compressed(i) => compressed::copy_buf(ctx, i, buf),
     }
 }
 
-/// Writes a chunk's contents to a scratch buffer, for compression.
+/// Writes a chunk to a scratch buffer for debug compaction or compression.
 pub fn write_to<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
     match id {
         ChunkId::Output(id) => output_section::write_to(ctx, id, buf),
         ChunkId::Merged(id) => merged::write_to(ctx, id, buf),
-        _ => unreachable!("write_to is only for output and merged sections"),
+        ChunkId::Compacted(i) => ctx.compacted_sections[i as usize].write_to(buf),
+        _ => unreachable!("unexpected debug section type"),
     }
 }

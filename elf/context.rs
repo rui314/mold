@@ -16,6 +16,7 @@ use mold_common::worker_local::WorkerLocal;
 use crate::arch::Target;
 use crate::chunks::build_id::BuildIdSection;
 use crate::chunks::comdat_group::ComdatGroupSection;
+use crate::chunks::compacted::CompactedSection;
 use crate::chunks::compressed::CompressedSection;
 use crate::chunks::copyrel::CopyrelSection;
 use crate::chunks::dynstr::DynstrSection;
@@ -99,6 +100,7 @@ macro_rules! chunk_header {
             ChunkId::Merged(id) => &$($mutable)? $ctx.merged_sections[id.index()].hdr,
             ChunkId::Reloc(i) => &$($mutable)? $ctx.reloc_sections[i as usize].hdr,
             ChunkId::ComdatGroup(i) => &$($mutable)? $ctx.comdat_group_sections[i as usize].hdr,
+            ChunkId::Compacted(i) => &$($mutable)? $ctx.compacted_sections[i as usize].hdr,
             ChunkId::Compressed(i) => &$($mutable)? $ctx.compressed_sections[i as usize].hdr,
             ChunkId::Placeholder(i) => &$($mutable)? $ctx.placeholders[i as usize],
         }
@@ -199,6 +201,7 @@ pub struct Context<E: Target> {
     pub merged_sections: Vec<MergedSection<E>>,
     pub reloc_sections: Vec<RelocSection<E>>,
     pub comdat_group_sections: Vec<ComdatGroupSection<E>>,
+    pub compacted_sections: Vec<CompactedSection<E>>,
     pub compressed_sections: Vec<CompressedSection<E>>,
     pub placeholders: Vec<ChunkHeader<E>>,
 
@@ -331,6 +334,7 @@ impl<E: Target> Context<E> {
             merged_sections: Vec::new(),
             reloc_sections: Vec::new(),
             comdat_group_sections: Vec::new(),
+            compacted_sections: Vec::new(),
             compressed_sections: Vec::new(),
             placeholders: Vec::new(),
             chunks: Vec::new(),
