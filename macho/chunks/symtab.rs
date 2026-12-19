@@ -570,12 +570,13 @@ pub(crate) fn object_stabs_opening<E: Target>(
         let name = leak_bytes(name.to_vec());
         out.push(Stab::new(name, MachSym { n_type: N_SO, ..Default::default() }, None));
     }
-    let path = match obj.mf.parent {
-        Some(parent) if parent.name.is_absolute() => obj.mf.name.clone(),
-        Some(_) | None if obj.mf.name.is_absolute() => obj.mf.name.clone(),
-        // An object ThinLTO compiled in memory has no name, here either.
-        None if obj.mf.name.as_os_str().is_empty() => std::path::PathBuf::new(),
-        _ => cwd.join(&obj.mf.name),
+    // A debugger opens a thin archive member directly.
+    let mf = obj.mf.thin_member.unwrap_or(obj.mf);
+    let path = if mf.name.as_os_str().is_empty() {
+        // An object ThinLTO compiled in memory has no name.
+        std::path::PathBuf::new()
+    } else {
+        cwd.join(&mf.name)
     };
     let path = crate::filetype::without_fat_arch(path_bytes(&path));
     let mut oso_name = path.clone();
@@ -598,7 +599,7 @@ pub(crate) fn object_stabs_opening<E: Target>(
     // anything, or -reproducible zeroes them all.
     let mtime = if ctx.args.zero_ar_date {
         0
-    } else if let Some(date) = obj.mf.mtime {
+    } else if let Some(date) = mf.mtime {
         date
     } else {
         std::fs::metadata(mold_common::bytes::os_str(&path))

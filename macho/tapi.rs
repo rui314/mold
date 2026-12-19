@@ -878,12 +878,7 @@ mod tests {
     }
 
     fn mapped(text: &'static str) -> &'static MappedFile {
-        Box::leak(Box::new(MappedFile {
-            name: std::path::PathBuf::from("test.tbd"),
-            data: text.as_bytes(),
-            parent: None,
-            mtime: None,
-        }))
+        MappedFile::from_bytes("test.tbd".into(), text.as_bytes(), None)
     }
 
     #[test]

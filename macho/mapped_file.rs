@@ -83,6 +83,9 @@ pub struct MappedFile {
     pub(crate) data: &'static [u8],
     /// The archive this file is a member of.
     pub parent: Option<&'static Self>,
+    /// A thin archive stores the path of an external object. The
+    /// debugger and the build system need the file itself.
+    pub thin_member: Option<&'static Self>,
     /// The modification time to note for the file in debug stabs when
     /// it is not the one of a file on disk: an archive member's, as
     /// its header records it, or 0 for the object LTO compiled in
@@ -91,6 +94,10 @@ pub struct MappedFile {
 }
 
 impl MappedFile {
+    pub fn from_bytes(name: PathBuf, data: &'static [u8], mtime: Option<u64>) -> &'static Self {
+        leak(Self { name, data, parent: None, thin_member: None, mtime })
+    }
+
     /// A path that is not a regular file (a framework directory, say)
     /// reads as not found.
     fn open_impl(path: &Path) -> io::Result<&'static Self> {
@@ -110,7 +117,7 @@ impl MappedFile {
             .entry(id)
             .or_insert_with(|| leak(OnceLock::new()));
         let data = *cell.get_or_init(|| read_contents(&file, &metadata, path));
-        let mf = leak(Self { name: path.to_path_buf(), data, parent: None, mtime: None });
+        let mf = Self::from_bytes(path.to_path_buf(), data, None);
         FILE_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), mf);
         Ok(mf)
     }
@@ -139,25 +146,27 @@ impl MappedFile {
         Self::open_impl(path).unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
     }
 
-    /// Returns a member of this archive, named "archive(member)" as ld64
-    /// reports it, with the modification time its header records.
+    /// Returns a member named "archive(member)". For a thin archive,
+    /// read the contents from the file named by the member.
     pub fn member(&'static self, member: &Member) -> &'static Self {
         let mut name = OsString::from(&self.name);
         name.push("(");
         name.push(os_str(member.name));
         name.push(")");
-        leak(Self {
-            name: PathBuf::from(name),
-            data: member.data,
-            parent: Some(self),
-            mtime: Some(member.date),
-        })
+        let name = PathBuf::from(name);
+        let parent = Some(self);
+        if self.data.starts_with(b"!<thin>\n") {
+            let path = self.name.with_file_name(os_str(member.name));
+            let file = Self::must_open(path);
+            return leak(Self { name, parent, thin_member: Some(file), ..*file });
+        }
+        leak(Self { name, data: member.data, parent, thin_member: None, mtime: Some(member.date) })
     }
 
     /// A file the linker made in memory, under the name of the input it
     /// stands for (see mergeable::synthesize_object).
     pub fn synthesized(name: PathBuf, data: Vec<u8>) -> &'static Self {
-        leak(Self { name, data: leak_bytes(data), parent: None, mtime: None })
+        Self::from_bytes(name, leak_bytes(data), None)
     }
 
     pub fn size(&self) -> usize {

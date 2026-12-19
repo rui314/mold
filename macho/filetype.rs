@@ -53,7 +53,7 @@ pub fn get_file_type(mf: &MappedFile) -> FileType {
         return FileType::Empty;
     }
 
-    if data.len() >= 8 && &data[..8] == b"!<arch>\n" {
+    if data.starts_with(b"!<arch>\n") || data.starts_with(b"!<thin>\n") {
         return FileType::Archive;
     }
 

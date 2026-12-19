@@ -237,12 +237,7 @@ impl ObjectFile {
     /// it and no symbol table of its own; mold's
     /// ObjectFile::internal.
     pub fn internal() -> Self {
-        let mf: &'static MappedFile = Box::leak(Box::new(MappedFile {
-            name: PathBuf::from("<synthesized>"),
-            data: &[],
-            parent: None,
-            mtime: None,
-        }));
+        let mf = MappedFile::from_bytes("<synthesized>".into(), &[], None);
         Self {
             sect_hdrs: std::borrow::Cow::Owned(Vec::new()),
             mach_syms: std::borrow::Cow::Owned(Vec::new()),

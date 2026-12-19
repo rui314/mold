@@ -866,11 +866,9 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     retire_bitcode_placeholders(ctx);
 
     for crate::lto::LtoObject { name, mtime, data } in objects {
-        let data = Vec::leak(data);
-        let mf = crate::mapped_file::MappedFile { name, data, parent: None, mtime };
         // An output of x86_64h bitcode is an x86_64h object: ld-prime
         // warns of it in an x86_64 link as of an input.
-        let mf = Box::leak(Box::new(mf));
+        let mf = MappedFile::from_bytes(name, mold_common::mem::leak_bytes(data), mtime);
         if !crate::reader::is_foreign(ctx, mf) {
             let i = input_files::parse_object(ctx, mf);
             ctx.objs[i].origin = ObjectOrigin::LtoOutput;

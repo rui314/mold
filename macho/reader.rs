@@ -1406,6 +1406,9 @@ fn collect_archive_members<E: Target>(
     }
     for entry in members(&mf.name, mf.data()) {
         let member = mf.member(&entry);
+        if let Some(file) = member.thin_member {
+            ctx.visited_files.insert(file.name.clone());
+        }
         input_files::trace_file(ctx, path_bytes(&member.name));
         let Some((member, ty)) = select_slice::<E>(&ctx.args, member) else {
             input_files::warn_fat_missing_arch(ctx, member);
