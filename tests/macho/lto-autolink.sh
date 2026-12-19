@@ -25,6 +25,12 @@ for a in full thin; do
     mkdir $t/objs
     rm -f $t/libfoo.a $t/exe.*lto.o
     ar rcs $t/libfoo.a $t/foo-$b.o
+
+    # The first generator's in-memory object must remain valid while
+    # the linker compiles the archive member in a second round.
+    $CC --ld-path=$mold -o $t/exe $t/main-$a.o -L$t -Wl,-cache_path_lto,$t/cache
+    $RUN $t/exe
+
     $CC --ld-path=$mold -o $t/exe $t/main-$a.o -L$t \
       -Wl,-object_path_lto,$t/objs,-save-temps
     $RUN $t/exe
