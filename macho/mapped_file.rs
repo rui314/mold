@@ -10,13 +10,16 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use mold_common::archive_file::Member;
 use mold_common::bytes::os_str;
+use mold_common::error::strerror;
 use mold_common::fatal;
+use mold_common::mapped_file::read_small_file;
+use mold_common::mem::{leak, leak_bytes};
 
 /// Opens are memoized by path: a file named twice (a library on the
 /// command line and in an auto-link option, an archive listed
@@ -56,36 +59,19 @@ fn file_id(path: &Path, _md: &Metadata) -> io::Result<FileId> {
     std::fs::canonicalize(path)
 }
 
-// Files up to this size are read into malloc'ed memory rather than
-// mmap'ed. mmap(2) takes the process's address space lock, so with tens
-// of thousands of input files, the calls serialize at a few microseconds
-// each no matter how many threads make them. read(2) takes no such lock,
-// but copying costs memory bandwidth in proportion to the file size, so
-// large files are still mmap'ed.
-const READ_THRESHOLD: u64 = 32 * 1024;
-
-/// The `size` bytes of an open file, read or mapped.
-fn read_contents(file: &File, size: u64, path: &Path) -> &'static [u8] {
-    let display = path.display();
-    if size == 0 {
-        &[]
-    } else if size <= READ_THRESHOLD {
-        let mut buf = Vec::with_capacity(size as usize);
-        file.take(size)
-            .read_to_end(&mut buf)
-            .unwrap_or_else(|e| fatal!("{display}: read failed: {e}"));
-        if buf.len() as u64 != size {
-            fatal!("{display}: file is shorter than its reported size");
-        }
-        Vec::leak(buf)
-    } else {
-        // SAFETY: the mapping outlives every reference (it is
-        // leaked), and linkers conventionally assume inputs are
-        // not modified during the link.
-        let map = unsafe { memmap2::Mmap::map(file) }
-            .unwrap_or_else(|e| fatal!("{display}: mmap failed: {e}"));
-        Box::leak(Box::new(map))
+/// The contents of an open file, read or mapped.
+fn read_contents(file: &File, metadata: &Metadata, path: &Path) -> &'static [u8] {
+    if let Some(buf) = read_small_file(file, metadata, path) {
+        return buf;
     }
+
+    let len = usize::try_from(metadata.len())
+        .unwrap_or_else(|_| fatal!("{}: file is too large to map", path.display()));
+    // SAFETY: the mapping outlives every reference. As in the ELF
+    // linker, inputs are expected to stay unchanged during the link.
+    let map = unsafe { memmap2::MmapOptions::new().len(len).map(file) }
+        .unwrap_or_else(|e| fatal!("{}: mmap failed: {}", path.display(), strerror(&e)));
+    leak(map)
 }
 
 // MappedFile represents an input file that is either mmap'ed or read into
@@ -122,10 +108,9 @@ impl MappedFile {
             .unwrap()
             .get_or_insert_with(HashMap::new)
             .entry(id)
-            .or_insert_with(|| Box::leak(Box::new(OnceLock::new())));
-        let data = *cell.get_or_init(|| read_contents(&file, metadata.len(), path));
-        let mf: &'static Self =
-            Box::leak(Box::new(Self { name: path.to_path_buf(), data, parent: None, mtime: None }));
+            .or_insert_with(|| leak(OnceLock::new()));
+        let data = *cell.get_or_init(|| read_contents(&file, &metadata, path));
+        let mf = leak(Self { name: path.to_path_buf(), data, parent: None, mtime: None });
         FILE_CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(path.to_path_buf(), mf);
         Ok(mf)
     }
@@ -161,19 +146,18 @@ impl MappedFile {
         name.push("(");
         name.push(os_str(member.name));
         name.push(")");
-        Box::leak(Box::new(Self {
+        leak(Self {
             name: PathBuf::from(name),
             data: member.data,
             parent: Some(self),
             mtime: Some(member.date),
-        }))
+        })
     }
 
     /// A file the linker made in memory, under the name of the input it
     /// stands for (see mergeable::synthesize_object).
     pub fn synthesized(name: PathBuf, data: Vec<u8>) -> &'static Self {
-        let data = Vec::leak(data);
-        Box::leak(Box::new(Self { name, data, parent: None, mtime: None }))
+        leak(Self { name, data: leak_bytes(data), parent: None, mtime: None })
     }
 
     pub fn size(&self) -> usize {
@@ -197,11 +181,11 @@ pub fn unreadable_file(path: &Path, e: &std::io::Error) -> String {
         Some(md) if md.len() == 0 => "file is empty".to_string(),
         Some(_) => {
             let e = std::io::Error::from_raw_os_error(libc::EINVAL);
-            let errno = mold_common::error::strerror(&e);
+            let errno = strerror(&e);
             format!("cannot map {p}: {errno}")
         }
         None => {
-            let errno = mold_common::error::strerror(e);
+            let errno = strerror(e);
             format!("cannot open {p}: {errno}")
         }
     }

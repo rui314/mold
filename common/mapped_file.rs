@@ -8,7 +8,7 @@
 //! contents.
 
 use std::borrow::Cow;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, Read};
 use std::ops::Range;
 #[cfg(not(windows))]
@@ -98,6 +98,27 @@ pub fn is_mmapped(_path: &Path) -> bool {
 // costs more than the mmap calls did. mimalloc does that by default.
 const READ_THRESHOLD: u64 = 32 * 1024;
 
+/// Reads a small input into memory. A larger file is mapped by the
+/// caller, read-only for Mach-O and privately writable for ELF.
+pub fn read_small_file(file: &File, metadata: &Metadata, path: &Path) -> Option<&'static mut [u8]> {
+    let size = metadata.len();
+    if size == 0 {
+        return Some(&mut []);
+    }
+    if size > READ_THRESHOLD || !metadata.is_file() {
+        return None;
+    }
+
+    let mut buf = Vec::with_capacity(size as usize);
+    file.take(size)
+        .read_to_end(&mut buf)
+        .unwrap_or_else(|e| fatal!("{}: read failed: {}", path.display(), strerror(&e)));
+    if buf.len() as u64 != size {
+        fatal!("{}: file is shorter than its reported size", path.display());
+    }
+    Some(Vec::leak(buf))
+}
+
 // MappedFile represents an input file that is either mmap'ed or read into
 // memory. Either way, its contents are accessible through `data`.
 #[derive(Debug)]
@@ -131,23 +152,10 @@ impl MappedFile {
         let display = path.display();
         let metadata =
             file.metadata().unwrap_or_else(|e| fatal!("{display}: fstat failed: {}", strerror(&e)));
-        let size = metadata.len();
 
-        // True if `data` is a memory mapping of the file rather than a copy of
-        // its contents in anonymous memory.
         let mut is_mmapped = false;
-        let data: &'static [SyncUnsafeCell<u8>] = if size == 0 {
-            &[]
-        } else if size <= READ_THRESHOLD && metadata.is_file() {
-            let mut buf = Vec::with_capacity(size as usize);
-            (&file)
-                .take(size)
-                .read_to_end(&mut buf)
-                .unwrap_or_else(|e| fatal!("{display}: read failed: {}", strerror(&e)));
-            if buf.len() as u64 != size {
-                fatal!("{display}: file is shorter than its reported size");
-            }
-            SyncUnsafeCell::from_mut(Vec::leak(buf))
+        let data = if let Some(buf) = read_small_file(&file, &metadata, path) {
+            SyncUnsafeCell::from_mut(buf)
         } else {
             // C++ mold maps inputs MAP_PRIVATE with write permission so it
             // can redirect ordinary relocation records in place without
@@ -156,7 +164,7 @@ impl MappedFile {
             // SAFETY: the mapping is private and lives for the rest of the
             // process. Input files are not expected to change while the
             // linker runs.
-            let map_len = usize::try_from(size)
+            let map_len = usize::try_from(metadata.len())
                 .unwrap_or_else(|_| fatal!("{display}: file is too large to map"));
             let map = unsafe { memmap2::MmapOptions::new().len(map_len).map_copy(&file) }
                 .unwrap_or_else(|e| fatal!("{display}: mmap failed: {}", strerror(&e)));
