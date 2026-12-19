@@ -177,6 +177,7 @@ const F_REFERENCED_DYNAMICALLY: u16 = 1 << 10;
 /// Defined as an alternate entry point (N_ALT_ENTRY): a label inside
 /// another's subsection, which names none.
 const F_ALT_ENTRY: u16 = 1 << 11;
+const F_ALIAS: u16 = 1 << 12;
 
 macro_rules! sym_flag {
     ($get:ident, $set:ident, $bit:expr, $doc:expr) => {
@@ -199,6 +200,7 @@ macro_rules! sym_flag {
 
 impl Symbol {
     sym_flag!(is_extern, set_extern, F_EXTERN, "An external (global) symbol.");
+    sym_flag!(is_alias, set_alias, F_ALIAS, "A name defined by -alias or -alias_list.");
     sym_flag!(is_weak_def, set_weak_def, F_WEAK_DEF, "A weak definition.");
     sym_flag!(
         is_imported,

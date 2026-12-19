@@ -997,16 +997,17 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
         }
     }
 
-    // A bitcode definition a native object has one of too survives, as
-    // ld64 keeps the LLVM definitions it coalesced away in favor of
-    // Mach-O ones: left to libLTO, a weak one would be inlined into the
-    // module's callers in place of the strong native definition that
-    // wins, and a strong one would vanish rather than be reported as a
-    // duplicate (ld-prime lists it in the compiled object).
+    // Preserve bitcode definitions that compete with a native object
+    // or a command-line alias. Otherwise libLTO could inline a weak
+    // definition into its callers even when the strong definition wins,
+    // or discard a strong definition before we diagnose the duplicate.
     for module in live_bitcode_modules(ctx) {
         let obj = &ctx.objs[module.obj];
         for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
-            if msym.ty() == N_ABS && flags[id as usize].load(Ordering::Relaxed) & NATIVE_DEF != 0 {
+            if msym.ty() == N_ABS
+                && (ctx.symbols[id].is_alias()
+                    || flags[id as usize].load(Ordering::Relaxed) & NATIVE_DEF != 0)
+            {
                 roots.push(ctx.symbols[id].name());
             }
         }

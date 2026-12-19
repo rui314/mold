@@ -4261,7 +4261,7 @@ impl ObjectFile {
             }
             let sym = &ctx.symbols[sym_id];
             let Some(FileId::Obj(owner)) = sym.file() else { continue };
-            if owner as usize == obj_idx {
+            if owner as usize == obj_idx && !sym.is_alias() {
                 continue;
             }
             let Some(winner) = sym.input_section() else { continue };

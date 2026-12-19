@@ -140,6 +140,19 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, only_alive: bool, ranki
     let refs = collect_references(ctx, only_alive);
     let commons = live_common_symbols(ctx);
     let best = race_definitions(ctx, only_alive);
+
+    // A command-line alias is a strong definition ahead of the input
+    // files (whose priorities start at 1). Reserve its name until
+    // add_aliases can give it the address of its base. A reference to
+    // the alias need not load an archive member of the same name.
+    if !ctx.args.relocatable {
+        for (_, alias) in &ctx.args.aliases {
+            if let Some(id) = ctx.symbols.lookup(alias) {
+                best[id as usize].store(0, Ordering::Relaxed);
+                ctx.symbols[id].set_alias(true);
+            }
+        }
+    }
     claim_definitions(ctx, only_alive, &best);
     merge_common_symbols(ctx, &commons, &best);
 
@@ -500,7 +513,7 @@ fn claim_new_dylibs<E: Target>(ctx: &mut Context<E>, first: usize) {
     let exporters = first_exporters(dylibs, &ctx.symbols.syms, &order);
     ctx.symbols.syms.par_iter_mut().enumerate().for_each(|(i, sym)| {
         let key = exporters[i].load(Ordering::Relaxed);
-        if key == u32::MAX || !sym.is_used() || sym.is_defined() {
+        if key == u32::MAX || !sym.is_used() || sym.is_defined() || sym.is_alias() {
             return;
         }
         import_from_dylib(sym, dylibs, &providers, order[(key & !WEAK_EXPORT) as usize]);
@@ -1589,7 +1602,8 @@ fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Du
                     || !msym.is_extern()
                     || !matches!(msym.ty(), N_SECT | N_ABS)
                     || msym.desc.get() & N_WEAK_DEF != 0
-                    || !matches!(ctx.symbols[sym_id].file(), Some(FileId::Obj(owner)) if owner as usize != obj_idx)
+                    || !matches!(ctx.symbols[sym_id].file(), Some(FileId::Obj(owner))
+                        if owner as usize != obj_idx || ctx.symbols[sym_id].is_alias())
                 {
                     return None;
                 }
@@ -1641,13 +1655,14 @@ fn report_duplicates<E: Target>(ctx: &Context<E>, dups: Vec<Duplicate>) {
         if !dup.winner_live || (ctx.args.allow_dead_duplicates && !dup.any_live) {
             continue;
         }
+        let sym = &ctx.symbols[dup.sym];
+        let winner = if sym.is_alias() {
+            "-alias on the command line".to_string()
+        } else {
+            name(dup.winner)
+        };
         for &loser in &dup.losers {
-            error!(
-                "duplicate symbol: {}: {}: {}",
-                name(loser),
-                name(dup.winner),
-                ctx.symbols[dup.sym]
-            );
+            error!("duplicate symbol: {}: {winner}: {sym}", name(loser));
         }
     }
 }
@@ -1780,13 +1795,17 @@ pub fn check_weak_exports<E: Target>(ctx: &Context<E>) {
 }
 
 /// The symbols the output refers to that nothing defines. A DTrace
-/// symbol is never defined (see dtrace).
+/// symbol is never defined (see dtrace). For an alias of an undefined
+/// name, report just the missing base.
 fn unresolved_symbols<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
     (0..ctx.symbols.syms.len() as SymbolId)
         .into_par_iter()
         .filter(|&id| {
             let sym = &ctx.symbols[id];
-            sym.is_used() && !sym.is_defined() && !crate::dtrace::is_dtrace_symbol(sym.name())
+            sym.is_used()
+                && !sym.is_defined()
+                && !sym.is_alias()
+                && !crate::dtrace::is_dtrace_symbol(sym.name())
         })
         .collect()
 }
@@ -1812,7 +1831,6 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     // export list gives without wildcards, an -alias base. The alias
     // itself counts as defined.
     let initial: hashbrown::HashSet<SymbolId> = crate::dead_strip::initial_undefines(ctx).collect();
-    let aliases = alias_symbols(ctx);
 
     // A -static image has no dyld to look a symbol up at run time, so
     // ld-prime lets none stay undefined, whatever -undefined or -U say.
@@ -1825,9 +1843,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     };
     let imports: Vec<SymbolId> = (undef.into_iter())
         .filter(|&id| {
-            referenced[id as usize].load(std::sync::atomic::Ordering::Relaxed)
-                && !aliases.contains(&id)
-                && may_look_up(id)
+            referenced[id as usize].load(std::sync::atomic::Ordering::Relaxed) && may_look_up(id)
         })
         .collect();
     for id in imports {
@@ -1836,11 +1852,6 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
         sym.set_imported(true);
         sym.set_extern(true);
     }
-}
-
-/// The symbols -alias names, which count as defined.
-fn alias_symbols<E: Target>(ctx: &Context<E>) -> hashbrown::HashSet<SymbolId> {
-    ctx.args.aliases.iter().filter_map(|(_, alias)| ctx.symbols.lookup(alias)).collect()
 }
 
 /// Reports references to symbols that are still unresolved, those
@@ -1853,12 +1864,8 @@ pub fn report_undef_errors<E: Target>(ctx: &mut Context<E>) {
     }
     let referenced = referenced_symbols(ctx);
     let initial: hashbrown::HashSet<SymbolId> = crate::dead_strip::initial_undefines(ctx).collect();
-    let aliases = alias_symbols(ctx);
     let mut errors: Vec<SymbolId> = (undef.into_iter())
-        .filter(|&id| {
-            referenced[id as usize].load(std::sync::atomic::Ordering::Relaxed)
-                && !aliases.contains(&id)
-        })
+        .filter(|&id| referenced[id as usize].load(std::sync::atomic::Ordering::Relaxed))
         .collect();
     if errors.is_empty() {
         return;
@@ -4600,6 +4607,7 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) -> Vec<SymbolId> {
         if ctx.symbols[dst].is_defined() {
             continue;
         }
+        ctx.symbols[dst].set_alias(true);
         aliases.push(dst);
         if ctx.symbols[src].is_imported() {
             // An alias of a dylib symbol is an indirect symbol
