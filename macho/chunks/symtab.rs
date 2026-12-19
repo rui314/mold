@@ -415,15 +415,21 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
                 N_FUN | N_BNSYM | N_ENSYM | N_STSYM | N_LCSYM | N_SLINE | N_ECOMM | N_ECOML
             )
     };
-    // The object's own local symbols by name, for the notes that
-    // name them.
-    let r = obj.local_range();
-    let locals: hashbrown::HashMap<&[u8], (SymbolId, &MachSym)> = obj.mach_syms[r.clone()]
-        .iter()
-        .zip(&obj.symbols[r])
-        .filter(|(n, _)| !n.is_stab())
-        .map(|(n, &id)| (ctx.symbols[id].name(), (id, n)))
-        .collect();
+    // Any local of the same name can share a note's string. Prefer a
+    // demoted private external, as only it can also own an N_GSYM.
+    let mut locals = hashbrown::HashMap::new();
+    for i in obj.local_range() {
+        let n = &obj.mach_syms[i];
+        if n.is_stab() || n.is_extern() {
+            continue;
+        }
+        let name = ctx.symbols[obj.symbols[i]].name();
+        if n.n_type & N_PEXT != 0 {
+            locals.insert(name, i);
+        } else {
+            locals.entry(name).or_insert(i);
+        }
+    }
     let mut skip_size = false;
     let mut unit_start = None;
     for (msym, &sym_id) in obj.mach_syms.iter().zip(&obj.symbols) {
@@ -478,7 +484,7 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
         }
         let name_of = match msym.n_type {
             N_FUN | N_STSYM | N_LCSYM if !name.is_empty() => {
-                locals.get(name).map(|&(id, _)| id).or_else(|| ctx.symbols.lookup(name))
+                locals.get(name).map(|&i| obj.symbols[i]).or_else(|| ctx.symbols.lookup(name))
             }
             _ => None,
         };
@@ -499,29 +505,36 @@ fn copy_global_stab<E: Target>(
     obj_idx: usize,
     name: &'static [u8],
     ent: MachSym,
-    locals: &hashbrown::HashMap<&[u8], (SymbolId, &MachSym)>,
+    locals: &hashbrown::HashMap<&[u8], usize>,
 ) -> Option<Stab> {
-    let obj = &ctx.objs[obj_idx];
-    if let Some(&(id, msym)) = locals.get(name) {
-        let sect = if msym.ty() == N_ABS {
-            0
-        } else {
-            let (isec, _) = noted_subsec(ctx, obj, msym.sect, msym.value.get())?;
-            ctx.isecs[isec].sect_idx(ctx)
-        };
-        let ent = MachSym { n_type: N_STSYM, sect, ..ent };
-        return Some(Stab { name, ent, value_of: Some(id), name_of: Some(id) });
+    if let Some(id) = ctx.symbols.lookup(name) {
+        let sym = &ctx.symbols[id];
+        let own = matches!(sym.file(), Some(FileId::Obj(o)) if o as usize == obj_idx);
+        if own || is_still_common(ctx, id) {
+            return crate::dead_strip::is_live_definition(ctx, sym).then(|| {
+                let ent = MachSym { sect: 0, value: U64::new(0), ..ent };
+                Stab { name, ent, value_of: None, name_of: Some(id) }
+            });
+        }
     }
-    let id = ctx.symbols.lookup(name)?;
-    let sym = &ctx.symbols[id];
-    if !crate::dead_strip::is_live_definition(ctx, sym) {
+    let obj = &ctx.objs[obj_idx];
+    let i = *locals.get(name)?;
+    let msym = &obj.mach_syms[i];
+    if msym.n_type & N_PEXT == 0 {
         return None;
     }
-    let own = matches!(sym.file(), Some(FileId::Obj(o)) if o as usize == obj_idx);
-    (own || is_still_common(ctx, id)).then(|| {
-        let ent = MachSym { sect: 0, value: U64::new(0), ..ent };
-        Stab { name, ent, value_of: None, name_of: Some(id) }
-    })
+    let id = obj.symbols[i];
+    let sect = if msym.ty() == N_ABS {
+        if !crate::dead_strip::is_live_definition(ctx, &ctx.symbols[id]) {
+            return None;
+        }
+        0
+    } else {
+        let (isec, _) = noted_subsec(ctx, obj, msym.sect, msym.value.get())?;
+        ctx.isecs[isec].sect_idx(ctx)
+    };
+    let ent = MachSym { n_type: N_STSYM, sect, ..ent };
+    Some(Stab { name, ent, value_of: Some(id), name_of: Some(id) })
 }
 
 /// The live subsection holding an object's symbol or note at
