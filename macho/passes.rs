@@ -584,14 +584,9 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
     // after one stays so, with the -why_load reason it was loaded for.
     let mut queue: Vec<usize> = (0..ctx.objs.len()).filter(|&i| ctx.objs[i].is_reachable).collect();
 
-    // The entry point and -u symbols are roots too. A dylib or bundle
-    // has no entry point: an archive member that defines _main stays
-    // out of one (Lua's lua.o out of Hammerspoon's LuaSkin).
-    let mut root_syms: Vec<&[u8]> =
-        ctx.args.has_entry_point().then_some(ctx.args.entry.as_slice()).into_iter().collect();
-    root_syms.extend(ctx.args.forced_undefined.iter().map(Vec::as_slice));
-    let roots: Vec<SymbolId> =
-        root_syms.into_iter().filter_map(|name| ctx.symbols.lookup(name)).collect();
+    // The entry point, -u symbols and -alias bases can pull in members
+    // even if no object refers to them by name.
+    let roots: Vec<_> = crate::dead_strip::initial_undefines(ctx).collect();
     for id in roots {
         load_owner(ctx, id, &mut queue);
     }

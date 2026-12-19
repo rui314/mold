@@ -152,14 +152,7 @@ pub fn is_live_definition<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
 /// them name), the entry point and the bases of -alias - ld-prime's
 /// initial undefines.
 pub(crate) fn initial_undefines<E: Target>(ctx: &Context<E>) -> impl Iterator<Item = SymbolId> {
-    let entry = ctx.args.has_entry_point().then_some(&ctx.args.entry);
-    let aliased = ctx.args.aliases.iter().map(|(base, _)| base);
-    ctx.args
-        .forced_undefined
-        .iter()
-        .chain(entry)
-        .chain(aliased)
-        .filter_map(|name| ctx.symbols.lookup(name))
+    ctx.args.command_line_symbols().filter_map(|name| ctx.symbols.lookup(name))
 }
 
 /// Sections the format keeps regardless of references: initializers

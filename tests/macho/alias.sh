@@ -26,6 +26,18 @@ EOF
 $CC --ld-path=$mold -o $t/exe2 $t/a.o $t/b.o -Wl,-alias_list,$t/aliases
 $RUN $t/exe2 | grep hello
 
+# The base name pulls in an archive member even when every reference
+# uses the alias. This also has to happen before LTO selects its inputs.
+for opt in '' -flto -flto=thin; do
+  echo 'extern int puts(const char *); void real_impl(void) { puts("from archive"); }' |
+    $CC $opt -c -xc - -o $t/impl.o
+  rm -f $t/lib.a
+  ar rcs $t/lib.a $t/impl.o
+  $CC --ld-path=$mold -o $t/fromlib $t/b.o $t/lib.a \
+    -Wl,-dead_strip,-alias,_real_impl,_official_name
+  $RUN $t/fromlib | grep 'from archive'
+done
+
 # An alias of nothing is an undefined symbol, wanted by the command
 # line. (ld-prime says by the alias in its command-line-aliases-file.)
 not $CC --ld-path=$mold -o $t/exe3 $t/a.o $t/b.o -Wl,-alias,_nonexistent,_official_name 2> $t/log
