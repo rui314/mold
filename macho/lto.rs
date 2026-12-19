@@ -977,7 +977,12 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
         let hidable = f & (WEAK | NOT_HIDABLE) == WEAK;
         exported_before_lto(ctx, &ctx.symbols[id], hidable)
     };
-    let native_refs = crate::dead_strip::native_refs_before_lto(ctx, exported);
+    let mut native_refs = crate::dead_strip::native_refs_before_lto(ctx, exported);
+    // The linker itself references these symbols. Mark them once
+    // instead of searching the command line for every definition.
+    for id in crate::dead_strip::initial_undefines(ctx) {
+        *native_refs[id as usize].get_mut() = true;
+    }
 
     let mut roots = Vec::new();
     for (i, sym) in ctx.symbols.syms.iter().enumerate() {
@@ -987,13 +992,11 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
             continue;
         }
         let outside = THIN_REF | if is_thin { MERGED_REF } else { 0 };
-        let name = sym.name();
         if native_refs[i].load(Ordering::Relaxed)
             || flags[i].load(Ordering::Relaxed) & outside != 0
             || exported(i as SymbolId)
-            || ctx.args.command_line_symbols().any(|named| named == name)
         {
-            roots.push(name);
+            roots.push(sym.name());
         }
     }
 
