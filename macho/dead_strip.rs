@@ -136,6 +136,17 @@ fn is_symbol_root<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
             && keeps_export(ctx, sym.name()))
 }
 
+/// Whether a definition survived dead stripping. An absolute symbol
+/// has no subsection to mark, so check its roots and the references
+/// from live code directly. The linker's own sectionless symbols
+/// describe the layout and stay in the image.
+pub fn is_live_definition<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
+    if let Some(i) = sym.input_section() {
+        return ctx.isecs[ctx.isecs.resolve(i as usize)].is_alive();
+    }
+    !strips_dead_code(ctx) || !sym.is_absolute(ctx) || sym.is_used() || is_symbol_root(ctx, sym)
+}
+
 /// The symbols the command line names, which the link must define and
 /// dead stripping keeps: the -u ones (and those the options that add to
 /// them name), the entry point and the bases of -alias - ld-prime's

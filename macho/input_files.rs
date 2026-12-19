@@ -370,7 +370,7 @@ impl ObjectFile {
                     }
                     ctx.isecs[kept].sect_idx(ctx)
                 }
-                None if msym.ty() == N_ABS => 0,
+                None if msym.ty() == N_ABS && crate::dead_strip::is_live_definition(ctx, sym) => 0,
                 None => continue,
             };
             let msym = if relocatable {
@@ -4235,6 +4235,9 @@ impl ObjectFile {
             // passes::claim_locals).
             let sym = unsafe { syms.get(self.symbols[i]) };
             let file = FileId::Obj(obj_idx as u32);
+            sym.set_no_dead_strip(
+                msym.desc.get() & (N_NO_DEAD_STRIP | REFERENCED_DYNAMICALLY) != 0,
+            );
             match msym.ty() {
                 N_ABS => {
                     sym.set_file(file);
@@ -4246,9 +4249,6 @@ impl ObjectFile {
                         sym.set_file(file);
                         sym.set_input_section(Some(isec as u32));
                         sym.value = off;
-                        sym.set_no_dead_strip(
-                            msym.desc.get() & (N_NO_DEAD_STRIP | REFERENCED_DYNAMICALLY) != 0,
-                        );
                         sym.set_alt_entry(msym.desc.get() & N_ALT_ENTRY != 0);
                     }
                 }

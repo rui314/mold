@@ -459,6 +459,7 @@ impl<'a, E: Target> Builder<'a, E> {
             if n.is_stab()
                 || n.ty() != N_ABS
                 || sym.file() != Some(FileId::Obj(obj_idx as u32))
+                || !crate::dead_strip::is_live_definition(ctx, sym)
                 || self.sym_entry.contains_key(&sym_id)
             {
                 continue;

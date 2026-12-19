@@ -330,6 +330,9 @@ fn subsec_named<'a, E: Target>(
     }
     // An absolute symbol is a subsection of its own, in no segment.
     let Some(isec) = sym.input_section() else {
+        if !crate::dead_strip::is_live_definition(ctx, sym) {
+            return None;
+        }
         let content = Content::Data;
         return Some(Subsec { isec: None, segment: b"", content, tlv_template: false });
     };

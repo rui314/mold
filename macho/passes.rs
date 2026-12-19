@@ -1579,6 +1579,8 @@ struct Duplicate {
 /// The symbols defined strongly more than once - with `among_bitcode`,
 /// by two bitcode files or more.
 fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Duplicate> {
+    // Bitcode placeholders also use N_ABS, before dead stripping.
+    let stripped = !among_bitcode && crate::dead_strip::strips_dead_code(ctx);
     // Each losing definition, and whether it is live.
     let mut losers: Vec<(SymbolId, usize, bool)> = ctx
         .objs
@@ -1597,7 +1599,11 @@ fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Du
                     return None;
                 }
                 let isec = obj.symbol_subsec(&ctx.isecs, i);
-                let live = isec.is_none_or(|(isec, _)| ctx.isecs[isec].is_alive());
+                // Only the winning absolute definition can be referenced.
+                let live = match isec {
+                    Some((i, _)) => ctx.isecs[i].is_alive(),
+                    None => !stripped || msym.ty() != N_ABS,
+                };
                 Some((sym_id, obj_idx, live))
             })
         })
@@ -1623,7 +1629,7 @@ fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Du
             winner,
             losers,
             any_live: group.iter().any(|&(_, _, live)| live),
-            winner_live: sym.input_section().is_none_or(|isec| ctx.isecs[isec as usize].is_alive()),
+            winner_live: among_bitcode || crate::dead_strip::is_live_definition(ctx, sym),
         });
     }
     dups
@@ -5331,8 +5337,7 @@ fn sorted_globals<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
             sym.is_extern()
                 && !sym.is_private_extern()
                 && matches!(sym.file(), Some(FileId::Obj(_)))
-                && (sym.input_section())
-                    .is_none_or(|isec| ctx.isecs[ctx.isecs.resolve(isec as usize)].is_alive())
+                && crate::dead_strip::is_live_definition(ctx, sym)
         })
         .collect();
     globals.par_sort_unstable_by_key(|&id| chunks::symtab::name_sort_key(ctx.symbols[id].name()));

@@ -456,9 +456,7 @@ fn own_exports<E: Target>(ctx: &Context<E>) -> Vec<&'static [u8]> {
             matches!(sym.file(), Some(FileId::Obj(obj)) if !ctx.is_internal(obj as usize))
                 && sym.is_extern()
                 && !sym.is_private_extern()
-                && sym
-                    .input_section()
-                    .is_none_or(|isec| ctx.isecs[ctx.isecs.resolve(isec as usize)].is_alive())
+                && crate::dead_strip::is_live_definition(ctx, sym)
                 && !ctx.indirect_aliases.iter().any(|&(alias, _)| alias == id)
         })
         .map(|id| ctx.symbols[id].name())

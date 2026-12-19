@@ -514,9 +514,7 @@ fn copy_global_stab<E: Target>(
     }
     let id = ctx.symbols.lookup(name)?;
     let sym = &ctx.symbols[id];
-    if let Some(i) = sym.input_section()
-        && !ctx.isecs[ctx.isecs.resolve(i as usize)].is_alive()
-    {
+    if !crate::dead_strip::is_live_definition(ctx, sym) {
         return None;
     }
     let own = matches!(sym.file(), Some(FileId::Obj(o)) if o as usize == obj_idx);
@@ -966,10 +964,9 @@ fn classify_symbols<E: Target>(ctx: &Context<E>, indexed: &[bool]) -> Vec<Symbol
             if sym.is_extern()
                 && sym.is_private_extern()
                 && matches!(sym.file(), Some(FileId::Obj(o)) if ctx.objs[o as usize].is_reachable)
-                && match sym.input_section() {
-                    Some(isec) => ctx.isecs[ctx.isecs.resolve(isec as usize)].is_alive(),
-                    None => !ctx.indirect_aliases.iter().any(|&(a, _)| a == i as u32),
-                }
+                && crate::dead_strip::is_live_definition(ctx, sym)
+                && (sym.input_section().is_some()
+                    || !ctx.indirect_aliases.iter().any(|&(a, _)| a == i as u32))
             {
                 // A private external becomes a local, and a label
                 // is not emitted (clang's __OBJC_LABEL_PROTOCOL_$_X is
