@@ -20,3 +20,24 @@ $CC --ld-path=$mold -o $t/exe2 $t/a.o -Wl,-dead_strip,-alias,_base,_other,-expor
 nm -m $t/exe2 > $t/nm2
 grep -q 'external _base$' $t/nm2
 grep -q 'external _other$' $t/nm2
+
+# A reference from dead code keeps neither a local alias nor an
+# indirect alias. Both bases are still required by the command line.
+cat <<END | $CC -c -xc - -o $t/dead.o
+int other(void);
+int other_puts(const char *);
+int unused(void) { return other() + other_puts("unused"); }
+END
+$CC --ld-path=$mold -o $t/exe3 $t/a.o $t/dead.o \
+  -Wl,-dead_strip,-alias,_base,_other,-alias,_puts,_other_puts
+nm -m $t/exe3 > $t/nm3
+grep -q 'external _base$' $t/nm3
+grep -q 'undefined.*external _puts ' $t/nm3
+not grep -q _other $t/nm3
+
+# An export list can hide an alias that would be a dylib root.
+$CC --ld-path=$mold -dynamiclib -o $t/lib.dylib $t/a.o \
+  -Wl,-dead_strip,-alias,_base,_other,-exported_symbol,_base
+nm -m $t/lib.dylib > $t/nm4
+grep -q 'external _base$' $t/nm4
+not grep -q _other $t/nm4

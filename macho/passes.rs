@@ -4560,15 +4560,15 @@ fn define_header_symbol<E: Target>(
 /// dead_strip::initial_undefines) but drops an alias nothing exports or
 /// refers to. A tentative definition gets its subsection only in
 /// convert_common_symbols, so add the aliases after that.
-pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
+pub fn add_aliases<E: Target>(ctx: &mut Context<E>) -> Vec<SymbolId> {
     if ctx.args.aliases.is_empty() {
-        return;
+        return Vec::new();
     }
     let internal = ctx.internal_obj.unwrap() as u32;
     let mut bases: hashbrown::HashMap<_, _> =
         ctx.args.aliases.iter().map(|(base, alias)| (alias.as_slice(), base.as_slice())).collect();
     let mut path = Vec::new();
-    let mut redirect = false;
+    let mut aliases = Vec::new();
     for (existing, new) in &ctx.args.aliases {
         // An alias may name another alias in either order. Follow the
         // chain to its definition and shorten it for later lookups.
@@ -4587,11 +4587,11 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
             continue;
         };
         let dst = ctx.symbols.lookup(new);
-        let referenced = dst.is_some_and(|id| ctx.symbols[id].is_used());
-        if crate::dead_strip::strips_dead_code(ctx)
-            && !referenced
-            && !(crate::dead_strip::keeps_export(ctx, new)
-                && ctx.args.unexported_symbols.find(new) == -1)
+        // If no input even names this alias and it cannot be a root,
+        // avoid interning it just to discard it in finish_aliases.
+        if dst.is_none()
+            && crate::dead_strip::strips_dead_code(ctx)
+            && !crate::dead_strip::keeps_export(ctx, new)
         {
             continue;
         }
@@ -4600,6 +4600,7 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
         if ctx.symbols[dst].is_defined() {
             continue;
         }
+        aliases.push(dst);
         if ctx.symbols[src].is_imported() {
             // An alias of a dylib symbol is an indirect symbol
             // (N_INDR) whose export trie entry re-exports the dylib's
@@ -4612,7 +4613,6 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
             sym.value = 0;
             sym.set_extern(true);
             ctx.indirect_aliases.insert(dst, src);
-            redirect |= referenced;
         } else {
             let (file, isec, value) = {
                 let s = &ctx.symbols[src];
@@ -4625,7 +4625,26 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
             sym.set_extern(true);
         }
     }
-    drop(bases);
+    aliases
+}
+
+/// An alias shares its base's address, but the base being live does
+/// not keep the alias. Wait for dead stripping to mark live references
+/// before dropping unused names or redirecting references to imports.
+pub fn finish_aliases<E: Target>(ctx: &mut Context<E>, aliases: Vec<SymbolId>) {
+    let mut redirect = false;
+    for id in aliases {
+        let sym = &ctx.symbols[id];
+        if sym.is_used() {
+            redirect |= ctx.indirect_aliases.contains_key(&id);
+        } else if crate::dead_strip::strips_dead_code(ctx)
+            && (sym.is_private_extern() || !crate::dead_strip::keeps_export(ctx, sym.name()))
+        {
+            ctx.symbols[id].clear_file();
+            ctx.symbols[id].set_input_section(None);
+            ctx.indirect_aliases.remove(&id);
+        }
+    }
     if redirect {
         redirect_import_aliases(ctx);
     }

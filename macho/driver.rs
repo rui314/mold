@@ -168,7 +168,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     });
     timed!("add_synthetic_symbols", passes::add_synthetic_symbols(&mut ctx));
     timed!("convert_common_symbols", passes::convert_common_symbols(&mut ctx));
-    passes::add_aliases(&mut ctx);
+    let aliases = passes::add_aliases(&mut ctx);
     timed!("create_objc_msgsend_stubs", objc::create_objc_msgsend_stubs(&mut ctx));
 
     // Decide what the image exports.
@@ -187,6 +187,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     if dead_strip::strips_dead_code(&ctx) {
         timed!("dead_strip", dead_strip::strip_dead_code(&mut ctx));
     }
+    passes::finish_aliases(&mut ctx, aliases);
     timed!("create_dof_sections", crate::dtrace::create_dof_sections(&mut ctx));
 
     // Report the errors resolution and dead stripping leave.
