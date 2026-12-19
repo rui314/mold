@@ -3,6 +3,7 @@
 
 use mold_common::endian::{read_ub32, read_ub64};
 use mold_common::fatal;
+use mold_common::mem::leak;
 
 use crate::arch::Target;
 use crate::macho::*;
@@ -197,11 +198,13 @@ pub fn fat_slice<E: Target>(
             Some((rank, s.data))
         })
         .min_by_key(|&(rank, _)| rank)?;
-    let mut name = std::ffi::OsString::from(&mf.name);
-    name.push(format!("(for architecture {})", E::NAME));
-    // Only archive members have a parent, even when the archive
-    // itself is a slice. A universal object is an ordinary object.
-    Some(Box::leak(Box::new(MappedFile { name: name.into(), data, parent: None, mtime: None })))
+    // A universal object inside an archive keeps the member's name,
+    // archive and modification time, including for its N_OSO stab.
+    let mut name = mf.name.clone();
+    if mf.parent.is_none() {
+        name.as_mut_os_string().push(format!("(for architecture {})", E::NAME));
+    }
+    Some(leak(MappedFile { name, data, ..*mf }))
 }
 
 /// Splits the name fat_slice gives a fat file's slice into the file's

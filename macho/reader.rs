@@ -1096,6 +1096,21 @@ struct PendingObject {
     priority: u32,
 }
 
+/// Selects the target's slice before classifying an input file or an
+/// archive member. None means a universal file lacks that slice.
+fn select_slice<E: Target>(
+    args: &Args,
+    mf: &'static MappedFile,
+) -> Option<(&'static MappedFile, FileType)> {
+    match get_file_type(mf) {
+        FileType::Fat => {
+            let slice = filetype::fat_slice::<E>(args, mf)?;
+            Some((slice, get_file_type(slice)))
+        }
+        ty => Some((mf, ty)),
+    }
+}
+
 /// Classifies one input file. Dylib stubs and binaries are registered
 /// immediately (they are cheap and order-sensitive); objects and
 /// archive members are queued for parallel staging; bitcode is
@@ -1108,17 +1123,11 @@ fn read_file<E: Target>(
 ) {
     let path = mf.name.as_path();
     let first = ctx.visited_files.insert(mf.name.clone());
-    let (mf, ty) = match get_file_type(mf) {
-        FileType::Fat => match filetype::fat_slice::<E>(&ctx.args, mf) {
-            Some(slice) => (slice, get_file_type(slice)),
-            None => {
-                if first {
-                    input_files::warn_fat_missing_arch(ctx, mf);
-                }
-                return;
-            }
-        },
-        ty => (mf, ty),
+    let Some((mf, ty)) = select_slice::<E>(&ctx.args, mf) else {
+        if first {
+            input_files::warn_fat_missing_arch(ctx, mf);
+        }
+        return;
     };
 
     // An object loads each time it is named. So does an archive in
@@ -1395,20 +1404,35 @@ fn collect_archive_members<E: Target>(
     if rc.force_load {
         ctx.force_loaded.insert(mf.name.clone());
     }
-    for member in members(&mf.name, mf.data()).map(|member| mf.member(&member)) {
+    for entry in members(&mf.name, mf.data()) {
+        let member = mf.member(&entry);
         input_files::trace_file(ctx, path_bytes(&member.name));
-        let alive = rc.force_load
-            || all_load
-            || (ctx.args.load_objc && !rc.autolinked && input_files::has_objc_sections(member));
-        match get_file_type(member) {
+        let Some((member, ty)) = select_slice::<E>(&ctx.args, member) else {
+            input_files::warn_fat_missing_arch(ctx, member);
+            continue;
+        };
+        let alive = rc.force_load || all_load;
+        match ty {
             FileType::LlvmBitcode => {
                 crate::lto::read_lto_object(ctx, member, alive);
             }
             FileType::Object if is_foreign(ctx, member) => {}
-            _ => {
+            FileType::Object => {
+                let alive = alive
+                    || (ctx.args.load_objc
+                        && !rc.autolinked
+                        && input_files::has_objc_sections(member));
                 let priority = ctx.next_priority();
                 out.push(PendingObject { mf: member, alive, hidden: rc.hidden, priority });
             }
+            _ if filetype::get_macho_filetype(member.data()).is_some() => {
+                warn!("archive member is not an object file");
+            }
+            _ => fatal!(
+                "archive member '{}' not a mach-o file in '{}'",
+                display(entry.name),
+                mf.name.display()
+            ),
         }
     }
 }
