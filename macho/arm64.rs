@@ -603,36 +603,37 @@ fn apply_hints(ctx: &Context<Arm64>, buf: &mut [u8]) {
     let bufp = &bufp;
 
     ctx.objs.par_iter().filter(|obj| obj.is_reachable).for_each(|obj| {
-        // AdrpAdrp goes last (see loh_adrp_adrp).
-        for last in [false, true] {
-            for (kind, addrs) in &obj.loh {
-                if (*kind == LOH_ARM64_ADRP_ADRP) != last {
-                    continue;
-                }
-                let (n, apply): (usize, fn(&mut Hint)) = match *kind {
-                    LOH_ARM64_ADRP_ADRP => (2, loh_adrp_adrp),
-                    LOH_ARM64_ADRP_LDR => (2, loh_adrp_ldr),
-                    LOH_ARM64_ADRP_ADD_LDR => (3, loh_adrp_add_ldr),
-                    LOH_ARM64_ADRP_LDR_GOT_LDR => (3, loh_adrp_ldr_got_ldr),
-                    LOH_ARM64_ADRP_ADD_STR => (3, loh_adrp_add_str),
-                    LOH_ARM64_ADRP_LDR_GOT_STR => (3, loh_adrp_ldr_got_str),
-                    LOH_ARM64_ADRP_ADD => (2, loh_adrp_add),
-                    LOH_ARM64_ADRP_LDR_GOT => (2, loh_adrp_ldr_got),
-                    _ => continue,
-                };
-                if addrs.len() != n {
-                    continue;
-                }
-                let Some((range, insns)) = hint_insns(ctx, obj, addrs) else {
-                    continue;
-                };
+        let apply = |addrs: &[u64], f: fn(&mut Hint)| {
+            let Some((range, insns)) = hint_insns(ctx, obj, addrs) else {
+                return;
+            };
 
-                // SAFETY: a hint rewrites only its own subsection, one
-                // no other object's hints name.
-                let buf =
-                    unsafe { std::slice::from_raw_parts_mut(bufp.0.add(range.start), range.len()) };
-                apply(&mut Hint { buf, insns, n });
+            // SAFETY: a hint rewrites only its own subsection, one
+            // no other object's hints name.
+            let buf =
+                unsafe { std::slice::from_raw_parts_mut(bufp.0.add(range.start), range.len()) };
+            f(&mut Hint { buf, insns, n: addrs.len() });
+        };
+
+        // AdrpAdrp goes last (see loh_adrp_adrp). Save just those
+        // pairs so we only decode the object's hints once.
+        let mut pairs = Vec::new();
+        for hint in obj.optimization_hints() {
+            let addrs = hint.addrs();
+            match (hint.kind, addrs.len()) {
+                (LOH_ARM64_ADRP_ADRP, 2) => pairs.push([addrs[0], addrs[1]]),
+                (LOH_ARM64_ADRP_LDR, 2) => apply(addrs, loh_adrp_ldr),
+                (LOH_ARM64_ADRP_ADD_LDR, 3) => apply(addrs, loh_adrp_add_ldr),
+                (LOH_ARM64_ADRP_LDR_GOT_LDR, 3) => apply(addrs, loh_adrp_ldr_got_ldr),
+                (LOH_ARM64_ADRP_ADD_STR, 3) => apply(addrs, loh_adrp_add_str),
+                (LOH_ARM64_ADRP_LDR_GOT_STR, 3) => apply(addrs, loh_adrp_ldr_got_str),
+                (LOH_ARM64_ADRP_ADD, 2) => apply(addrs, loh_adrp_add),
+                (LOH_ARM64_ADRP_LDR_GOT, 2) => apply(addrs, loh_adrp_ldr_got),
+                _ => {}
             }
+        }
+        for pair in pairs {
+            apply(&pair, loh_adrp_adrp);
         }
     });
 }

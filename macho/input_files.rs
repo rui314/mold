@@ -169,6 +169,45 @@ pub enum ObjectOrigin {
     LtoOutput,
 }
 
+/// A linker optimization hint names up to three instructions in the
+/// object's address space.
+pub struct OptimizationHint {
+    pub kind: u8,
+    count: u8,
+    addrs: [u64; 3],
+}
+
+impl OptimizationHint {
+    fn read(data: &mut &[u8]) -> Option<Self> {
+        use mold_common::leb128::read_uleb;
+
+        while !data.is_empty() {
+            let kind = read_uleb(data);
+            if kind == 0 {
+                break; // Padding at the end of the command.
+            }
+            let count = read_uleb(data);
+            if count > 3 {
+                // Skip the whole record so we can read the next hint.
+                for _ in 0..count {
+                    read_uleb(data);
+                }
+                continue;
+            }
+            let mut addrs = [0; 3];
+            for addr in &mut addrs[..count as usize] {
+                *addr = read_uleb(data);
+            }
+            return Some(Self { kind: kind as u8, count: count as u8, addrs });
+        }
+        None
+    }
+
+    pub fn addrs(&self) -> &[u64] {
+        &self.addrs[..self.count as usize]
+    }
+}
+
 /// A relocatable object file.
 #[derive(Debug)]
 pub struct ObjectFile {
@@ -226,9 +265,8 @@ pub struct ObjectFile {
     /// LC_DATA_IN_CODE entries: (file offset in the object, length,
     /// kind).
     pub dice: Vec<(u32, u16, u16)>,
-    /// LC_LINKER_OPTIMIZATION_HINT entries: (kind, instruction
-    /// addresses in the object's address space).
-    pub loh: Vec<(u8, Vec<u64>)>,
+    /// The LC_LINKER_OPTIMIZATION_HINT payloads, still ULEB128-encoded.
+    pub loh: Vec<&'static [u8]>,
 }
 
 impl ObjectFile {
@@ -280,6 +318,16 @@ impl ObjectFile {
         self.origin == ObjectOrigin::LtoInput
     }
 
+    /// Decode hints as we apply them or copy them to a -r output.
+    /// Keeping them all decoded would cost hundreds of megabytes on
+    /// large links such as Chromium.
+    pub fn optimization_hints(&self) -> impl Iterator<Item = OptimizationHint> {
+        self.loh
+            .iter()
+            .copied()
+            .flat_map(|mut data| std::iter::from_fn(move || OptimizationHint::read(&mut data)))
+    }
+
     /// The subsection holding a linker optimization hint's instructions,
     /// if the hint is one to apply: one to three instructions, 4-byte
     /// aligned, in one subsection of code and within 64 KiB of each
@@ -302,7 +350,6 @@ impl ObjectFile {
             })
         };
         (is_code
-            && addrs.len() <= 3
             && addrs.iter().all(|a| a.is_multiple_of(4))
             && hi - lo <= 0xffff
             && hi + 4 <= isec.input_addr as u64 + isec.size as u64
@@ -1279,9 +1326,7 @@ pub struct StagedObject {
     /// LC_DATA_IN_CODE entries: (file offset in the object, length,
     /// kind).
     pub dice: Vec<(u32, u16, u16)>,
-    /// LC_LINKER_OPTIMIZATION_HINT entries: (kind, instruction
-    /// addresses in the object's address space).
-    pub loh: Vec<(u8, Vec<u64>)>,
+    pub loh: Vec<&'static [u8]>,
 }
 
 /// The MachSym index ranges of an object's local (with stab) and external
@@ -1380,7 +1425,7 @@ struct LoadCommands {
     linker_options: Vec<Vec<Vec<u8>>>,
     platform_versions: Vec<PlatformVersion>,
     dice: Vec<(u32, u16, u16)>,
-    loh: Vec<(u8, Vec<u64>)>,
+    loh: Vec<&'static [u8]>,
 }
 
 impl LoadCommands {
@@ -1436,21 +1481,9 @@ impl LoadCommands {
                     }
                 }
                 LC_LINKER_OPTIMIZATION_HINT => {
-                    // A stream of ULEB128 triples-and-more: kind, argument
-                    // count, then that many instruction addresses.
                     let cmd = LinkEditDataCommand::parse(bytes);
-                    use mold_common::leb128::read_uleb;
-                    let mut payload = &data[cmd.dataoff.get() as usize
-                        ..(cmd.dataoff.get() + cmd.datasize.get()) as usize];
-                    while !payload.is_empty() {
-                        let kind = read_uleb(&mut payload);
-                        if kind == 0 {
-                            break;
-                        }
-                        let count = read_uleb(&mut payload);
-                        let addrs = (0..count).map(|_| read_uleb(&mut payload)).collect();
-                        cmds.loh.push((kind as u8, addrs));
-                    }
+                    let off = cmd.dataoff.get() as usize;
+                    cmds.loh.push(&data[off..off + cmd.datasize.get() as usize]);
                 }
                 _ => {}
             }

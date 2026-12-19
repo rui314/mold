@@ -80,8 +80,8 @@ fn optimization_hints<E: Target>(ctx: &Context<E>) -> Option<Vec<u8>> {
     // The subsection's new and input addresses, and the hint.
     let mut hints = Vec::new();
     for obj in ctx.objs.iter().filter(|o| o.is_reachable) {
-        for hint in &obj.loh {
-            let Some(id) = obj.hint_subsec(&ctx.isecs, &hint.1) else {
+        for hint in obj.optimization_hints() {
+            let Some(id) = obj.hint_subsec(&ctx.isecs, hint.addrs()) else {
                 continue;
             };
             let isec = &ctx.isecs[id];
@@ -96,10 +96,10 @@ fn optimization_hints<E: Target>(ctx: &Context<E>) -> Option<Vec<u8>> {
 
     hints.sort_by_key(|h| h.0);
     let mut buf = Vec::new();
-    for (addr, input_addr, (kind, addrs)) in hints {
-        encode_uleb(&mut buf, *kind as u64);
-        encode_uleb(&mut buf, addrs.len() as u64);
-        for a in addrs {
+    for (addr, input_addr, hint) in hints {
+        encode_uleb(&mut buf, hint.kind as u64);
+        encode_uleb(&mut buf, hint.addrs().len() as u64);
+        for a in hint.addrs() {
             encode_uleb(&mut buf, addr + a - input_addr);
         }
     }

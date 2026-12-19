@@ -21,7 +21,7 @@ cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .text
 .p2align 2
 .globl _add, _ldr, _add_ldr, _add_ldrb, _add_str, _got, _got_ext, _got_ldr
-.globl _got_ldr_ext, _got_str, _got_str_ext, _adrp_adrp, _far_add_ldr
+.globl _got_ldr_ext, _got_str, _got_str_ext, _adrp_adrp, _overlap, _far_add_ldr
 .globl _far_add_str, _far_got_ldr, _far_got_str
 _add:
 L1: adrp x0, _v@PAGE
@@ -93,6 +93,15 @@ L31: adrp x8, _w@PAGE
   add x0, x0, x1
   ret
 .loh AdrpAdrp L30, L31
+_overlap:
+Lfirst: adrp x8, _v@PAGE
+  ldr x0, [x8, _v@PAGEOFF]
+Lsecond: adrp x8, _v@PAGE
+Lload: ldr x1, [x8, _v@PAGEOFF]
+  add x0, x0, x1
+  ret
+.loh AdrpAdrp Lfirst, Lsecond
+.loh AdrpLdr Lsecond, Lload
 _far_add_ldr:
 L32: adrp x8, _far@PAGE
 L33: add x8, x8, _far@PAGEOFF
@@ -172,6 +181,9 @@ insns() {
 [ "$(insns got_str)" = 'adr nop str ret ' ]
 [ "$(insns got_str_ext)" = 'nop ldr= str ret ' ]
 [ "$(insns adrp_adrp)" = 'adrp ldr nop ldr add ret ' ]
+# AdrpAdrp comes first in the input but must run after AdrpLdr.
+# Otherwise it removes the second adrp before the load can relax.
+[ "$(insns overlap)" = 'adrp ldr nop ldr= add ret ' ]
 [ "$(insns far_add_ldr)" = 'adrp nop ldr ret ' ]
 [ "$(insns far_add_str)" = 'adrp nop str ret ' ]
 [ "$(insns far_got_ldr)" = 'adrp nop ldr ret ' ]
