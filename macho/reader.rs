@@ -77,7 +77,7 @@ pub fn detect_machine_type(args: &Args) -> &'static str {
             }
             FileType::LlvmBitcode => {
                 let plugin = crate::lto::load_plugin(args.lto_library.as_deref());
-                let triple = crate::lto::target_triple(&plugin, mf.data(), &mf.name);
+                let triple = crate::lto::target_triple(&plugin, mf);
                 return triple_arch(triple.split('-').next().unwrap_or_default(), &triple);
             }
             _ => {}
@@ -136,7 +136,7 @@ pub fn infer_platform(args: &mut Args) {
     }
     if let Some(mf) = bitcode {
         let plugin = crate::lto::load_plugin(args.lto_library.as_deref());
-        let triple = crate::lto::target_triple(&plugin, mf.data(), &mf.name);
+        let triple = crate::lto::target_triple(&plugin, mf);
         (_, args.platform, args.platform_minos) = parse_triple(&triple);
     } else if !args.relocatable && !args.preload {
         fatal!("Missing -platform_version option");
