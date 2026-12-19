@@ -779,7 +779,7 @@ pub fn read_lto_object<E: Target>(
             continue;
         }
         let name = mold_common::mem::leak_bytes(name.to_vec());
-        if order_file && msym.ty() != N_UNDF {
+        if order_file && (msym.ty() != N_UNDF || msym.is_common()) {
             defined.push(name);
         }
         if msym.is_extern() {
@@ -824,33 +824,33 @@ pub fn has_objc<E: Target>(ctx: &Context<E>, idx: usize) -> bool {
 }
 
 /// Converts libLTO's symbol attributes to a MachSym for resolution.
-/// An IR definition has no section yet, so we use an absolute symbol.
+/// An IR definition has no section yet, so use an absolute symbol for
+/// a regular or weak definition, and a common for a tentative one.
 fn bitcode_msym(attr: u32) -> MachSym {
     let mut msym = MachSym::default();
     let scope = attr & LTO_SYMBOL_SCOPE_MASK;
-    let def = attr & LTO_SYMBOL_DEFINITION_MASK;
-    if !matches!(
-        def,
-        LTO_SYMBOL_DEFINITION_REGULAR
-            | LTO_SYMBOL_DEFINITION_TENTATIVE
-            | LTO_SYMBOL_DEFINITION_WEAK
-    ) {
-        msym.n_type = N_UNDF | N_EXT;
-        return msym;
-    }
-
-    msym.n_type = N_ABS;
+    msym.n_type = match attr & LTO_SYMBOL_DEFINITION_MASK {
+        LTO_SYMBOL_DEFINITION_REGULAR => N_ABS,
+        LTO_SYMBOL_DEFINITION_WEAK => {
+            // A linkonce_odr definition with unnamed_addr can be hidden
+            // like a .weak_def_can_be_hidden symbol in assembly.
+            let hide = scope == LTO_SYMBOL_SCOPE_DEFAULT_CAN_BE_HIDDEN;
+            msym.desc.set(if hide { N_WEAK_DEF | N_WEAK_REF } else { N_WEAK_DEF });
+            N_ABS
+        }
+        LTO_SYMBOL_DEFINITION_TENTATIVE => {
+            // libLTO doesn't give us the size. A nonzero value marks a
+            // common until the compiled object supplies the real size.
+            msym.value.set(1);
+            N_UNDF
+        }
+        _ => N_UNDF | N_EXT,
+    };
     if scope != LTO_SYMBOL_SCOPE_INTERNAL && scope != 0 {
         msym.n_type |= N_EXT;
     }
     if scope == LTO_SYMBOL_SCOPE_HIDDEN {
         msym.n_type |= N_PEXT;
-    }
-    if def == LTO_SYMBOL_DEFINITION_WEAK {
-        // A linkonce_odr definition with unnamed_addr can be hidden
-        // like a .weak_def_can_be_hidden symbol in assembly.
-        let hide = scope == LTO_SYMBOL_SCOPE_DEFAULT_CAN_BE_HIDDEN;
-        msym.desc.set(if hide { N_WEAK_DEF | N_WEAK_REF } else { N_WEAK_DEF });
     }
     msym
 }
@@ -1027,16 +1027,19 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
         }
     }
 
-    // Preserve bitcode definitions that compete with a native object
+    // A common has no owner until we give it storage after LTO. Keep
+    // it external so all the compiled objects agree on its address.
+    // Also preserve bitcode definitions that compete with a native object
     // or a command-line alias. Otherwise libLTO could inline a weak
     // definition into its callers even when the strong definition wins,
     // or discard a strong definition before we diagnose the duplicate.
     for module in live_bitcode_modules(ctx) {
         let obj = &ctx.objs[module.obj];
         for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
-            if msym.ty() == N_ABS
-                && (ctx.symbols[id].is_alias()
-                    || flags[id as usize].load(Ordering::Relaxed) & NATIVE_DEF != 0)
+            if msym.is_common()
+                || (msym.ty() == N_ABS
+                    && (ctx.symbols[id].is_alias()
+                        || flags[id as usize].load(Ordering::Relaxed) & NATIVE_DEF != 0))
             {
                 roots.push(ctx.symbols[id].name());
             }

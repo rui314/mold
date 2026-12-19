@@ -892,8 +892,9 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
         if ctx.objs[input.obj].hidden {
             for &id in &input.won {
                 let sym = &mut ctx.symbols[id];
-                if let Some(FileId::Obj(i)) = sym.file()
-                    && ctx.objs[i as usize].origin == ObjectOrigin::LtoOutput
+                if sym.is_common()
+                    || matches!(sym.file(), Some(FileId::Obj(i))
+                        if ctx.objs[i as usize].origin == ObjectOrigin::LtoOutput)
                 {
                     sym.set_private_extern(true);
                 }
@@ -911,8 +912,13 @@ fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
         if obj.is_reachable {
             let mut won = Vec::new();
             if obj.hidden || !module.defined.is_empty() {
-                won = std::mem::take(&mut obj.symbols);
-                won.retain(|&id| ctx.symbols[id].file() == Some(FileId::Obj(module.obj as u32)));
+                let owner = FileId::Obj(module.obj as u32);
+                for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
+                    let sym = &ctx.symbols[id];
+                    if sym.file() == Some(owner) || (msym.is_common() && sym.is_common()) {
+                        won.push(id);
+                    }
+                }
             }
             ctx.lto_inputs.push(crate::lto::LtoInput {
                 obj: module.obj,
