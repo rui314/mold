@@ -14,3 +14,10 @@ $CC -B. -o $t/exe2 $t/a.o -Wl,--compact-debug
 readelf --debug-dump=info $t/exe2 > $t/log
 [ $(grep -c 'DW_AT_name.*compact_fn_' $t/log) -eq 200 ]
 [ $(grep -c 'DW_AT_name.*my_parameter$' $t/log) -eq 200 ]
+
+# Only the function called by main should keep its DIE after section GC.
+$CC -B. -o $t/exe3 $t/a.o -Wl,--compact-debug,--gc-sections
+readelf --debug-dump=info $t/exe3 > $t/log
+grep 'DW_AT_name.*compact_fn_0$' $t/log
+[ $(grep -c 'DW_AT_name.*compact_fn_' $t/log) -eq 1 ]
+$QEMU $t/exe3

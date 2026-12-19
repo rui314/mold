@@ -8,8 +8,9 @@
 //! the layout, we can patch the remaining references.
 use super::abbrev::*;
 use super::expr::{self, Reference};
-use super::index::Index;
-use super::{Format, Section, Sections, take, uleb};
+use super::index::{Bitmap, Index};
+use super::scopes::Scopes;
+use super::{AddressTable, Format, Section, Sections, take, uleb};
 use crate::arch::Target;
 use crate::elf::*;
 use mold_common::leb128::{overwrite_uleb, uleb_size, write_uleb};
@@ -37,12 +38,14 @@ struct Unit<'a> {
     // to the bytes we wrote, ready for patching cross-unit references.
     data: &'a mut [u8],
     table: Table,
+    scopes: Scopes,
     // References in this CU whose targets are relative to .debug_info.
     // The operand position is relative to the start of the CU.
     absolute: Vec<Reference>,
     // Operands in .debug_loclists have offsets in that section. Their
     // targets can be relative to either this CU or .debug_info.
     locations: Vec<Reference>,
+    addresses: AddressTable,
     // Input abbreviation code of the root DIE. Zero until we see it.
     root: usize,
     // Maximum growth of the rewritten CU.
@@ -50,6 +53,7 @@ struct Unit<'a> {
 }
 
 struct Scan<'a> {
+    addr: &'a [u8],
     lists: &'a [u8],
 }
 
@@ -60,9 +64,32 @@ impl<'a> Unit<'a> {
         let len = self.data.len();
         let addr_size = self.addr_size;
         let mut p = &self.data[self.fmt.header_size()..];
+        // Each bit marks a DIE that must survive. References from a
+        // candidate for removal can wait until we know if it survives.
+        let mut marked = Bitmap::new(len);
         let mut loc_base = None;
         let mut depth = 0usize;
+        struct OpenScope {
+            index: u32,
+            depth: usize,
+            first_ref: usize,
+        }
+        let mut stack: Vec<OpenScope> = Vec::new();
+        let mut live_fn_depth = None;
+        // A subprogram's last attribute may decide whether it was discarded.
+        // Defer its references until then. Each nested scope takes its own
+        // suffix of this vector when it closes.
+        let mut pending = Vec::new();
         while !p.is_empty() {
+            let begin = (len - p.len()) as u32;
+            // The next sibling or the parent's null DIE ends this scope.
+            if live_fn_depth == Some(depth) {
+                live_fn_depth = None;
+            }
+            if let Some(s) = stack.pop_if(|s| s.depth == depth) {
+                self.scopes.close(s.index, begin, &pending[s.first_ref..]);
+                pending.truncate(s.first_ref);
+            }
             let code = usize::try_from(uleb(&mut p)?).ok()?;
             if code == 0 {
                 depth = depth.checked_sub(1)?;
@@ -77,6 +104,13 @@ impl<'a> Unit<'a> {
             } else if decl.tag == DW_TAG_compile_unit {
                 return None;
             }
+            let is_fn = decl.tag == DW_TAG_subprogram;
+            let in_candidate = !stack.is_empty();
+            let nested = in_candidate && live_fn_depth.is_none() && Scopes::is_nested(decl.tag);
+            let first_ref = pending.len();
+            let mut low_zero = false;
+            let mut has_high_pc = false;
+            let mut keep = false;
             for op in &mut decl.ops {
                 let attr = match op {
                     Op::Skip(n) => {
@@ -96,8 +130,25 @@ impl<'a> Unit<'a> {
                 let width = before - p.len();
                 let offset = len - p.len() - block.len();
                 match attr.name {
+                    DW_AT_addr_base | DW_AT_GNU_addr_base => {
+                        if depth != 0 || self.addresses.base.is_some() {
+                            return None;
+                        }
+                        self.addresses.base = Some(usize::try_from(value).ok()?);
+                    }
                     DW_AT_loclists_base => loc_base = Some(usize::try_from(value).ok()?),
+                    DW_AT_low_pc if depth != 0 => {
+                        low_zero = match attr.form {
+                            DW_FORM_addr => value == 0,
+                            DW_FORM_addrx | DW_FORM_addrx1..=DW_FORM_addrx4 => {
+                                self.addresses.is_dead(sec.addr, value, addr_size)?
+                            }
+                            _ => false,
+                        };
+                        keep |= !low_zero;
+                    }
                     DW_AT_high_pc => {
+                        has_high_pc = true;
                         // All DIEs using this abbreviation must agree on the form.
                         // Keep the original if even one ULEB would be longer.
                         if attr.output == DW_FORM_udata
@@ -108,6 +159,18 @@ impl<'a> Unit<'a> {
                             attr.output = attr.form;
                         }
                     }
+                    // A block's ranges describe pieces of the discarded
+                    // function. A nested function can have its own code.
+                    DW_AT_ranges if nested && Scopes::is_block(decl.tag) => {}
+                    // GCC can emit entry_pc for an inlined call in a discarded
+                    // function. Only a direct address of zero is a tombstone
+                    // here. Index zero in .debug_addr can point to live code.
+                    DW_AT_entry_pc if nested && attr.form == DW_FORM_addr && value == 0 => {}
+                    DW_AT_ranges | DW_AT_entry_pc => keep = true,
+
+                    // Constants and static locals can remain visible to a
+                    // debugger even when the enclosing function is discarded.
+                    DW_AT_const_value if decl.tag == DW_TAG_variable => keep = true,
                     _ => {}
                 }
                 match attr.form {
@@ -122,6 +185,11 @@ impl<'a> Unit<'a> {
                         if matches!(attr.form, DW_FORM_ref1 | DW_FORM_ref2 | DW_FORM_ref_udata) {
                             self.extra += 1;
                         }
+                        if is_fn || in_candidate {
+                            pending.push(target)
+                        } else {
+                            marked.mark(target)?
+                        }
                     }
                     DW_FORM_ref_addr => self.absolute.push(Reference {
                         offset: offset - width,
@@ -131,13 +199,16 @@ impl<'a> Unit<'a> {
                         leb: false,
                     }),
                     _ if !block.is_empty() => {
-                        expr::scan::<E>(block, addr_size, self.fmt, |mut r| {
+                        let storage = expr::scan::<E>(block, addr_size, self.fmt, |mut r| {
                             if r.absolute {
                                 r.offset += offset;
                                 self.absolute.push(r);
+                            } else {
+                                marked.mark(r.value as u32)?;
                             }
                             Some(())
                         })?;
+                        keep |= storage && decl.tag == DW_TAG_variable;
                     }
                     _ if expr::is_list(attr.name, attr.form) => {
                         let value = usize::try_from(value).ok()?;
@@ -146,12 +217,37 @@ impl<'a> Unit<'a> {
                         } else {
                             value
                         };
-                        expr::scan_list::<E>(sec.lists, off, addr_size, self.fmt, |r| {
-                            self.locations.push(r);
-                            Some(())
-                        })?;
+                        let storage =
+                            expr::scan_list::<E>(sec.lists, off, addr_size, self.fmt, |r| {
+                                if !r.absolute {
+                                    marked.mark(r.value as u32)?
+                                }
+                                self.locations.push(r);
+                                Some(())
+                            })?;
+                        keep |= storage && decl.tag == DW_TAG_variable;
                     }
                     _ => {}
+                }
+            }
+            // A declaration can lack a PC range altogether. Require both
+            // a zero low_pc and a high_pc to identify discarded code.
+            let discarded_fn = is_fn && low_zero && has_high_pc && !keep && live_fn_depth.is_none();
+            if nested || discarded_fn {
+                let index = self.scopes.open(begin, stack.last().map(|s| s.index));
+                stack.push(OpenScope { index, depth, first_ref });
+            }
+            if let Some(scope) = stack.last() {
+                if keep {
+                    self.scopes.keep(scope.index);
+                    // Keep the whole body of a live nested function.
+                    if is_fn && live_fn_depth.is_none() {
+                        live_fn_depth = Some(depth);
+                    }
+                }
+            } else {
+                for target in pending.drain(..) {
+                    marked.mark(target)?;
                 }
             }
             depth += usize::from(decl.children);
@@ -159,6 +255,7 @@ impl<'a> Unit<'a> {
         if depth != 0 || self.root == 0 {
             return None;
         }
+        self.scopes.mark_referenced(&marked);
         Some(())
     }
 }
@@ -220,18 +317,22 @@ impl<'a> Unit<'a> {
     /// of the DIEs listed in `targets`. Once all CU sizes are known, the
     /// caller adds the CU's final offset in `.debug_info`.
     fn rewrite<E: Target>(&mut self, targets: &mut Offsets, out: &'a mut [u8]) -> Option<()> {
+        // Only now do we know which DIEs other CUs refer to. Each dead
+        // range covers a whole subtree that we can skip without decoding.
+        let dead = std::mem::take(&mut self.scopes).dead(self.base, targets);
         let data = &*self.data;
         let addr_size = self.addr_size;
         // Only this worker needs the full map of old to new DIE offsets.
         // Copy out the entries in targets before dropping the map.
         let mut die_offsets = Index::new(data.len() + 1);
+        let mut dead = dead.into_iter().peekable();
         // p is the unread input. Each operation writes or reserves its
         // operand at pos and returns the number of bytes it used.
         let mut p = &data[self.fmt.header_size()..];
         let mut pos = copy(out, &data[..self.fmt.header_size()]);
 
         // The scan recorded all potential targets. Rebuild the list of
-        // references at their new positions.
+        // references at their new positions, skipping discarded DIEs.
         // Resolve CU-relative references here and absolute ones after layout.
         let mut local_refs = Vec::new();
         self.absolute.clear();
@@ -246,6 +347,13 @@ impl<'a> Unit<'a> {
 
         while !p.is_empty() {
             let begin = data.len() - p.len();
+            if let Some(r) = dead.peek()
+                && begin == r.start as usize
+            {
+                p = &data[r.end as usize..];
+                dead.next();
+                continue;
+            }
             // A sibling can point to a null DIE. The empty entry at
             // decls[0] lets us copy it like any other DIE.
             die_offsets.push(begin, pos as u32);
@@ -417,7 +525,7 @@ pub(super) fn compact<E: Target>(sec: &mut Sections) -> Option<Vec<(usize, usize
     if inputs.is_empty() {
         return None;
     }
-    let scan = Scan { lists: &sec.loclists.data };
+    let scan = Scan { addr: &sec.addr.data, lists: &sec.loclists.data };
     let mut units = inputs
         .into_par_iter()
         .map(|(base, fmt, data)| {

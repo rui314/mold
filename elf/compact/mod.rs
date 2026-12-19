@@ -17,6 +17,7 @@ mod lists;
 mod output;
 mod prefix;
 mod ranges;
+mod scopes;
 
 use crate::arch::Target;
 use crate::chunks::OutputSectionId;
@@ -25,6 +26,22 @@ use mold_common::leb128::encode_uleb as write_uleb;
 use std::ops::Range;
 
 pub(crate) use prefix::prepare;
+
+// DW_AT_addr_base belongs to the CU. DIEs, range lists and location
+// lists all use the same address table.
+#[derive(Default)]
+struct AddressTable {
+    base: Option<usize>,
+}
+
+impl AddressTable {
+    // A zero address marks discarded code. Index zero is a valid
+    // reference to the first slot, so test the address in that slot.
+    fn is_dead(&self, data: &[u8], index: u64, width: usize) -> Option<bool> {
+        let offset = self.base?.checked_add(usize::try_from(index).ok()?.checked_mul(width)?)?;
+        Some(data.get(offset..)?.get(..width)?.iter().all(|b| *b == 0))
+    }
+}
 
 // Scratch space for one debug section. output::load writes the relocated
 // bytes here. If the debug sections shrink overall, output::install moves
@@ -255,6 +272,34 @@ mod tests {
     }
 
     #[test]
+    fn cross_unit_reference_protects_only_its_target() {
+        let mut s = Sections::default();
+        s.abbrev.data = vec![
+            1, 0x11, 1, 0, 0, // compile_unit
+            2, 0x2e, 0, 0x11, 1, 0x12, 6, 0, 0, // subprogram: low_pc, high_pc
+            3, 0x2e, 0, 0x31, 0x10, 0, 0, // subprogram: abstract_origin (ref_addr)
+            0,
+        ];
+        let mut first = unit(&[1, 3, 0, 0, 0, 0]);
+        let mut second = vec![1];
+        for _ in 0..2 {
+            second.push(2);
+            second.extend(0u64.to_le_bytes());
+            second.extend(18u32.to_le_bytes());
+        }
+        // Only the second of two discarded functions is needed by the first CU.
+        let target = first.len() as u32 + 26;
+        first[14..18].copy_from_slice(&target.to_le_bytes());
+        s.info.data = [first, unit(&second)].concat();
+        let offsets = compact::<X86_64>(&mut s).unwrap();
+        let result: Vec<_> =
+            s.info.ranges.iter().flat_map(|r| s.info.data[r.clone()].iter().copied()).collect();
+        let new = offsets[1].1 + 13;
+        assert_eq!(read32::<X86_64>(&result, 14), Some(new as u32));
+        assert_eq!(&result[new..], &[2, 0, 0, 0, 0, 0, 0, 0, 0, 18, 0]);
+    }
+
+    #[test]
     fn unsupported_form_aborts_compaction() {
         let mut s = Sections {
             info: section(unit(&[1, 0])),
@@ -262,5 +307,85 @@ mod tests {
             ..Sections::default()
         };
         assert!(compact::<X86_64>(&mut s).is_none());
+    }
+
+    fn check_scopes(input: &[u8], expected: &[u8]) {
+        // The first child starts at offset 17. Address index 0 denotes
+        // discarded code, index 1 denotes live code.
+        let cu = |children: &[u8]| unit(&[&[1, 8, 0, 0, 0][..], children].concat());
+        let mut addr = vec![20, 0, 0, 0, 5, 0, 8, 0];
+        addr.extend(0u64.to_le_bytes());
+        addr.extend(0x1000u64.to_le_bytes());
+        let mut s = Sections {
+            info: section(cu(input)),
+            addr: section(addr),
+            abbrev: section(vec![
+                1, 0x11, 1, 0x73, 0x17, 0, 0, // compile_unit: addr_base
+                2, 0x2e, 1, 0x11, 0x29, 0x12, 0x0b, 0, 0, // subprogram: low_pc, high_pc
+                3, 0x05, 0, 0, 0, // formal_parameter
+                4, 0x05, 0, 0x31, 0x11, 0, 0, // formal_parameter: abstract_origin (ref1)
+                5, 0x0b, 1, 0, 0, // lexical_block
+                6, 0x1d, 0, 0, 0, // inlined_subroutine
+                7, 0x48, 0, 0, 0, // call_site
+                8, 0x34, 0, 2, 0x18, 0, 0, // variable: location (exprloc)
+                9, 0x1d, 1, 0x52, 1, 0, 0, // inline: entry_pc (addr)
+                10, 0x1d, 0, 0x52, 0x29, 0, 0, // inline: entry_pc (addrx1)
+                11, 0x2e, 0, 0x11, 0x29, 0x12, 0x0b, 0x52, 1, 0, 0, // function with entry_pc
+                0,
+            ]),
+            ..Sections::default()
+        };
+        compact::<X86_64>(&mut s).unwrap();
+        let result: Vec<_> =
+            s.info.ranges.iter().flat_map(|r| s.info.data[r.clone()].iter().copied()).collect();
+        assert_eq!(result, cu(expected));
+    }
+
+    #[test]
+    fn only_reachable_scope_cycles_survive() {
+        let mut dies = vec![
+            2, 0, 1, 3, 4, 31, 5, 6, 0, 7, 0, // A refers to B's parameter
+            2, 0, 1, 3, 4, 20, 6, 0, // B refers to A's parameter
+            2, 0, 1, 3, 0, // unrelated C
+        ];
+        check_scopes(&dies, &[]);
+
+        // A live function refers to A's parameter. Keep both A and B,
+        // dropping their unused scopes and moving B's parameter to 27.
+        dies.extend([2, 1, 1, 4, 20, 0]);
+        check_scopes(&dies, &[2, 0, 1, 3, 4, 27, 0, 2, 0, 1, 3, 4, 20, 0, 2, 1, 1, 4, 20, 0]);
+    }
+
+    #[test]
+    fn static_local_keeps_only_enclosing_scopes() {
+        // The variable's DW_OP_addrx keeps its block but not the inline
+        // scope inside the block or the call site outside it.
+        check_scopes(&[2, 0, 1, 5, 8, 2, 0xa1, 1, 6, 0, 7, 0], &[2, 0, 1, 5, 8, 2, 0xa1, 1, 0, 0]);
+    }
+
+    #[test]
+    fn inline_entry_pc_in_discarded_function() {
+        let mut child = vec![2, 0, 1, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        check_scopes(&child, &[]);
+        child[4] = 17;
+        check_scopes(&child, &child); // nonzero entry
+        child[4] = 0;
+        child.extend([4, 20]);
+        check_scopes(&child, &child); // incoming reference to the inline
+        child.truncate(12);
+        child.extend([8, 2, 0xa1, 1, 0, 0]);
+        check_scopes(&child, &child); // static local
+        let indexed = [2, 0, 1, 10, 0, 0];
+        check_scopes(&indexed, &indexed);
+        let function = [11, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        check_scopes(&function, &function);
+    }
+
+    #[test]
+    fn live_nested_function_keeps_its_own_scopes() {
+        check_scopes(
+            &[2, 0, 1, 5, 6, 0, 2, 1, 1, 5, 6, 0, 7, 0, 7, 0],
+            &[2, 0, 1, 2, 1, 1, 5, 6, 0, 7, 0, 0],
+        );
     }
 }

@@ -1,4 +1,34 @@
-//! Map original DIE offsets to the offsets of their rewritten copies.
+//! A set of references during scope tracing, and a map from original byte
+//! offsets to new offsets during rewriting.
+use std::ops::Range;
+
+// During the scan we only need to ask whether a reference points
+// anywhere into a candidate subtree. One bit per input byte suffices.
+pub(super) struct Bitmap {
+    bits: Vec<u64>,
+}
+
+impl Bitmap {
+    pub fn new(len: usize) -> Self {
+        Self { bits: vec![0; len.div_ceil(64) + 1] }
+    }
+
+    pub fn mark(&mut self, x: u32) -> Option<()> {
+        *self.bits.get_mut((x / 64) as usize)? |= 1 << (x % 64);
+        Some(())
+    }
+
+    pub fn any_in(&self, range: Range<u32>) -> bool {
+        let start = range.start as usize;
+        let end = range.end as usize;
+        (start / 64..end.div_ceil(64)).any(|i| {
+            let lo = start.saturating_sub(i * 64);
+            let hi = (end - i * 64).min(64);
+            let mask = (!0u64 << lo) & (!0u64 >> (64 - hi));
+            self.bits[i] & mask != 0
+        })
+    }
+}
 
 // Each 64-byte block of input has a bitmap word and a count of the
 // set bits in earlier words. Set a bit for each DIE we write and
@@ -38,5 +68,20 @@ impl Index {
 
     pub fn get(&self, offset: usize) -> Option<u32> {
         Some(self.values[self.id(offset)?])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_on_word_boundary() {
+        let mut marked = Bitmap::new(130);
+        marked.mark(64).unwrap();
+        assert!(!marked.any_in(0..64));
+        assert!(marked.any_in(63..65));
+        assert!(marked.any_in(64..65));
+        assert!(!marked.any_in(65..130));
     }
 }

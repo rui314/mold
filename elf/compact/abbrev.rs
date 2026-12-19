@@ -18,6 +18,8 @@ pub(super) const DW_AT_macros: u32 = 0x79;
 pub(super) const DW_AT_loclists_base: u32 = 0x8c;
 pub(super) const DW_AT_GNU_macros: u32 = 0x2119;
 pub(super) const DW_AT_GNU_addr_base: u32 = 0x2133;
+pub(super) const DW_TAG_subprogram: u32 = 0x2e;
+pub(super) const DW_TAG_variable: u32 = 0x34;
 
 pub(super) enum Op {
     // Advance by this many bytes when scanning. Copy them verbatim
