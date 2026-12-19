@@ -84,6 +84,27 @@ if is_mold; then
   $CC --ld-path=$mold -o $t/exe-ca $t/pad.o $t/a1.o $t/c.o
   $RUN $t/exe-ca | grep -q '^1 5$'
 
+  # A label one past the last byte also belongs to the losing
+  # section. A reference relative to it must still reach the data.
+  cat <<EOF | $CC -o $t/end.o -c -xassembler -
+.data
+.p2align 3
+.globl _w, _end
+.weak_definition _w
+_w: .quad 33, 42
+_end:
+EOF
+  echo '.data
+  .p2align 3
+  .globl _last
+  _last: .quad _end-8' | $CC -o $t/last.o -c -xassembler -
+  echo 'extern long w, *last; int main(void) { return w != 1 || *last != 42; }' |
+    $CC -c -xc - -o $t/check.o
+  for opt in '' -Wl,-dead_strip; do
+    $CC --ld-path=$mold -o $t/check $t/check.o $t/a1.o $t/end.o $t/last.o $opt
+    $RUN $t/check
+  done
+
   # A dylib exports it weak, for dyld to coalesce.
   $CC --ld-path=$mold -shared -o $t/liba.dylib $t/a1.o
   nm -m $t/liba.dylib > $t/syms-dylib

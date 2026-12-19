@@ -306,7 +306,7 @@ impl ObjectFile {
             && addrs.iter().all(|a| a.is_multiple_of(4))
             && hi - lo <= 0xffff
             && hi + 4 <= isec.input_addr as u64 + isec.size as u64
-            && (self.subsections_via_symbols || !spans_symbol()))
+            && (self.subsections_via_symbols || !isec.has_offset_label() || !spans_symbol()))
         .then_some(id)
     }
 
@@ -1870,7 +1870,7 @@ impl StagedObject {
         // discarded section has an empty range, so each of its labels
         // takes constant time even in an object with many subsections.
         let addrs: Vec<u32> = self.isecs.iter().map(|s| s.input_addr).collect();
-        let find = |msym: &MachSym| -> Option<u32> {
+        let mut find = |msym: &MachSym| -> Option<u32> {
             if msym.is_stab() || msym.ty() != N_SECT {
                 return None;
             }
@@ -1878,7 +1878,9 @@ impl StagedObject {
             let addr = msym.value.get();
             let n = addrs[range.clone()].partition_point(|&a| a as u64 <= addr);
             let id = range.start + n.checked_sub(1)?;
-            symbol_offset(&self.isecs[id], addr)?;
+            if symbol_offset(&self.isecs[id], addr)? != 0 {
+                self.isecs[id].mark_offset_label();
+            }
             Some(id as u32)
         };
         self.sym_subsecs =
@@ -4266,12 +4268,10 @@ impl ObjectFile {
 
     /// The subsections of this object, object `obj_idx`, that hold a
     /// losing copy of a weak definition, each with the winning copy's
-    /// subsection, in MachSym order. The definition must be at the same
-    /// offset in both copies, and the losing subsection hold no other
-    /// symbol: an object without subsections-via-symbols has one
-    /// subsection per section, and folding it away would take every
-    /// other symbol's bytes with it. ld64 splits at symbols regardless;
-    /// we keep such a copy.
+    /// subsection, in MachSym order. Both definitions must start their
+    /// subsections. Keep the losing copy if another label needs its
+    /// bytes, including one marking the end of an array in an object
+    /// without subsections-via-symbols.
     pub fn weak_def_losers<E: Target>(
         &self,
         ctx: &Context<E>,
@@ -4281,9 +4281,6 @@ impl ObjectFile {
         if !self.is_reachable {
             return out;
         }
-        // The addresses of the object's symbols, sorted, once there is a
-        // losing copy to check.
-        let mut values: Option<Vec<u64>> = None;
         for i in self.global_range() {
             let (msym, sym_id) = (&self.mach_syms[i], self.symbols[i]);
             if !msym.is_weak_def() {
@@ -4295,25 +4292,12 @@ impl ObjectFile {
                 continue;
             }
             let Some(winner) = sym.input_section() else { continue };
-            let Some((loser, off)) = self.symbol_subsec(&ctx.isecs, i) else { continue };
-            if off != sym.value {
-                continue;
-            }
-            let values = values.get_or_insert_with(|| {
-                let mut v: Vec<u64> = (self.mach_syms.iter())
-                    .filter(|n| !n.is_stab() && n.ty() == N_SECT)
-                    .map(|n| n.value.get())
-                    .collect();
-                v.sort_unstable();
-                v.dedup();
-                v
-            });
-            let l = &ctx.isecs[loser];
-            let (start, end) = (l.input_addr as u64, l.input_addr as u64 + l.size as u64);
-            let lo = values.partition_point(|&v| v < start);
-            let hi = values.partition_point(|&v| v < end);
-            if values[lo..hi].iter().all(|&v| v == msym.value.get()) {
-                out.push((loser, winner as usize));
+            let loser = self.sym_subsecs[i];
+            if loser != crate::symbol::NONE
+                && sym.value == 0
+                && !ctx.isecs[loser].has_offset_label()
+            {
+                out.push((loser as usize, winner as usize));
             }
         }
         out

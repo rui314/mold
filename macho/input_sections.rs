@@ -300,6 +300,9 @@ const IS_ADDRESS_TAKEN: u8 = 1 << 5;
 /// A function folded into another by ICF. A mergeable dylib emits
 /// an alias for it, unlike other subsections with replacements.
 const IS_ICF_REMOVED: u8 = 1 << 6;
+/// A symbol labels a byte past the start of this subsection, or its
+/// end. Coalescing a weak definition must preserve that label's data.
+const HAS_OFFSET_LABEL: u8 = 1 << 7;
 
 impl InputSection {
     /// A live subsection of section `shndx` of object `file`: `size`
@@ -459,6 +462,14 @@ impl InputSection {
     #[inline]
     pub fn set_icf_removed(&mut self) {
         *self.flags.get_mut() |= IS_ICF_REMOVED;
+    }
+    #[inline]
+    pub fn has_offset_label(&self) -> bool {
+        self.flags.load(std::sync::atomic::Ordering::Relaxed) & HAS_OFFSET_LABEL != 0
+    }
+    #[inline]
+    pub fn mark_offset_label(&mut self) {
+        *self.flags.get_mut() |= HAS_OFFSET_LABEL;
     }
     /// Reads and clears the visited bit.
     #[inline]
