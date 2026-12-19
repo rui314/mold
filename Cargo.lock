@@ -15,6 +15,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
+name = "aya-obj"
+version = "0.6.0"
+dependencies = [
+ "bytes",
+ "log",
+ "object",
+ "thiserror",
+]
+
+[[package]]
 name = "blake3"
 version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -46,6 +56,12 @@ dependencies = [
  "regex-automata",
  "serde_core",
 ]
+
+[[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
@@ -245,6 +261,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -268,6 +290,8 @@ dependencies = [
  "mold-elf-arm32be",
  "mold-elf-arm64",
  "mold-elf-arm64be",
+ "mold-elf-bpf",
+ "mold-elf-bpfbe",
  "mold-elf-i386",
  "mold-elf-loongarch32",
  "mold-elf-loongarch64",
@@ -314,6 +338,7 @@ dependencies = [
 name = "mold-elf"
 version = "3.0.0"
 dependencies = [
+ "aya-obj",
  "blake3",
  "bstr",
  "cc",
@@ -323,6 +348,7 @@ dependencies = [
  "libc",
  "memchr",
  "mold-common",
+ "object",
  "portable-atomic",
  "rayon",
  "uuid",
@@ -352,6 +378,20 @@ dependencies = [
 
 [[package]]
 name = "mold-elf-arm64be"
+version = "3.0.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-bpf"
+version = "3.0.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-bpfbe"
 version = "3.0.0"
 dependencies = [
  "mold-elf",
@@ -528,6 +568,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "object"
+version = "0.40.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -674,6 +723,26 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
