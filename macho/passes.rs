@@ -908,9 +908,12 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
 fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
     for module in std::mem::take(&mut ctx.lto_modules) {
         let obj = &mut ctx.objs[module.obj];
-        let mut won = std::mem::take(&mut obj.symbols);
         if obj.is_reachable {
-            won.retain(|&id| ctx.symbols[id].file() == Some(FileId::Obj(module.obj as u32)));
+            let mut won = Vec::new();
+            if obj.hidden || !module.defined.is_empty() {
+                won = std::mem::take(&mut obj.symbols);
+                won.retain(|&id| ctx.symbols[id].file() == Some(FileId::Obj(module.obj as u32)));
+            }
             ctx.lto_inputs.push(crate::lto::LtoInput {
                 obj: module.obj,
                 defined: module.defined,
@@ -919,6 +922,7 @@ fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
         }
         obj.is_reachable = false;
         obj.mach_syms = std::borrow::Cow::Borrowed(&[]);
+        obj.symbols = Vec::new();
         obj.sym_subsecs = Vec::new();
     }
 }

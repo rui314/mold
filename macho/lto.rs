@@ -616,8 +616,7 @@ pub struct BitcodeModule {
     pub obj: usize,
     /// An already materialized module for the merged code generator.
     loaded: Option<Module>,
-    /// The names the module defines, internal ones included (which the
-    /// placeholder doesn't claim).
+    /// For -order_file, the names the module defines, including locals.
     pub defined: Vec<&'static [u8]>,
     /// Whether clang built the module for ThinLTO (-flto=thin).
     pub is_thin: bool,
@@ -628,9 +627,9 @@ pub struct BitcodeModule {
 pub struct LtoInput {
     /// The placeholder object.
     pub obj: usize,
-    /// The names the module defined, internal ones included.
+    /// For -order_file, the names the module defined, including locals.
     pub defined: Vec<&'static [u8]>,
-    /// The external symbols resolution gave the file's definitions.
+    /// For -order_file or a hidden input, the external definitions that won.
     pub won: Vec<SymbolId>,
 }
 
@@ -659,19 +658,6 @@ pub fn origins<E: Target>(ctx: &Context<E>) -> hashbrown::HashMap<&'static [u8],
         }
     }
     map
-}
-
-/// A parsed bitcode module's symbol, in linker terms. libLTO gives its
-/// name as a C string: bytes, UTF-8 or not.
-struct LtoSymbol {
-    name: &'static [u8],
-    is_defined: bool,
-    is_weak_def: bool,
-    is_extern: bool,
-    is_private_extern: bool,
-    /// A weak definition no one can tell the copy of (linkonce_odr
-    /// with unnamed_addr), as .weak_def_can_be_hidden marks one.
-    can_be_hidden: bool,
 }
 
 /// A libLTO module. Only the reader and code generator use the
@@ -714,28 +700,15 @@ impl Module {
         unsafe { (plugin.module_is_thinlto)(self.handle as *mut _) }
     }
 
-    fn symbols(&self, plugin: &Plugin) -> impl Iterator<Item = LtoSymbol> {
-        // SAFETY: the module is live and each index is in range.
+    fn symbols<'a>(&'a self, plugin: &'a Plugin) -> impl Iterator<Item = (&'a [u8], MachSym)> {
         let handle = self.handle as *mut c_void;
+        // SAFETY: the module is live and each index is in range.
+        // The strings are owned by the module and borrowed from it.
         let n = unsafe { (plugin.module_get_num_symbols)(handle) };
         (0..n).map(move |i| unsafe {
-            let cstr = CStr::from_ptr((plugin.module_get_symbol_name)(handle, i));
+            let name = CStr::from_ptr((plugin.module_get_symbol_name)(handle, i));
             let attr = (plugin.module_get_symbol_attribute)(handle, i);
-            let def = attr & LTO_SYMBOL_DEFINITION_MASK;
-            let scope = attr & LTO_SYMBOL_SCOPE_MASK;
-            LtoSymbol {
-                name: mold_common::mem::leak_bytes(cstr.to_bytes().to_vec()),
-                is_defined: matches!(
-                    def,
-                    LTO_SYMBOL_DEFINITION_REGULAR
-                        | LTO_SYMBOL_DEFINITION_TENTATIVE
-                        | LTO_SYMBOL_DEFINITION_WEAK
-                ),
-                is_weak_def: def == LTO_SYMBOL_DEFINITION_WEAK,
-                is_extern: scope != LTO_SYMBOL_SCOPE_INTERNAL && scope != 0,
-                is_private_extern: scope == LTO_SYMBOL_SCOPE_HIDDEN,
-                can_be_hidden: scope == LTO_SYMBOL_SCOPE_DEFAULT_CAN_BE_HIDDEN,
-            }
+            (name.to_bytes(), bitcode_msym(attr))
         })
     }
 }
@@ -795,18 +768,23 @@ pub fn read_lto_object<E: Target>(
     // a Mach-O object's platform load command.
     let platform_versions = PlatformVersion::of_triple(&triple).into_iter().collect();
 
-    // The module's symbols become MachSyms, so that resolution handles
-    // bitcode like any object; its internal definitions are left out.
+    // Only an order file needs the names of local definitions. The
+    // placeholder claims external definitions and references alone.
+    let order_file = !ctx.args.order_files.is_empty() && ctx.args.lto_filenames_in_order_file;
     let mut defined = Vec::new();
     let mut mach_syms = Vec::new();
     let mut syms = Vec::new();
-    for ls in module.symbols(&plugin) {
-        if ls.is_defined {
-            defined.push(ls.name);
+    for (name, msym) in module.symbols(&plugin) {
+        if !msym.is_extern() && !order_file {
+            continue;
         }
-        if ls.is_extern || !ls.is_defined {
-            syms.push(ctx.symbols.intern(ls.name));
-            mach_syms.push(bitcode_msym(&ls));
+        let name = mold_common::mem::leak_bytes(name.to_vec());
+        if order_file && msym.ty() != N_UNDF {
+            defined.push(name);
+        }
+        if msym.is_extern() {
+            syms.push(ctx.symbols.intern(name));
+            mach_syms.push(msym);
         }
     }
 
@@ -845,20 +823,34 @@ pub fn has_objc<E: Target>(ctx: &Context<E>, idx: usize) -> bool {
     unsafe { (plugin.module_has_objc_category)(data.as_ptr().cast(), data.len()) }
 }
 
-/// The MachSym an external symbol of a bitcode module stands for: an
-/// absolute definition, or an undefined reference.
-fn bitcode_msym(ls: &LtoSymbol) -> MachSym {
+/// Converts libLTO's symbol attributes to a MachSym for resolution.
+/// An IR definition has no section yet, so we use an absolute symbol.
+fn bitcode_msym(attr: u32) -> MachSym {
     let mut msym = MachSym::default();
-    if !ls.is_defined {
+    let scope = attr & LTO_SYMBOL_SCOPE_MASK;
+    let def = attr & LTO_SYMBOL_DEFINITION_MASK;
+    if !matches!(
+        def,
+        LTO_SYMBOL_DEFINITION_REGULAR
+            | LTO_SYMBOL_DEFINITION_TENTATIVE
+            | LTO_SYMBOL_DEFINITION_WEAK
+    ) {
         msym.n_type = N_UNDF | N_EXT;
         return msym;
     }
-    msym.n_type = N_ABS | N_EXT | if ls.is_private_extern { N_PEXT } else { 0 };
-    if ls.is_weak_def {
-        msym.desc.set(msym.desc.get() | N_WEAK_DEF);
+
+    msym.n_type = N_ABS;
+    if scope != LTO_SYMBOL_SCOPE_INTERNAL && scope != 0 {
+        msym.n_type |= N_EXT;
     }
-    if ls.is_weak_def && ls.can_be_hidden {
-        msym.desc.set(msym.desc.get() | N_WEAK_REF);
+    if scope == LTO_SYMBOL_SCOPE_HIDDEN {
+        msym.n_type |= N_PEXT;
+    }
+    if def == LTO_SYMBOL_DEFINITION_WEAK {
+        // A linkonce_odr definition with unnamed_addr can be hidden
+        // like a .weak_def_can_be_hidden symbol in assembly.
+        let hide = scope == LTO_SYMBOL_SCOPE_DEFAULT_CAN_BE_HIDDEN;
+        msym.desc.set(if hide { N_WEAK_DEF | N_WEAK_REF } else { N_WEAK_DEF });
     }
     msym
 }
