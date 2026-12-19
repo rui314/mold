@@ -1,6 +1,7 @@
 //! Symbols and the global symbol table.
 
 use mold_common::error;
+use mold_common::parallel::SyncUnsafeCell;
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -927,115 +928,78 @@ impl SymbolTable {
         &mut self.aux[*aux_idx as usize]
     }
 
-    /// Interns every (name, precomputed-hash) pair at once, returning
-    /// ids aligned with the batch. Names are binned by shard without
-    /// touching their bytes, the shards resolve their bins in
-    /// parallel, new symbols take contiguous id ranges per shard, and
-    /// one serial scatter hands the ids back. Ids depend only on
-    /// input order and the hash, so links stay deterministic.
+    /// Interns a batch in parallel, returning ids in input order.
+    /// Each shard numbers its new symbols in order of first appearance.
+    /// Once we know the counts we can lay out the shards consecutively,
+    /// so the ids are independent of the order the threads run in.
     pub fn gather(&mut self, batch: &[(&'static [u8], u64)]) -> Vec<SymbolId> {
-        let mut bins: Vec<Vec<u32>> = vec![Vec::new(); NUM_SHARDS];
+        if batch.is_empty() {
+            return Vec::new();
+        }
+        let mut bins = vec![Vec::new(); NUM_SHARDS];
         for (i, &(_, hash)) in batch.iter().enumerate() {
-            bins[shard_of(hash)].push(i as u32);
+            bins[shard_of(hash)].push((i as u32, 0));
         }
 
-        enum Resolved {
-            Old(SymbolId),
-            New(u32),
-        }
-        /// A shard's resolutions, and the names it saw for the first time
-        /// with their hashes.
-        type ShardResult = (Vec<(u32, Resolved)>, Vec<(&'static [u8], u64)>);
-        let results: Vec<ShardResult> = self
+        // Provisional ids start at first in every shard, so they are
+        // distinct from all ids assigned before this batch.
+        let first = self.syms.len();
+        let new_keys: Vec<Vec<Key>> = self
             .shards
             .par_iter_mut()
-            .zip(bins)
+            .zip(&mut bins)
             .map(|(shard, bin)| {
-                // Names first seen in this batch, with their hash, so
-                // the insert pass below never re-hashes them; final ids
-                // are assigned once the shards' ranges are known.
-                let mut news: Vec<(&'static [u8], u64)> = Vec::new();
-                let mut newmap: ShardMap = ShardMap::default();
-                let mut out = Vec::with_capacity(bin.len());
-                for i in bin {
-                    let (name, hash) = batch[i as usize];
-                    let key = Key { hash, key: name };
-                    if let Some(&id) = shard.get(&key) {
-                        out.push((i, Resolved::Old(id)));
-                        continue;
-                    }
-                    let idx = *newmap.entry(key).or_insert_with(|| {
-                        news.push((name, hash));
-                        (news.len() - 1) as u32
+                let mut keys = Vec::new();
+                for (i, id) in bin {
+                    let (name, hash) = batch[*i as usize];
+                    let key = Key { key: name, hash };
+                    *id = *shard.entry(key).or_insert_with(|| {
+                        keys.push(key);
+                        (first + keys.len() - 1) as u32
                     });
-                    out.push((i, Resolved::New(idx as u32)));
                 }
-                (out, news)
+                keys
             })
             .collect();
 
-        let mut bases = Vec::with_capacity(NUM_SHARDS);
-        let mut base = self.syms.len();
-        for (_, news) in &results {
-            bases.push(base);
-            base += news.len();
+        let counts: Vec<usize> = new_keys.iter().map(Vec::len).collect();
+        let ranges = crate::input_files::spare_ranges(&mut self.syms, &counts);
+        let mut total = 0;
+        let mut offsets = Vec::with_capacity(NUM_SHARDS);
+        for count in counts {
+            offsets.push(total as u32);
+            total += count;
         }
 
-        // Initialize the new symbols into their prefix-summed ranges in
-        // parallel - the same disjoint-range contract integrate uses for
-        // local symbols - so a debug link's millions of new globals are
-        // constructed on all cores, not pushed one at a time.
-        let old_len = self.syms.len();
-        let total_new = base - old_len;
-        crate::input_files::reserve_arena(&mut self.syms, total_new);
-        {
-            struct SlotPtr(*mut Symbol);
-            unsafe impl Sync for SlotPtr {}
-            let ptr = SlotPtr(self.syms.as_mut_ptr());
-            let ptr = &ptr;
-            results.par_iter().zip(&bases).for_each(|((_, news), &b)| {
-                for (k, &(name, _)) in news.iter().enumerate() {
-                    // SAFETY: [b, b+news.len()) ranges are disjoint
-                    // across shards and lie within the reserved space.
-                    unsafe { ptr.0.add(b + k).write(Symbol::new(name)) };
+        // Adjust only this batch's entries. A later auto-link round
+        // can add just a few names to a very large table.
+        let mut ids = vec![0; batch.len()];
+        let out = SyncUnsafeCell::from_mut(&mut ids);
+        (&mut self.shards, bins, new_keys, ranges, offsets).into_par_iter().for_each(
+            |(shard, bin, keys, range, offset)| {
+                // On the initial load we can update the whole shard
+                // without looking up any of its names a second time.
+                if keys.len() == shard.len() {
+                    for id in shard.values_mut() {
+                        *id += offset;
+                    }
+                } else {
+                    for key in &keys {
+                        *shard.get_mut(key).unwrap() += offset;
+                    }
                 }
-            });
-            // SAFETY: every slot in old_len..old_len+total_new was
-            // written exactly once above.
-            unsafe { self.syms.set_len(old_len + total_new) };
-        }
-
-        // Insert the new names with their final ids, reusing the hash
-        // computed during staging (no re-hash here).
-        self.shards.par_iter_mut().zip(&results).zip(&bases).for_each(
-            |((shard, (_, news)), &b)| {
-                for (k, &(name, hash)) in news.iter().enumerate() {
-                    shard.insert(Key { hash, key: name }, (b + k) as u32);
+                for (key, slot) in keys.into_iter().zip(range) {
+                    slot.write(Symbol::new(key.key));
+                }
+                for (i, id) in bin {
+                    let id = if id < first as u32 { id } else { id + offset };
+                    // SAFETY: each batch index occurs in exactly one bin.
+                    unsafe { *out[i as usize].get() = id };
                 }
             },
         );
-
-        // Scatter each batch entry's resolved id in parallel; every
-        // batch index appears in exactly one shard's output list, so
-        // the writes are disjoint.
-        let mut ids = vec![0u32; batch.len()];
-        {
-            struct IdPtr(*mut u32);
-            unsafe impl Sync for IdPtr {}
-            let ptr = IdPtr(ids.as_mut_ptr());
-            let ptr = &ptr;
-            results.par_iter().zip(&bases).for_each(|((out, _), &b)| {
-                for &(i, ref r) in out {
-                    let v = match r {
-                        Resolved::Old(id) => *id,
-                        Resolved::New(k) => (b + *k as usize) as u32,
-                    };
-                    // SAFETY: each batch index i is produced by exactly
-                    // one shard, so these writes never overlap.
-                    unsafe { *ptr.0.add(i as usize) = v };
-                }
-            });
-        }
+        // SAFETY: each range has one slot per key and all were filled.
+        unsafe { self.syms.set_len(first + total) };
         ids
     }
 }
@@ -1089,6 +1053,26 @@ mod tests {
         }
         assert_eq!(buckets.len(), 64);
         assert_eq!(tags.len(), 128);
+    }
+
+    #[test]
+    fn gather_preserves_existing_ids_and_interns_duplicates() {
+        let mut table = SymbolTable::default();
+        let a = table.intern(b"a");
+        let names: [&[u8]; 5] = [b"b", b"a", b"c", b"b", b"d"];
+        let batch = names.map(|name| (name, hash_key(name)));
+        let ids = table.gather(&batch);
+        assert_eq!(ids[1], a);
+        assert_eq!(ids[0], ids[3]);
+        assert_eq!(table.syms.len(), 4);
+        let local = table.add_local(b"b");
+        assert_ne!(local, ids[0]);
+        assert_eq!(table.gather(&batch), ids);
+        for (name, id) in names.into_iter().zip(ids) {
+            assert_eq!(table.lookup(name), Some(id));
+            assert_eq!(table[id].name(), name);
+        }
+        assert_eq!(table.syms.len(), 5);
     }
 
     /// C++ template instantiations produce symbol names tens of

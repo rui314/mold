@@ -1443,6 +1443,10 @@ fn collect_archive_members<E: Target>(
 /// Stages the queued object files in parallel and integrates them in
 /// input order - the parallel front end of the mold design.
 fn load_pending<E: Target>(ctx: &mut Context<E>, pending: Vec<PendingObject>) {
+    if pending.is_empty() {
+        return;
+    }
+
     let relocatable = ctx.args.relocatable;
     let kept_fdes = input_files::KeptFdes::of(&ctx.args);
     let t = ctx.timer("stage");

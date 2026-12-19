@@ -2328,7 +2328,7 @@ pub fn integrate_objects<E: Target>(
 /// take by copying themselves whole (the 57 MB of symbols and 82 MB of
 /// subsections of ASan iTerm2, 10 ms). The room left over costs address
 /// space until it is written.
-pub fn reserve_arena<T>(v: &mut Vec<T>, additional: usize) {
+fn reserve_arena<T>(v: &mut Vec<T>, additional: usize) {
     if v.capacity() - v.len() < additional {
         v.reserve_exact(additional + (v.len() + additional) / 8);
     }
@@ -2337,7 +2337,10 @@ pub fn reserve_arena<T>(v: &mut Vec<T>, additional: usize) {
 /// Reserves room in an arena `v` for runs of `lens` elements after its
 /// own and returns them, uninitialized, for the caller to fill in
 /// parallel.
-fn spare_ranges<'a, T>(v: &'a mut Vec<T>, lens: &[usize]) -> Vec<&'a mut [MaybeUninit<T>]> {
+pub(crate) fn spare_ranges<'a, T>(
+    v: &'a mut Vec<T>,
+    lens: &[usize],
+) -> Vec<&'a mut [MaybeUninit<T>]> {
     reserve_arena(v, lens.iter().sum());
     let mut spare = v.spare_capacity_mut();
     let mut ranges = Vec::with_capacity(lens.len());
