@@ -36,11 +36,10 @@ grep -q '^0000000000000000 - 00 0000  GSYM _wg$' $t/stabs
 [ "$(grep -c ' GSYM _wg$' $t/stabs)" = 1 ]
 [ "$(grep -c ' FUN _wf$' $t/stabs)" = 1 ]
 
-# A unit left with no notes keeps its N_SO and N_OSO entries, and
-# dsymutil maps nothing from it: here dead.o's only function is
-# dead-stripped. (ld-prime drops the unit.)
-echo 'int live(void) { return 1; }' > $t/live.c
-echo 'int dead(void) { return 2; }' > $t/dead.c
+# Keep only the live symbols of each unit. A global's note carries
+# no address, but it too goes away when its data is dead-stripped.
+echo 'int x = 1, y = 2; int live(void) { return x; }' > $t/live.c
+echo 'int z = 3; int dead(void) { return z; }' > $t/dead.c
 echo 'int live(void); int main(void) { return live() - 1; }' > $t/main.c
 $CC -g -c $t/live.c -o $t/live.o
 $CC -g -c $t/dead.c -o $t/dead.o
@@ -51,8 +50,15 @@ $CC --ld-path=$mold -o $t/exe2 $t/main.o $t/r.o -Wl,-dead_strip
 $RUN $t/exe2
 nm -ap $t/exe2 > $t/stabs2
 grep -q ' OSO .*/live.o$' $t/stabs2
-grep -q ' OSO .*/dead.o$' $t/stabs2
+grep -q ' GSYM _x$' $t/stabs2
+not grep -Eq ' GSYM _[yz]$' $t/stabs2
+not grep -q ' OSO .*/dead.o$' $t/stabs2
+not grep -q ' SO dead.c$' $t/stabs2
 not grep -q ' FUN _dead$' $t/stabs2
-[ "$(grep -c ' SO $' $t/stabs2)" = 3 ]
+# ld-prime writes an extra closing N_SO before the first unit.
+if is_mold; then
+  [ "$(grep -c ' SO $' $t/stabs2)" = 2 ]
+fi
+mv $t/dead.o $t/dead-away.o
 dsymutil -o $t/exe2.dSYM $t/exe2 > $t/dsym.log 2>&1
 not grep -qi warning $t/dsym.log

@@ -366,7 +366,7 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
         return StabPlan::default();
     }
 
-    let mut plan = StabPlan { fixed: object_stabs_opening(ctx, obj, cwd), ..Default::default() };
+    let mut plan = StabPlan::default();
     // The symbols' notes, in symbol-table order. ld-prime lists a
     // unit's notes by address instead, but no reader depends on that:
     // dsymutil and lldb map each unit's notes by name, and an N_FUN pair
@@ -386,6 +386,12 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
         }
         plan.syms.extend(symbol_stabs(ctx, obj, sym_id, msym, common));
     }
+    // An N_OSO makes dsymutil open the file even when it has no
+    // symbols to map. Avoid that, and reading its DWARF here, too.
+    if plan.syms.is_empty() {
+        return plan;
+    }
+    plan.fixed = object_stabs_opening(ctx, obj, cwd);
     plan.closed = true;
     plan.len = plan.fixed.len() + plan.syms.iter().map(|s| s.len()).sum::<usize>() + 1;
     plan
@@ -395,12 +401,10 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
 /// copied through: the address-bearing entries rebased to their
 /// subsections' output addresses, and those of dead subsections or ones
 /// coalesced away dropped. An N_GSYM names its symbol instead, with no
-/// address, and goes as the symbol does (see copy_global_stab). Each
-/// unit's N_SO and N_OSO entries go through even if none of its notes
-/// does, and dsymutil then maps nothing from that object.
+/// address, and goes as the symbol does (see copy_global_stab).
 fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
     let obj = &ctx.objs[obj_idx];
-    let mut out = Vec::new();
+    let mut out: Vec<Stab> = Vec::new();
     // Entries whose value is an address in the object (sect
     // says which section); an N_FUN with an empty name holds the
     // function's size instead.
@@ -421,21 +425,26 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
         .map(|(n, &id)| (ctx.symbols[id].name(), (id, n)))
         .collect();
     let mut skip_size = false;
-    let mut in_unit = false;
+    let mut unit_start = None;
     for (msym, &sym_id) in obj.mach_syms.iter().zip(&obj.symbols) {
         if !msym.is_stab() {
             continue;
         }
         let mut ent = *msym;
         let name = ctx.symbols[sym_id].name();
-        // A closing N_SO before the first unit (ld-prime's -r outputs
-        // open their stabs with one) closes nothing: it is not copied.
-        if msym.n_type == N_SO && name.is_empty() {
-            if !std::mem::replace(&mut in_unit, false) {
-                continue;
+        if msym.n_type == N_SO {
+            if name.is_empty() {
+                // ld-prime's -r outputs start with a closing N_SO.
+                let Some(start) = unit_start.take() else { continue };
+                // The -r link combined several units. Drop the opening
+                // notes of each one that lost all its symbols.
+                if out[start..].iter().all(|s| matches!(s.ent.n_type, N_SO | N_OSO)) {
+                    out.truncate(start);
+                    continue;
+                }
+            } else {
+                unit_start.get_or_insert(out.len());
             }
-        } else {
-            in_unit = true;
         }
         // The string table starts " \0": offset 1 is the empty
         // name (a closing N_SO, an N_FUN size entry); offset 0
@@ -502,7 +511,13 @@ fn copy_global_stab<E: Target>(
         return Some(Stab { name, ent, value_of: Some(id), name_of: Some(id) });
     }
     let id = ctx.symbols.lookup(name)?;
-    let own = matches!(ctx.symbols[id].file(), Some(FileId::Obj(o)) if o as usize == obj_idx);
+    let sym = &ctx.symbols[id];
+    if let Some(i) = sym.input_section()
+        && !ctx.isecs[ctx.isecs.resolve(i as usize)].is_alive()
+    {
+        return None;
+    }
+    let own = matches!(sym.file(), Some(FileId::Obj(o)) if o as usize == obj_idx);
     (own || is_still_common(ctx, id)).then(|| {
         let ent = MachSym { sect: 0, value: U64::new(0), ..ent };
         Stab { name, ent, value_of: None, name_of: Some(id) }
