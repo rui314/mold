@@ -996,7 +996,7 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
             } else if defined {
                 flag |= NOT_HIDABLE;
             }
-            flags[sym_id as usize].fetch_or(flag, Ordering::Relaxed);
+            mold_common::parallel::atomic_or(&flags[sym_id as usize], flag);
         }
     });
     let exported = |id: SymbolId| {

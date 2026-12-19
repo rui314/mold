@@ -2,6 +2,7 @@
 
 use mold_common::bytes::display;
 use mold_common::error;
+use mold_common::parallel::atomic_or;
 
 use crate::arch::Target;
 use crate::chunks::ChunkId;
@@ -422,6 +423,9 @@ impl InputSection {
     /// Atomically sets the visited bit; true if this call set it.
     #[inline]
     pub fn visit(&self) -> bool {
+        if self.is_visited() {
+            return false;
+        }
         self.flags.fetch_or(IS_VISITED, std::sync::atomic::Ordering::Relaxed) & IS_VISITED == 0
     }
     /// Clears the visited bit, through a shared reference.
@@ -437,7 +441,7 @@ impl InputSection {
     /// Marks this literal record as named by a symbol.
     #[inline]
     pub fn mark_labeled(&self) {
-        self.flags.fetch_or(IS_LABELED, std::sync::atomic::Ordering::Relaxed);
+        atomic_or(&self.flags, IS_LABELED);
     }
     /// Whether a symbol names this literal record.
     #[inline]
@@ -452,10 +456,7 @@ impl InputSection {
     /// references reach the same few subsections from every thread.
     #[inline]
     pub fn set_address_taken(&self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.flags.load(Relaxed) & IS_ADDRESS_TAKEN == 0 {
-            self.flags.fetch_or(IS_ADDRESS_TAKEN, Relaxed);
-        }
+        atomic_or(&self.flags, IS_ADDRESS_TAKEN);
     }
     /// Reads and clears the visited bit.
     #[inline]

@@ -1402,8 +1402,8 @@ pub fn auto_hide_weak_defs<E: Target>(ctx: &mut Context<E>) {
     // in parallel into a dense array keyed by the symbol's id - mold's
     // pattern - rather than a serial fold into a hash map. Bit 0 marks
     // a symbol seen; bit 1 marks it as having a def that cannot hide.
-    // Both bits are monotonic (only ever set), so racing relaxed
-    // stores are safe.
+    // Both bits are monotonic, so an object can skip the atomic
+    // update when another copy has already set the same bits.
     use std::sync::atomic::{AtomicU8, Ordering};
     const SEEN: u8 = 1;
     const NOT_HIDABLE: u8 = 2;
@@ -1418,7 +1418,7 @@ pub fn auto_hide_weak_defs<E: Target>(ctx: &mut Context<E>) {
                 continue;
             }
             let bits = if msym.desc.get() & N_WEAK_REF != 0 { SEEN } else { SEEN | NOT_HIDABLE };
-            flags[sym_id as usize].fetch_or(bits, Ordering::Relaxed);
+            mold_common::parallel::atomic_or(&flags[sym_id as usize], bits);
         }
     });
 

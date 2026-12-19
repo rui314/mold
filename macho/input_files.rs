@@ -4156,9 +4156,13 @@ impl ObjectFile {
         use std::sync::atomic::Ordering;
         for i in self.global_range() {
             let sym_id = self.symbols[i];
-            let rank = self.definition_rank(isecs, i, autolink_priority);
-            if let Some(rank) = rank {
-                best[sym_id as usize].fetch_min(rank, Ordering::Relaxed);
+            // As for ELF COMDATs, most copies of a weak definition
+            // lose. Keep the cache line shared when the rank is worse.
+            if let Some(rank) = self.definition_rank(isecs, i, autolink_priority) {
+                let slot = &best[sym_id as usize];
+                if rank < slot.load(Ordering::Relaxed) {
+                    slot.fetch_min(rank, Ordering::Relaxed);
+                }
             }
         }
     }

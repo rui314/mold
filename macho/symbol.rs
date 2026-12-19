@@ -1,7 +1,7 @@
 //! Symbols and the global symbol table.
 
 use mold_common::error;
-use mold_common::parallel::SyncUnsafeCell;
+use mold_common::parallel::{SyncUnsafeCell, atomic_or};
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -262,10 +262,7 @@ impl Symbol {
     /// for the cache line, as in mold.
     #[inline]
     pub fn add_flags(&self, flags: u8) {
-        use std::sync::atomic::Ordering::Relaxed;
-        if self.flags.load(Relaxed) & flags != flags {
-            self.flags.fetch_or(flags, Relaxed);
-        }
+        atomic_or(&self.flags, flags);
     }
 
     #[inline]
@@ -278,6 +275,9 @@ impl Symbol {
     #[inline]
     pub fn mark(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
+        if self.is_marked() {
+            return false;
+        }
         self.bits.fetch_or(F_MARK, Relaxed) & F_MARK == 0
     }
     #[inline]
