@@ -731,10 +731,7 @@ pub fn create_linker_option_cmd(opt: &[Vec<u8>]) -> Vec<u8> {
 /// The address of the entry point symbol, or 0 for an image without
 /// one, or for one that is undefined (see passes::check_entry_point).
 fn entry_addr<E: Target>(ctx: &Context<E>) -> u64 {
-    if !ctx.args.has_entry_point() {
-        return 0;
-    }
-    match ctx.symbols.lookup(&ctx.args.entry) {
+    match ctx.entry_symbol() {
         // An entry point in a dylib (an app extension's
         // _NSExtensionMain): LC_MAIN must point into __TEXT, so it
         // names the symbol's stub, as ld64 does.

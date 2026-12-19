@@ -4563,6 +4563,7 @@ fn define_header_symbol<E: Target>(
 /// refers to.
 fn add_aliases<E: Target>(ctx: &mut Context<E>, internal: u32) {
     let aliases = std::mem::take(&mut ctx.args.aliases);
+    let mut redirect = false;
     for (existing, new) in &aliases {
         let Some(src) = ctx.symbols.lookup(existing).filter(|&id| ctx.symbols[id].is_defined())
         else {
@@ -4592,6 +4593,7 @@ fn add_aliases<E: Target>(ctx: &mut Context<E>, internal: u32) {
             sym.value = 0;
             sym.set_extern(true);
             ctx.indirect_aliases.insert(dst, src);
+            redirect |= referenced;
         } else {
             let (file, isec, value) = {
                 let s = &ctx.symbols[src];
@@ -4605,6 +4607,37 @@ fn add_aliases<E: Target>(ctx: &mut Context<E>, internal: u32) {
         }
     }
     ctx.args.aliases = aliases;
+    if redirect {
+        redirect_import_aliases(ctx);
+    }
+}
+
+/// An N_INDR publishes a name but has no address. Bind references in
+/// this image to the import itself, so they use its stub, GOT entry and
+/// dyld bind name. Relocations go through the object's symbol table,
+/// while unwind records already hold their personality's symbol id.
+fn redirect_import_aliases<E: Target>(ctx: &mut Context<E>) {
+    let aliases = &ctx.indirect_aliases;
+    let redirect = |id: &mut SymbolId| {
+        if let Some(&target) = aliases.get(id) {
+            *id = target;
+        }
+    };
+    ctx.objs.par_iter_mut().filter(|obj| obj.is_reachable).for_each(|obj| {
+        for i in obj.global_range() {
+            if obj.mach_syms[i].is_undef() {
+                redirect(&mut obj.symbols[i]);
+            }
+        }
+    });
+    for rec in &mut ctx.unwind_records {
+        if rec.personality().is_some() {
+            redirect(&mut rec.personality_sym);
+        }
+    }
+    for id in ctx.cies.iter_mut().filter_map(|cie| cie.personality.as_mut()) {
+        redirect(id);
+    }
 }
 
 /// A section$start/end or segment$start/end symbol: (symbol, is_start,
@@ -5385,7 +5418,7 @@ pub fn check_entry_point<E: Target>(ctx: &Context<E>) {
     if !ctx.args.has_entry_point() {
         return;
     }
-    match ctx.symbols.lookup(&ctx.args.entry) {
+    match ctx.entry_symbol() {
         Some(id) if ctx.symbols[id].is_imported() || ctx.symbols[id].is_defined() => {}
         _ => {
             error!(
@@ -5400,10 +5433,7 @@ pub fn check_entry_point<E: Target>(ctx: &Context<E>) {
 /// that LC_MAIN will name, which scan_relocations makes with the stubs
 /// of the branch targets.
 pub fn add_entry_stub<E: Target>(ctx: &mut Context<E>) {
-    if !ctx.args.has_entry_point() {
-        return;
-    }
-    if let Some(id) = ctx.symbols.lookup(&ctx.args.entry)
+    if let Some(id) = ctx.entry_symbol()
         && ctx.symbols[id].is_imported()
     {
         ctx.symbols[id].add_flags(NEEDS_STUB);

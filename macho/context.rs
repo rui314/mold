@@ -382,6 +382,16 @@ impl<E: Target> Context<E> {
         self.internal_obj == Some(idx)
     }
 
+    /// The symbol LC_MAIN or LC_UNIXTHREAD names, following an alias
+    /// of an import to the symbol whose stub supplies the entry point.
+    pub fn entry_symbol(&self) -> Option<SymbolId> {
+        if !self.args.has_entry_point() {
+            return None;
+        }
+        let id = self.symbols.lookup(&self.args.entry)?;
+        Some(self.indirect_aliases.get(&id).copied().unwrap_or(id))
+    }
+
     /// Whether the file is the hook for the classes of mergeable
     /// libraries, which ld-prime counts as linker synthesized.
     pub fn is_bundle_hook(&self, idx: usize) -> bool {
