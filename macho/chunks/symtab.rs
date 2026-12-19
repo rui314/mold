@@ -956,7 +956,7 @@ enum SymbolClass {
 /// Classifies every symbol (see SymbolClass) in one parallel pass,
 /// instead of a full scan over millions of slots for each class. An
 /// import is listed if live code or data uses it (dead stripping
-/// refreshes which do, see dead_strip::mark_live_references) or the
+/// refreshes which do, see dead_strip::sweep) or the
 /// image points at it by index (`indexed`), as mold-rust lists the
 /// imports it uses. (ld-prime also lists, unbound, the imports only
 /// bitcode or code its own dead stripping removed referred to, and the

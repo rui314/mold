@@ -270,6 +270,14 @@ impl Symbol {
         self.flags.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Records a live reference while sweeping subsections in parallel.
+    #[inline]
+    pub fn mark_used(&self) {
+        if !self.is_used() {
+            self.bits.fetch_or(F_USED, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Atomically sets the transient mark; true if it was clear (the
     /// caller won the race to claim this symbol).
     #[inline]

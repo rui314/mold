@@ -51,18 +51,11 @@ pub fn strips_dead_code<E: Target>(ctx: &Context<E>) -> bool {
     ctx.args.dead_strip || (!ctx.args.relocatable && !ctx.lto_inputs.is_empty())
 }
 
-/// Strips dead code (see strips_dead_code) and refreshes which
-/// symbols live code uses.
-pub fn strip_dead_code<E: Target>(ctx: &mut Context<E>) {
-    dead_strip(ctx);
-    mark_live_references(ctx);
-}
-
 /// Removes subsections that are not reachable from the roots: the entry
 /// point, exported symbols (for a dylib), and everything the format
 /// requires to stay (initializers, no-dead-strip sections and symbols).
 /// Reachability follows relocations and unwind-info edges.
-fn dead_strip<E: Target>(ctx: &mut Context<E>) {
+pub fn strip_dead_code<E: Target>(ctx: &mut Context<E>) {
     // Merged literals and rewritten ObjC data stand in for the
     // subsections they replaced; roots and edges are marked through to
     // the replacement.
@@ -508,57 +501,50 @@ fn mark_live_support<E: Target>(
     }
 }
 
-/// Kills the sections the walk did not reach, consuming the visited
-/// bit, and drops the unwind records and FDEs of dead functions.
+/// Kill unreachable subsections and record which symbols the surviving
+/// relocations reference. Only these references and the roots below
+/// count for undefined symbol errors and dynamic imports.
 fn sweep<E: Target>(ctx: &mut Context<E>) {
-    for isec in ctx.isecs.iter_mut() {
-        let visited = isec.take_visited();
-        let alive = isec.is_alive();
-        isec.set_alive(visited && alive);
-    }
-
-    crate::input_files::remove_dead_unwind_info(ctx);
-}
-
-/// Refresh symbol usage after subsection liveness is known. Undefined
-/// references in removed subsections must neither cause errors nor
-/// become dynamic imports.
-fn mark_live_references<E: Target>(ctx: &mut Context<E>) {
-    ctx.symbols.syms.par_iter().for_each(|sym| sym.unmark());
-    ctx.isecs.par_iter().filter(|isec| isec.is_emitted()).for_each(|isec| {
+    ctx.symbols.syms.par_iter_mut().for_each(|sym| sym.set_used(false));
+    ctx.isecs.par_iter_mut().for_each(|isec| {
+        if !isec.take_visited() {
+            isec.kill();
+            return;
+        }
+        if !isec.is_emitted() {
+            return;
+        }
         let file = &ctx.objs[isec.file as usize];
         for rel in isec.rels(file) {
             if let Some(id) = rel.sym(file) {
-                ctx.symbols[id].mark();
+                ctx.symbols[id].mark_used();
             }
         }
     });
+
+    crate::input_files::remove_dead_unwind_info(ctx);
     for rec in &ctx.unwind_records {
         if let Some(id) = rec.personality() {
-            ctx.symbols[id].mark();
+            ctx.symbols[id].mark_used();
         }
     }
     for fde in &ctx.fdes {
         if let Some(id) = ctx.cies[fde.cie as usize].personality {
-            ctx.symbols[id].mark();
+            ctx.symbols[id].mark_used();
         }
     }
     crate::objc::drop_dead_objc_stubs(ctx);
     if let Some(id) = ctx.objc_stubs.msgsend_sym {
-        ctx.symbols[id].mark();
+        ctx.symbols[id].mark_used();
     }
     for &func in &ctx.init_offsets.init_funcs {
         if let InitFunc::Imported(id) = func {
-            ctx.symbols[id].mark();
+            ctx.symbols[id].mark_used();
         }
     }
     for id in initial_undefines(ctx) {
-        ctx.symbols[id].mark();
+        ctx.symbols[id].mark_used();
     }
-    ctx.symbols.syms.par_iter_mut().for_each(|sym| {
-        sym.set_used(sym.is_marked());
-        sym.unmark();
-    });
 }
 
 /// -why_live prints, on stderr, for each live symbol whose name matches

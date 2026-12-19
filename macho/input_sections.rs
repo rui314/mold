@@ -406,15 +406,6 @@ impl InputSection {
     pub fn is_emitted(&self) -> bool {
         self.is_alive() && self.replacement == NO_REPLACEMENT
     }
-    #[inline]
-    pub fn set_alive(&mut self, v: bool) {
-        let f = self.flags.get_mut();
-        if v {
-            *f |= IS_ALIVE;
-        } else {
-            *f &= !IS_ALIVE;
-        }
-    }
     /// Marks the subsection dead.
     #[inline]
     pub fn kill(&mut self) {

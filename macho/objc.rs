@@ -468,12 +468,12 @@ pub fn create_objc_msgsend_stubs<E: Target>(ctx: &mut Context<E>) {
 
 /// Drops the _objc_msgSend$<selector> stubs only code -dead_strip took
 /// out called (their symbols unmarked by the live references, see
-/// dead_strip::mark_live_references), as ld-prime makes none for them,
+/// dead_strip::sweep), as ld-prime makes none for them,
 /// nor their selector references and names.
 pub fn drop_dead_objc_stubs<E: Target>(ctx: &mut Context<E>) {
     let stubs = std::mem::take(&mut ctx.objc_stubs.symbols);
     let (live, dead): (Vec<_>, Vec<_>) =
-        stubs.into_iter().partition(|&(id, _)| ctx.symbols[id].is_marked());
+        stubs.into_iter().partition(|&(id, _)| ctx.symbols[id].is_used());
     for (id, _) in dead {
         ctx.symbols[id].clear_file();
     }
