@@ -86,6 +86,9 @@ pub struct Symbol {
     /// (thunk creation dedups its entries that way, in the scan itself).
     bits: std::sync::atomic::AtomicU16,
     pub common_p2align: u8,
+    /// Output section number for a layout symbol or its alias, which
+    /// slides with the image but has no input section. Zero otherwise.
+    pub layout_sect: u8,
 }
 
 // Symbol is loaded in every resolution and layout scan, so its width
@@ -113,6 +116,7 @@ impl Symbol {
             flags: std::sync::atomic::AtomicU8::new(0),
             bits: std::sync::atomic::AtomicU16::new(0),
             common_p2align: 0,
+            layout_sect: 0,
         }
     }
 
@@ -527,6 +531,7 @@ impl Symbol {
     /// image (its header and layout boundaries), so their values slide.
     pub fn is_absolute<E: Target>(&self, ctx: &Context<E>) -> bool {
         self.input_section().is_none()
+            && self.layout_sect == 0
             && matches!(self.file(), Some(FileId::Obj(obj)) if !ctx.is_internal(obj as usize))
     }
 
@@ -735,6 +740,7 @@ impl Clone for Symbol {
                 self.bits.load(std::sync::atomic::Ordering::Relaxed),
             ),
             common_p2align: self.common_p2align,
+            layout_sect: self.layout_sect,
         }
     }
 }

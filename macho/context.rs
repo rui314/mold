@@ -216,6 +216,8 @@ pub struct Context<E: Target> {
     /// section$start/end and segment$start/end symbols to resolve
     /// after layout.
     pub boundary_syms: Vec<crate::passes::BoundarySym>,
+    /// Aliases of symbols whose values depend on the image layout.
+    pub layout_aliases: Vec<(SymbolId, SymbolId)>,
     /// For -why_load: the symbol that made each object live, refreshed
     /// each resolution round.
     pub why_load: std::collections::HashMap<usize, &'static [u8]>,
@@ -321,6 +323,7 @@ impl<E: Target> Context<E> {
             indirect_aliases: hashbrown::HashMap::new(),
             redundant_reexports: Vec::new(),
             boundary_syms: Vec::new(),
+            layout_aliases: Vec::new(),
             why_load: std::collections::HashMap::new(),
             force_loaded: std::collections::HashSet::new(),
             traced_files: Vec::new(),

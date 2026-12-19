@@ -731,11 +731,9 @@ fn plan_local_symbols<E: Target>(ctx: &Context<E>, pexts: &[usize]) -> Vec<Named
                 let isec = &ctx.isecs[ctx.isecs.resolve(isec as usize)];
                 (MachSym { n_type: N_SECT | N_PEXT, ..local_msym(isec.sect_idx(ctx), 0) }, id)
             }
-            // A hidden __mh_execute_header (an export list that omits
-            // it, or -no_exported_symbols) sits in the first section,
-            // the mach header.
-            (Some(FileId::Obj(o)), None) if ctx.is_internal(o as usize) => {
-                (MachSym { n_type: N_SECT | N_PEXT, ..local_msym(1, 0) }, id)
+            // A hidden __mh_execute_header or layout alias.
+            (_, None) if sym.layout_sect != 0 => {
+                (MachSym { n_type: N_SECT | N_PEXT, ..local_msym(sym.layout_sect, 0) }, id)
             }
             (_, None) => (MachSym { n_type: N_ABS | N_PEXT, ..local_msym(0, sym.value) }, None),
         };
@@ -1007,15 +1005,13 @@ fn global_entry<E: Target>(ctx: &Context<E>, i: SymbolId) -> NamedEntry {
         (_, Some(isec)) => {
             (N_SECT | N_EXT, ctx.isecs[ctx.isecs.resolve(isec as usize)].sect_idx(ctx), 0)
         }
-        // A synthesized symbol with no section (__mh_execute_header)
-        // sits in the first section: the mach header. Nothing slides
-        // a -static image without -pie, and there it is absolute, in no
-        // section. (ld-prime keeps the section number.)
-        (Some(FileId::Obj(o)), None) if ctx.is_internal(o as usize) => {
+        // Nothing slides a -static image without -pie, and there a
+        // layout symbol is absolute. (ld-prime keeps the section number.)
+        (_, None) if sym.layout_sect != 0 => {
             if ctx.args.static_link && !ctx.args.pie {
                 (N_ABS | N_EXT, 0, REFERENCED_DYNAMICALLY)
             } else {
-                (N_SECT | N_EXT, 1, REFERENCED_DYNAMICALLY)
+                (N_SECT | N_EXT, sym.layout_sect, REFERENCED_DYNAMICALLY)
             }
         }
         (_, None) => (N_ABS | N_EXT, 0, 0),

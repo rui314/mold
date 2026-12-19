@@ -284,7 +284,6 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     // The output symbol table builds inside set_osec_offsets, as part
     // of the parallel __LINKEDIT task group.
     timed!("set_osec_offsets", passes::set_osec_offsets(&mut ctx));
-    passes::fix_synthetic_symbols(&mut ctx);
     passes::check_entry_point(&ctx);
     mold_common::error::checkpoint();
     crate::mapfile::write_dependency_info(&ctx);

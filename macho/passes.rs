@@ -4584,6 +4584,7 @@ fn define_header_symbol<E: Target>(
     if !sym.is_defined() {
         sym.set_file(FileId::Obj(internal));
         sym.value = addr;
+        sym.layout_sect = 1;
         sym.set_extern(is_extern);
     }
 }
@@ -4649,6 +4650,7 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) -> Vec<SymbolId> {
         // initial undefined, reported with the other undefined symbols.
         let base = &ctx.symbols[src];
         let (file, isec, value) = (base.file(), base.input_section(), base.value);
+        let layout_sect = base.layout_sect;
         let sym = &mut ctx.symbols[dst];
         if let Some(FileId::Obj(owner)) = file {
             if sym.is_command_line_alias() {
@@ -4657,6 +4659,10 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) -> Vec<SymbolId> {
             }
             sym.set_input_section(isec);
             sym.value = value;
+            if layout_sect != 0 {
+                sym.layout_sect = layout_sect;
+                ctx.layout_aliases.push((dst, src));
+            }
         } else {
             // An alias of an import has no address: re-export the name
             // and bind references to the import. A -r link also keeps
@@ -4762,16 +4768,17 @@ fn claim_boundary_symbols<E: Target>(ctx: &mut Context<E>, internal: u32) {
         let sym = &mut ctx.symbols[id];
         sym.set_file(FileId::Obj(internal));
         sym.set_extern(false);
+        sym.layout_sect = 1;
         ctx.boundary_syms.push((id as u32, is_start, seg, sect));
     }
 }
 
-/// Fills in the boundary symbols' addresses once every chunk and
-/// segment has one.
-pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
+/// Fills in the boundary symbols' addresses and returns whether an
+/// exported alias changed value.
+fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) -> bool {
     for i in 0..ctx.boundary_syms.len() {
         let (id, is_start, seg, sect) = ctx.boundary_syms[i];
-        let value = match sect {
+        let (value, idx) = match sect {
             Some(sect) => {
                 let Some(hdr) = ctx
                     .chunks
@@ -4781,21 +4788,18 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
                 else {
                     fatal!("no section for boundary symbol: {}", ctx.symbols[id]);
                 };
-                if is_start { hdr.addr } else { hdr.addr + hdr.size }
+                (if is_start { hdr.addr } else { hdr.addr + hdr.size }, hdr.sect_idx)
             }
             None => {
                 let Some(segment) = ctx.segments.iter().find(|s| s.name == seg) else {
                     fatal!("no segment for boundary symbol: {}", ctx.symbols[id]);
                 };
-                (if is_start {
-                    segment.cmd.vmaddr
-                } else {
-                    U64::new(segment.cmd.vmaddr.get() + segment.cmd.vmsize.get())
-                })
-                .get()
+                let addr = segment.cmd.vmaddr.get();
+                (if is_start { addr } else { addr + segment.cmd.vmsize.get() }, 1)
             }
         };
         ctx.symbols[id].value = value;
+        ctx.symbols[id].layout_sect = idx;
     }
 
     // A -preload image's mach header is in no segment; ___dso_handle
@@ -4808,6 +4812,18 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     {
         ctx.symbols[id].value = text.cmd.vmaddr.get();
     }
+
+    let mut changed = false;
+    for &(alias, target) in &ctx.layout_aliases {
+        let value = ctx.symbols[target].value;
+        ctx.symbols[alias].layout_sect = ctx.symbols[target].layout_sect;
+        let sym = &mut ctx.symbols[alias];
+        if sym.value != value {
+            sym.value = value;
+            changed |= sym.is_defined() && sym.is_extern() && !sym.is_private_extern();
+        }
+    }
+    changed
 }
 
 /// The address the segments are laid out from: -image_base (or
@@ -4876,9 +4892,24 @@ pub fn set_osec_offsets<E: Target>(ctx: &mut Context<E>) {
 
     // The fixup builders leave a text relocation's alignment alone.
     ctx.text_reloc_ranges = text_reloc_ranges(ctx);
+    // Unlike the boundary symbols themselves, their aliases can
+    // appear in the export trie. Give them their addresses first.
+    if !ctx.layout_aliases.is_empty() {
+        fix_synthetic_symbols(ctx);
+    }
     build_linkedit_tables(ctx);
-    ctx.output_size = layout_segment(ctx, linkedit, fileoff, 0);
-    place_linkedit(ctx);
+    loop {
+        ctx.output_size = layout_segment(ctx, linkedit, fileoff, 0);
+        place_linkedit(ctx);
+        if !fix_synthetic_symbols(ctx) || ctx.args.without_dyld() {
+            break;
+        }
+        // Only an alias of a __LINKEDIT boundary can change here.
+        // Its new address may take a different number of ULEB bytes.
+        let trie = chunks::export_trie::encode_export_trie(ctx, &sorted_globals(ctx));
+        ctx.export_trie.hdr.size = trie.len() as u64;
+        ctx.export_trie.contents = trie;
+    }
 
     ctx.tls_begin = crate::tls::tls_begin(ctx);
 }

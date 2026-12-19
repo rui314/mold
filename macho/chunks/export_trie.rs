@@ -225,7 +225,7 @@ fn exports<E: Target>(
                 flags |= EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE;
                 sym.addr(ctx)
             } else {
-                sym.addr(ctx) - base
+                sym.addr(ctx).wrapping_sub(base)
             };
             Some((sym.name(), Export::Addr { flags, addr }))
         })
