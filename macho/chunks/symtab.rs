@@ -427,7 +427,9 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
     let mut skip_size = false;
     let mut unit_start = None;
     for (msym, &sym_id) in obj.mach_syms.iter().zip(&obj.symbols) {
-        if !msym.is_stab() {
+        // Only -add_ast_path on this link supplies Swift modules.
+        // An earlier link's paths may no longer exist.
+        if !msym.is_stab() || msym.n_type == N_AST {
             continue;
         }
         let mut ent = *msym;
