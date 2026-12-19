@@ -883,44 +883,43 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    // Redo name resolution.
     resolve_symbols(ctx);
-}
 
-/// Retires the bitcode files' placeholder objects once LTO compiled
-/// them: the compiled objects provide the real definitions, so they
-/// must neither claim nor reference anything in the next resolution
-/// round. What diagnostics still need to know of the files compiled is
-/// kept aside.
-fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
-    for module in std::mem::take(&mut ctx.lto_modules) {
-        let obj_idx = module.obj;
-        let obj = &ctx.objs[obj_idx];
-        if obj.is_reachable {
-            let won = obj
-                .symbols
-                .iter()
-                .filter(|&&id| ctx.symbols[id].file() == Some(FileId::Obj(obj_idx as u32)))
-                .map(|&id| ctx.symbols[id].name())
-                .collect();
-            let defined = module.defined;
-            let input = crate::lto::LtoInput { obj: obj_idx, defined, won };
-            ctx.lto_inputs.push(input);
-        }
-        let ids = ctx.objs[obj_idx].symbols.clone();
-        for id in ids {
-            let sym = &mut ctx.symbols[id];
-            if sym.file() == Some(FileId::Obj(obj_idx as u32)) {
-                sym.clear_file();
-                sym.set_input_section(None);
-                sym.value = 0;
-                sym.set_weak_def(false);
+    // A single LTO output can contain definitions from both hidden
+    // archives and ordinary inputs. Apply -hidden-l and -load_hidden
+    // only to the symbols the hidden inputs contributed.
+    for input in &ctx.lto_inputs {
+        if ctx.objs[input.obj].hidden {
+            for &id in &input.won {
+                let sym = &mut ctx.symbols[id];
+                if let Some(FileId::Obj(i)) = sym.file()
+                    && ctx.objs[i as usize].origin == ObjectOrigin::LtoOutput
+                {
+                    sym.set_private_extern(true);
+                }
             }
         }
-        let obj = &mut ctx.objs[obj_idx];
+    }
+}
+
+/// Keep the bitcode definitions that won resolution, for visibility
+/// and order files. The next round clears the symbols and resolves
+/// them against the compiled objects in place of the placeholders.
+fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
+    for module in std::mem::take(&mut ctx.lto_modules) {
+        let obj = &mut ctx.objs[module.obj];
+        let mut won = std::mem::take(&mut obj.symbols);
+        if obj.is_reachable {
+            won.retain(|&id| ctx.symbols[id].file() == Some(FileId::Obj(module.obj as u32)));
+            ctx.lto_inputs.push(crate::lto::LtoInput {
+                obj: module.obj,
+                defined: module.defined,
+                won,
+            });
+        }
         obj.is_reachable = false;
         obj.mach_syms = std::borrow::Cow::Borrowed(&[]);
-        obj.symbols.clear();
+        obj.sym_subsecs = Vec::new();
     }
 }
 
@@ -3681,7 +3680,7 @@ fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
     }
 
     let origins = if ctx.args.lto_filenames_in_order_file {
-        crate::lto::origins(&ctx.lto_inputs)
+        crate::lto::origins(ctx)
     } else {
         hashbrown::HashMap::new()
     };

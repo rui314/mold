@@ -1180,7 +1180,7 @@ fn read_file<E: Target>(
         FileType::Tapi | FileType::Dylib => load_dylib(ctx, mf, rc),
         FileType::Archive => collect_archive_members(ctx, mf, rc, out),
         FileType::LlvmBitcode => {
-            crate::lto::read_lto_object(ctx, mf, true);
+            crate::lto::read_lto_object(ctx, mf, true, rc.hidden);
         }
         FileType::Empty => {}
         _ => refuse_file(mf),
@@ -1417,7 +1417,7 @@ fn collect_archive_members<E: Target>(
         let alive = rc.force_load || all_load;
         match ty {
             FileType::LlvmBitcode => {
-                crate::lto::read_lto_object(ctx, member, alive);
+                crate::lto::read_lto_object(ctx, member, alive, rc.hidden);
             }
             FileType::Object if is_foreign(ctx, member) => {}
             FileType::Object => {

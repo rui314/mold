@@ -626,7 +626,7 @@ pub struct LtoInput {
     /// The names the module defined, internal ones included.
     pub defined: Vec<&'static [u8]>,
     /// The external symbols resolution gave the file's definitions.
-    pub won: Vec<&'static [u8]>,
+    pub won: Vec<SymbolId>,
 }
 
 /// The bitcode file each symbol of the objects LTO compiled comes from,
@@ -635,9 +635,9 @@ pub struct LtoInput {
 /// and another name to the one file whose module defined it. A name
 /// that two did (static functions alike), or none (literals, or a
 /// static LTO renamed to keep it apart), stays the compiled object's.
-pub fn origins(inputs: &[LtoInput]) -> hashbrown::HashMap<&'static [u8], Option<usize>> {
+pub fn origins<E: Target>(ctx: &Context<E>) -> hashbrown::HashMap<&'static [u8], Option<usize>> {
     let mut map = hashbrown::HashMap::new();
-    for input in inputs {
+    for input in &ctx.lto_inputs {
         for &name in &input.defined {
             map.entry(name)
                 .and_modify(|origin: &mut Option<usize>| {
@@ -648,9 +648,9 @@ pub fn origins(inputs: &[LtoInput]) -> hashbrown::HashMap<&'static [u8], Option<
                 .or_insert(Some(input.obj));
         }
     }
-    for input in inputs {
-        for &name in &input.won {
-            map.insert(name, Some(input.obj));
+    for input in &ctx.lto_inputs {
+        for &id in &input.won {
+            map.insert(ctx.symbols[id].name(), Some(input.obj));
         }
     }
     map
@@ -766,6 +766,7 @@ pub fn read_lto_object<E: Target>(
     ctx: &mut Context<E>,
     mf: &'static MappedFile,
     alive: bool,
+    hidden: bool,
 ) -> Option<usize> {
     let plugin = ensure_lto_plugin(ctx);
     let (module, lsyms) = parse_module(&plugin, mf.data(), &mf.name);
@@ -804,6 +805,7 @@ pub fn read_lto_object<E: Target>(
     let priority = ctx.next_priority();
     ctx.objs.push(ObjectFile {
         is_reachable: alive,
+        hidden,
         priority,
         platform_versions,
         sym_subsecs: vec![crate::symbol::NONE; mach_syms.len()],
