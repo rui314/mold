@@ -314,7 +314,10 @@ impl<'a, E: Target> Builder<'a, E> {
         }
         let hdr = isec.hdr(obj);
         if isec.replacement != NO_REPLACEMENT {
-            return self.add_folded_function(obj, id, debug);
+            if isec.is_icf_removed() {
+                self.add_folded_function(obj, id, debug);
+            }
+            return;
         }
         if !has_entries(hdr) {
             return;
@@ -369,11 +372,8 @@ impl<'a, E: Target> Builder<'a, E> {
         let ctx = self.ctx;
         let Some(label) = ctx.isecs[id as usize].label_index(ctx) else { return };
         let sym_id = obj.symbols[label];
-        // (A losing copy of a weak definition, whose symbol is the
-        // winner's, which may be the folded one, has no entry at all.)
-        if !ctx.folded_subsec_names.contains(&sym_id)
-            || ctx.symbols[sym_id].input_section() != Some(id)
-        {
+        // Another object's definition may have won this label.
+        if ctx.symbols[sym_id].input_section() != Some(id) {
             return;
         }
         let (scope, kind) = linkage(ctx, &obj.mach_syms[label], sym_id);

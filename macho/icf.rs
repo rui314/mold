@@ -42,7 +42,6 @@ use crate::context::Context;
 use crate::input_files::{FileId, ObjectFile};
 use crate::input_sections::{FdeRecord, InputSection, Reloc, RelocTarget, subsec_name_rank};
 use crate::macho::*;
-use crate::symbol::SymbolId;
 
 /// A stable identifier for what a relocation edge points at.
 #[derive(Hash, PartialEq, Eq, Clone, Copy)]
@@ -238,77 +237,37 @@ fn mark_swift_functions<E: Target>(
     // Only a function whose address is taken needs to be one; most
     // subsections Swift names so are its metadata, of other sections.
     let is_swift = |name: &[u8]| name.starts_with(b"_$s") && !name.ends_with(b"To");
-    let wanted =
-        |isec: usize| ctx.isecs[isec].is_address_taken() && is_text_function(ctx, &ctx.isecs[isec]);
-    for (isec, sym) in subsec_names(ctx, i, obj, wanted) {
-        if is_swift(ctx.symbols[sym].name()) {
+    let syms = obj.mach_syms.iter().zip(&obj.symbols);
+    if !syms.clone().any(|(msym, &id)| msym.ty() == N_SECT && is_swift(ctx.symbols[id].name())) {
+        return;
+    }
+
+    // Rank the labels at the start of each such function. An alternate
+    // entry point names a subsection only if no other label does.
+    let mut labels = Vec::new();
+    for (msym, &id) in syms {
+        if msym.is_stab() || msym.ty() != N_SECT {
+            continue;
+        }
+        let sym = &ctx.symbols[id];
+        let Some(isec) = sym.input_section() else { continue };
+        if sym.value != 0
+            || sym.file() != Some(FileId::Obj(i as u32))
+            || !ctx.isecs[isec].is_address_taken()
+            || !is_text_function(ctx, &ctx.isecs[isec])
+        {
+            continue;
+        }
+        let entry = msym.desc.get() & N_ALT_ENTRY == 0;
+        labels.push((isec, entry, subsec_name_rank(msym, sym.name()), sym.name()));
+    }
+    labels.sort_unstable();
+    for run in labels.chunk_by(|a, b| a.0 == b.0) {
+        let &(isec, _, _, name) = run.last().unwrap();
+        if is_swift(name) {
             flags[isec as usize].store(true, Ordering::Relaxed);
         }
     }
-}
-
-/// The labels at the start of object `i`'s subsections that `wanted`
-/// takes, but for an exported one another object's definition won:
-/// (subsection, rank of the label as ld-prime picks the one naming the
-/// subsection, name, symbol). An alternate entry point (N_ALT_ENTRY)
-/// names no subsection but where no other label does. (An object's
-/// mach_syms are mostly of undefined symbols, which are passed over
-/// before their symbols are looked at.)
-fn start_labels<'a, E: Target>(
-    ctx: &'a Context<E>,
-    i: usize,
-    obj: &'a ObjectFile,
-    wanted: impl Fn(usize) -> bool + 'a,
-) -> impl Iterator<Item = (u32, u8, &'static [u8], SymbolId)> + 'a {
-    obj.mach_syms.iter().zip(&obj.symbols).filter_map(move |(msym, &id)| {
-        if msym.is_stab() || msym.ty() != N_SECT {
-            return None;
-        }
-        let sym = &ctx.symbols[id];
-        let isec = sym.input_section()?;
-        if sym.value != 0 || sym.file() != Some(FileId::Obj(i as u32)) || !wanted(isec as usize) {
-            return None;
-        }
-        let entry = (msym.desc.get() & N_ALT_ENTRY == 0) as u8;
-        Some((isec, entry << 4 | subsec_name_rank(msym, sym.name()), sym.name(), id))
-    })
-}
-
-/// The symbol naming each of object `i`'s subsections that a label
-/// starts (see InputSection::label) and `wanted` takes, by
-/// subsection.
-fn subsec_names<E: Target>(
-    ctx: &Context<E>,
-    i: usize,
-    obj: &ObjectFile,
-    wanted: impl Fn(usize) -> bool,
-) -> Vec<(u32, SymbolId)> {
-    let mut labels: Vec<_> = start_labels(ctx, i, obj, wanted).collect();
-    labels.sort_unstable();
-    labels.chunk_by(|a, b| a.0 == b.0).map(|run| (run[0].0, run[run.len() - 1].3)).collect()
-}
-
-/// The symbols naming the subsections of folded functions: a folded
-/// function keeps its name, at the function it folded into. `folded`
-/// pairs each folded subsection with the one it folded into.
-fn folded_subsec_names<E: Target>(
-    ctx: &Context<E>,
-    folded: &[(usize, usize)],
-) -> hashbrown::HashSet<SymbolId> {
-    let mut involved = vec![false; ctx.isecs.len()];
-    let mut objs = Vec::new();
-    for &(member, _) in folded {
-        involved[member] = true;
-        objs.push(ctx.isecs[member].file);
-    }
-    objs.sort_unstable();
-    objs.dedup();
-    objs.par_iter()
-        .flat_map_iter(|&i| subsec_names(ctx, i as usize, &ctx.objs[i as usize], |j| involved[j]))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .map(|(_, id)| id)
-        .collect()
 }
 
 /// Whether a subsection is a function of __TEXT,__text (ld64 folds no
@@ -690,7 +649,6 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
     // Fold members onto leaders and give each leader the strongest
     // alignment among its members (mold's update_alignment): the leader
     // is laid out for every folded reference.
-    let mut folded = Vec::new();
     for (i, &l) in leaders.iter().enumerate() {
         let l = l as usize;
         if l != i {
@@ -699,8 +657,7 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
             ctx.isecs[member].replacement = leader as u32;
             let a = ctx.isecs[member].p2align;
             ctx.isecs[leader].p2align = ctx.isecs[leader].p2align.max(a);
-            folded.push((member, leader));
+            ctx.isecs[member].set_icf_removed();
         }
     }
-    ctx.folded_subsec_names = folded_subsec_names(ctx, &folded);
 }

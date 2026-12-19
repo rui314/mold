@@ -297,6 +297,9 @@ const IS_LABELED: u8 = 1 << 4;
 /// The image may observe the subsection's address (see
 /// compute_address_significance), so ICF must keep it apart.
 const IS_ADDRESS_TAKEN: u8 = 1 << 5;
+/// A function folded into another by ICF. A mergeable dylib emits
+/// an alias for it, unlike other subsections with replacements.
+const IS_ICF_REMOVED: u8 = 1 << 6;
 
 impl InputSection {
     /// A live subsection of section `shndx` of object `file`: `size`
@@ -448,6 +451,14 @@ impl InputSection {
     #[inline]
     pub fn set_address_taken(&self) {
         atomic_or(&self.flags, IS_ADDRESS_TAKEN);
+    }
+    #[inline]
+    pub fn is_icf_removed(&self) -> bool {
+        self.flags.load(std::sync::atomic::Ordering::Relaxed) & IS_ICF_REMOVED != 0
+    }
+    #[inline]
+    pub fn set_icf_removed(&mut self) {
+        *self.flags.get_mut() |= IS_ICF_REMOVED;
     }
     /// Reads and clears the visited bit.
     #[inline]
