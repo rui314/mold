@@ -664,6 +664,8 @@ pub struct Args {
     /// -ignore_optimization_hints: skip LC_LINKER_OPTIMIZATION_HINT
     /// processing.
     pub ignore_optimization_hints: bool,
+    /// Run the linker in a child process to hide exit latency.
+    pub fork: bool,
     /// -print_statistics: report pass timings and sizes to stderr;
     /// mold's --perf.
     pub perf: bool,
@@ -1857,6 +1859,7 @@ fn initial_args() -> Args {
         warn_reduced_section_align: true,
         merged_libraries_hook: true,
 
+        fork: env("MOLD_NO_FORK").is_none(),
         zero_ar_date: env("ZERO_AR_DATE").is_some(),
         warn_commons: env("LD_WARN_COMMONS").is_some(),
         warn_swift_abi_mismatches: env("LD_WARN_ON_SWIFT_ABI_VERSION_MISMATCHES").is_some(),
@@ -2495,6 +2498,10 @@ pub fn parse_args(
             // after LTO instead.
             b"-lto_softload_runtime_symbols" | b"-no_lto_softload_runtime_symbols" => {}
 
+            // Process options, as in the ELF linker.
+            b"--fork" | b"-fork" => args.fork = true,
+            b"--no-fork" | b"-no-fork" => args.fork = false,
+
             // Diagnostics, reports and traces.
             b"-w" => mold_common::error::set_suppress_warnings(true),
             b"-fatal_warnings" => mold_common::error::set_fatal_warnings(true),
@@ -2517,7 +2524,7 @@ pub fn parse_args(
             b"-map" => args.map = Some(cur.next_path(name)),
             b"-dependency_info" => args.dependency_info = Some(cur.next_path(name)),
             b"--print-dependencies" => args.print_dependencies = true,
-            b"-print_statistics" => args.perf = true,
+            b"-print_statistics" | b"--perf" => args.perf = true,
             b"-why_load" | b"-whyload" => args.why_load = true,
             b"-why_live" => {
                 add_patterns(&mut st.lists.why_live, [cur.next_arg(name).as_encoded_bytes()])

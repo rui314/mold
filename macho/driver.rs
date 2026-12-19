@@ -42,12 +42,11 @@ fn target_traits<E: Target>() -> cmdline::TargetTraits {
 pub fn link<E: Target>(parsed: ParsedArgs) {
     let args = cmdline::resolve_args(&target_traits::<E>(), parsed);
 
-    // Fork so exit latency (unmapping every input) hides behind the
-    // parent's return, as in mold; MOLD_NO_FORK=1 keeps one process
-    // for debuggers and profilers.
-    if std::env::var_os("MOLD_NO_FORK").is_none() {
+    // Acquire the MOLD_JOBS lock in the process doing the work.
+    if args.fork {
         mold_common::subprocess::fork_child();
     }
+    mold_common::jobs::acquire_global_lock();
 
     let mut ctx: Context<E> = Context::new(args);
     mold_common::error::set_demangle(ctx.args.demangle);
@@ -159,9 +158,8 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
         passes::check_header_segment(&ctx);
         timed!("relocatable", ctx.output_size = crate::relocatable::combine_objects(&mut ctx));
         mold_common::error::checkpoint();
-        mold_common::subprocess::notify_parent();
         drop(t_all);
-        passes::show_stats(&ctx);
+        finish(&ctx);
         return;
     }
 
@@ -355,11 +353,18 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     mold_common::error::checkpoint();
     timed!("close_file", out.close());
     drop(t_copy);
+    drop(t_all);
+    finish(&ctx);
+}
+
+/// Finish all output, including the statistics, before the parent
+/// reports success to the build system.
+fn finish<E: Target>(ctx: &Context<E>) {
+    passes::show_stats(ctx);
     let _ = std::io::Write::flush(&mut std::io::stdout());
     let _ = std::io::Write::flush(&mut std::io::stderr());
     mold_common::subprocess::notify_parent();
-    drop(t_all);
-    passes::show_stats(&ctx);
+    mold_common::jobs::release_global_lock();
 }
 
 /// Copies all chunks to the output buffer and applies relocations, in
