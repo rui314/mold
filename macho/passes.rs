@@ -2058,13 +2058,11 @@ pub fn print_why_load<E: Target>(ctx: &Context<E>) {
     if !ctx.args.why_load {
         return;
     }
-    let compiled: hashbrown::HashSet<usize> = ctx.lto_inputs.iter().map(|i| i.obj).collect();
-    for (i, obj) in ctx.objs.iter().enumerate() {
-        let Some(archive) = obj.mf.parent else { continue };
-        if !obj.is_reachable && !compiled.contains(&i) {
+    for (i, archive, loaded) in ctx.archive_members() {
+        if !loaded {
             continue;
         }
-        let file = obj.mf.name.display();
+        let file = ctx.objs[i].mf.name.display();
         match ctx.why_load.get(&i) {
             Some(name) => notice!("'{}' caused load of {file}", display(name)),
             None => {

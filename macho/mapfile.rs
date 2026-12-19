@@ -266,14 +266,14 @@ impl<'a> TraceInputs<'a> {
         // the global symbols the loaded ones define.
         let mut members: hashbrown::HashMap<&Path, (bool, bool, Vec<&[u8]>)> =
             hashbrown::HashMap::new();
-        for obj in &ctx.objs {
-            let Some(archive) = obj.mf.parent else { continue };
+        for (i, archive, loaded) in ctx.archive_members() {
             let entry = members.entry(archive.name.as_path()).or_default();
-            if !obj.is_reachable {
+            if !loaded {
                 entry.1 = true;
                 continue;
             }
             entry.0 = true;
+            let obj = &ctx.objs[i];
             for (msym, &sym) in obj.mach_syms.iter().zip(&obj.symbols) {
                 if msym.is_extern() && !msym.is_stab() && matches!(msym.ty(), N_SECT | N_ABS) {
                     entry.2.push(ctx.symbols[sym].name());
@@ -375,7 +375,10 @@ impl<'a> TraceInputs<'a> {
             })
             .collect();
         dylibs.extend(self.lazy.iter().map(|&(i, d)| dylib_entry(i, d, vec!["lazy-load"])));
+        // An archive of bitcode, or of objects defining only locals,
+        // is in "archives" but has no symbols to list here.
         let archives: Vec<Value> = (self.archives.iter())
+            .filter(|(_, syms)| !syms.is_empty())
             .map(|(path, syms)| {
                 json!({ "path": path, "arch": E::NAME, "imported-symbols": json_names(syms) })
             })

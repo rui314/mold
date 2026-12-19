@@ -42,6 +42,7 @@ use crate::chunks::{
 };
 use crate::cmdline::Args;
 use crate::input_files::{DylibFile, FileId, ObjectFile};
+use crate::mapped_file::MappedFile;
 use crate::symbol::{SymbolId, SymbolTable};
 
 // Keep immutable and mutable chunk lookup in the same static match.
@@ -389,6 +390,16 @@ impl<E: Target> Context<E> {
     /// libraries, which ld-prime counts as linker synthesized.
     pub fn is_bundle_hook(&self, idx: usize) -> bool {
         self.bundle_hook.obj == Some(idx)
+    }
+
+    /// For -why_load and the trace files, each archive member's object
+    /// index, archive and whether it loaded. LTO retires the objects
+    /// that stood for its inputs, but the members it compiled count.
+    pub fn archive_members(&self) -> impl Iterator<Item = (usize, &'static MappedFile, bool)> {
+        let compiled: hashbrown::HashSet<usize> = self.lto_inputs.iter().map(|i| i.obj).collect();
+        self.objs.iter().enumerate().filter_map(move |(i, obj)| {
+            Some((i, obj.mf.parent?, obj.is_reachable || compiled.contains(&i)))
+        })
     }
 
     /// Binds a symbol the linker's own code calls (dyld_stub_binder,
