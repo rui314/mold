@@ -26,6 +26,17 @@ EOF
 $CC --ld-path=$mold -o $t/exe2 $t/a.o $t/b.o -Wl,-alias_list,$t/aliases
 $RUN $t/exe2 | grep hello
 
+# The aliases can precede their definitions.
+printf '_mid _official_name\n_real_impl _mid\n' > $t/chain
+$CC --ld-path=$mold -o $t/chained $t/a.o $t/b.o -Wl,-alias_list,$t/chain
+$RUN $t/chained | grep hello
+
+if is_mold; then
+  not $CC --ld-path=$mold -o $t/cycle $t/a.o $t/b.o \
+    -Wl,-alias,_mid,_official_name,-alias,_official_name,_mid 2> $t/log
+  grep -q 'cycle in -alias' $t/log
+fi
+
 # The base name pulls in an archive member even when every reference
 # uses the alias. This also has to happen before LTO selects its inputs.
 for opt in '' -flto -flto=thin; do

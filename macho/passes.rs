@@ -4561,15 +4561,33 @@ fn define_header_symbol<E: Target>(
 /// refers to. A tentative definition gets its subsection only in
 /// convert_common_symbols, so add the aliases after that.
 pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
+    if ctx.args.aliases.is_empty() {
+        return;
+    }
     let internal = ctx.internal_obj.unwrap() as u32;
-    let aliases = std::mem::take(&mut ctx.args.aliases);
+    let mut bases: hashbrown::HashMap<_, _> =
+        ctx.args.aliases.iter().map(|(base, alias)| (alias.as_slice(), base.as_slice())).collect();
+    let mut path = Vec::new();
     let mut redirect = false;
-    for (existing, new) in &aliases {
-        let Some(src) = ctx.symbols.lookup(existing).filter(|&id| ctx.symbols[id].is_defined())
-        else {
+    for (existing, new) in &ctx.args.aliases {
+        // An alias may name another alias in either order. Follow the
+        // chain to its definition and shorten it for later lookups.
+        let mut base = existing.as_slice();
+        while let Some(&next) = bases.get(base) {
+            if path.len() == bases.len() {
+                fatal!("cycle in -alias involving '{}'", display(base));
+            }
+            path.push(base);
+            base = next;
+        }
+        for name in path.drain(..) {
+            bases.insert(name, base);
+        }
+        let Some(src) = ctx.symbols.lookup(base).filter(|&id| ctx.symbols[id].is_defined()) else {
             continue;
         };
-        let referenced = ctx.symbols.lookup(new).is_some_and(|id| ctx.symbols[id].is_used());
+        let dst = ctx.symbols.lookup(new);
+        let referenced = dst.is_some_and(|id| ctx.symbols[id].is_used());
         if crate::dead_strip::strips_dead_code(ctx)
             && !referenced
             && !(crate::dead_strip::keeps_export(ctx, new)
@@ -4577,7 +4595,8 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
         {
             continue;
         }
-        let dst = ctx.symbols.intern(mold_common::mem::leak_bytes(new.clone()));
+        let dst =
+            dst.unwrap_or_else(|| ctx.symbols.intern(mold_common::mem::leak_bytes(new.clone())));
         if ctx.symbols[dst].is_defined() {
             continue;
         }
@@ -4606,7 +4625,7 @@ pub fn add_aliases<E: Target>(ctx: &mut Context<E>) {
             sym.set_extern(true);
         }
     }
-    ctx.args.aliases = aliases;
+    drop(bases);
     if redirect {
         redirect_import_aliases(ctx);
     }

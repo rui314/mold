@@ -28,6 +28,14 @@ for opt in '' -Wl,-no_fixup_chains; do
   grep -q 'indirect.*_alt_data (for _data)' $t/nm
 done
 
+# Every link in a chain re-exports the original name in the dylib.
+$CC --ld-path=$mold -o $t/chain $t/main.o $t/liba.dylib \
+  -Wl,-alias,_foo,_f,-alias,_f,_alt_foo,-alias,_d,_alt_data,-alias,_data,_d
+$RUN $t/chain
+nm -m $t/chain > $t/nm
+grep -q 'indirect.*_alt_foo (for _foo)' $t/nm
+grep -q 'indirect.*_alt_data (for _data)' $t/nm
+
 # The unwind records name their personality function directly.
 echo 'int main() { try { throw 42; } catch (int x) { return x != 42; } }' |
   $CXX -S -xc++ - -o - | sed 's/___gxx_personality_v0/_personality/g' > $t/catch.s
