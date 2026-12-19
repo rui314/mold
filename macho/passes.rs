@@ -2422,6 +2422,10 @@ pub fn dead_strip_dylibs<E: Target>(ctx: &mut Context<E>) {
 /// symbol it defines, an export moved to it - at its new index, or at
 /// its twin's if it has one (see moved_dylib_twins).
 fn remove_unused_dylibs<E: Target>(ctx: &mut Context<E>, used: &[bool], twins: &[Option<usize>]) {
+    if used.iter().all(|&keep| keep) {
+        return;
+    }
+
     let mut remap = vec![usize::MAX; ctx.dylibs.len()];
     let old = std::mem::take(&mut ctx.dylibs);
     for (i, dylib) in old.into_iter().enumerate() {
