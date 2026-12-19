@@ -457,7 +457,6 @@ fn own_exports<E: Target>(ctx: &Context<E>) -> Vec<&'static [u8]> {
                 && sym.is_extern()
                 && !sym.is_private_extern()
                 && crate::dead_strip::is_live_definition(ctx, sym)
-                && !ctx.indirect_aliases.iter().any(|&(alias, _)| alias == id)
         })
         .map(|id| ctx.symbols[id].name())
         .collect();

@@ -164,8 +164,7 @@ fn exports<E: Target>(
         .par_iter()
         .filter_map(|&id| {
             let sym = &ctx.symbols[id];
-            let target = ctx.indirect_aliases.iter().find_map(|&(a, t)| (a == id).then_some(t));
-            if let Some(target) = target {
+            if let Some(&target) = ctx.indirect_aliases.get(&id) {
                 let same_name = ctx.symbols[target].name() == sym.name();
                 let Some(FileId::Dylib(_)) = ctx.symbols[target].file() else {
                     return None;

@@ -936,7 +936,7 @@ fn indexed_imports<E: Target>(ctx: &Context<E>) -> Vec<bool> {
         .copied()
         .chain(ctx.objc_stubs.msgsend_sym)
         .chain(ctx.stub_helper.dyld_stub_binder)
-        .chain(ctx.indirect_aliases.iter().map(|&(_, target)| target));
+        .chain(ctx.indirect_aliases.values().copied());
     for id in slots {
         indexed[id as usize] = true;
     }
@@ -983,7 +983,7 @@ fn classify_symbols<E: Target>(ctx: &Context<E>, indexed: &[bool]) -> Vec<Symbol
                 && matches!(sym.file(), Some(FileId::Obj(o)) if ctx.objs[o as usize].is_reachable)
                 && crate::dead_strip::is_live_definition(ctx, sym)
                 && (sym.input_section().is_some()
-                    || !ctx.indirect_aliases.iter().any(|&(a, _)| a == i as u32))
+                    || !ctx.indirect_aliases.contains_key(&(i as u32)))
             {
                 // A private external becomes a local, and a label
                 // is not emitted (clang's __OBJC_LABEL_PROTOCOL_$_X is
@@ -1079,7 +1079,7 @@ fn make_indirect_aliases<E: Target>(ctx: &Context<E>, data: &mut SymtabSection) 
         let index = index as usize;
         if index < stabs_start { index } else { index - nstabs }
     };
-    for &(alias, target) in &ctx.indirect_aliases {
+    for (&alias, &target) in &ctx.indirect_aliases {
         let a = data.output_sym_indices[alias as usize];
         let t = data.output_sym_indices[target as usize];
         if a == u32::MAX || t == u32::MAX {

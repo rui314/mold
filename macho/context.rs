@@ -209,9 +209,9 @@ pub struct Context<E: Target> {
     /// A DOF section for each provider of DTrace probes the image has
     /// sites of (see dtrace::create_dof_sections).
     pub dof_sections: Vec<crate::dtrace::DofSection>,
-    /// -alias and selective reexports: (alias, imported target).
+    /// The imported target of each -alias and selective re-export.
     /// Emitted as N_INDR symbols and re-export trie entries.
-    pub indirect_aliases: Vec<(SymbolId, SymbolId)>,
+    pub indirect_aliases: hashbrown::HashMap<SymbolId, SymbolId>,
     /// The symbols export lists would re-export that a library the
     /// image re-exports whole exports already (see
     /// passes::warn_redundant_reexports).
@@ -322,7 +322,7 @@ impl<E: Target> Context<E> {
             extra_local_syms: Vec::new(),
             folded_subsec_names: hashbrown::HashSet::new(),
             dof_sections: Vec::new(),
-            indirect_aliases: Vec::new(),
+            indirect_aliases: hashbrown::HashMap::new(),
             redundant_reexports: Vec::new(),
             boundary_syms: Vec::new(),
             why_load: std::collections::HashMap::new(),

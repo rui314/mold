@@ -4484,7 +4484,7 @@ pub fn create_symbol_reexports<E: Target>(ctx: &mut Context<E>) {
         let sym = &mut ctx.symbols[alias];
         sym.set_file(FileId::Obj(internal));
         sym.set_extern(true);
-        ctx.indirect_aliases.push((alias, target));
+        ctx.indirect_aliases.insert(alias, target);
         ctx.args.forced_undefined.push(name.to_vec());
     }
 }
@@ -4596,7 +4596,7 @@ fn add_aliases<E: Target>(ctx: &mut Context<E>, internal: u32) {
             sym.set_input_section(None);
             sym.value = 0;
             sym.set_extern(true);
-            ctx.indirect_aliases.push((dst, src));
+            ctx.indirect_aliases.insert(dst, src);
         } else {
             let (file, isec, value) = {
                 let s = &ctx.symbols[src];
