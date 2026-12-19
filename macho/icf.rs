@@ -392,7 +392,11 @@ fn edge_target<E: Target>(
         RelocTarget::Sym(idx) => {
             let sym_id = ctx.objs[obj].symbols[idx as usize];
             let sym = &ctx.symbols[sym_id];
-            if let (Some(FileId::Obj(_)), Some(isec)) = (sym.file(), sym.input_section()) {
+            // Two exports at the same address may bind to different
+            // definitions at load time. Compare such references by name.
+            if let Some(isec) = sym.input_section()
+                && !sym.binds_at_runtime(ctx)
+            {
                 let isec = ctx.isecs.resolve(isec as usize);
                 if cand_index[isec] != usize::MAX {
                     return (Edge::Candidate(cand_index[isec]), rel.addend + sym.value as i64);
