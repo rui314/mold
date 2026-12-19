@@ -41,7 +41,7 @@ fn supported<E: Target>(file: &mut ObjectFile<E>) -> bool {
 /// relocation. Records the first byte we may rewrite in each section.
 /// The buffers stay empty until `output::load` fills them.
 pub(crate) fn prepare<E: Target>(ctx: &mut Context<E>) -> Option<Box<Sections>> {
-    if ctx.gdb_index.is_some() || ctx.args.emit_relocs || ctx.gnu_debuglink.is_some() {
+    if ctx.args.emit_relocs || ctx.gnu_debuglink.is_some() {
         return None;
     }
     let _t = ctx.timer("partition_debug_sections");

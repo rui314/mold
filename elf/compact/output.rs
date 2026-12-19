@@ -78,6 +78,11 @@ pub(super) fn install<E: Target>(ctx: &mut Context<E>, sections: &mut Sections) 
         });
     }
 
+    // .gdb_index is appended to the output file after the other chunks.
+    if let Some(i) = ctx.chunks.iter().position(|&id| id == ChunkId::GdbIndex) {
+        ctx.chunks.remove(i);
+        ctx.chunks.push(ChunkId::GdbIndex);
+    }
     // Account for the new section name and its section symbol.
     if added {
         chunks::shstrtab::update_shdr(ctx);

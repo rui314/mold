@@ -595,7 +595,13 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         // sections. We have applied the relocations now, so finish the index.
         if ctx.gdb_index.is_some() && ctx.gnu_debuglink.is_none() {
             if let Some(job) = gdb_table_job.take() {
-                ctx.gdb_index_data = Some(job.join());
+                let mut data = job.join();
+                // The background job used the original CU offsets. The CU
+                // numbers it put in the name table are still valid.
+                if let Some(offsets) = compacted {
+                    crate::gdb_index::update_offsets(&mut data, &offsets);
+                }
+                ctx.gdb_index_data = Some(data);
             }
             crate::gdb_index::write(&mut ctx, &mut output);
         }

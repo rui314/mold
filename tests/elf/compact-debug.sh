@@ -21,3 +21,16 @@ readelf --debug-dump=info $t/exe3 > $t/log
 grep 'DW_AT_name.*compact_fn_0$' $t/log
 [ $(grep -c 'DW_AT_name.*compact_fn_' $t/log) -eq 1 ]
 $QEMU $t/exe3
+
+# Build an index for both the rewritten DWARF 5 and the untouched DWARF 4 unit.
+$CC -c -o $t/a.o -g -gdwarf-5 -ggnu-pubnames $t/a.c
+echo 'int legacy_fn(void) { return 42; }' | $CC -c -o $t/b.o -g -gdwarf-4 -ggnu-pubnames -xc -
+$CC -B. -o $t/exe4 $t/a.o $t/b.o \
+  -Wl,--compact-debug,--gdb-index,--compress-debug-sections=zlib
+readelf -WS $t/exe4 | grep '\.debug_info .* [Cx] '
+readelf --debug-dump=gdb_index $t/exe4 > $t/log
+grep 'compact_fn_199: .* \[global, function\]' $t/log
+grep 'legacy_fn: .* \[global, function\]' $t/log
+readelf --debug-dump=info $t/exe4 > $t/log
+grep 'DW_AT_name.*compact_fn_199$' $t/log
+grep 'DW_AT_name.*legacy_fn$' $t/log

@@ -1499,6 +1499,23 @@ fn copy_words(dst: &mut [u8], src: &[u32]) {
     });
 }
 
+/// Compaction preserves the CU numbers used by the name table. The
+/// offset map starts at the first rewritten CU and includes the end
+/// of `.debug_info`, so two consecutive offsets give each CU's size.
+pub(crate) fn update_offsets(data: &mut GdbIndexData, offsets: &[(usize, usize)]) {
+    let mut units = offsets.windows(2).peekable();
+    for cu in &mut data.cus {
+        if let Some(pair) = units.peek()
+            && cu.offset == pair[0].0 as u64
+        {
+            cu.offset = pair[0].1 as u64;
+            cu.size = (pair[1].1 - pair[0].1) as u64;
+            units.next();
+        }
+    }
+    debug_assert!(units.next().is_none());
+}
+
 /// Read relocated address ranges and serialize the index prepared above.
 pub fn write<E: Target>(ctx: &mut Context<E>, output: &mut OutputFile) {
     let _t = ctx.timer("write_gdb_index");
