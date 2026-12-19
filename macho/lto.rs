@@ -1078,6 +1078,15 @@ pub struct LtoObject {
     pub data: Vec<u8>,
 }
 
+/// A later round must not overwrite earlier objects that the debug
+/// map still points to. Number its outputs by the first input index.
+fn codegen_path(path: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        return path.to_path_buf();
+    }
+    temp_path(path, &format!(".{index}")).into()
+}
+
 /// Compiles the live bitcode modules to Mach-O objects as ld-prime
 /// does - first the modules built for ThinLTO, an object each, then the
 /// rest merged into one - for passes::do_lto to put in place of the
@@ -1088,13 +1097,25 @@ pub fn run_plugin<E: Target>(ctx: &Context<E>) -> Vec<LtoObject> {
 
     let mut objects = Vec::new();
     let roots = lto_roots(ctx);
+    let index = ctx.lto_inputs.len();
+    let object_path = ctx.args.object_path_lto.as_deref().map(|path| {
+        if index != 0 && path.is_dir() {
+            let dir = path.join(format!("lto.{index}"));
+            let _ = create_private_dir(&dir);
+            dir
+        } else {
+            codegen_path(path, index)
+        }
+    });
+    let save_temps = ctx.args.save_temps.then(|| codegen_path(&ctx.args.output, index));
+    let (path, temps) = (object_path.as_deref(), save_temps.as_deref());
     let (thin, merged): (Vec<_>, Vec<_>) =
         live_bitcode_modules(ctx).partition(|module| module.is_thin || ctx.args.lto_codegen_only);
     if !thin.is_empty() {
-        objects.extend(thin_lto(ctx, &plugin, &thin, &roots));
+        objects.extend(thin_lto(ctx, &plugin, &thin, &roots, path, temps));
     }
     if !merged.is_empty() {
-        objects.push(merged_lto(ctx, &plugin, &merged, &roots));
+        objects.push(merged_lto(ctx, &plugin, &merged, &roots, path, temps));
     }
     objects
 }
@@ -1111,6 +1132,8 @@ fn thin_lto<E: Target>(
     plugin: &Plugin,
     modules: &[&BitcodeModule],
     roots: &[&[u8]],
+    object_path: Option<&Path>,
+    save_temps: Option<&Path>,
 ) -> Vec<LtoObject> {
     let thin_modules: Vec<ThinModule> = modules
         .iter()
@@ -1138,14 +1161,14 @@ fn thin_lto<E: Target>(
     let opts = ThinOptions {
         debug_options: &ctx.args.mllvm,
         cpu: ctx.args.lto_cpu.as_deref(),
-        objects_dir: ctx.args.object_path_lto.as_deref(),
+        objects_dir: object_path,
         cache: ctx.args.lto_cache_dir.as_deref().map(|dir| CacheOptions {
             dir,
             prune_interval: ctx.args.lto_cache_prune_interval,
             expiration: ctx.args.lto_cache_expiration,
             max_size: ctx.args.lto_cache_max_size,
         }),
-        save_temps: ctx.args.save_temps.then_some(ctx.args.output.as_path()),
+        save_temps,
         codegen_only: ctx.args.lto_codegen_only,
     };
     // SAFETY: the plugin is the library that parsed the modules.
@@ -1172,17 +1195,16 @@ fn merged_lto<E: Target>(
     plugin: &Plugin,
     modules: &[&BitcodeModule],
     roots: &[&[u8]],
+    object_path: Option<&Path>,
+    save_temps: Option<&Path>,
 ) -> LtoObject {
     // SAFETY: libLTO calls with handles created by the same library.
     let data = unsafe {
         let cg = create_lto_codegen(ctx, plugin, modules, roots);
-        let opts = CodegenOptions {
-            cpu: ctx.args.lto_cpu.as_deref(),
-            save_temps: ctx.args.save_temps.then_some(ctx.args.output.as_path()),
-        };
+        let opts = CodegenOptions { cpu: ctx.args.lto_cpu.as_deref(), save_temps };
         compile(plugin, cg, &opts)
     };
-    match &ctx.args.object_path_lto {
+    match object_path {
         Some(path) => {
             let path = lto_object_path(path);
             // ld-prime keeps the object if it can, saying nothing
@@ -1190,7 +1212,10 @@ fn merged_lto<E: Target>(
             let _ = std::fs::write(&path, &data);
             LtoObject { name: path, mtime: None, data }
         }
-        None => LtoObject { name: PathBuf::from("/tmp/lto.o"), mtime: Some(0), data },
+        None => {
+            let name = codegen_path(Path::new("/tmp/lto.o"), ctx.lto_inputs.len());
+            LtoObject { name, mtime: Some(0), data }
+        }
     }
 }
 

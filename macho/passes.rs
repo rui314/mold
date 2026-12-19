@@ -84,6 +84,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     if ctx.dylibs.len() > num_dylibs {
         claim_new_dylibs(ctx, num_dylibs);
     }
+    hide_lto_symbols(ctx);
 }
 
 /// Symbols the command line names exist even when no object mentions
@@ -866,9 +867,8 @@ pub fn has_lto_obj<E: Target>(ctx: &Context<E>) -> bool {
     crate::lto::live_bitcode_modules(ctx).next().is_some()
 }
 
-/// Has libLTO compile the live bitcode modules to Mach-O objects (see
-/// lto::run_plugin) and resolves symbols again with the compiled
-/// objects in place of the bitcode files.
+/// Replaces the live bitcode modules with the Mach-O objects libLTO
+/// compiles them to (see lto::run_plugin).
 pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     let objects = crate::lto::run_plugin(ctx);
     retire_bitcode_placeholders(ctx);
@@ -882,12 +882,12 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
             ctx.objs[i].origin = ObjectOrigin::LtoOutput;
         }
     }
+}
 
-    resolve_symbols(ctx);
-
-    // A single LTO output can contain definitions from both hidden
-    // archives and ordinary inputs. Apply -hidden-l and -load_hidden
-    // only to the symbols the hidden inputs contributed.
+/// A single LTO output can contain definitions from both hidden
+/// archives and ordinary inputs. Apply -hidden-l and -load_hidden
+/// only to the symbols the hidden inputs contributed.
+fn hide_lto_symbols<E: Target>(ctx: &mut Context<E>) {
     for input in &ctx.lto_inputs {
         if ctx.objs[input.obj].hidden {
             for &id in &input.won {
@@ -904,33 +904,35 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
 }
 
 /// Keep the bitcode definitions that won resolution, for visibility
-/// and order files. The next round clears the symbols and resolves
-/// them against the compiled objects in place of the placeholders.
+/// and order files. Retire only the modules just compiled. A reference
+/// from the generated code can still pull in another archive member.
 fn retire_bitcode_placeholders<E: Target>(ctx: &mut Context<E>) {
-    for module in std::mem::take(&mut ctx.lto_modules) {
+    ctx.lto_modules.retain_mut(|module| {
         let obj = &mut ctx.objs[module.obj];
-        if obj.is_reachable {
-            let mut won = Vec::new();
-            if obj.hidden || !module.defined.is_empty() {
-                let owner = FileId::Obj(module.obj as u32);
-                for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
-                    let sym = &ctx.symbols[id];
-                    if sym.file() == Some(owner) || (msym.is_common() && sym.is_common()) {
-                        won.push(id);
-                    }
+        if !obj.is_reachable {
+            return true;
+        }
+        let mut won = Vec::new();
+        if obj.hidden || !module.defined.is_empty() {
+            let owner = FileId::Obj(module.obj as u32);
+            for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
+                let sym = &ctx.symbols[id];
+                if sym.file() == Some(owner) || (msym.is_common() && sym.is_common()) {
+                    won.push(id);
                 }
             }
-            ctx.lto_inputs.push(crate::lto::LtoInput {
-                obj: module.obj,
-                defined: module.defined,
-                won,
-            });
         }
+        ctx.lto_inputs.push(crate::lto::LtoInput {
+            obj: module.obj,
+            defined: std::mem::take(&mut module.defined),
+            won,
+        });
         obj.is_reachable = false;
         obj.mach_syms = std::borrow::Cow::Borrowed(&[]);
         obj.symbols = Vec::new();
         obj.sym_subsecs = Vec::new();
-    }
+        false
+    });
 }
 
 /// Hides the subsections of archive members that resolution left
@@ -1577,7 +1579,7 @@ pub fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
 /// a Mach-O object is left to the check after LTO, which finds it in a
 /// compiled object (see lto::lto_roots).
 pub fn check_bitcode_duplicates<E: Target>(ctx: &Context<E>) {
-    if ctx.lto_modules.len() > 1 {
+    if crate::lto::live_bitcode_modules(ctx).nth(1).is_some() {
         report_duplicates(ctx, duplicate_symbols(ctx, true));
     }
 }

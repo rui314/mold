@@ -121,7 +121,7 @@ pub struct Context<E: Target> {
     pub lto_plugin: Option<crate::lto::Plugin>,
     /// Bitcode modules registered for LTO.
     pub lto_modules: Vec<crate::lto::BitcodeModule>,
-    /// The bitcode files LTO compiled, in input order.
+    /// The bitcode files LTO compiled, in input order within each round.
     pub lto_inputs: Vec<crate::lto::LtoInput>,
     /// Auto-link options already acted on.
     pub processed_linker_options: std::collections::HashSet<Vec<Vec<u8>>>,

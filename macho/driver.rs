@@ -73,31 +73,33 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     // symbol, loading the libraries the live objects' auto-link options
     // name as they become live.
     let mut t = ctx.timer("resolve_symbols");
-    passes::resolve_symbols(&mut ctx);
     let mut checked = passes::CheckedInputs::default();
-    passes::check_input_versions(&ctx, &mut checked);
-    passes::check_bitcode_duplicates(&ctx);
-    // A link that has failed so far compiles no bitcode: say, one that
-    // has a bitcode file built for another platform.
-    mold_common::error::checkpoint();
-
-    // A -r link of bitcode alone writes the bitcode merged.
-    if ctx.args.relocatable && passes::links_only_bitcode(&ctx) {
-        t.stop();
-        passes::print_why_load(&ctx);
-        crate::lto::write_merged_bitcode(&ctx);
-        mold_common::error::checkpoint();
-        crate::mapfile::write_dependency_info(&ctx);
-        mold_common::error::checkpoint();
-        mold_common::subprocess::notify_parent();
-        drop(t_all);
-        return;
-    }
-
-    // If there's a bitcode file, do link-time optimization.
-    if passes::has_lto_obj(&ctx) {
-        passes::do_lto(&mut ctx);
+    loop {
+        passes::resolve_symbols(&mut ctx);
         passes::check_input_versions(&ctx, &mut checked);
+        if !passes::has_lto_obj(&ctx) {
+            break;
+        }
+        passes::check_bitcode_duplicates(&ctx);
+        mold_common::error::checkpoint();
+
+        // A -r link of bitcode alone writes the bitcode merged.
+        if ctx.args.relocatable && passes::links_only_bitcode(&ctx) {
+            t.stop();
+            passes::print_why_load(&ctx);
+            crate::lto::write_merged_bitcode(&ctx);
+            mold_common::error::checkpoint();
+            crate::mapfile::write_dependency_info(&ctx);
+            mold_common::error::checkpoint();
+            mold_common::subprocess::notify_parent();
+            drop(t_all);
+            return;
+        }
+
+        // The compiled objects can refer to new symbols or name more
+        // libraries in LC_LINKER_OPTION. Resolve again, compiling only
+        // the bitcode that becomes live in the next round.
+        passes::do_lto(&mut ctx);
     }
     passes::print_why_load(&ctx);
     passes::warn_newer_dylibs(&ctx);

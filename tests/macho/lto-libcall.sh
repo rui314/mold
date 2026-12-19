@@ -6,8 +6,8 @@
 # resolves the symbols again after LTO, which loads the archive member
 # that defines such a routine then, in a -static image and one dyld
 # loads alike, while a member that defines a routine nothing comes to
-# call stays out. A routine whose member is bitcode too is undefined
-# then, unless -u has it loaded before LTO and compiled with the rest.
+# call stays out. If the member is bitcode too, mold compiles it in
+# the next round, unless -u has it loaded before the first round.
 # (ld-prime "softloads" memset, __udivdi3 and six other routines before
 # LTO, in a -static or -preload image or with
 # -lto_softload_runtime_symbols, loading the members that define them
@@ -61,8 +61,11 @@ fi
 
 # The routine's member is bitcode.
 if is_mold; then
-  not static -e _fill -o $t/static3 $t/fill.o $t/libms-bc.a 2> $t/log3
-  grep -q 'undefined symbol.*_memset' $t/log3
+  static -e _fill -o $t/static3 $t/fill.o $t/libms-bc.a
+  nm $t/static3 | grep ' _memset$'
+  static -e _f -o $t/unused $t/f.o $t/libms-bc.a
+  nm $t/unused > $t/nm-unused
+  not grep -q _memset $t/nm-unused
 fi
 static -e _fill -o $t/static4 $t/fill.o $t/libms-bc.a -u _memset
 nm $t/static4 > $t/nm4
