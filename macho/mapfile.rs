@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::arch::Target;
 use crate::chunks::{ChunkHeader, ChunkId, OutputSectionId};
 use crate::context::Context;
-use crate::input_files::{DylibFile, FileId, NameSource};
+use crate::input_files::{DylibFile, FileId, NameSource, ObjectOrigin};
 use crate::macho::*;
 use crate::symbol::SymbolId;
 
@@ -130,7 +130,10 @@ fn dependency_inputs<E: Target>(ctx: &Context<E>) -> Vec<Vec<u8>> {
         .iter()
         .enumerate()
         .filter(|&(i, o)| {
-            o.is_reachable && !ctx.is_internal(i) && !ctx.is_bundle_hook(i) && !o.is_lto_obj()
+            o.is_reachable
+                && !ctx.is_internal(i)
+                && !ctx.is_bundle_hook(i)
+                && o.origin != ObjectOrigin::LtoOutput
         })
         .map(|(_, o)| o.mf.parent.map_or(o.mf.name.as_path(), |p| p.name.as_path()))
         .collect();

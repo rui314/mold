@@ -121,9 +121,6 @@ pub struct Context<E: Target> {
     pub lto_plugin: Option<crate::lto::Plugin>,
     /// Bitcode modules registered for LTO.
     pub lto_modules: Vec<crate::lto::BitcodeModule>,
-    /// The objects LTO compiled the live bitcode modules to: one per
-    /// ThinLTO module, in input order, then the merged modules' one.
-    pub lto_objs: std::ops::Range<usize>,
     /// The bitcode files LTO compiled, in input order.
     pub lto_inputs: Vec<crate::lto::LtoInput>,
     /// Auto-link options already acted on.
@@ -268,7 +265,6 @@ impl<E: Target> Context<E> {
             autolink_priority: u32::MAX,
             lto_plugin: None,
             lto_modules: Vec::new(),
-            lto_objs: 0..0,
             lto_inputs: Vec::new(),
             visited_files: std::collections::HashSet::new(),
             named_libraries: hashbrown::HashSet::new(),

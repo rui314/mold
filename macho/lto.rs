@@ -31,7 +31,7 @@ use crate::arch::Target;
 use crate::context::Context;
 use crate::dead_strip::keeps_export;
 use crate::filetype::without_fat_arch;
-use crate::input_files::{FileId, ObjectFile, PlatformVersion, ignore_foreign_file};
+use crate::input_files::{FileId, ObjectFile, ObjectOrigin, PlatformVersion, ignore_foreign_file};
 use crate::macho::*;
 use crate::mapped_file::MappedFile;
 use crate::symbol::{Symbol, SymbolId};
@@ -809,7 +809,7 @@ pub fn read_lto_object<E: Target>(
         sym_subsecs: vec![crate::symbol::NONE; mach_syms.len()],
         mach_syms: std::borrow::Cow::Owned(mach_syms),
         symbols: syms,
-        lto_module: Some(module),
+        origin: ObjectOrigin::LtoInput,
         ..ObjectFile::new(mf)
     });
     let is_thin = module_is_thin(&plugin, module);

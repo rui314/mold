@@ -27,7 +27,9 @@ use crate::chunks::{
 use crate::cmdline::Treatment;
 use crate::context::Context;
 use crate::input_files;
-use crate::input_files::{DataBlob, FileId, ObjcImageInfo, SymbolSlots, add_synthetic_section};
+use crate::input_files::{
+    DataBlob, FileId, ObjcImageInfo, ObjectOrigin, SymbolSlots, add_synthetic_section,
+};
 use crate::input_files::{is_class_or_protocol_ref_name, standard_section_flags};
 use crate::input_sections::{InputSection, InputSectionId, NO_REPLACEMENT, RelocTarget};
 use crate::macho::*;
@@ -848,7 +850,7 @@ pub fn links_only_bitcode<E: Target>(ctx: &Context<E>) -> bool {
             .objs
             .iter()
             .enumerate()
-            .all(|(i, obj)| !obj.is_reachable || obj.lto_module.is_some() || ctx.is_internal(i))
+            .all(|(i, obj)| !obj.is_reachable || obj.is_lto_input() || ctx.is_internal(i))
 }
 
 /// Whether a live file is bitcode, for LTO to compile.
@@ -863,7 +865,6 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     let objects = crate::lto::run_plugin(ctx);
     retire_bitcode_placeholders(ctx);
 
-    let first = ctx.objs.len();
     for crate::lto::LtoObject { name, mtime, data } in objects {
         let data = Vec::leak(data);
         let mf = crate::mapped_file::MappedFile { name, data, parent: None, mtime };
@@ -872,10 +873,9 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
         let mf = Box::leak(Box::new(mf));
         if !crate::reader::is_foreign(ctx, mf) {
             let i = input_files::parse_object(ctx, mf);
-            ctx.objs[i].lto_output = true;
+            ctx.objs[i].origin = ObjectOrigin::LtoOutput;
         }
     }
-    ctx.lto_objs = first..ctx.objs.len();
 
     // Redo name resolution.
     resolve_symbols(ctx);
@@ -1607,7 +1607,7 @@ fn duplicate_symbols<E: Target>(ctx: &Context<E>, among_bitcode: bool) -> Vec<Du
     losers.sort_by_key(|&(sym_id, obj_idx, _)| (ctx.symbols[sym_id].name(), obj_idx));
     losers.dedup();
 
-    let is_bitcode = |obj: usize| ctx.objs[obj].lto_module.is_some();
+    let is_bitcode = |obj: usize| ctx.objs[obj].is_lto_input();
     let mut dups = Vec::new();
     for group in losers.chunk_by(|a, b| a.0 == b.0) {
         let id = group[0].0;
@@ -3674,7 +3674,7 @@ fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
         rank_of.entry(&entry.name).or_default().push((entry.file.as_deref(), i as u64));
     }
 
-    let origins = if !ctx.lto_objs.is_empty() && ctx.args.lto_filenames_in_order_file {
+    let origins = if ctx.args.lto_filenames_in_order_file {
         crate::lto::origins(&ctx.lto_inputs)
     } else {
         hashbrown::HashMap::new()
@@ -3693,7 +3693,7 @@ fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
             continue;
         }
         let mut obj = obj as usize;
-        if ctx.objs[obj].is_lto_obj()
+        if ctx.objs[obj].origin == ObjectOrigin::LtoOutput
             && let Some(&Some(origin)) = origins.get(sym.name())
         {
             obj = origin;

@@ -160,6 +160,15 @@ fn lc_string(cmd: &[u8], offset: u32) -> &[u8] {
     &s[..memchr::memchr(0, s).unwrap_or(s.len())]
 }
 
+/// A bitcode input stands in for its definitions until libLTO
+/// compiles it. The resulting objects take its place in the link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObjectOrigin {
+    Regular,
+    LtoInput,
+    LtoOutput,
+}
+
 /// A relocatable object file.
 #[derive(Debug)]
 pub struct ObjectFile {
@@ -205,12 +214,7 @@ pub struct ObjectFile {
     /// True if the object carries DWARF debug info, so the output gets
     /// debug stabs pointing back at it.
     pub has_debug_info: bool,
-    /// For a bitcode input, the lto_module handle: the object is a
-    /// placeholder that only claims symbols until LTO compiles it.
-    pub lto_module: Option<usize>,
-    /// Whether LTO made the object, compiling the live bitcode modules
-    /// (mold's ObjectOrigin::LtoOutput; see is_lto_obj).
-    pub lto_output: bool,
+    pub origin: ObjectOrigin,
     pub mach_syms: std::borrow::Cow<'static, [MachSym]>,
     /// Index of the first external MachSym, if the table is partitioned
     /// locals-then-externals (see first_global_of).
@@ -264,8 +268,7 @@ impl ObjectFile {
             sym_subsecs: Vec::new(),
             objc_image_info: None,
             has_debug_info: false,
-            lto_module: None,
-            lto_output: false,
+            origin: ObjectOrigin::Regular,
             mach_syms: std::borrow::Cow::Borrowed(&[]),
             first_global: None,
             symbols: Vec::new(),
@@ -274,10 +277,9 @@ impl ObjectFile {
         }
     }
 
-    /// Whether the object is one LTO compiled.
     #[inline]
-    pub fn is_lto_obj(&self) -> bool {
-        self.lto_output
+    pub fn is_lto_input(&self) -> bool {
+        self.origin == ObjectOrigin::LtoInput
     }
 
     /// The subsection holding a linker optimization hint's instructions,
@@ -2117,8 +2119,7 @@ impl StagedObject {
             mach_syms: self.mach_syms,
             first_global: self.first_global,
             symbols,
-            lto_module: None,
-            lto_output: false,
+            origin: ObjectOrigin::Regular,
             dice: self.dice,
             loh: self.loh,
         }
