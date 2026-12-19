@@ -9,6 +9,7 @@
 use super::abbrev::*;
 use super::expr::{self, Reference};
 use super::index::{Bitmap, Index};
+use super::lists::{self, Kind, Refs};
 use super::scopes::Scopes;
 use super::strings::{self, Strings};
 use super::{AddressTable, Format, Section, Sections, take, uleb};
@@ -47,6 +48,10 @@ struct Unit<'a> {
     // targets can be relative to either this CU or .debug_info.
     locations: Vec<Reference>,
     addresses: AddressTable,
+    // The list writers need to find base and offset fields in the
+    // rewritten DIEs once they know the new positions of the lists.
+    loc: Refs,
+    rng: Refs,
     // Each sampled use contributes one .debug_str offset. Repeated
     // offsets tell us which strings should get the shortest indices.
     sample: Vec<usize>,
@@ -191,7 +196,6 @@ impl<'a> Unit<'a> {
                     // here. Index zero in .debug_addr can point to live code.
                     DW_AT_entry_pc if nested && attr.form == DW_FORM_addr && value == 0 => {}
                     DW_AT_ranges | DW_AT_entry_pc => keep = true,
-
                     // Constants and static locals can remain visible to a
                     // debugger even when the enclosing function is discarded.
                     DW_AT_const_value if decl.tag == DW_TAG_variable => keep = true,
@@ -516,14 +520,29 @@ impl<'a> Unit<'a> {
                     }
                     DW_FORM_udata if attr.form != attr.output => write_uleb(dst, v),
                     DW_FORM_sec_offset => {
-                        let old = usize::try_from(v).ok()?;
-                        let new = match attr.name {
-                            DW_AT_str_offsets_base if shared.is_some() => shared?.base,
-                            DW_AT_stmt_list => super::lookup(tables.line, old)?,
-                            _ => old,
-                        };
-                        self.fmt.write::<E>(dst, 0, new)?;
+                        let mut offset = usize::try_from(v).ok()?;
+                        let at = pos as u32;
+                        match attr.name {
+                            DW_AT_str_offsets_base if shared.is_some() => offset = shared?.base,
+                            DW_AT_stmt_list => offset = super::lookup(tables.line, offset)?,
+                            DW_AT_rnglists_base => self.rng.set_base(at)?,
+                            DW_AT_loclists_base => self.loc.set_base(at)?,
+                            DW_AT_start_scope | DW_AT_ranges => self.rng.direct.push(at),
+                            DW_AT_GNU_locviews => self.loc.direct.push(at),
+                            _ if expr::is_list(attr.name, attr.form) => self.loc.direct.push(at),
+                            _ => {}
+                        }
+                        self.fmt.write::<E>(dst, 0, offset)?;
                         self.fmt.offset_size()
+                    }
+                    // List indices stay the same. Record which lists survived.
+                    DW_FORM_loclistx => {
+                        self.loc.indices.push(u32::try_from(v).ok()?);
+                        copy(dst, bytes)
+                    }
+                    DW_FORM_rnglistx => {
+                        self.rng.indices.push(u32::try_from(v).ok()?);
+                        copy(dst, bytes)
                     }
                     _ if !block.is_empty() => {
                         // The length prefix is part of the operand, but
@@ -567,7 +586,7 @@ impl<'a> Unit<'a> {
 }
 
 // All CU offsets are now known. Resolve references from both .debug_info
-// and .debug_loclists.
+// and .debug_loclists before comparing any lists for equality.
 fn fix_references<E: Target>(
     units: &mut [Unit],
     targets: &Offsets,
@@ -610,7 +629,7 @@ fn fix_references<E: Target>(
 
 fn collect_strings(units: &mut [Unit], mut strings: Strings) -> Option<Strings> {
     // A macro or line table with indexed strings still needs its original
-    // numbering. In this case we can still compact the DIEs.
+    // numbering. In this case we can still compact the DIEs and lists.
     let mut used = false;
     for u in units {
         if u.external_strings && u.str_base.is_some() {
@@ -780,5 +799,17 @@ pub(super) fn compact<E: Target>(
 
     write_abbreviations::<E>(abbrev, &mut units)?;
     fix_references::<E>(&mut units, &targets, &mut sec.loclists, info.prefix)?;
+    sec.loclists.ranges = lists::compact::<E>(
+        &mut sec.loclists.data,
+        sec.loclists.prefix,
+        Kind::Location,
+        units.iter_mut().map(|u| (&mut *u.data, &u.loc, u.fmt)),
+    )?;
+    sec.rnglists.ranges = lists::compact::<E>(
+        &mut sec.rnglists.data,
+        sec.rnglists.prefix,
+        Kind::Range,
+        units.iter_mut().map(|u| (&mut *u.data, &u.rng, u.fmt)),
+    )?;
     Some(map)
 }

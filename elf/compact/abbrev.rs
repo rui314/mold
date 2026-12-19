@@ -16,11 +16,13 @@ use std::ops::Range;
 pub(super) const DW_AT_sibling: u32 = 0x01;
 pub(super) const DW_AT_stmt_list: u32 = 0x10;
 pub(super) const DW_AT_const_value: u32 = 0x1c;
+pub(super) const DW_AT_start_scope: u32 = 0x2c;
 pub(super) const DW_AT_entry_pc: u32 = 0x52;
 pub(super) const DW_AT_macros: u32 = 0x79;
 pub(super) const DW_AT_loclists_base: u32 = 0x8c;
 pub(super) const DW_AT_GNU_macros: u32 = 0x2119;
 pub(super) const DW_AT_GNU_addr_base: u32 = 0x2133;
+pub(super) const DW_AT_GNU_locviews: u32 = 0x2137;
 pub(super) const DW_TAG_subprogram: u32 = 0x2e;
 pub(super) const DW_TAG_variable: u32 = 0x34;
 
