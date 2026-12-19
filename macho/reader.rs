@@ -1404,6 +1404,8 @@ fn collect_archive_members<E: Target>(
     if rc.force_load {
         ctx.force_loaded.insert(mf.name.clone());
     }
+    let alive = rc.force_load || all_load;
+    let load_objc = !alive && ctx.args.load_objc && !rc.autolinked;
     for entry in members(&mf.name, mf.data()) {
         let member = mf.member(&entry);
         if let Some(file) = member.thin_member {
@@ -1414,17 +1416,18 @@ fn collect_archive_members<E: Target>(
             input_files::warn_fat_missing_arch(ctx, member);
             continue;
         };
-        let alive = rc.force_load || all_load;
         match ty {
             FileType::LlvmBitcode => {
-                crate::lto::read_lto_object(ctx, member, alive, rc.hidden);
+                if let Some(i) = crate::lto::read_lto_object(ctx, member, alive, rc.hidden)
+                    && load_objc
+                    && crate::lto::has_objc(ctx, i)
+                {
+                    ctx.objs[i].is_reachable = true;
+                }
             }
             FileType::Object if is_foreign(ctx, member) => {}
             FileType::Object => {
-                let alive = alive
-                    || (ctx.args.load_objc
-                        && !rc.autolinked
-                        && input_files::has_objc_sections(member));
+                let alive = alive || (load_objc && input_files::has_objc_sections(member));
                 let priority = ctx.next_priority();
                 out.push(PendingObject { mf: member, alive, hidden: rc.hidden, priority });
             }

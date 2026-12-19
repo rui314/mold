@@ -59,6 +59,7 @@ pub struct Plugin {
     pub module_get_symbol_name: unsafe extern "C" fn(*mut c_void, u32) -> *const c_char,
     pub module_get_symbol_attribute: unsafe extern "C" fn(*mut c_void, u32) -> u32,
     pub module_get_target_triple: unsafe extern "C" fn(*mut c_void) -> *const c_char,
+    pub module_has_objc_category: unsafe extern "C" fn(*const c_void, usize) -> bool,
     pub codegen_create: unsafe extern "C" fn() -> *mut c_void,
     pub codegen_add_module: unsafe extern "C" fn(*mut c_void, *mut c_void) -> bool,
     pub codegen_set_pic_model: unsafe extern "C" fn(*mut c_void, u32) -> bool,
@@ -192,6 +193,7 @@ pub fn load_plugin(path: Option<&Path>) -> Plugin {
             module_get_symbol_name: dlsym(handle, c"lto_module_get_symbol_name"),
             module_get_symbol_attribute: dlsym(handle, c"lto_module_get_symbol_attribute"),
             module_get_target_triple: dlsym(handle, c"lto_module_get_target_triple"),
+            module_has_objc_category: dlsym(handle, c"lto_module_has_objc_category"),
             codegen_create: dlsym(handle, c"lto_codegen_create"),
             codegen_add_module: dlsym(handle, c"lto_codegen_add_module"),
             codegen_set_pic_model: dlsym(handle, c"lto_codegen_set_pic_model"),
@@ -817,6 +819,22 @@ pub fn read_lto_object<E: Target>(
     let is_thin = module_is_thin(&plugin, module);
     ctx.lto_modules.push(BitcodeModule { obj: obj_idx, handle: module, defined, is_thin });
     Some(obj_idx)
+}
+
+/// Whether -ObjC should load this bitcode member. A class defines an
+/// external symbol, but a category need not define any. Ask libLTO to
+/// look for category metadata only if we didn't already find a class.
+pub fn has_objc<E: Target>(ctx: &Context<E>, idx: usize) -> bool {
+    let obj = &ctx.objs[idx];
+    for (msym, &id) in obj.mach_syms.iter().zip(&obj.symbols) {
+        if msym.ty() == N_ABS && ctx.symbols[id].name().starts_with(b"_OBJC_CLASS_$_") {
+            return true;
+        }
+    }
+    let data = obj.mf.data();
+    let plugin = ctx.lto_plugin.as_ref().unwrap();
+    // SAFETY: data is the bitcode buffer the plugin just parsed.
+    unsafe { (plugin.module_has_objc_category)(data.as_ptr().cast(), data.len()) }
 }
 
 /// The MachSym an external symbol of a bitcode module stands for: an
