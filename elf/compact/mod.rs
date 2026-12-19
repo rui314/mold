@@ -34,6 +34,8 @@ pub(crate) use prefix::prepare;
 #[derive(Default)]
 struct AddressTable {
     base: Option<usize>,
+    // Map old indices to new ones. An empty map means identity.
+    map: Vec<u32>,
 }
 
 impl AddressTable {
@@ -379,6 +381,85 @@ mod tests {
         compact::<X86_64>(&mut s).unwrap();
         assert_eq!(s.info.data[s.info.ranges[0].clone()], unit(&[2, 3, 1, 3, 1, 2, 1, 1]));
         assert_eq!(&s.abbrev.data[..7], &[1, 0x0d, 0, 0x32, 0x0b, 0, 0]);
+    }
+
+    #[test]
+    fn big_endian_three_byte_indices() {
+        // Both indices are three bytes wide on input. Folding duplicate
+        // entries turns strx3(1) into strx(0) and addrx3(2) into addrx3(1).
+        let mut s = Sections {
+            info: section(vec![
+                0, 0, 0, 25, 0, 5, 1, 4, 0, 0, 0, 0, // DWARF32 CU header
+                1, 0, 0, 0, 8, 0, 0, 0, 8, // str_offsets_base, addr_base
+                2, 0, 0, 1, 0, 0, 2, 0, // name, low_pc, end of children
+            ]),
+            abbrev: section(vec![
+                1, 0x11, 1, 0x72, 0x17, 0x73, 0x17, 0, 0, // compile_unit
+                2, 0x2e, 0, 3, 0x27, 0x11, 0x2b, 0, 0, 0, // subprogram
+            ]),
+            str_offsets: section(vec![0, 0, 0, 12, 0, 5, 0, 0, 0, 0, 1, 2, 0, 0, 1, 2]),
+            string_size: 0x103,
+            addr: section(vec![
+                0, 0, 0, 16, 0, 5, 4, 0, // three addresses
+                0, 0, 0x10, 0, 0, 0, 0x10, 0, 0, 0, 0x20, 0,
+            ]),
+            ..Sections::default()
+        };
+        compact::<crate::arch::S390x>(&mut s).unwrap();
+        let data = &s.info.data[s.info.ranges[0].clone()];
+        assert_eq!(&data[..4], &[0, 0, 0, 23]);
+        assert_eq!(&data[21..], &[2, 0, 0, 0, 1, 0]);
+        assert_eq!(s.str_offsets.data, [0, 0, 0, 8, 0, 5, 0, 0, 0, 0, 1, 2]);
+    }
+
+    #[test]
+    fn remap_address_tables_and_preserve_expression_indices() {
+        fn addresses(values: &[u64]) -> Vec<u8> {
+            let mut table = (4 + 8 * values.len() as u32).to_le_bytes().to_vec();
+            table.extend([5, 0, 8, 0]);
+            for &value in values {
+                table.extend(value.to_le_bytes());
+            }
+            table
+        }
+
+        // DW_OP_addrx in the expression pins indices 0 and 1. The
+        // remaining duplicates can be folded. The DIE, range list and
+        // location list must all use index 2 for address 0x1000.
+        let first = unit(&[
+            1, 8, 0, 0, 0, 12, 0, 0, 0, 12, 0, 0, 0, 0, // CU
+            2, 2, 0xa1, 1, 5, // subprogram
+            4, 0, // variable
+        ]);
+        let second = unit(&[3, 72, 0, 0, 0, 1]);
+        let tail = addresses(&[0x2000, 0x3000]);
+        let mut s = Sections {
+            abbrev: section(vec![
+                1, 0x11, 1, 0x73, 0x17, 0x74, 0x17, // addr_base, rnglists_base
+                0x8c, 1, 0x17, 0x55, 0x23, 0, 0, // loclists_base, ranges
+                2, 0x2e, 0, 0x40, 0x18, 0x52, 0x29, 0, 0, // frame_base, entry_pc (addrx1)
+                3, 0x11, 1, 0xb3, 0x42, 0x17, 0x11, 0x1b, 0,
+                0, // GNU_addr_base, low_pc (addrx)
+                4, 0x34, 0, 2, 0x22, 0, 0, // variable: location (loclistx)
+                0,
+            ]),
+            info: section([first, second].concat()),
+            addr: section(
+                [addresses(&[0, 0, 0, 0, 0x1000, 0x1000, 0x1007]), tail.clone()].concat(),
+            ),
+            rnglists: section(vec![16, 0, 0, 0, 5, 0, 8, 0, 1, 0, 0, 0, 4, 0, 0, 0, 3, 5, 7, 0]),
+            loclists: section(vec![
+                18, 0, 0, 0, 5, 0, 8, 0, 1, 0, 0, 0, 4, 0, 0, 0, // header and one offset
+                2, 5, 6, 1, 0x50, 0, // DW_LLE_startx_endx, DW_OP_reg0
+            ]),
+            ..Sections::default()
+        };
+        compact::<X86_64>(&mut s).unwrap();
+        assert_eq!(s.addr.data, [addresses(&[0, 0, 0x1000, 0x1007]), tail].concat());
+        assert_eq!(&s.rnglists.data[16..], &[3, 2, 7, 0]);
+        assert_eq!(&s.loclists.data[16..], &[2, 2, 3, 1, 0x50, 0]);
+        assert_eq!(&s.info.data[s.info.ranges[0].clone()][26..], &[2, 2, 0xa1, 1, 2, 4, 0, 0]);
+        assert_eq!(&s.info.data[s.info.ranges[1].clone()], unit(&[3, 48, 0, 0, 0, 1]));
     }
 
     #[test]

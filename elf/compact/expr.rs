@@ -98,9 +98,10 @@ pub(super) fn scan<E: Target>(
     data: &[u8],
     addr_size: usize,
     fmt: Format,
+    last_addr: &mut u64,
     mut visit: impl FnMut(Reference) -> Option<()>,
 ) -> Option<bool> {
-    scan_expr::<E>(data, data.len(), addr_size, fmt, 0, &mut visit)
+    scan_expr::<E>(data, data.len(), addr_size, fmt, 0, last_addr, &mut visit)
 }
 
 // end is measured from the start of the caller's buffer. Subtracting
@@ -111,6 +112,7 @@ fn scan_expr<E: Target>(
     addr_size: usize,
     fmt: Format,
     depth: u8,
+    last_addr: &mut u64,
     visit: &mut dyn FnMut(Reference) -> Option<()>,
 ) -> Option<bool> {
     if depth > 32 {
@@ -132,7 +134,9 @@ fn scan_expr<E: Target>(
             }
             0xa1 | 0xa2 | 0xfb | 0xfc => {
                 storage = true; // addrx, constx and GNU variants
-                uleb(&mut p)?;
+                // Address indices in expressions keep their original
+                // encoding. Protect the table through the highest one.
+                *last_addr = (*last_addr).max(uleb(&mut p)?);
             }
             // Constants, stack indices, branch deltas and dereference sizes.
             0x08 | 0x09 | 0x15 | 0x94 | 0x95 => p = p.get(1..)?,
@@ -149,8 +153,15 @@ fn scan_expr<E: Target>(
                 let size = usize::try_from(uleb(&mut p)?).ok()?;
                 let block = take(&mut p, size)?;
                 if op != 0x9e {
-                    storage |=
-                        scan_expr::<E>(block, end - p.len(), addr_size, fmt, depth + 1, visit)?;
+                    storage |= scan_expr::<E>(
+                        block,
+                        end - p.len(),
+                        addr_size,
+                        fmt,
+                        depth + 1,
+                        last_addr,
+                        visit,
+                    )?;
                 }
             }
             // call2, call4 and GNU_parameter_ref have fixed-width CU offsets.
@@ -210,6 +221,7 @@ pub(super) fn scan_list<E: Target>(
     offset: usize,
     addr_size: usize,
     fmt: Format,
+    last_addr: &mut u64,
     mut visit: impl FnMut(Reference) -> Option<()>,
 ) -> Option<bool> {
     let mut p = data.get(offset..)?;
@@ -217,7 +229,15 @@ pub(super) fn scan_list<E: Target>(
     while *p.first()? != 0 {
         let expr = super::lists::entry(&mut p, addr_size, super::lists::Kind::Location)?;
         if !expr.is_empty() {
-            storage |= scan_expr::<E>(expr, data.len() - p.len(), addr_size, fmt, 0, &mut visit)?;
+            storage |= scan_expr::<E>(
+                expr,
+                data.len() - p.len(),
+                addr_size,
+                fmt,
+                0,
+                last_addr,
+                &mut visit,
+            )?;
         }
     }
     Some(storage)

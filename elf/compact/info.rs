@@ -48,6 +48,10 @@ struct Unit<'a> {
     // targets can be relative to either this CU or .debug_info.
     locations: Vec<Reference>,
     addresses: AddressTable,
+    // Removing an earlier entry would renumber address indices embedded
+    // in expressions. Keep all entries through the highest such index.
+    // u64::MAX keeps the whole table when we cannot inspect all uses.
+    last_fixed_addr: u64,
     // The list writers need to find base and offset fields in the
     // rewritten DIEs once they know the new positions of the lists.
     loc: Refs,
@@ -85,6 +89,7 @@ impl<'a> Unit<'a> {
         // Each bit marks a DIE that must survive. References from a
         // candidate for removal can wait until we know if it survives.
         let mut marked = Bitmap::new(len);
+        let last = &mut self.last_fixed_addr;
         let mut loc_base = None;
         let mut stmt_list = None;
         let mut depth = 0usize;
@@ -242,15 +247,16 @@ impl<'a> Unit<'a> {
                         }
                     }
                     _ if !block.is_empty() => {
-                        let storage = expr::scan::<E>(block, addr_size, self.fmt, |mut r| {
-                            if r.absolute {
-                                r.offset += offset;
-                                self.absolute.push(r);
-                            } else {
-                                marked.mark(r.value as u32)?;
-                            }
-                            Some(())
-                        })?;
+                        let storage =
+                            expr::scan::<E>(block, addr_size, self.fmt, last, |mut r| {
+                                if r.absolute {
+                                    r.offset += offset;
+                                    self.absolute.push(r);
+                                } else {
+                                    marked.mark(r.value as u32)?;
+                                }
+                                Some(())
+                            })?;
                         keep |= storage && decl.tag == DW_TAG_variable;
                     }
                     _ if expr::is_list(attr.name, attr.form) => {
@@ -258,10 +264,11 @@ impl<'a> Unit<'a> {
                         let off = if attr.form == DW_FORM_loclistx {
                             expr::list_offset::<E>(sec.lists, loc_base?, value, self.fmt)?
                         } else {
+                            *last = u64::MAX;
                             value
                         };
                         let storage =
-                            expr::scan_list::<E>(sec.lists, off, addr_size, self.fmt, |r| {
+                            expr::scan_list::<E>(sec.lists, off, addr_size, self.fmt, last, |r| {
                                 if !r.absolute {
                                     marked.mark(r.value as u32)?
                                 }
@@ -269,6 +276,20 @@ impl<'a> Unit<'a> {
                                 Some(())
                             })?;
                         keep |= storage && decl.tag == DW_TAG_variable;
+                    }
+                    // Never renumber direct or opaque list operands.
+                    DW_FORM_sec_offset
+                        if matches!(
+                            attr.name,
+                            DW_AT_start_scope | DW_AT_ranges | DW_AT_GNU_locviews
+                        ) =>
+                    {
+                        *last = u64::MAX
+                    }
+                    DW_FORM_block | DW_FORM_block1 | DW_FORM_block2 | DW_FORM_block4
+                        if attr.name != DW_AT_const_value =>
+                    {
+                        *last = u64::MAX
                     }
                     _ => {}
                 }
@@ -504,6 +525,17 @@ impl<'a> Unit<'a> {
                         });
                         size
                     }
+                    DW_FORM_addrx | DW_FORM_addrx1..=DW_FORM_addrx4
+                        if !self.addresses.map.is_empty() =>
+                    {
+                        let value = *self.addresses.map.get(usize::try_from(v).ok()?)?;
+                        if attr.output == DW_FORM_addrx {
+                            write_uleb(dst, value as u64)
+                        } else {
+                            write_uint::<E>(dst.get_mut(..bytes.len())?, value as u64);
+                            bytes.len()
+                        }
+                    }
                     DW_FORM_strx if shared.is_some() => {
                         // strp gives a .debug_str offset directly. For strx,
                         // look up the old index in the CU's remapped table.
@@ -524,6 +556,7 @@ impl<'a> Unit<'a> {
                         let at = pos as u32;
                         match attr.name {
                             DW_AT_str_offsets_base if shared.is_some() => offset = shared?.base,
+                            DW_AT_addr_base | DW_AT_GNU_addr_base => offset = self.addresses.base?,
                             DW_AT_stmt_list => offset = super::lookup(tables.line, offset)?,
                             DW_AT_rnglists_base => self.rng.set_base(at)?,
                             DW_AT_loclists_base => self.loc.set_base(at)?,
@@ -548,11 +581,17 @@ impl<'a> Unit<'a> {
                         // The length prefix is part of the operand, but
                         // expression offsets start at the first instruction.
                         let expr_start = pos + bytes.len() - block.len();
-                        expr::scan::<E>(block, addr_size, self.fmt, |mut r| {
-                            r.offset += expr_start;
-                            defer(r);
-                            Some(())
-                        })?;
+                        expr::scan::<E>(
+                            block,
+                            addr_size,
+                            self.fmt,
+                            &mut self.last_fixed_addr,
+                            |mut r| {
+                                r.offset += expr_start;
+                                defer(r);
+                                Some(())
+                            },
+                        )?;
                         copy(dst, bytes)
                     }
                     _ => copy(dst, bytes),
@@ -583,6 +622,68 @@ impl<'a> Unit<'a> {
         }
         self.fmt.set_length::<E>(self.data, pos)
     }
+}
+
+// Merge adjacent equal entries without assuming that address zero is dead.
+// Keep every index used by an expression unchanged, including operands
+// inside nested expressions and shared location lists.
+fn compact_addresses<E: Target>(
+    data: &mut Vec<u8>,
+    prefix: usize,
+    units: &mut [Unit],
+) -> Option<()> {
+    let mut users: Vec<_> = units
+        .iter_mut()
+        .filter_map(|u| {
+            let base = u.addresses.base?;
+            (base >= prefix).then_some((base, u))
+        })
+        .collect();
+    if users.is_empty() {
+        return Some(());
+    }
+    // DW_AT_addr_base points just past the contribution header. Match
+    // all CUs using each table as we walk .debug_addr in section order.
+    users.sort_unstable_by_key(|x| x.0);
+    let mut rest = users.as_mut_slice();
+    super::ranges::rewrite::<E>(data, prefix, |table, old, fmt, out| {
+        let header = fmt.len_size() + 4;
+        let w = super::address_size::<E>(&table[fmt.len_size()..])?;
+        let start = old + header;
+        let n = rest.partition_point(|x| x.0 <= start);
+        let group = rest.split_off_mut(..n)?;
+        for (base, u) in &mut *group {
+            if *base != start || u.addr_size != w {
+                return None;
+            }
+            u.addresses.base = Some(out.len() + header);
+        }
+        let input = &table[header..];
+        if !input.len().is_multiple_of(w) || input.len() / w > u32::MAX as usize {
+            return None;
+        }
+        // A shared table can move, but folding its entries would require
+        // a single index map that respects every CU's fixed indices.
+        let [(_, u)] = group else {
+            out.extend_from_slice(table);
+            return Some(());
+        };
+        out.extend_from_slice(&table[..header]);
+        let mut map = Vec::with_capacity(input.len() / w);
+        let mut next = 0;
+        for (i, a) in input.chunks_exact(w).enumerate() {
+            if i as u64 <= u.last_fixed_addr || !out.ends_with(a) {
+                out.extend_from_slice(a);
+                next += 1;
+            }
+            map.push(next - 1);
+        }
+        if map.len() > next as usize {
+            u.addresses.map = map;
+        }
+        Some(())
+    })?;
+    rest.is_empty().then_some(())
 }
 
 // All CU offsets are now known. Resolve references from both .debug_info
@@ -728,9 +829,11 @@ pub(super) fn compact<E: Target>(
 
     let strings = collect_strings(&mut units, strings);
     let mut offsets = Vec::new();
-    let strings = strings.and_then(|s| {
-        s.build::<E>(&mut sec.str_offsets.data, sec.str_offsets.prefix, &mut offsets)
-    });
+    let (addr, strings) = rayon::join(
+        || compact_addresses::<E>(&mut sec.addr.data, sec.addr.prefix, &mut units),
+        || strings?.build::<E>(&mut sec.str_offsets.data, sec.str_offsets.prefix, &mut offsets),
+    );
+    addr?;
     let tables = Tables { line, strings, offsets: &sec.str_offsets.data };
     units.par_iter_mut().try_for_each(|u| u.prepare(tables.strings.is_some()))?;
 
@@ -803,13 +906,15 @@ pub(super) fn compact<E: Target>(
         &mut sec.loclists.data,
         sec.loclists.prefix,
         Kind::Location,
-        units.iter_mut().map(|u| (&mut *u.data, &u.loc, u.fmt)),
+        &[],
+        units.iter_mut().map(|u| (&mut *u.data, &u.loc, &u.addresses, u.fmt)),
     )?;
     sec.rnglists.ranges = lists::compact::<E>(
         &mut sec.rnglists.data,
         sec.rnglists.prefix,
         Kind::Range,
-        units.iter_mut().map(|u| (&mut *u.data, &u.rng, u.fmt)),
+        &sec.addr.data,
+        units.iter_mut().map(|u| (&mut *u.data, &u.rng, &u.addresses, u.fmt)),
     )?;
     Some(map)
 }

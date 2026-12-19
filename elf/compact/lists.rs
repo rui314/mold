@@ -1,9 +1,11 @@
 //! A DW_FORM_loclistx or DW_FORM_rnglistx operand selects a slot in
 //! an offset table. By changing the slots we can share identical lists
-//! without renumbering indices in the DIEs.
-use super::{Format, byte, read32, take, uleb};
+//! without renumbering indices in the DIEs. Address indices inside the
+//! lists refer to .debug_addr and may need renumbering separately.
+use super::{AddressTable, Format, byte, read32, take, uleb};
 use crate::arch::Target;
 use crate::elf::*;
+use mold_common::leb128::write_uleb;
 use rayon::prelude::*;
 use std::ops::Range;
 
@@ -60,6 +62,10 @@ pub(super) struct Refs {
 }
 
 impl Refs {
+    fn needs_addr_remap(&self, addresses: &AddressTable) -> bool {
+        !self.indices.is_empty() && !addresses.map.is_empty()
+    }
+
     fn offset_fields(&self) -> impl Iterator<Item = u32> {
         self.base.into_iter().chain(self.direct.iter().copied())
     }
@@ -76,9 +82,70 @@ struct Table<'a, 'b> {
     start: usize,
     fmt: Format,
     bytes: &'a mut [u8],
-    users: Vec<&'b Refs>,
+    users: Vec<(&'b Refs, &'b AddressTable)>,
     direct: bool,
     new_start: usize,
+}
+
+fn read_addr_index(p: &mut &[u8], addresses: &AddressTable) -> Option<u64> {
+    let index = uleb(p)?;
+    if addresses.map.is_empty() {
+        return Some(index);
+    }
+    Some(*addresses.map.get(usize::try_from(index).ok()?)? as u64)
+}
+
+// The CU range list may still cover discarded functions after their
+// DIEs are gone. A startx_length entry does not change the base address.
+fn rewrite_list(
+    buf: &mut [u8],
+    width: usize,
+    kind: Kind,
+    addr: &[u8],
+    addresses: &AddressTable,
+) -> Option<usize> {
+    let len = buf.strip_suffix(&[0])?.len();
+    let mut src = 0;
+    let mut dst = 0;
+    while src < len {
+        let mut p = &buf[src..len];
+        entry(&mut p, width, kind)?;
+        let end = len - p.len();
+        let op = buf[src] as u32;
+        if matches!(op, DW_RLE_base_addressx | DW_RLE_startx_endx | DW_RLE_startx_length) {
+            let mut p = &buf[src + 1..end];
+            let first = read_addr_index(&mut p, addresses)?;
+            if kind == Kind::Range
+                && op == DW_RLE_startx_length
+                && addresses.is_dead(addr, first, width)?
+            {
+                src = end;
+                continue;
+            }
+            let last = if op == DW_RLE_startx_endx {
+                Some(read_addr_index(&mut p, addresses)?)
+            } else {
+                None
+            };
+
+            // Address indices never grow. Copy any remaining operands and
+            // the expression below without changing their encoding.
+            src = end - p.len();
+            buf[dst] = op as u8;
+            dst += 1;
+            dst += write_uleb(&mut buf[dst..src], first);
+            if let Some(last) = last {
+                dst += write_uleb(&mut buf[dst..src], last);
+            }
+        }
+        if dst != src {
+            buf.copy_within(src..end, dst);
+        }
+        dst += end - src;
+        src = end;
+    }
+    buf[dst] = 0;
+    Some(dst + 1)
 }
 
 // A slot can point into the preceding list. Walk to the terminator
@@ -92,8 +159,14 @@ fn check_list(bytes: &[u8], width: usize, kind: Kind) -> Option<()> {
 }
 
 impl Table<'_, '_> {
-    fn pack<E: Target>(&mut self, kind: Kind) -> Option<usize> {
-        let fallback = Some(self.bytes.len());
+    fn pack<E: Target>(&mut self, kind: Kind, addr: &[u8]) -> Option<usize> {
+        // Unsupported layouts can be kept verbatim unless their address
+        // indices changed. In that case we must abandon compaction.
+        let remap = self.users.iter().any(|(r, addresses)| r.needs_addr_remap(addresses));
+        let fallback = if remap { None } else { Some(self.bytes.len()) };
+        if remap && self.users.len() != 1 {
+            return None;
+        }
         // A direct reference may even point into the middle of a list.
         // Move such contributions intact, preserving all relative offsets.
         if self.direct || self.users.is_empty() {
@@ -116,7 +189,7 @@ impl Table<'_, '_> {
         // Several CUs can share this table. A slot is live if any
         // surviving DIE in any of those CUs still uses its index.
         let mut used = vec![false; n];
-        for &i in self.users.iter().flat_map(|r| &r.indices) {
+        for &i in self.users.iter().flat_map(|(r, _)| &r.indices) {
             *used.get_mut(i as usize)? = true;
         }
         // In the common case each slot owns the bytes up to the next
@@ -134,23 +207,35 @@ impl Table<'_, '_> {
             if end <= start || end > buf.len() {
                 return fallback;
             }
-            if live && check_list(&buf[start..end], width, kind).is_none() {
+            // When rewriting is mandatory, rewrite_list itself checks
+            // the contents. Otherwise preserve an unsupported table intact.
+            if live && !remap && check_list(&buf[start..end], width, kind).is_none() {
                 return fallback;
             }
             start = end;
         }
 
+        // A shared table can be interpreted with different address bases.
+        let rewrite = match self.users.as_slice() {
+            [(_, addresses)] if remap || (kind == Kind::Range && addresses.base.is_some()) => {
+                Some(*addresses)
+            }
+            _ => None,
+        };
         // A handful of recent lists captures most duplicates without a
         // hash table. All unused slots can share one end-of-list marker.
         let mut recent = [0..0, 0..0, 0..0, 0..0];
         let mut next = 0;
         let mut empty = None;
-        // Pack in slot order. Copying a list or reusing an earlier one
-        // keeps the write position behind the next unread list.
+        // Pack in slot order. Each list can only shrink, so the write
+        // position never passes the next unread list.
         let mut pos = n * stride;
         for (i, live) in used.into_iter().enumerate() {
             let a = offset(buf, i)?;
-            let b = offset(buf, i + 1)?;
+            let mut b = offset(buf, i + 1)?;
+            if live && let Some(addresses) = rewrite {
+                b = a + rewrite_list(&mut buf[a..b], width, kind, addr, addresses)?;
+            }
             let dst = if !live {
                 *empty.get_or_insert_with(|| {
                     let begin = pos;
@@ -182,10 +267,14 @@ pub(super) fn compact<'a, E: Target>(
     data: &mut [u8],
     prefix: usize,
     kind: Kind,
-    users: impl Iterator<Item = (&'a mut [u8], &'a Refs, Format)>,
+    addr: &[u8],
+    users: impl Iterator<Item = (&'a mut [u8], &'a Refs, &'a AddressTable, Format)>,
 ) -> Option<Vec<Range<usize>>> {
     let mut units: Vec<_> = users.collect();
-    if data.len() == prefix || units.iter().all(|(_, r, _)| r.base.is_none()) {
+    if data.len() == prefix || units.iter().all(|(_, r, _, _)| r.base.is_none()) {
+        if units.iter().any(|(_, r, addresses, _)| r.needs_addr_remap(addresses)) {
+            return None;
+        }
         return Some(vec![]);
     }
     let len = data.len();
@@ -197,13 +286,16 @@ pub(super) fn compact<'a, E: Target>(
         let bytes = rest.split_off_mut(..size)?;
         tables.push(Table { start, fmt, bytes, ..Table::default() });
     }
-    for (cu, r, fmt) in &units {
+    for (cu, r, addresses, fmt) in &units {
         if r.base.is_none() && !r.indices.is_empty() {
             return None;
         }
         for at in r.offset_fields() {
             let old = fmt.read::<E>(cu, at as usize)?;
             if old < prefix {
+                if Some(at) == r.base && r.needs_addr_remap(addresses) {
+                    return None;
+                }
                 continue;
             }
             let i = tables.partition_point(|t| t.start <= old) - 1;
@@ -212,7 +304,7 @@ pub(super) fn compact<'a, E: Target>(
                 if table.fmt != *fmt || old != table.start + fmt.len_size() + 8 {
                     return None;
                 }
-                table.users.push(r);
+                table.users.push((r, addresses));
             } else {
                 if old >= len {
                     return None;
@@ -222,7 +314,8 @@ pub(super) fn compact<'a, E: Target>(
         }
     }
 
-    let sizes = tables.par_iter_mut().map(|t| t.pack::<E>(kind)).collect::<Option<Vec<_>>>()?;
+    let sizes =
+        tables.par_iter_mut().map(|t| t.pack::<E>(kind, addr)).collect::<Option<Vec<_>>>()?;
     // Each worker used the beginning of its original slice. Assign final
     // section offsets now and let the output writer skip the unused tails.
     let mut ranges = Vec::with_capacity(tables.len() + 1);
@@ -240,7 +333,7 @@ pub(super) fn compact<'a, E: Target>(
     }
     // A base always follows the header, and a direct reference kept its
     // entire contribution intact. Both move by the contribution's delta.
-    for (cu, r, fmt) in &mut units {
+    for (cu, r, _, fmt) in &mut units {
         for at in r.offset_fields() {
             let at = at as usize;
             let old = fmt.read::<E>(cu, at)?;
@@ -289,12 +382,14 @@ mod tests {
         let first = Refs { base: Some(0), indices: vec![0], ..Refs::default() };
         let second = Refs { base: Some(0), indices: vec![2], ..Refs::default() };
         let third = Refs { base: Some(0), indices: vec![1], direct: vec![4] };
+        let addresses = AddressTable::default();
         let refs = [
-            (x.as_mut_slice(), &first, Format::Dwarf32),
-            (y.as_mut_slice(), &second, Format::Dwarf32),
-            (z.as_mut_slice(), &third, Format::Dwarf32),
+            (x.as_mut_slice(), &first, &addresses, Format::Dwarf32),
+            (y.as_mut_slice(), &second, &addresses, Format::Dwarf32),
+            (z.as_mut_slice(), &third, &addresses, Format::Dwarf32),
         ];
-        let ranges = compact::<X86_64>(&mut data, 1, Kind::Location, refs.into_iter()).unwrap();
+        let ranges =
+            compact::<X86_64>(&mut data, 1, Kind::Location, &[], refs.into_iter()).unwrap();
         let out: Vec<_> = ranges.iter().flat_map(|r| data[r.clone()].iter().copied()).collect();
         let new = table(&[16, 20, 16, 20], &[5, 1, 0x50, 0, 0]);
         let dest = 1 + new.len() as u32;
@@ -302,6 +397,19 @@ mod tests {
         assert_eq!(read32::<X86_64>(&x, 0), Some(13));
         assert_eq!(read32::<X86_64>(&z, 0), Some(dest + 12));
         assert_eq!(read32::<X86_64>(&z, 4), Some(dest + 20));
+    }
+
+    #[test]
+    fn remove_discarded_indexed_ranges() {
+        let mut data = table(&[8, 15], &[3, 0, 6, 3, 1, 7, 0, 3, 0, 1, 0]);
+        let mut addr = vec![0; 16];
+        addr.extend(0x1000u64.to_le_bytes());
+        let refs = Refs { indices: vec![0, 1], ..Refs::default() };
+        let addresses = AddressTable { base: Some(8), ..AddressTable::default() };
+        let mut t = Table { bytes: &mut data, ..Table::default() };
+        t.users.push((&refs, &addresses));
+        let size = t.pack::<X86_64>(Kind::Range, &addr).unwrap();
+        assert_eq!(&data[..size], table(&[8, 12], &[3, 1, 7, 0, 0]));
     }
 
     #[test]
@@ -321,13 +429,14 @@ mod tests {
         let fmt = Format::Dwarf64;
         let refs = Refs { indices: vec![0, 1], ..Refs::default() };
         let mut t = Table { fmt, bytes: &mut data, ..Table::default() };
-        t.users.push(&refs);
-        let size = t.pack::<X86_64>(Kind::Location).unwrap();
+        let addresses = AddressTable::default();
+        t.users.push((&refs, &addresses));
+        let size = t.pack::<X86_64>(Kind::Location, &[]).unwrap();
         let out = &data[..size];
         assert_eq!(out.len(), 48);
         let start = expr::list_offset::<X86_64>(out, 20, 1, fmt).unwrap();
         let mut targets = vec![];
-        expr::scan_list::<X86_64>(out, start, 4, fmt, |r| {
+        expr::scan_list::<X86_64>(out, start, 4, fmt, &mut 0, |r| {
             targets.push((r.offset, r.value, r.size));
             Some(())
         })
@@ -343,8 +452,9 @@ mod tests {
         let before = data.clone();
         let refs = Refs { indices: vec![0], ..Refs::default() };
         let mut t = Table { bytes: &mut data, ..Table::default() };
-        t.users.push(&refs);
-        assert_eq!(t.pack::<X86_64>(Kind::Range), Some(before.len()));
+        let addresses = AddressTable::default();
+        t.users.push((&refs, &addresses));
+        assert_eq!(t.pack::<X86_64>(Kind::Range, &[]), Some(before.len()));
         assert_eq!(data, before);
     }
 }
