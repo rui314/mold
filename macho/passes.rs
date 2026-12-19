@@ -3690,9 +3690,12 @@ pub fn sort_section_members<E: Target>(ctx: &mut Context<E>) {
 /// says to take the object's own name, lto.o. -order_file_statistics
 /// reports the lines that name nothing.
 fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     if ctx.args.order_files.is_empty() {
         return None;
     }
+    let _t = ctx.timer("order_file_ranks");
     let entries = read_order_files(ctx);
     // A name's lines, as (object, rank).
     type Lines<'a> = Vec<(Option<&'a [u8]>, u64)>;
@@ -3706,18 +3709,25 @@ fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
     } else {
         hashbrown::HashMap::new()
     };
-    let mut ranks = vec![u64::MAX; ctx.isecs.len()];
-    let mut found = vec![false; entries.len()];
-    for sym in &ctx.symbols.syms {
+
+    // Several symbols can name the same subsection, and one line
+    // can match local symbols in several objects. The earliest line
+    // wins, but every matching line counts for -order_file_statistics.
+    let ranks: Vec<_> = (0..ctx.isecs.len()).map(|_| AtomicU64::new(u64::MAX)).collect();
+    let found = ctx
+        .args
+        .order_file_statistics
+        .then(|| (0..entries.len()).map(|_| AtomicBool::new(false)).collect::<Vec<_>>());
+    ctx.symbols.syms.par_iter().for_each(|sym| {
         let (Some(FileId::Obj(obj)), Some(isec)) = (sym.file(), sym.input_section()) else {
-            continue;
+            return;
         };
         let Some(lines) = rank_of.get(sym.name()) else {
-            continue;
+            return;
         };
         let isec = ctx.isecs.resolve(isec as usize);
         if !ctx.isecs[isec].is_alive() {
-            continue;
+            return;
         }
         let mut obj = obj as usize;
         if ctx.objs[obj].origin == ObjectOrigin::LtoOutput
@@ -3727,14 +3737,17 @@ fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
         }
         let leaf = ctx.objs[obj].mf.name.file_name().map_or(&[][..], |f| f.as_encoded_bytes());
         for &(_, rank) in lines.iter().filter(|(file, _)| file.is_none_or(|f| leaf == f)) {
-            ranks[isec] = ranks[isec].min(rank);
-            found[rank as usize] = true;
+            ranks[isec].fetch_min(rank, Ordering::Relaxed);
+            if let Some(found) = &found {
+                found[rank as usize].store(true, Ordering::Relaxed);
+            }
         }
-    }
-    if ctx.args.order_file_statistics {
+    });
+    if let Some(found) = found {
+        let found: Vec<_> = found.into_iter().map(AtomicBool::into_inner).collect();
         report_order_file_statistics(&entries, &found);
     }
-    Some(ranks)
+    Some(ranks.into_iter().map(AtomicU64::into_inner).collect())
 }
 
 /// A line of the -order_file lists: [arch:][object-file:]symbol. An

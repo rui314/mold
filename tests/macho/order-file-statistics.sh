@@ -51,7 +51,10 @@ grep -q 'only 4 out of 8 order_file symbols were applicable' $t/log2
 LD_PRINT_ORDER_FILE_STATISTICS=1 link 2> $t/log3
 grep -q 'only 4 out of 8 order_file symbols were applicable' $t/log3
 
-# Every line naming a symbol, nothing is reported.
-printf '_fa\n_main\n' > $t/order
-link -Wl,-order_file_statistics 2> $t/log4
+# An alias and its target name the same subsection. The first line
+# determines its position, but both lines count as matches.
+printf '_fa_alias\n_main\n_fa\n' > $t/order
+link -Wl,-alias,_fa,_fa_alias,-u,_fa_alias,-order_file_statistics 2> $t/log4
 not grep -q warning: $t/log4
+nm -n $t/exe | awk '/ (_fa|_main)$/ { print $NF }' > $t/names
+printf '_fa\n_main\n' | diff - $t/names
