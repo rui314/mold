@@ -3,6 +3,8 @@
 //! are made to scratch buffers, committed together only on success.
 #![allow(non_upper_case_globals)]
 
+mod expr;
+mod lists;
 mod output;
 mod prefix;
 
@@ -63,8 +65,23 @@ impl Sections {
     }
 }
 
+fn take<'a>(data: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    data.split_off(..n)
+}
+
+fn byte(data: &mut &[u8]) -> Option<u8> {
+    data.split_off_first().copied()
+}
+
 fn read32<E: Target>(data: &[u8], offset: usize) -> Option<u32> {
     Some(E::read_u32(data.get(offset..)?.get(..4)?))
+}
+
+// The DWARF 5 line, address and list tables start with a version,
+// address size and segment selector size after the initial length.
+fn address_size<E: Target>(body: &[u8]) -> Option<usize> {
+    let [_, _, width @ (4 | 8), 0] = body.get(..4)? else { return None };
+    (E::read_u16(body) == 5).then_some(*width as usize)
 }
 
 // A contribution's format controls its section offsets and initial
@@ -122,4 +139,26 @@ fn unit_size<E: Target>(data: &[u8]) -> Option<(Format, usize)> {
         && body[2] == crate::elf::DW_UT_compile as u8
         && matches!(body[3], 4 | 8))
     .then_some((fmt, size))
+}
+
+// A malformed or unsupported input must allow the ordinary linker to
+// emit its original contents. In particular, do not unwrap a short read.
+#[inline]
+fn uleb(data: &mut &[u8]) -> Option<u64> {
+    let first = byte(data)?;
+    if first < 128 {
+        return Some(first as u64);
+    }
+    let mut n = (first & 127) as u64;
+    for shift in (7..64).step_by(7) {
+        let b = byte(data)?;
+        if shift == 63 && b > 1 {
+            return None;
+        }
+        n |= ((b & 127) as u64) << shift;
+        if b < 128 {
+            return Some(n);
+        }
+    }
+    None
 }
