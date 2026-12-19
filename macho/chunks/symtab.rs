@@ -34,6 +34,7 @@ use crate::context::Context;
 use crate::input_files::{
     FileId, LocalSymbol, ObjectFile, SymtabBlock, should_write_to_local_symtab,
 };
+use crate::input_sections::InputSection;
 use crate::macho::*;
 use crate::symbol::{Symbol, SymbolId};
 
@@ -256,8 +257,8 @@ impl StabPlan {
                 }
                 ent.value.set(addr.1);
             }
-            // A nameless entry gets the empty string after the string
-            // table's leading space.
+            // The string table starts " \0". Offset 0 would name a
+            // closing N_SO " " and lldb would miss the unit's end.
             ent.stroff.set(match stab.shared_strx(strx_of) {
                 Some(strx) => strx,
                 None if stab.name.is_empty() => 1,
@@ -359,7 +360,7 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
     if !obj.is_reachable {
         return StabPlan::default();
     }
-    if obj.mach_syms.iter().any(|n| n.n_type == N_OSO) {
+    if obj.mach_syms[obj.local_range()].iter().any(|n| n.n_type == N_OSO) {
         return copy_object_stabs(ctx, obj_idx);
     }
     if !obj.has_debug_info {
@@ -371,7 +372,8 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
     // unit's notes by address instead, but no reader depends on that:
     // dsymutil and lldb map each unit's notes by name, and an N_FUN pair
     // stays together either way.
-    for (msym, &sym_id) in obj.mach_syms.iter().zip(&obj.symbols) {
+    for (i, msym) in obj.mach_syms.iter().enumerate() {
+        let sym_id = obj.symbols[i];
         let sym = &ctx.symbols[sym_id];
         // A tentative definition gets its note in each object that
         // declares it. A global with an assembler-local name (Swift's
@@ -384,7 +386,7 @@ fn plan_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize, cwd: &Path) ->
         {
             continue;
         }
-        plan.syms.extend(symbol_stabs(ctx, obj, sym_id, msym, common));
+        plan.syms.extend(symbol_stabs(ctx, obj, i, common));
     }
     // An N_OSO makes dsymutil open the file even when it has no
     // symbols to map. Avoid that, and reading its DWARF here, too.
@@ -432,14 +434,19 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
     }
     let mut skip_size = false;
     let mut unit_start = None;
-    for (msym, &sym_id) in obj.mach_syms.iter().zip(&obj.symbols) {
+    // N_BNSYM, N_FUN and N_ENSYM carry the same address. Translate it
+    // once, including when the whole function was discarded.
+    let mut last_input = (0, 0);
+    let mut last_output = None;
+    for i in obj.local_range() {
+        let msym = &obj.mach_syms[i];
         // Only -add_ast_path on this link supplies Swift modules.
         // An earlier link's paths may no longer exist.
         if !msym.is_stab() || msym.n_type == N_AST {
             continue;
         }
         let mut ent = *msym;
-        let name = ctx.symbols[sym_id].name();
+        let name = ctx.symbols[obj.symbols[i]].name();
         if msym.n_type == N_SO {
             if name.is_empty() {
                 // ld-prime's -r outputs start with a closing N_SO.
@@ -454,11 +461,6 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
                 unit_start.get_or_insert(out.len());
             }
         }
-        // The string table starts " \0": offset 1 is the empty
-        // name (a closing N_SO, an N_FUN size entry); offset 0
-        // would read as the name " ", and lldb then never sees
-        // the unit's end.
-        ent.stroff.set(if name.is_empty() { 1 } else { 0 });
         // -reproducible (or ZERO_AR_DATE) zeroes the modification time
         // the earlier link wrote, as it does an object's own.
         if msym.n_type == N_OSO && ctx.args.zero_ar_date {
@@ -469,15 +471,23 @@ fn copy_object_stabs<E: Target>(ctx: &Context<E>, obj_idx: usize) -> StabPlan {
             continue;
         }
         if addressed(msym) {
-            let Some((isec, off)) = noted_subsec(ctx, obj, msym.sect, msym.value.get()) else {
+            let (sect, addr) = (msym.sect, msym.value.get());
+            if last_input != (sect, addr) {
+                last_input = (sect, addr);
+                last_output =
+                    obj.find_symbol_subsec(&ctx.isecs, sect, addr).and_then(|(id, off)| {
+                        let isec = noted_subsec(ctx, id)?;
+                        Some((isec.sect_idx(ctx), isec.addr(ctx) + off))
+                    });
+            }
+            let Some((sect, addr)) = last_output else {
                 // Dead code: drop the note, and a function's size
                 // entry with it.
                 skip_size = msym.n_type == N_FUN;
                 continue;
             };
-            let isec = &ctx.isecs[isec];
-            ent.value.set(isec.addr(ctx) + off);
-            ent.sect = isec.sect_idx(ctx);
+            ent.value.set(addr);
+            ent.sect = sect;
         } else if msym.n_type == N_FUN && skip_size {
             skip_size = false;
             continue;
@@ -530,29 +540,21 @@ fn copy_global_stab<E: Target>(
         }
         0
     } else {
-        let (isec, _) = noted_subsec(ctx, obj, msym.sect, msym.value.get())?;
-        ctx.isecs[isec].sect_idx(ctx)
+        let (isec, _) = obj.symbol_subsec(&ctx.isecs, i)?;
+        noted_subsec(ctx, isec)?.sect_idx(ctx)
     };
     let ent = MachSym { n_type: N_STSYM, sect, ..ent };
     Some(Stab { name, ent, value_of: Some(id), name_of: Some(id) })
 }
 
-/// The live subsection holding an object's symbol or note at
-/// `sect`/`value`, with the offset in it, unless it was coalesced
-/// away (see is_coalesced_away): ld-prime notes the survivor's
-/// symbols only.
-fn noted_subsec<E: Target>(
-    ctx: &Context<E>,
-    obj: &ObjectFile,
-    sect: u8,
-    value: u64,
-) -> Option<(usize, u64)> {
-    let (isec, off) = obj.find_symbol_subsec(&ctx.isecs, sect, value)?;
+/// The live subsection holding a symbol or note, unless it was
+/// coalesced away. ld-prime notes the survivor's symbols only.
+fn noted_subsec<E: Target>(ctx: &Context<E>, isec: usize) -> Option<&InputSection> {
     if is_coalesced_away(ctx, isec) {
         return None;
     }
-    let isec = ctx.isecs.resolve(isec);
-    ctx.isecs[isec].is_alive().then_some((isec, off))
+    let isec = &ctx.isecs[ctx.isecs.resolve(isec)];
+    isec.is_alive().then_some(isec)
 }
 
 /// Whether a subsection gave way to another input's copy: a weak
@@ -658,10 +660,11 @@ pub(crate) fn object_stabs_opening<E: Target>(
 fn symbol_stabs<E: Target>(
     ctx: &Context<E>,
     obj: &ObjectFile,
-    sym_id: SymbolId,
-    msym: &MachSym,
+    i: usize,
     common: bool,
 ) -> Option<SymbolStabs> {
+    let msym = &obj.mach_syms[i];
+    let sym_id = obj.symbols[i];
     let sym = &ctx.symbols[sym_id];
     let global = SymbolStabs { sym: sym_id, size: 0, sect: 0, n_type: N_GSYM };
     let Some(isec) = sym.input_section().map(|i| i as usize) else {
@@ -669,8 +672,9 @@ fn symbol_stabs<E: Target>(
     };
     // The symbol has moved to the survivor if its subsection was
     // coalesced away; its own is the one to look at.
-    if msym.ty() == N_SECT && noted_subsec(ctx, obj, msym.sect, msym.value.get()).is_none() {
-        return None;
+    if msym.ty() == N_SECT {
+        let (original, _) = obj.symbol_subsec(&ctx.isecs, i)?;
+        noted_subsec(ctx, original)?;
     }
     let isec = &ctx.isecs[ctx.isecs.resolve(isec)];
     let hdr = isec.hdr(&ctx.objs[isec.file as usize]);
