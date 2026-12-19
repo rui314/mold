@@ -707,12 +707,14 @@ fn plan_local_symbols<E: Target>(ctx: &Context<E>, pexts: &[usize]) -> Vec<Named
     }
     let per_obj: Vec<Vec<LocalSymbol>> =
         ctx.objs.par_iter().enumerate().map(|(i, obj)| obj.populate_symtab(ctx, i)).collect();
-    let mut ents: Vec<NamedEntry> = Vec::with_capacity(per_obj.iter().map(Vec::len).sum());
+    let synthetic = linker_locals(ctx);
+    let nlocals = per_obj.iter().map(Vec::len).sum::<usize>();
+    let mut ents = Vec::with_capacity(nlocals + pexts.len() + synthetic.len());
     ents.extend(per_obj.into_iter().flatten().map(|l| (l.name, l.msym, l.sym)));
 
     // Private external symbols resolve globally but appear as locals
     // (with N_PEXT still set) in the output.
-    for &i in pexts {
+    ents.par_extend(pexts.par_iter().map(|&i| {
         let sym = &ctx.symbols[i];
         let id = Some(i as SymbolId);
         let (ent, id) = match (sym.file(), sym.input_section()) {
@@ -728,9 +730,9 @@ fn plan_local_symbols<E: Target>(ctx: &Context<E>, pexts: &[usize]) -> Vec<Named
         };
         // A demoted weak definition keeps N_WEAK_DEF.
         let desc = if sym.is_weak_def() { N_WEAK_DEF } else { 0 };
-        ents.push((local_symbol_name(sym.name()), MachSym { desc: U16::new(desc), ..ent }, id));
-    }
-    ents.extend(linker_locals(ctx));
+        (local_symbol_name(sym.name()), MachSym { desc: U16::new(desc), ..ent }, id)
+    }));
+    ents.extend(synthetic);
     ents
 }
 
