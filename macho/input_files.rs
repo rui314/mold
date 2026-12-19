@@ -748,29 +748,22 @@ macro_rules! subsec_lookups {
         ) -> Option<(usize, u64)> {
             let subsecs = &self.subsecs;
             let end = subsecs.partition_point(|&id| isecs[id as usize].input_addr as u64 <= addr);
-            symbol_subsec_before(isecs, &subsecs[..end], sect, addr)
+            let shndx = u32::from(sect).wrapping_sub(1);
+            // Skip empty sections that start at the same address.
+            let &id = subsecs[..end].iter().rev().find(|&&id| isecs[id as usize].shndx == shndx)?;
+            let id = id as usize;
+            Some((id, symbol_offset(&isecs[id], addr)?))
         }
     };
 }
 
-/// find_symbol_subsec's answer from `before`, the object's subsections
-/// that start at or before `addr`.
-fn symbol_subsec_before(
-    isecs: &[InputSection],
-    before: &[crate::input_sections::InputSectionId],
-    sect: u8,
-    addr: u64,
-) -> Option<(usize, u64)> {
-    let shndx = u32::from(sect).wrapping_sub(1);
-    // The nearest subsection of the section starting at or before
-    // `addr`; any in between belong to empty sections at that address.
-    let id = before.iter().rev().map(|&id| id as usize).find(|&id| isecs[id].shndx == shndx)?;
-    let isec = &isecs[id];
-    // A label may sit at a section's end, except in one of fixed-size
-    // records, where it names no record: ld-prime ignores it, and a
-    // relocation to it fails as one to an undefined symbol.
-    let end = isec.input_addr as u64 + isec.size as u64;
-    (addr < end || (addr == end && !isec.is_record())).then(|| (id, addr - isec.input_addr as u64))
+/// A label may sit at a section's end, except in one of fixed-size
+/// records, where it names no record and a relocation to it fails as
+/// one to an undefined symbol.
+fn symbol_offset(isec: &InputSection, addr: u64) -> Option<u64> {
+    let offset = addr - isec.input_addr as u64;
+    let size = isec.size as u64;
+    (offset < size || (offset == size && !isec.is_record())).then_some(offset)
 }
 
 /// A dynamic library, from a .tbd stub or a dylib binary.
@@ -1574,7 +1567,7 @@ pub fn stage_object<E: Target>(
     obj.read_relocations::<E>(&bare, &sect_isecs);
     obj.check_init_pointers();
     obj.parse_unwind_info::<E>(kept_fdes);
-    obj.find_symbol_subsecs();
+    obj.find_symbol_subsecs(&sect_isecs);
     obj
 }
 
@@ -1857,22 +1850,24 @@ impl StagedObject {
     /// mold's resolve_symbol takes it), but a Mach-O symbol names a
     /// section that symbols split into subsections, and its own one
     /// takes a search (see find_symbol_subsec).
-    fn find_symbol_subsecs(&mut self) {
-        // The subsections' addresses in a row of their own, which the
-        // searches go through rather than the subsections themselves.
-        let addrs: Vec<u32> =
-            self.subsecs.iter().map(|&id| self.isecs[id as usize].input_addr).collect();
-        self.sym_subsecs = (self.mach_syms.iter())
-            .map(|msym| {
-                if msym.is_stab() || msym.ty() != N_SECT {
-                    return crate::symbol::NONE;
-                }
-                let end = addrs.partition_point(|&a| a as u64 <= msym.value.get());
-                let before = &self.subsecs[..end];
-                symbol_subsec_before(&self.isecs, before, msym.sect, msym.value.get())
-                    .map_or(crate::symbol::NONE, |(id, _)| id as u32)
-            })
-            .collect();
+    fn find_symbol_subsecs(&mut self, sect_isecs: &[std::ops::Range<usize>]) {
+        // Search only within the symbol's section. In particular, a
+        // discarded section has an empty range, so each of its labels
+        // takes constant time even in an object with many subsections.
+        let addrs: Vec<u32> = self.isecs.iter().map(|s| s.input_addr).collect();
+        let find = |msym: &MachSym| -> Option<u32> {
+            if msym.is_stab() || msym.ty() != N_SECT {
+                return None;
+            }
+            let range = sect_isecs.get(usize::from(msym.sect).wrapping_sub(1))?;
+            let addr = msym.value.get();
+            let n = addrs[range.clone()].partition_point(|&a| a as u64 <= addr);
+            let id = range.start + n.checked_sub(1)?;
+            symbol_offset(&self.isecs[id], addr)?;
+            Some(id as u32)
+        };
+        self.sym_subsecs =
+            self.mach_syms.iter().map(|s| find(s).unwrap_or(crate::symbol::NONE)).collect();
     }
 
     /// Records each symbol's name, and for an external symbol the hash
