@@ -3,6 +3,7 @@
 //! are made to scratch buffers, committed together only on success.
 #![allow(non_upper_case_globals)]
 
+mod abbrev;
 mod expr;
 mod lists;
 mod output;
@@ -10,6 +11,7 @@ mod prefix;
 
 use crate::arch::Target;
 use crate::chunks::OutputSectionId;
+use mold_common::leb128::encode_uleb as write_uleb;
 use std::ops::Range;
 
 // Scratch space for one debug section. output::load writes the relocated
