@@ -21,6 +21,68 @@ use crate::context::Context;
 use crate::macho::*;
 use crate::reader::under_root;
 
+const HELP: &str = "Usage: ld64.mold [options] file...
+
+Target and output
+  -arch ARCH                  Set the target architecture
+  -platform_version OS MIN SDK
+                              Set the platform, minimum OS and SDK versions
+  -syslibroot DIR             Search for libraries and frameworks under DIR
+  -o FILE                     Set the output file name (default a.out)
+  -execute                    Create an executable (default)
+  -dylib                      Create a dynamic library
+  -bundle                     Create a loadable bundle
+  -r                          Combine inputs into a relocatable object
+  -e SYMBOL                   Set the entry point
+  -install_name NAME          Set the install name of a dynamic library
+  -rpath DIR                  Add a runtime search path
+  -adhoc_codesign             Sign the output with an ad hoc signature
+
+Inputs and libraries
+  @FILE                       Read command line arguments from FILE
+  -filelist FILE[,DIR]        Read input paths from FILE, one per line
+  -L DIR                      Add a library search path
+  -lNAME                      Link the library named NAME
+  -F DIR                      Add a framework search path
+  -framework NAME             Link a framework
+  -all_load                   Load every member of each archive
+  -force_load FILE            Load every member of one archive
+  -ObjC                       Load archive members defining Objective-C classes
+                              or categories
+  -lto_library FILE           Load libLTO from FILE
+  -object_path_lto PATH       Keep compiled LTO objects at PATH
+  -cache_path_lto DIR         Cache ThinLTO objects in DIR
+
+Symbols and layout
+  -u SYMBOL                   Require a definition of SYMBOL
+  -alias SYMBOL NAME          Add NAME as an alias of SYMBOL
+  -exported_symbols_list FILE Export only the symbols listed in FILE
+  -unexported_symbols_list FILE
+                              Hide the symbols listed in FILE
+  -dead_strip                 Remove unreachable code and data
+  -dead_strip_dylibs          Remove unused dynamic library dependencies
+  -no_deduplicate             Disable identical function folding
+  -order_file FILE            Lay out symbols in the order given by FILE
+  -S                          Strip debug information
+  -x                          Strip local symbols
+
+Diagnostics and linker options
+  -help, --help               Show this help and exit
+  --version                   Print the mold version and exit
+  -v                          Print the version and supported architectures
+  -version_details            Print version information as JSON
+  -fatal_warnings             Treat warnings as errors
+  -t                          List input files
+  -map FILE                   Write a link map
+  -why_load                   Explain why archive members were loaded
+  -why_live SYMBOL            Explain why -dead_strip kept SYMBOL
+  --print-dependencies        List symbol references between files
+  -print_statistics, --perf   Report pass timings, input counts and output size
+  --thread-count N, --threads=N
+                              Use N linker workers
+  --threads, --no-threads     Use the default worker count or a single worker
+  --fork, --no-fork           Run the link in a child or the current process";
+
 /// The Apple ld64 version whose command line this linker implements,
 /// reported by -version_details. Xcode passes flags according to this
 /// number (Xcode 26.6 ships ld-1267).
@@ -2519,8 +2581,12 @@ pub fn parse_args(
             b"-w" => mold_common::error::set_suppress_warnings(true),
             b"-fatal_warnings" => mold_common::error::set_fatal_warnings(true),
             b"-demangle" => args.demangle = true,
-            b"-help" => {
-                out!("Usage: ld64.mold [options] file...");
+            b"-help" | b"--help" => {
+                out!("{HELP}");
+                mold_common::error::exit_after_cleanup(0);
+            }
+            b"--version" => {
+                out!("{}", *VERSION_BANNER);
                 mold_common::error::exit_after_cleanup(0);
             }
             b"-v" => args.verbose = true,

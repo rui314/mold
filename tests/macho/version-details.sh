@@ -7,14 +7,18 @@ banner='^mold-macho \|PROGRAM:ld'
 $mold -v 2> $t/v.txt
 grep "$banner" $t/v.txt
 
-# A version probe such as is_mold can close its pipe as soon as it
-# sees the first line. Make the early close deterministic.
 if grep -q '^mold-macho ' $t/v.txt; then
+  # As in the ELF linker, --version writes to stdout and never links.
+  $mold --version $t/missing.o > $t/version
+  head -1 $t/v.txt | diff -u - $t/version
+
+  # A probe such as is_mold can close its pipe as soon as it sees
+  # the first line. Make the early close deterministic.
   python3 - "$mold" <<'EOF'
 import os, subprocess, sys
 r, w = os.pipe()
 os.close(r)
-for opt in ("-v", "-version_details", "-help"):
+for opt in ("-v", "-version_details", "--version", "-help"):
     subprocess.run([sys.argv[1], opt], stdout=w, stderr=w, check=True)
 os.close(w)
 EOF
