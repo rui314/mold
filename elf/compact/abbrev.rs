@@ -9,6 +9,9 @@
 use super::{Format, byte, expr, take, uleb, write_uleb};
 use crate::arch::Target;
 use crate::elf::*;
+use mold_common::leb128::uleb_size;
+use std::cmp::Reverse;
+use std::ops::Range;
 
 pub(super) const DW_AT_sibling: u32 = 0x01;
 pub(super) const DW_AT_stmt_list: u32 = 0x10;
@@ -50,6 +53,10 @@ pub(super) struct Decl {
     pub tag: u32,
     pub children: bool,
     pub ops: Vec<Op>,
+    // Encoded declaration without the abbreviation code or terminating zeros.
+    body: Range<usize>,
+    pub count: u32,
+    pub code: u32,
 }
 
 #[derive(Default)]
@@ -76,7 +83,7 @@ impl Table {
             if code != decls.len() as u64 {
                 return None;
             }
-            write_uleb(&mut bytes, code);
+            let start = bytes.len();
             let tag = u32::try_from(uleb(&mut p)?).ok()?;
             let children = byte(&mut p)?;
             write_uleb(&mut bytes, tag as u64);
@@ -102,8 +109,7 @@ impl Table {
                     while byte(&mut p)? & 128 != 0 {}
                     bytes.extend_from_slice(&start[..start.len() - p.len()]);
                 }
-                let size = width(form, addr_size, fmt);
-                if let Some(n) = size
+                if let Some(n) = width(form, addr_size, fmt)
                     && output == form
                     && can_skip(name, form)
                 {
@@ -116,11 +122,44 @@ impl Table {
                     ops.push(Op::Attr(Attribute { name, form, output, pos }));
                 }
             }
-            decls.push(Decl { tag, children: children != 0, ops });
+            decls.push(Decl {
+                tag,
+                children: children != 0,
+                ops,
+                body: start..bytes.len(),
+                count: 0,
+                code: 0,
+            });
+        }
+        Some(Self { decls, bytes })
+    }
+
+    // Code zero is reserved, leaving 127 one-byte codes. Give them to
+    // the most frequent declarations and keep decls indexed by the
+    // original codes so we can still read the input DIEs.
+    // Return an upper bound on expansion from codes that became longer.
+    pub fn recode(&mut self) -> usize {
+        let mut order: Vec<_> = (1..self.decls.len()).collect();
+        if order.len() >= 128 {
+            order.sort_unstable_by_key(|&i| (Reverse(self.decls[i].count), i));
+        }
+
+        let mut bytes = Vec::with_capacity(self.bytes.len());
+        let mut growth = 0;
+        for (i, old) in order.into_iter().enumerate() {
+            let d = &mut self.decls[old];
+            let new = (i + 1) as u64;
+            d.code = new as u32;
+            // Count only growth. A shorter code later in the CU cannot
+            // reduce the offset of an earlier reference target.
+            growth += d.count as usize * uleb_size(new).saturating_sub(uleb_size(old as u64));
+            write_uleb(&mut bytes, new);
+            bytes.extend_from_slice(&self.bytes[d.body.clone()]);
             bytes.extend([0, 0]);
         }
         bytes.push(0);
-        Some(Self { decls, bytes })
+        self.bytes = bytes;
+        growth
     }
 }
 

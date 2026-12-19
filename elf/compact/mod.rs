@@ -274,6 +274,24 @@ mod tests {
     }
 
     #[test]
+    fn frequent_abbreviation_uses_one_byte() {
+        // Code 128 is the most frequent one. Codes 1 and 2 tie for second.
+        let mut abbrev = vec![1, 0x11, 1, 0, 0];
+        for code in 2..=127 {
+            abbrev.extend([code, 0x3b, 0, 0, 0]);
+        }
+        abbrev.extend([0x80, 1, 0x0d, 0, 0x32, 0x0b, 0, 0, 0]);
+        let mut s = Sections {
+            info: section(unit(&[1, 2, 0x80, 1, 3, 0x80, 1, 2, 0x80, 1, 1])),
+            abbrev: section(abbrev),
+            ..Sections::default()
+        };
+        compact::<X86_64>(&mut s).unwrap();
+        assert_eq!(s.info.data[s.info.ranges[0].clone()], unit(&[2, 3, 1, 3, 1, 2, 1, 1]));
+        assert_eq!(&s.abbrev.data[..7], &[1, 0x0d, 0, 0x32, 0x0b, 0, 0]);
+    }
+
+    #[test]
     fn cross_unit_reference_protects_only_its_target() {
         let mut s = Sections::default();
         s.abbrev.data = vec![

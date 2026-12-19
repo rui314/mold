@@ -96,6 +96,7 @@ impl<'a> Unit<'a> {
                 continue;
             }
             let decl = self.table.decls.get_mut(code)?;
+            decl.count += 1;
             if depth == 0 {
                 if self.root != 0 || decl.tag != DW_TAG_compile_unit {
                     return None;
@@ -311,6 +312,7 @@ fn copy(out: &mut [u8], bytes: &[u8]) -> usize {
 
 impl<'a> Unit<'a> {
     fn prepare(&mut self) -> Option<()> {
+        self.extra += self.table.recode();
         u32::try_from(self.data.len().checked_add(self.extra)?).ok()?;
         Some(())
     }
@@ -370,7 +372,12 @@ impl<'a> Unit<'a> {
             die_offsets.push(begin, pos as u32);
             let code = usize::try_from(uleb(&mut p)?).ok()?;
             let decl = self.table.decls.get(code)?;
-            pos += copy(&mut out[pos..], &data[begin..data.len() - p.len()]);
+            let new = decl.code as usize;
+            pos += if code == new {
+                copy(&mut out[pos..], &data[begin..data.len() - p.len()])
+            } else {
+                write_uleb(&mut out[pos..], new as u64)
+            };
 
             for op in &decl.ops {
                 let attr = match op {
