@@ -1464,34 +1464,19 @@ fn load_pending<E: Target>(ctx: &mut Context<E>, pending: Vec<PendingObject>) {
         obj.warn_about_sections();
     }
 
-    // Intern every staged object's global names in one parallel batch
-    // (mold's sharded symbol table), so the serial integration loop
-    // below does no hashing. Names carry the xxh3 hashes staging
-    // computed alongside them, so nothing here touches their bytes.
-    // Each object's extern (name, hash) list is filtered in parallel -
-    // a debug link scans millions of MachSyms here - then concatenated in
-    // object order into the batch the sharded intern resolves at once.
-    let per_obj: Vec<Vec<(&'static [u8], u64)>> = staged
-        .par_iter()
-        .map(|st| {
-            let r = st.global_range();
-            st.sym_names[r.clone()]
-                .iter()
-                .zip(&st.sym_hashes[r.clone()])
-                .zip(st.mach_syms[r].iter())
-                .filter(|((_, _), msym)| !msym.is_stab() && msym.is_extern())
-                .map(|((&name, &hash), _)| (name, hash))
-                .collect()
-        })
-        .collect();
-    let counts: Vec<usize> = per_obj.iter().map(Vec::len).collect();
-    let batch = per_obj.concat();
+    // Intern the objects' globals in input order. Staging has already
+    // collected their names and hashes in parallel.
+    let mut batch = Vec::with_capacity(staged.iter().map(|st| st.globals.len()).sum());
+    for st in &staged {
+        batch.extend_from_slice(&st.globals);
+    }
     let t = ctx.timer("gather");
     let ids = ctx.symbols.gather(&batch);
+    drop(batch);
     drop(t);
 
     let t = ctx.timer("integrate");
-    input_files::integrate_objects(ctx, staged, ids, counts);
+    input_files::integrate_objects(ctx, staged, ids);
     drop(t);
 }
 
