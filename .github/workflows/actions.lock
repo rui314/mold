@@ -5,7 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/test.yml':
         - 'actions/checkout@v7.0.1'
-        - 'laputa-systems/buildlib@v0.16.0'
+        - 'laputa-systems/buildlib@v0.16.1'
 dependencies:
     'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9':
         ref: 'v6.1.0'
@@ -17,9 +17,9 @@ dependencies:
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'
         owner_id: 44036562
         repo_id: 197814629
-    'laputa-systems/buildlib@v0.16.0':
-        ref: 'v0.16.0'
-        commit: 'sha1-dfc5e9af2f9a74e2fe85c819b4922fa670679f44'
+    'laputa-systems/buildlib@v0.16.1':
+        ref: 'v0.16.1'
+        commit: 'sha1-c15befa75a744f5b6f6e3b48de2b0691a8894096'
         owner_id: 283495689
         repo_id: 1455604523
         uses:
