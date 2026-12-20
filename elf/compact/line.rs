@@ -1,9 +1,11 @@
 //! Remove line number sequences for discarded code. DW_LNE_end_sequence
-//! resets the line state machine, so surviving sequences need no rewriting.
+//! resets the PC to zero, so a sequence can also encode its starting PC
+//! as a variable-length advance instead of a full-width address.
 
 use super::{Format, Section, byte, contribution, uleb};
 use crate::arch::Target;
 use crate::elf::*;
+use mold_common::leb128::{uleb_size, write_uleb};
 use rayon::prelude::*;
 use std::ops::Range;
 
@@ -56,13 +58,16 @@ pub(super) fn independent_strings<E: Target>(table: &[u8]) -> Option<()> {
     Some(())
 }
 
-// Collect ranges for one table before moving bytes. An unknown opcode
+// Replace a set_address with advance_pc or, for discarded code, delete
+// an entire sequence without advancing.
+struct Edit {
+    range: Range<usize>,
+    advance: u64,
+}
+
+// Collect edits for one table before moving bytes. An unknown opcode
 // invalidates the plan for this table only.
-fn dead_sequences<E: Target>(
-    table: &[u8],
-    fmt: Format,
-    dead: &mut Vec<Range<usize>>,
-) -> Option<()> {
+fn plan<E: Target>(table: &[u8], fmt: Format, edits: &mut Vec<Edit>) -> Option<()> {
     let body = &table[fmt.len_size()..];
     // DWARF 4 omits the address and segment selector sizes. Assume the
     // target word size and check each DW_LNE_set_address against it below.
@@ -78,31 +83,52 @@ fn dead_sequences<E: Target>(
         return None;
     }
 
-    let mut start = table.len() - program.len();
+    // When minimum_instruction_length and maximum_operations_per_instruction
+    // are both one, advance_pc counts bytes. Before the first PC change
+    // its operand is the absolute address, even after file or column changes.
+    let byte_steps = header.starts_with(&[1, 1]);
+    let mut can_advance = byte_steps;
+
     // Drop a sequence only if it has at least one DW_LNE_set_address
     // and all of them set the address to zero. Even then, keep it if
     // it emits a row before the first set_address or defines a file.
+    let mut start = table.len() - program.len();
     let mut saw_address = false;
     let mut keep = false;
     while let Some(&op) = program.split_off_first() {
+        if matches!(op, 1 | 2 | 8 | 9 | 13..) {
+            can_advance = false;
+        }
         match op {
             0 => {
+                let begin = table.len() - program.len() - 1;
                 let len = usize::try_from(uleb(&mut program)?).ok()?;
                 match program.split_off(..len)? {
                     [1] => {
                         // DW_LNE_end_sequence
                         let end = table.len() - program.len();
                         if saw_address && !keep {
-                            dead.push(start..end);
+                            edits.push(Edit { range: start..end, advance: 0 });
                         }
                         start = end;
+                        can_advance = byte_steps;
                         saw_address = false;
                         keep = false;
                     }
                     [2, addr @ ..] if addr.len() == addr_size => {
                         // DW_LNE_set_address. The linker writes zero for discarded code.
                         saw_address = true;
-                        keep |= addr.iter().any(|&b| b != 0);
+                        let pc = if addr_size == 4 {
+                            E::read_u32(addr) as u64
+                        } else {
+                            E::read_u64(addr)
+                        };
+                        keep |= pc != 0;
+                        let end = table.len() - program.len();
+                        if can_advance && pc != 0 && 1 + uleb_size(pc) < end - begin {
+                            edits.push(Edit { range: begin..end, advance: pc });
+                        }
+                        can_advance = false;
                     }
                     [3, ..] => keep = true, // DW_LNE_define_file affects later sequences
                     [4, _, ..] => {}        // DW_LNE_set_discriminator
@@ -123,27 +149,28 @@ fn dead_sequences<E: Target>(
 
 // Compact each table independently within its original bounds. If a
 // program uses an unsupported opcode, leave that table intact.
-fn compact_table<E: Target>(
-    table: &mut [u8],
-    fmt: Format,
-    dead: &mut Vec<Range<usize>>,
-) -> Option<usize> {
-    dead.clear();
-    if dead_sequences::<E>(table, fmt, dead).is_none() || dead.is_empty() {
+fn compact_table<E: Target>(table: &mut [u8], fmt: Format, edits: &mut Vec<Edit>) -> Option<usize> {
+    edits.clear();
+    if plan::<E>(table, fmt, edits).is_none() || edits.is_empty() {
         return Some(table.len());
     }
 
     let mut src = 0;
-    let mut removed = 0;
-    for range in dead {
-        if removed != 0 {
-            table.copy_within(src..range.start, src - removed);
+    let mut dst = 0;
+    for edit in edits {
+        if dst != src {
+            table.copy_within(src..edit.range.start, dst);
         }
-        src = range.end;
-        removed += range.len();
+        dst += edit.range.start - src;
+        src = edit.range.end;
+        if edit.advance != 0 {
+            table[dst] = 2; // DW_LNS_advance_pc
+            dst += 1;
+            dst += write_uleb(&mut table[dst..src], edit.advance);
+        }
     }
-    table.copy_within(src.., src - removed);
-    let size = table.len() - removed;
+    table.copy_within(src.., dst);
+    let size = dst + table.len() - src;
     fmt.set_length::<E>(table, size)?;
     Some(size)
 }
@@ -162,8 +189,8 @@ pub(super) fn compact<E: Target>(line: &mut Section) -> Option<Vec<(usize, usize
     // Each worker closes gaps only within its own table.
     let mut offsets = tables
         .into_par_iter()
-        .map_init(Vec::new, |dead, (fmt, table)| {
-            Some((table.len(), compact_table::<E>(table, fmt, dead)?))
+        .map_init(Vec::new, |edits, (fmt, table)| {
+            Some((table.len(), compact_table::<E>(table, fmt, edits)?))
         })
         .collect::<Option<Vec<_>>>()?;
 
@@ -243,8 +270,9 @@ mod tests {
         compact::<X86_64>(&mut line).unwrap();
         assert!(line.ranges.is_empty()); // Unexpected address width.
         compact::<I386>(&mut line).unwrap();
-        assert_eq!(line.size(), 40);
-        assert_eq!(line.data[30..40], [LIVE, END].concat());
+        assert_eq!(line.size(), 38);
+        // DW_LNS_advance_pc 0x1000000, then DW_LNE_end_sequence.
+        assert_eq!(&line.data[30..38], &[2, 128, 128, 128, 8, 0, 1, 1]);
     }
 
     #[test]
@@ -280,7 +308,7 @@ mod tests {
     #[test]
     fn retain_sequences_with_other_effects() {
         let define = &[0, 6, 3, b'f', 0, 0, 0, 0];
-        let keep = [ZERO, define, END, &[1], ZERO, END, &[13], END].concat();
+        let keep = [ZERO, define, END, &[1], ZERO, END, &[13], END, &[2, 3], LIVE, END].concat();
         let unknown = table(4, &[ZERO, END, &[0, 1, 99], END].concat());
         let data = [table(4, &[ZERO, END, &keep].concat()), unknown.clone()].concat();
         let mut line = Section { data, ..Section::default() };
