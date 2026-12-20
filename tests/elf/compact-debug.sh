@@ -32,9 +32,15 @@ echo 'int legacy_fn(void) { return 42; }' | $CC -c -o $t/b.o -g -gdwarf-4 -ggnu-
 $CC -B. -o $t/exe4 $t/a.o $t/b.o \
   -Wl,--compact-debug,--gdb-index,--compress-debug-sections=zlib
 readelf -WS $t/exe4 | grep '\.debug_info .* [Cx] '
-readelf --debug-dump=gdb_index $t/exe4 > $t/log
+readelf --debug-dump=info --debug-dump=gdb_index $t/exe4 > $t/log
 grep 'compact_fn_199: .* \[global, function\]' $t/log
 grep 'legacy_fn: .* \[global, function\]' $t/log
-readelf --debug-dump=info $t/exe4 > $t/log
 grep 'DW_AT_name.*compact_fn_199$' $t/log
 grep 'DW_AT_name.*legacy_fn$' $t/log
+
+# Moving the compacted DWARF to a separate file should preserve both
+# the DIEs and the CU offsets and sizes in the index.
+$CC -B. -o $t/exe5 $t/a.o $t/b.o -Wl,--separate-debug-file,--no-detach \
+  -Wl,--compact-debug,--gdb-index,--compress-debug-sections=zlib
+readelf --debug-dump=info --debug-dump=gdb_index $t/exe5.dbg > $t/separate
+diff -u $t/log $t/separate

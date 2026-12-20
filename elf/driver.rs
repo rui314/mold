@@ -430,7 +430,11 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
 
     // Group the inputs we cannot compact at the start of each debug
     // section. compact::run needs final symbol addresses and runs later.
-    let debug = if ctx.args.compact_debug { crate::compact::prepare(&mut ctx) } else { None };
+    let debug = if ctx.args.compact_debug && ctx.gnu_debuglink.is_none() {
+        crate::compact::prepare(&mut ctx)
+    } else {
+        None
+    };
 
     // Type vectors identify compilation units by their order in the output
     // .debug_info section. That order is now fixed, so build the table while the
@@ -595,15 +599,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         // sections. We have applied the relocations now, so finish the index.
         if ctx.gdb_index.is_some() && ctx.gnu_debuglink.is_none() {
             if let Some(job) = gdb_table_job.take() {
-                let mut data = job.join();
-                // The background job used the original CU offsets. The CU
-                // numbers it put in the name table are still valid.
-                if let Some(offsets) = compacted {
-                    crate::gdb_index::update_offsets(&mut data, &offsets);
-                }
-                ctx.gdb_index_data = Some(data);
+                ctx.gdb_index_data = Some(job.join());
             }
-            crate::gdb_index::write(&mut ctx, &mut output);
+            crate::gdb_index::write(&mut ctx, &mut output, compacted.as_deref());
         }
 
         // The .note.gnu.build-id section contains a cryptographic hash of the

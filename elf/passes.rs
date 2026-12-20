@@ -4537,6 +4537,14 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     }
     sort_debug_info_sections(ctx);
 
+    // Symbol addresses are final and the debug sections are back in
+    // ctx.chunks, so we can relocate and compact them before compression.
+    let compacted = if ctx.args.compact_debug {
+        crate::compact::prepare(ctx).and_then(|mut s| crate::compact::run(ctx, &mut s))
+    } else {
+        None
+    };
+
     // Handle --compress-debug-sections
     if ctx.args.compress_debug_sections != DebugCompression::None {
         compress_debug_sections(ctx);
@@ -4563,7 +4571,7 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
 
     if ctx.gdb_index.is_some() {
         crate::gdb_index::build_tables_now(ctx);
-        crate::gdb_index::write(ctx, &mut output);
+        crate::gdb_index::write(ctx, &mut output, compacted.as_deref());
     }
 
     // Reverse-compute a CRC32 value so that the CRC32 checksum embedded in

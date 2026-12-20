@@ -1502,7 +1502,7 @@ fn copy_words(dst: &mut [u8], src: &[u32]) {
 /// Compaction preserves the CU numbers used by the name table. The
 /// offset map starts at the first rewritten CU and includes the end
 /// of `.debug_info`, so two consecutive offsets give each CU's size.
-pub(crate) fn update_offsets(data: &mut GdbIndexData, offsets: &[(usize, usize)]) {
+fn update_offsets(data: &mut GdbIndexData, offsets: &[(usize, usize)]) {
     let mut units = offsets.windows(2).peekable();
     for cu in &mut data.cus {
         if let Some(pair) = units.peek()
@@ -1517,13 +1517,23 @@ pub(crate) fn update_offsets(data: &mut GdbIndexData, offsets: &[(usize, usize)]
 }
 
 /// Read relocated address ranges and serialize the index prepared above.
-pub fn write<E: Target>(ctx: &mut Context<E>, output: &mut OutputFile) {
+pub fn write<E: Target>(
+    ctx: &mut Context<E>,
+    output: &mut OutputFile,
+    compacted: Option<&[(usize, usize)]>,
+) {
     let _t = ctx.timer("write_gdb_index");
     let Some(mut data) = ctx.gdb_index_data.take() else {
         return;
     };
     if data.cus.is_empty() && data.tus.is_empty() {
         return;
+    }
+
+    // Both the background and synchronous table builders sort CUs by
+    // their original offsets. Translate those before reading their DIEs.
+    if let Some(offsets) = compacted {
+        update_offsets(&mut data, offsets);
     }
 
     // Find debug info sections

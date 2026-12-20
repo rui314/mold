@@ -536,7 +536,8 @@ point symbol in a script.
   For DWARF 5, mold also shares a string offset table
   across compilation units and folds duplicate addresses and identical
   location and range lists.
-  The result is standard DWARF and can also be compressed with
+  With `--separate-debug-file`, mold performs compaction when writing
+  the separate file. The result is standard DWARF and can be compressed with
   `--compress-debug-sections`. This option treats address zero as a marker
   for discarded code. Use it only if your program has no code at address zero.
 
