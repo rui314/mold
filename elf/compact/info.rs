@@ -43,6 +43,7 @@ struct Unit<'a> {
     // rewritten DIEs once they know the new positions of the lists.
     loc: Refs,
     rng: Refs,
+    keep_ranges: bool,
     // Each sampled use contributes one .debug_str offset. Repeated
     // offsets tell us which strings should get the shortest indices.
     sample: Vec<usize>,
@@ -181,6 +182,11 @@ impl<'a> Unit<'a> {
                             self.table.bytes[attr.pos as usize] = attr.form as u8;
                             attr.output = attr.form;
                         }
+                    }
+                    // We only patch DW_FORM_sec_offset references below.
+                    DW_AT_ranges if version == 4 && attr.form != DW_FORM_sec_offset => {
+                        self.keep_ranges = true;
+                        keep = true;
                     }
                     // A block's ranges describe pieces of the discarded
                     // function. A nested function can have its own code.
@@ -552,12 +558,12 @@ impl<'a> Unit<'a> {
                             (_, DW_AT_addr_base | DW_AT_GNU_addr_base) => {
                                 offset = self.addresses.base?
                             }
+                            (_, DW_AT_start_scope | DW_AT_ranges) => self.rng.direct.push(at),
                             (5, DW_AT_str_offsets_base) if shared.is_some() => {
                                 offset = shared?.base
                             }
                             (5, DW_AT_rnglists_base) => self.rng.set_base(at)?,
                             (5, DW_AT_loclists_base) => self.loc.set_base(at)?,
-                            (5, DW_AT_start_scope | DW_AT_ranges) => self.rng.direct.push(at),
                             (5, DW_AT_GNU_locviews) => self.loc.direct.push(at),
                             (5, _) if expr::is_list(attr.name, attr.form) => {
                                 self.loc.direct.push(at)
@@ -683,6 +689,75 @@ fn compact_addresses<E: Target>(
         Some(())
     })?;
     rest.is_empty().then_some(())
+}
+
+// DWARF 4 range lists have no header or offset table. Sort references
+// from surviving DIEs by section offset and copy only the lists they use.
+fn compact_ranges<E: Target>(sec: &mut Section, units: &mut [Unit]) -> Option<()> {
+    if sec.data.len() == sec.prefix || units.iter().any(|u| u.keep_ranges) {
+        return Some(());
+    }
+    let mut refs = Vec::new();
+    for (i, u) in units.iter().enumerate() {
+        if u.header.version == 4 {
+            for &at in &u.rng.direct {
+                let offset = u.header.fmt.read::<E>(u.data, at as usize)?;
+                if offset >= sec.prefix {
+                    refs.push((offset, i, at));
+                }
+            }
+        }
+    }
+    refs.par_sort_unstable_by_key(|r| r.0);
+
+    let data = &mut sec.data;
+    let mut pos = sec.prefix;
+    let mut refs = refs.into_iter().peekable();
+    while let Some(&(mut src, i, _)) = refs.peek() {
+        let width = units[i].header.addr_size;
+        let read = |p: &[u8]| if width == 4 { E::read_u32(p) as u64 } else { E::read_u64(p) };
+        let max = u64::MAX >> (64 - 8 * width);
+        let mut last = None;
+        loop {
+            // Several DIEs can refer to one list or share a suffix.
+            // Patch each reference just before copying its first pair.
+            while let Some((_, i, at)) = refs.next_if(|r| r.0 == src) {
+                let u = &mut units[i];
+                if u.header.addr_size != width {
+                    return None;
+                }
+                u.header.fmt.write::<E>(u.data, at as usize, pos)?;
+                last = None; // Never merge across a list boundary.
+            }
+
+            let at = src;
+            let pair = data.get(at..)?.get(..2 * width)?;
+            let (lo, hi) = (read(pair), read(&pair[width..]));
+            src += 2 * width;
+            if refs.peek().is_some_and(|r| r.0 < src) {
+                return None; // Reference into the middle of a pair.
+            }
+
+            // Keep (0, 0) and base selection entries. Other equal pairs
+            // are empty ranges, including mold's (1, 1) tombstones.
+            if lo == hi && lo != 0 && lo != max {
+                continue;
+            }
+            if lo < hi && last == Some(lo) {
+                data.copy_within(at + width..src, pos - width);
+            } else {
+                data.copy_within(at..src, pos);
+                pos += 2 * width;
+            }
+            if lo == 0 && hi == 0 {
+                break;
+            }
+            // A base selection entry starts a new sequence of offsets.
+            last = (lo < hi).then_some(hi);
+        }
+    }
+    data.truncate(pos);
+    Some(())
 }
 
 // All CU offsets are now known. Resolve references from both .debug_info
@@ -919,12 +994,16 @@ pub(super) fn compact<E: Target>(
         &[],
         units.iter_mut().map(|u| (&mut *u.data, &u.loc, &u.addresses, u.header.fmt)),
     )?;
+    compact_ranges::<E>(&mut sec.ranges, &mut units)?;
     sec.rnglists.ranges = lists::compact::<E>(
         &mut sec.rnglists.data,
         sec.rnglists.prefix,
         Kind::Range,
         &sec.addr.data,
-        units.iter_mut().map(|u| (&mut *u.data, &u.rng, &u.addresses, u.header.fmt)),
+        units
+            .iter_mut()
+            .filter(|u| u.header.version == 5)
+            .map(|u| (&mut *u.data, &u.rng, &u.addresses, u.header.fmt)),
     )?;
     Some(map)
 }

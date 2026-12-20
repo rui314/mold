@@ -81,6 +81,7 @@ pub(crate) struct Sections {
     line: Section,
     macros: Section,
     aranges: Section,
+    ranges: Section,
     rnglists: Section,
     loclists: Section,
     loc: Section,
@@ -90,13 +91,14 @@ pub(crate) struct Sections {
 }
 
 impl Sections {
-    fn entries(&mut self) -> [(&'static str, &mut Section); 10] {
+    fn entries(&mut self) -> [(&'static str, &mut Section); 11] {
         [
             (".debug_info", &mut self.info),
             (".debug_abbrev", &mut self.abbrev),
             (".debug_line", &mut self.line),
             (".debug_macro", &mut self.macros),
             (".debug_aranges", &mut self.aranges),
+            (".debug_ranges", &mut self.ranges),
             (".debug_rnglists", &mut self.rnglists),
             (".debug_loclists", &mut self.loclists),
             (".debug_loc", &mut self.loc),
@@ -345,6 +347,58 @@ mod tests {
             assert_eq!(&data[12..22], &[1, 0x80, 1, 8, 0, 0, 0, 2, 0x81, 1]);
             assert_eq!(&data[129..131], &[3, 0]);
             assert_eq!(&data[data.len() - 4..], &[4, 0x81, 1, 0]);
+        }
+    }
+
+    #[test]
+    fn dwarf4_range_lists() {
+        // Entry at 24 is used twice. The reference to 48 starts a
+        // shared suffix, so we cannot merge [0, 20) with [20, 30).
+        let pairs = |v: &[(u32, u32)]| -> Vec<u8> {
+            v.iter()
+                .flat_map(|&(a, b)| a.to_le_bytes().into_iter().chain(b.to_le_bytes()))
+                .collect()
+        };
+        let max = u32::MAX;
+        let mut s = Sections {
+            info: section(vec![
+                28, 0, 0, 0, 4, 0, 0, 0, 0, 0, 4, // DWARF 4 CU header
+                1, 24, 0, 0, 0, // CU ranges
+                2, 48, 0, 0, 0, // start_scope at the shared suffix
+                2, 24, 0, 0, 0, // same list as the CU
+                2, 104, 0, 0, 0, 0, // empty list, then end of CU
+            ]),
+            abbrev: section(vec![
+                1, 0x11, 1, 0x55, 0x17, 0, 0, // compile_unit: ranges
+                2, 0x34, 0, 0x2c, 0x17, 0, 0, 0, // variable: start_scope
+            ]),
+            ranges: section(pairs(&[
+                (0, 0), // fixed prefix
+                (100, 110),
+                (0, 0), // unreferenced list
+                (1, 1),
+                (0, 10),
+                (10, 20),
+                (20, 30),
+                (30, 30),
+                (30, 40),
+                (max, 40),
+                (40, 50),
+                (max, max),
+                (0, 0),
+                (1, 1),
+                (0, 0), // empty list
+            ])),
+            ..Sections::default()
+        };
+        s.ranges.prefix = 8;
+        compact::<X86_64>(&mut s).unwrap();
+        assert_eq!(
+            s.ranges.data,
+            pairs(&[(0, 0), (0, 20), (20, 40), (max, 40), (40, 50), (max, max), (0, 0), (0, 0)])
+        );
+        for (at, offset) in [(12, 8), (17, 16), (22, 8), (27, 56)] {
+            assert_eq!(read32::<X86_64>(&s.info.data, at), Some(offset));
         }
     }
 

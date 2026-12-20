@@ -531,7 +531,9 @@ point symbol in a script.
 * `--compact-debug`:
   Reduce the size of DWARF 4 and 5 debug information at the cost of
   extra link time. mold uses shorter encodings and removes debug records
-  for discarded code. For DWARF 5, mold also shares a string offset table
+  for discarded code. It shares identical macro definitions and coalesces
+  adjacent ranges in DWARF 4 range lists.
+  For DWARF 5, mold also shares a string offset table
   across compilation units and folds duplicate addresses and identical
   location and range lists.
   The result is standard DWARF and can also be compressed with

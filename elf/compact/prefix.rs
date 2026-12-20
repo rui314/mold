@@ -72,7 +72,6 @@ pub(crate) fn prepare<E: Target>(ctx: &mut Context<E>) -> Option<Box<Sections>> 
             name,
             b".debug_str"
                 | b".debug_line_str"
-                | b".debug_ranges"
                 | b".debug_frame"
                 | b".debug_gdb_scripts"
                 | b".debug_macinfo"
