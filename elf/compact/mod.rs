@@ -81,13 +81,14 @@ pub(crate) struct Sections {
     aranges: Section,
     rnglists: Section,
     loclists: Section,
+    loc: Section,
     str_offsets: Section,
     addr: Section,
     string_size: usize,
 }
 
 impl Sections {
-    fn entries(&mut self) -> [(&'static str, &mut Section); 8] {
+    fn entries(&mut self) -> [(&'static str, &mut Section); 9] {
         [
             (".debug_info", &mut self.info),
             (".debug_abbrev", &mut self.abbrev),
@@ -95,6 +96,7 @@ impl Sections {
             (".debug_aranges", &mut self.aranges),
             (".debug_rnglists", &mut self.rnglists),
             (".debug_loclists", &mut self.loclists),
+            (".debug_loc", &mut self.loc),
             (".debug_str_offsets", &mut self.str_offsets),
             (".debug_addr", &mut self.addr),
         ]
@@ -214,17 +216,39 @@ fn contribution<E: Target>(data: &[u8], min: usize) -> Option<(Format, usize)> {
     (len >= min && size <= data.len()).then_some((fmt, size))
 }
 
+// DWARF 4 puts the address size after the abbreviation offset.
+// DWARF 5 moves it before the offset and adds a unit type.
+#[derive(Clone, Copy, Default)]
+struct Header {
+    fmt: Format,
+    version: u16,
+    addr_size: usize,
+}
+
+impl Header {
+    fn abbrev_pos(self) -> usize {
+        self.fmt.len_size() + if self.version == 4 { 2 } else { 4 }
+    }
+
+    fn size(self) -> usize {
+        self.fmt.len_size() + self.fmt.offset_size() + if self.version == 4 { 3 } else { 4 }
+    }
+}
+
 // Section offsets can exceed 4 GiB. Keep CU-relative DIE offsets and
 // the per-CU index narrow, even for DWARF64.
-fn unit_size<E: Target>(data: &[u8]) -> Option<(Format, usize)> {
-    let (fmt, size) = contribution::<E>(data, 0)?;
+fn unit_header<E: Target>(data: &[u8]) -> Option<(Header, usize)> {
+    let (fmt, size) = contribution::<E>(data, 2)?;
     let body = &data[fmt.len_size()..size];
-    (size <= u32::MAX as usize
-        && body.len() >= 5 + fmt.offset_size()
-        && E::read_u16(body) == 5
-        && body[2] == crate::elf::DW_UT_compile as u8
-        && matches!(body[3], 4 | 8))
-    .then_some((fmt, size))
+    let version = E::read_u16(body);
+    let addr_size = match version {
+        4 => *body.get(2 + fmt.offset_size())?,
+        5 if *body.get(2)? == crate::elf::DW_UT_compile as u8 => *body.get(3)?,
+        _ => return None,
+    };
+    let h = Header { fmt, version, addr_size: addr_size as usize };
+    (size <= u32::MAX as usize && size > h.size() && matches!(addr_size, 4 | 8))
+        .then_some((h, size))
 }
 
 // Offsets in the fixed prefix stay unchanged. Everywhere else we
@@ -318,6 +342,60 @@ mod tests {
             assert_eq!(&data[129..131], &[3, 0]);
             assert_eq!(&data[data.len() - 4..], &[4, 0x81, 1, 0]);
         }
+    }
+
+    #[test]
+    fn dwarf4_location_and_string_references() {
+        // Both CUs use the same input abbreviations. Only the DWARF 5
+        // CU can use a shared string table. In the DWARF 4 CU, shrinking
+        // ref4 moves the type used by DW_OP_GNU_convert from 21 to 18.
+        let mut info = vec![
+            23, 0, 0, 0, 4, 0, 0, 0, 0, 0, 4, // DWARF 4 CU header
+            1, 2, 0, 0, 0, 0, 21, 0, 0, 0, // variable: location, type
+            3, 1, 0, 0, 0, 0, // base_type: name, end of children
+        ];
+        let mut dies = vec![1];
+        dies.extend([3, 0, 0, 0, 0].repeat(5));
+        info.extend(unit(&dies));
+        let mut s = Sections {
+            info: section(info),
+            abbrev: section(vec![
+                1, 0x11, 1, 0, 0, // compile_unit
+                2, 0x34, 0, 2, 0x17, 0x49, 0x13, 0, 0, // variable: location, type
+                3, 0x24, 0, 3, 0x0e, 0, 0, 0, // base_type: name (strp)
+            ]),
+            loc: section(vec![
+                0xff, 0xff, 0xff, 0xff, 0, 16, 0, 0, // base address
+                0, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0x31, 0xf7, 21, // [0, 8), lit1, GNU_convert
+                0, 0, 0, 0, 0, 0, 0, 0, // end of list
+            ]),
+            string_size: 2,
+            ..Sections::default()
+        };
+        compact::<X86_64>(&mut s).unwrap();
+        assert_eq!(&s.loc.data[18..21], &[0x31, 0xf7, 18]);
+        assert_eq!(&s.info.data[17..24], &[18, 3, 1, 0, 0, 0, 0]);
+        assert_eq!(s.str_offsets.data.len(), 12); // Only string 0 was indexed.
+    }
+
+    #[test]
+    fn sample_only_dwarf5_strings() {
+        // Sampling 32 of all 33 CUs would miss the middle one, the only
+        // CU that can use strx. Its most frequent string is at offset 2.
+        let v4 = [9, 0, 0, 0, 4, 0, 0, 0, 0, 0, 8, 1, 0].repeat(16);
+        let mut dies = vec![1, 2, 0, 0, 0, 0];
+        dies.extend([2, 2, 0, 0, 0].repeat(6));
+        let mut s = Sections {
+            info: section([v4.clone(), unit(&dies), v4].concat()),
+            abbrev: section(vec![
+                1, 0x11, 1, 0, 0, // compile_unit
+                2, 0x24, 0, 3, 0x0e, 0, 0, 0, // base_type: name (strp)
+            ]),
+            string_size: 4,
+            ..Sections::default()
+        };
+        compact::<X86_64>(&mut s).unwrap();
+        assert_eq!(read32::<X86_64>(&s.str_offsets.data, 8), Some(2));
     }
 
     #[test]

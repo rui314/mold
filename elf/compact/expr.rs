@@ -35,8 +35,8 @@ fn location(attr: u32) -> bool {
     matches!(attr, 0x02 | 0x19 | 0x2a | 0x38 | 0x40 | 0x46 | 0x48 | 0x4a | 0x4d)
 }
 
-// DW_FORM_sec_offset is also used for other sections. Only the
-// attribute tells us whether the offset points into .debug_loclists.
+// For DW_FORM_sec_offset, the attribute tells us whether the offset
+// points into a location list section.
 pub(super) fn is_list(attr: u32, form: u32) -> bool {
     form == DW_FORM_loclistx || (form == DW_FORM_sec_offset && location(attr))
 }
@@ -213,31 +213,40 @@ fn scan_expr<E: Target>(
     Some(storage)
 }
 
-/// Scans the expressions in one location list. The offsets passed to
-/// `visit` are relative to the start of `.debug_loclists` so the caller
-/// can patch the operands in the section buffer.
+/// Scans the expressions in one location list. Each reference's offset
+/// is relative to the start of .debug_loc or .debug_loclists.
 pub(super) fn scan_list<E: Target>(
     data: &[u8],
     offset: usize,
-    addr_size: usize,
-    fmt: Format,
+    header: super::Header,
     last_addr: &mut u64,
     mut visit: impl FnMut(Reference) -> Option<()>,
 ) -> Option<bool> {
     let mut p = data.get(offset..)?;
     let mut storage = false;
-    while *p.first()? != 0 {
-        let expr = super::lists::entry(&mut p, addr_size, super::lists::Kind::Location)?;
+    let width = header.addr_size;
+    loop {
+        let expr = if header.version == 4 {
+            // Only two zeros end a .debug_loc list. A single zero can
+            // be a base-relative offset. mold uses 1 for tombstones.
+            let pair = take(&mut p, 2 * width)?;
+            if pair.iter().all(|&b| b == 0) {
+                break;
+            }
+            if pair[..width].iter().all(|&b| b == 0xff) {
+                continue; // Base address selection entry.
+            }
+            let size = E::read_u16(take(&mut p, 2)?) as usize;
+            take(&mut p, size)?
+        } else {
+            if *p.first()? == 0 {
+                break;
+            }
+            super::lists::entry(&mut p, width, super::lists::Kind::Location)?
+        };
         if !expr.is_empty() {
-            storage |= scan_expr::<E>(
-                expr,
-                data.len() - p.len(),
-                addr_size,
-                fmt,
-                0,
-                last_addr,
-                &mut visit,
-            )?;
+            let end = data.len() - p.len();
+            storage |= scan_expr::<E>(expr, end, width, header.fmt, 0, last_addr, &mut visit)?;
         }
     }
     Some(storage)

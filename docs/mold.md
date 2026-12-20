@@ -529,16 +529,17 @@ point symbol in a script.
   Synonym for `--build-id=none`.
 
 * `--compact-debug`:
-  Reduce the size of DWARF 5 debug information at the cost of extra
-  link time. mold uses shorter encodings, shares a string offset table
-  across compilation units, folds duplicate addresses and identical
-  location and range lists, and removes debug records for discarded code.
+  Reduce the size of DWARF 4 and 5 debug information at the cost of
+  extra link time. mold uses shorter encodings and removes debug records
+  for discarded code. For DWARF 5, mold also shares a string offset table
+  across compilation units and folds duplicate addresses and identical
+  location and range lists.
   The result is standard DWARF and can also be compressed with
   `--compress-debug-sections`. This option treats address zero as a marker
   for discarded code. Use it only if your program has no code at address zero.
 
   Compaction supports DWARF32 and DWARF64 compilation units smaller
-  than 4 GiB. Each unit retains its input format.
+  than 4 GiB. Each unit retains its DWARF version and offset width.
   mold can leave some or all of the debug information unchanged if it
   encounters unsupported input or if compaction would increase its size.
   If mold skips an object file, references from that file to debug

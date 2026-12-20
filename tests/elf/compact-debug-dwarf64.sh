@@ -26,9 +26,10 @@ not grep -E 'DW_AT_name.*(wide|narrow)_dead$' $t/log
 grep 'Length:.*(32-bit)' $t/log
 grep 'Length:.*(64-bit)' $t/log
 
-# Move the DWARF 4 unit to the front. The two DWARF 5 units should
-# still be compacted in DWARF32-first order.
-echo 'int legacy(void) { return 0; }' | $CC -c -g -gdwarf-4 -gdwarf64 -o $t/legacy.o -xc -
+# Move the unsupported DWARF 3 unit to the front. Compact the DWARF 4
+# and 5 units in DWARF32-first order.
+$CC -c -O0 -g -gdwarf-4 -gdwarf64 -ffunction-sections -o $t/wide.o $t/wide.c
+echo 'int legacy(void) { return 0; }' | $CC -c -g -gdwarf-3 -gdwarf64 -o $t/legacy.o -xc -
 MOLD_DEBUG=1 $CC -B. -o $t/exe2 $t/wide.o $t/narrow.o $t/legacy.o \
   -Wl,--gc-sections,--compact-debug
 readelf --debug-dump=info $t/exe2 > $t/log

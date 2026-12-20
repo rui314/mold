@@ -12,30 +12,17 @@ use super::index::{Bitmap, Index};
 use super::lists::{self, Kind, Refs};
 use super::scopes::Scopes;
 use super::strings::{self, Strings};
-use super::{AddressTable, Format, Section, Sections, take, uleb};
+use super::{AddressTable, Header, Section, Sections, take, uleb};
 use crate::arch::Target;
 use crate::elf::*;
 use mold_common::leb128::{overwrite_uleb, uleb_size, write_uleb};
 use rayon::prelude::*;
 
-// In DWARF 5 the version, unit type and address size precede
-// debug_abbrev_offset, the last field of a compile unit header.
-impl Format {
-    fn abbrev_pos(self) -> usize {
-        self.len_size() + 4
-    }
-
-    fn header_size(self) -> usize {
-        self.abbrev_pos() + self.offset_size()
-    }
-}
-
 #[derive(Default)]
 struct Unit<'a> {
     // Original offset of this CU in .debug_info.
     base: usize,
-    fmt: Format,
-    addr_size: usize,
+    header: Header,
     // Initially a slice of the input section. After rewrite this points
     // to the bytes we wrote, ready for patching cross-unit references.
     data: &'a mut [u8],
@@ -44,8 +31,8 @@ struct Unit<'a> {
     // References in this CU whose targets are relative to .debug_info.
     // The operand position is relative to the start of the CU.
     absolute: Vec<Reference>,
-    // Operands in .debug_loclists have offsets in that section. Their
-    // targets can be relative to either this CU or .debug_info.
+    // The operand offset is relative to .debug_loc or .debug_loclists.
+    // The target is relative to either this CU or .debug_info.
     locations: Vec<Reference>,
     addresses: AddressTable,
     // Removing an earlier entry would renumber address indices embedded
@@ -73,7 +60,8 @@ struct Unit<'a> {
 
 struct Scan<'a> {
     addr: &'a [u8],
-    lists: &'a [u8],
+    loc: &'a [u8],
+    loclists: &'a [u8],
     lines: &'a [u8],
     strings: &'a Strings,
     offsets: &'a [u8],
@@ -84,12 +72,13 @@ impl<'a> Unit<'a> {
     // can change the encoding for all uses of the same abbreviation.
     fn scan<E: Target>(&mut self, sec: &Scan, sample: bool) -> Option<()> {
         let len = self.data.len();
-        let addr_size = self.addr_size;
-        let mut p = &self.data[self.fmt.header_size()..];
+        let Header { addr_size, fmt, version } = self.header;
+        let mut p = &self.data[self.header.size()..];
         // Each bit marks a DIE that must survive. References from a
         // candidate for removal can wait until we know if it survives.
         let mut marked = Bitmap::new(len);
         let last = &mut self.last_fixed_addr;
+        let lists = if version == 4 { sec.loc } else { sec.loclists };
         let mut loc_base = None;
         let mut stmt_list = None;
         let mut depth = 0usize;
@@ -146,7 +135,7 @@ impl<'a> Unit<'a> {
                     Op::Attr(attr) => attr,
                 };
                 let before = p.len();
-                let (value, block) = attr.read::<E>(&mut p, addr_size, self.fmt)?;
+                let (value, block) = attr.read::<E>(&mut p, addr_size, fmt)?;
                 if attr.output == OMIT {
                     continue;
                 }
@@ -238,43 +227,41 @@ impl<'a> Unit<'a> {
                             ids.push(usize::try_from(value).ok()?);
                         }
                     }
-                    DW_FORM_strp if depth != 0 => {
+                    DW_FORM_strp if version == 5 && depth != 0 => {
                         let i = usize::try_from(value).ok()?;
-                        sec.strings.mark(self.fmt, i)?;
+                        sec.strings.mark(fmt, i)?;
                         self.strp += 1;
                         if sample {
                             self.sample.push(i);
                         }
                     }
                     _ if !block.is_empty() => {
-                        let storage =
-                            expr::scan::<E>(block, addr_size, self.fmt, last, |mut r| {
-                                if r.absolute {
-                                    r.offset += offset;
-                                    self.absolute.push(r);
-                                } else {
-                                    marked.mark(r.value as u32)?;
-                                }
-                                Some(())
-                            })?;
+                        let storage = expr::scan::<E>(block, addr_size, fmt, last, |mut r| {
+                            if r.absolute {
+                                r.offset += offset;
+                                self.absolute.push(r);
+                            } else {
+                                marked.mark(r.value as u32)?;
+                            }
+                            Some(())
+                        })?;
                         keep |= storage && decl.tag == DW_TAG_variable;
                     }
                     _ if expr::is_list(attr.name, attr.form) => {
                         let value = usize::try_from(value).ok()?;
                         let off = if attr.form == DW_FORM_loclistx {
-                            expr::list_offset::<E>(sec.lists, loc_base?, value, self.fmt)?
+                            expr::list_offset::<E>(lists, loc_base?, value, fmt)?
                         } else {
                             *last = u64::MAX;
                             value
                         };
-                        let storage =
-                            expr::scan_list::<E>(sec.lists, off, addr_size, self.fmt, last, |r| {
-                                if !r.absolute {
-                                    marked.mark(r.value as u32)?
-                                }
-                                self.locations.push(r);
-                                Some(())
-                            })?;
+                        let storage = expr::scan_list::<E>(lists, off, self.header, last, |r| {
+                            if !r.absolute {
+                                marked.mark(r.value as u32)?
+                            }
+                            self.locations.push(r);
+                            Some(())
+                        })?;
                         keep |= storage && decl.tag == DW_TAG_variable;
                     }
                     // Never renumber direct or opaque list operands.
@@ -331,10 +318,9 @@ impl<'a> Unit<'a> {
         // A strx can precede DW_AT_str_offsets_base on the root DIE.
         // Resolve the sampled indices once we have seen all attributes.
         if self.strx != 0 {
-            let entries = strings::entries::<E>(sec.offsets, self.str_base?, self.fmt)?;
+            let entries = strings::entries::<E>(sec.offsets, self.str_base?, fmt)?;
             for id in ids {
-                self.sample
-                    .push(self.fmt.read::<E>(entries, id.checked_mul(self.fmt.offset_size())?)?);
+                self.sample.push(fmt.read::<E>(entries, id.checked_mul(fmt.offset_size())?)?);
             }
         }
         Some(())
@@ -394,6 +380,8 @@ fn copy(out: &mut [u8], bytes: &[u8]) -> usize {
 
 impl<'a> Unit<'a> {
     fn prepare(&mut self, strings: bool) -> Option<()> {
+        // DWARF 4 has no DW_FORM_strx, even in a link with DWARF 5 CUs.
+        let strings = strings && self.header.version == 5;
         // A CU using only strp may have no string offset table. When
         // converting to strx, add the shared table's base to the root DIE.
         self.insert_base = strings && self.strp != 0 && self.str_base.is_none();
@@ -404,7 +392,7 @@ impl<'a> Unit<'a> {
             // are already wider.
             self.extra += 3 * self.strx - self.strx_savings;
         }
-        self.extra += self.fmt.offset_size() * usize::from(self.insert_base);
+        self.extra += self.header.fmt.offset_size() * usize::from(self.insert_base);
         u32::try_from(self.data.len().checked_add(self.extra)?).ok()?;
         Some(())
     }
@@ -425,23 +413,23 @@ impl<'a> Unit<'a> {
         // Only now do we know which DIEs other CUs refer to. Each dead
         // range covers a whole subtree that we can skip without decoding.
         let dead = std::mem::take(&mut self.scopes).dead(self.base, targets);
+        let Header { addr_size, fmt, version } = self.header;
         // Strings::build replaced the old table entries with the new indices.
-        let shared = tables.strings.as_ref().map(|s| &s[self.fmt as usize]);
+        let shared = tables.strings.as_ref().map(|s| &s[fmt as usize]);
         let strx_map = if self.strx != 0 && shared.is_some() {
-            strings::entries::<E>(tables.offsets, self.str_base?, self.fmt)?
+            strings::entries::<E>(tables.offsets, self.str_base?, fmt)?
         } else {
             &[]
         };
         let data = &*self.data;
-        let addr_size = self.addr_size;
         // Only this worker needs the full map of old to new DIE offsets.
         // Copy out the entries in targets before dropping the map.
         let mut die_offsets = Index::new(data.len() + 1);
         let mut dead = dead.into_iter().peekable();
         // p is the unread input. Each operation writes or reserves its
         // operand at pos and returns the number of bytes it used.
-        let mut p = &data[self.fmt.header_size()..];
-        let mut pos = copy(out, &data[..self.fmt.header_size()]);
+        let mut p = &data[self.header.size()..];
+        let mut pos = copy(out, &data[..self.header.size()]);
 
         // The scan recorded all potential targets. Rebuild the list of
         // references at their new positions, skipping discarded DIEs.
@@ -487,7 +475,7 @@ impl<'a> Unit<'a> {
                     Op::Attr(attr) => attr,
                 };
                 let input = p;
-                let (v, block) = attr.read::<E>(&mut p, addr_size, self.fmt)?;
+                let (v, block) = attr.read::<E>(&mut p, addr_size, fmt)?;
                 let bytes = &input[..input.len() - p.len()];
                 let dst = &mut out[pos..];
                 let old_pos = (data.len() - input.len()) as u64;
@@ -509,7 +497,7 @@ impl<'a> Unit<'a> {
                             // A 32-bit ULEB needs at most five bytes.
                             // The root DIE may also gain a string base.
                             let base_size =
-                                if self.insert_base { self.fmt.offset_size() as u64 } else { 0 };
+                                if self.insert_base { fmt.offset_size() as u64 } else { 0 };
                             let span_bound = pos as u64 + (v - old_pos) * 5 + base_size;
                             let cu_bound = v + self.extra as u64;
                             uleb_size(span_bound.min(cu_bound))
@@ -543,10 +531,7 @@ impl<'a> Unit<'a> {
                             shared?.index.get(usize::try_from(v).ok()?)? as usize
                         } else {
                             let old_index = usize::try_from(v).ok()?;
-                            self.fmt.read::<E>(
-                                strx_map,
-                                old_index.checked_mul(self.fmt.offset_size())?,
-                            )?
+                            fmt.read::<E>(strx_map, old_index.checked_mul(fmt.offset_size())?)?
                         };
                         write_uleb(dst, new_index as u64)
                     }
@@ -554,19 +539,25 @@ impl<'a> Unit<'a> {
                     DW_FORM_sec_offset => {
                         let mut offset = usize::try_from(v).ok()?;
                         let at = pos as u32;
-                        match attr.name {
-                            DW_AT_str_offsets_base if shared.is_some() => offset = shared?.base,
-                            DW_AT_addr_base | DW_AT_GNU_addr_base => offset = self.addresses.base?,
-                            DW_AT_stmt_list => offset = super::lookup(tables.line, offset)?,
-                            DW_AT_rnglists_base => self.rng.set_base(at)?,
-                            DW_AT_loclists_base => self.loc.set_base(at)?,
-                            DW_AT_start_scope | DW_AT_ranges => self.rng.direct.push(at),
-                            DW_AT_GNU_locviews => self.loc.direct.push(at),
-                            _ if expr::is_list(attr.name, attr.form) => self.loc.direct.push(at),
+                        match (version, attr.name) {
+                            (_, DW_AT_stmt_list) => offset = super::lookup(tables.line, offset)?,
+                            (_, DW_AT_addr_base | DW_AT_GNU_addr_base) => {
+                                offset = self.addresses.base?
+                            }
+                            (5, DW_AT_str_offsets_base) if shared.is_some() => {
+                                offset = shared?.base
+                            }
+                            (5, DW_AT_rnglists_base) => self.rng.set_base(at)?,
+                            (5, DW_AT_loclists_base) => self.loc.set_base(at)?,
+                            (5, DW_AT_start_scope | DW_AT_ranges) => self.rng.direct.push(at),
+                            (5, DW_AT_GNU_locviews) => self.loc.direct.push(at),
+                            (5, _) if expr::is_list(attr.name, attr.form) => {
+                                self.loc.direct.push(at)
+                            }
                             _ => {}
                         }
-                        self.fmt.write::<E>(dst, 0, offset)?;
-                        self.fmt.offset_size()
+                        fmt.write::<E>(dst, 0, offset)?;
+                        fmt.offset_size()
                     }
                     // List indices stay the same. Record which lists survived.
                     DW_FORM_loclistx => {
@@ -584,7 +575,7 @@ impl<'a> Unit<'a> {
                         expr::scan::<E>(
                             block,
                             addr_size,
-                            self.fmt,
+                            fmt,
                             &mut self.last_fixed_addr,
                             |mut r| {
                                 r.offset += expr_start;
@@ -598,8 +589,8 @@ impl<'a> Unit<'a> {
                 };
             }
             if self.insert_base && code == self.root {
-                self.fmt.write::<E>(out, pos, shared?.base)?;
-                pos += self.fmt.offset_size();
+                fmt.write::<E>(out, pos, shared?.base)?;
+                pos += fmt.offset_size();
             }
         }
 
@@ -620,7 +611,7 @@ impl<'a> Unit<'a> {
             let value = die_offsets.get(target as usize)?;
             patch::<E>(self.data, offset as usize, size, leb, value as usize)?;
         }
-        self.fmt.set_length::<E>(self.data, pos)
+        fmt.set_length::<E>(self.data, pos)
     }
 }
 
@@ -653,7 +644,7 @@ fn compact_addresses<E: Target>(
         let n = rest.partition_point(|x| x.0 <= start);
         let group = rest.split_off_mut(..n)?;
         for (base, u) in &mut *group {
-            if *base != start || u.addr_size != w {
+            if *base != start || u.header.addr_size != w {
                 return None;
             }
             u.addresses.base = Some(out.len() + header);
@@ -687,10 +678,11 @@ fn compact_addresses<E: Target>(
 }
 
 // All CU offsets are now known. Resolve references from both .debug_info
-// and .debug_loclists before comparing any lists for equality.
+// and location lists before comparing any lists for equality.
 fn fix_references<E: Target>(
     units: &mut [Unit],
     targets: &Offsets,
+    loc: &mut Section,
     loclists: &mut Section,
     prefix: usize,
 ) -> Option<()> {
@@ -701,28 +693,35 @@ fn fix_references<E: Target>(
         let i = targets.binary_search_by_key(&old, |x| x.0).ok()?;
         Some(targets[i].1)
     };
-    let mut lists = Vec::new();
+    let mut refs4 = Vec::new();
+    let mut refs5 = Vec::new();
     for u in units {
         for r in u.absolute.drain(..) {
             patch::<E>(u.data, r.offset, r.size, r.leb, resolve(r.value)?)?;
         }
+        let refs = if u.header.version == 4 { &mut refs4 } else { &mut refs5 };
         for mut r in u.locations.drain(..) {
             if r.absolute {
                 r.value = resolve(r.value)?
             }
-            lists.push(r);
+            refs.push(r);
         }
     }
+    patch_lists::<E>(loc, refs4)?;
+    patch_lists::<E>(loclists, refs5)
+}
+
+fn patch_lists<E: Target>(section: &mut Section, mut lists: Vec<Reference>) -> Option<()> {
     // Two attributes can share the same list. Only accept shared
     // operands when both uses agree on their new value.
     lists.sort_unstable_by_key(|r| r.offset);
-    let mut end = loclists.prefix;
+    let mut end = section.prefix;
     lists.dedup_by_key(|r| (r.offset, r.value, r.size, r.leb));
     for r in lists {
         if r.offset < end {
             return None;
         }
-        patch::<E>(&mut loclists.data, r.offset, r.size, r.leb, r.value)?;
+        patch::<E>(&mut section.data, r.offset, r.size, r.leb, r.value)?;
         end = r.offset + r.size as usize;
     }
     Some(())
@@ -738,10 +737,10 @@ fn collect_strings(units: &mut [Unit], mut strings: Strings) -> Option<Strings> 
         }
         used |= u.strp + u.strx != 0;
         if let Some(base) = u.str_base {
-            strings.bases.push((base, u.fmt));
+            strings.bases.push((base, u.header.fmt));
         }
-        strings.sample[u.fmt as usize].append(&mut u.sample);
-        strings.savings += (u.fmt.offset_size() - 1) * u.strp + u.strx_savings;
+        strings.sample[u.header.fmt as usize].append(&mut u.sample);
+        strings.savings += (u.header.fmt.offset_size() - 1) * u.strp + u.strx_savings;
     }
     used.then_some(strings)
 }
@@ -752,8 +751,8 @@ fn write_abbreviations<E: Target>(abbrev: &mut Section, units: &mut [Unit]) -> O
     for u in units {
         // LTO often shares one input table among many adjacent CUs.
         // Preserve that sharing when the edits to the table agree.
-        let pos = u.fmt.abbrev_pos();
-        let source = u.fmt.read::<E>(u.data, pos)?;
+        let pos = u.header.abbrev_pos();
+        let source = u.header.fmt.read::<E>(u.data, pos)?;
         let offset = match previous {
             Some((src, off)) if src == source && abbrev.data[off..] == u.table.bytes => off,
             _ => {
@@ -763,7 +762,7 @@ fn write_abbreviations<E: Target>(abbrev: &mut Section, units: &mut [Unit]) -> O
                 off
             }
         };
-        u.fmt.write::<E>(u.data, pos, offset)?;
+        u.header.fmt.write::<E>(u.data, pos, offset)?;
     }
     Some(())
 }
@@ -780,11 +779,14 @@ pub(super) fn compact<E: Target>(
 
     // Split the section at CU boundaries before handing it to workers.
     let mut inputs = Vec::new();
+    let mut num_v5 = 0;
     while !data.is_empty() {
         let offset = original - data.len();
-        let (fmt, size) = super::unit_size::<E>(data)?;
+        let (header, size) = super::unit_header::<E>(data)?;
         let unit = data.split_off_mut(..size)?;
-        inputs.push((offset, fmt, unit));
+        // Number only the CUs eligible for string sampling.
+        inputs.push((offset, header, unit, num_v5));
+        num_v5 += usize::from(header.version == 5);
     }
     if inputs.is_empty() {
         return None;
@@ -792,24 +794,23 @@ pub(super) fn compact<E: Target>(
     let strings = Strings::new(sec.string_size);
     let scan = Scan {
         addr: &sec.addr.data,
-        lists: &sec.loclists.data,
+        loc: &sec.loc.data,
+        loclists: &sec.loclists.data,
         lines: &sec.line.data,
         strings: &strings,
         offsets: &sec.str_offsets.data,
     };
-    let count = inputs.len();
-    // Sample up to 32 evenly spaced CUs for string frequencies.
-    let samples = count.min(32);
-    let sample_count = |i: usize| (i * samples + count / 2) / count;
+    // Sample up to 32 evenly spaced DWARF 5 CUs for string frequencies.
+    let samples = num_v5.min(32);
+    let sample_count = |i: usize| (i * samples + num_v5 / 2) / num_v5;
     let mut units = inputs
         .into_par_iter()
-        .enumerate()
-        .map(|(i, (base, fmt, data))| {
-            let addr_size = data[fmt.len_size() + 3] as usize;
-            let offset = fmt.read::<E>(data, fmt.abbrev_pos())?;
-            let table = Table::parse(abbrev.data.get(offset..)?, addr_size, fmt, data.len())?;
-            let mut u = Unit { base, fmt, addr_size, data, table, ..Unit::default() };
-            let sample = sample_count(i) != sample_count(i + 1);
+        .map(|(base, header, data, i)| {
+            let offset = header.fmt.read::<E>(data, header.abbrev_pos())?;
+            let table =
+                Table::parse(abbrev.data.get(offset..)?, header.addr_size, header.fmt, data.len())?;
+            let mut u = Unit { base, header, data, table, ..Unit::default() };
+            let sample = header.version == 5 && sample_count(i) != sample_count(i + 1);
             u.scan::<E>(&scan, sample)?;
             Some(u)
         })
@@ -901,20 +902,20 @@ pub(super) fn compact<E: Target>(
     map.push((original, next));
 
     write_abbreviations::<E>(abbrev, &mut units)?;
-    fix_references::<E>(&mut units, &targets, &mut sec.loclists, info.prefix)?;
+    fix_references::<E>(&mut units, &targets, &mut sec.loc, &mut sec.loclists, info.prefix)?;
     sec.loclists.ranges = lists::compact::<E>(
         &mut sec.loclists.data,
         sec.loclists.prefix,
         Kind::Location,
         &[],
-        units.iter_mut().map(|u| (&mut *u.data, &u.loc, &u.addresses, u.fmt)),
+        units.iter_mut().map(|u| (&mut *u.data, &u.loc, &u.addresses, u.header.fmt)),
     )?;
     sec.rnglists.ranges = lists::compact::<E>(
         &mut sec.rnglists.data,
         sec.rnglists.prefix,
         Kind::Range,
         &sec.addr.data,
-        units.iter_mut().map(|u| (&mut *u.data, &u.rng, &u.addresses, u.fmt)),
+        units.iter_mut().map(|u| (&mut *u.data, &u.rng, &u.addresses, u.header.fmt)),
     )?;
     Some(map)
 }

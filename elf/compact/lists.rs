@@ -415,7 +415,7 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn dwarf64_location_lists() {
-        use super::super::expr;
+        use super::super::{Header, expr};
 
         // Both lists contain a DW_OP_call_ref beyond 4 GiB, even
         // though the target's address size is only four bytes.
@@ -436,7 +436,8 @@ mod tests {
         assert_eq!(out.len(), 48);
         let start = expr::list_offset::<X86_64>(out, 20, 1, fmt).unwrap();
         let mut targets = vec![];
-        expr::scan_list::<X86_64>(out, start, 4, fmt, &mut 0, |r| {
+        let header = Header { fmt, version: 5, addr_size: 4 };
+        expr::scan_list::<X86_64>(out, start, header, &mut 0, |r| {
             targets.push((r.offset, r.value, r.size));
             Some(())
         })

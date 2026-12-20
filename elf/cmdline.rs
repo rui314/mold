@@ -91,7 +91,7 @@ Options:
                               Use colors in diagnostics
   --color-diagnostics         Alias for --color-diagnostics=auto
     --no-color-diagnostics    Alias for --color-diagnostics=never
-  --compact-debug             Reduce the size of DWARF 5 debug information
+  --compact-debug             Reduce the size of DWARF 4 and 5 debug information
   --compress-debug-sections=[none,zlib,zlib:0,...,zlib:9,zstd,zstd:1,...,zstd:22]
                               Compress .debug_* sections
   --dc                        Ignored

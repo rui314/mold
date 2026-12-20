@@ -29,7 +29,7 @@ fn supported<E: Target>(file: &mut ObjectFile<E>) -> bool {
             sec.contents()
         };
         while !data.is_empty() {
-            let Some((_, size)) = super::unit_size::<E>(data) else { return false };
+            let Some((_, size)) = super::unit_header::<E>(data) else { return false };
             data = &data[size..];
             found = true;
         }
@@ -72,6 +72,7 @@ pub(crate) fn prepare<E: Target>(ctx: &mut Context<E>) -> Option<Box<Sections>> 
             name,
             b".debug_str"
                 | b".debug_line_str"
+                | b".debug_ranges"
                 | b".debug_frame"
                 | b".debug_gdb_scripts"
                 | b".debug_macinfo"
