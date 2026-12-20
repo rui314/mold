@@ -1029,6 +1029,9 @@ point symbol in a script.
 * `-(`, `-)`, `-EL`, `-O`_number_, `--dc`, `--dp`, `--end-group`, `--no-add-needed`, `--no-copy-dt-needed-entries`, `--nostdlib`, `--rpath-link`=_dir_, `--sort-common`, `--sort-section`, `--start-group`, `--warn-constructors`, `--warn-once`, `--fix-cortex-a53-835769`, `--fix-cortex-a53-843419`, `-z combreloc`, `-z common-page-size`, `-z nocombreloc`:
   Ignored.
 
+* `--dotsyms`, `--emit-stub-syms`, `--no-dotsyms`, `--no-emit-stub-syms`, `--no-inline-optimize`, `--no-multi-toc`, `--no-opd-optimize`, `--no-pcrel-optimize`, `--no-plt-align`, `--no-plt-localentry`, `--no-plt-static-chain`, `--no-plt-thread-safe`, `--no-save-restore-funcs`, `--no-tls-get-addr-optimize`, `--no-tls-get-addr-regsave`, `--no-tls-optimize`, `--no-toc-optimize`, `--no-toc-sort`, `--non-overlapping-opd`, `--plt-align`[=_number_], `--plt-localentry`, `--plt-static-chain`, `--plt-thread-safe`, `--stub-group-size`=_number_, `--tls-get-addr-optimize`, `--tls-get-addr-regsave`:
+  GNU ld's PowerPC-specific options. Ignored.
+
 ## ENVIRONMENT VARIABLES
 
 * `MOLD_JOBS`:
