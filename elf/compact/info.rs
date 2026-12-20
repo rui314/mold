@@ -369,6 +369,7 @@ type Offsets = [(usize, usize)];
 // tables to translate them to the layout of the other debug sections.
 struct Tables<'a> {
     line: &'a Offsets,
+    macros: &'a Offsets,
     strings: Option<[strings::Shared; 2]>,
     offsets: &'a [u8],
 }
@@ -536,6 +537,13 @@ impl<'a> Unit<'a> {
                         write_uleb(dst, new_index as u64)
                     }
                     DW_FORM_udata if attr.form != attr.output => write_uleb(dst, v),
+                    // GNU macros can also use data4 or data8. Offsets only
+                    // decrease, so the original operand width still suffices.
+                    _ if matches!(attr.name, DW_AT_macros | DW_AT_GNU_macros) => {
+                        let offset = super::lookup(tables.macros, usize::try_from(v).ok()?)?;
+                        write_uint::<E>(&mut dst[..bytes.len()], offset as u64);
+                        bytes.len()
+                    }
                     DW_FORM_sec_offset => {
                         let mut offset = usize::try_from(v).ok()?;
                         let at = pos as u32;
@@ -770,6 +778,7 @@ fn write_abbreviations<E: Target>(abbrev: &mut Section, units: &mut [Unit]) -> O
 pub(super) fn compact<E: Target>(
     sec: &mut Sections,
     line: &Offsets,
+    macros: &Offsets,
 ) -> Option<Vec<(usize, usize)>> {
     let info = &mut sec.info;
     let abbrev = &mut sec.abbrev;
@@ -835,7 +844,7 @@ pub(super) fn compact<E: Target>(
         || strings?.build::<E>(&mut sec.str_offsets.data, sec.str_offsets.prefix, &mut offsets),
     );
     addr?;
-    let tables = Tables { line, strings, offsets: &sec.str_offsets.data };
+    let tables = Tables { line, macros, strings, offsets: &sec.str_offsets.data };
     units.par_iter_mut().try_for_each(|u| u.prepare(tables.strings.is_some()))?;
 
     // Give each worker a disjoint slice. A recoded attribute may be

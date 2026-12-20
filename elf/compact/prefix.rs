@@ -77,7 +77,7 @@ pub(crate) fn prepare<E: Target>(ctx: &mut Context<E>) -> Option<Box<Sections>> 
                 | b".debug_gdb_scripts"
                 | b".debug_macinfo"
         ) {
-            // Unhandled indexes, macros and type units may refer to DIEs
+            // Unhandled indexes and type units may refer to DIEs
             // or line tables in the same file without a relocation.
             let id = chunk.as_output_section()?;
             for m in &ctx.output_sections[id.index()].members {

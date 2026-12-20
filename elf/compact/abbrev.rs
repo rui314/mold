@@ -197,6 +197,9 @@ fn output_form(name: u32, form: u32, tag: u32, len: usize) -> Option<u32> {
         (DW_AT_addr_base | DW_AT_GNU_addr_base | DW_AT_str_offsets_base | DW_AT_stmt_list, f) => {
             (f == DW_FORM_sec_offset).then_some(f)
         }
+        (DW_AT_macros | DW_AT_GNU_macros, f) => {
+            matches!(f, DW_FORM_sec_offset | DW_FORM_data4 | DW_FORM_data8).then_some(f)
+        }
         // Four ULEB bytes hold 28 bits. Even if the CU grows to five
         // times its input size, every ref4 we convert must still fit
         // in its original four bytes.

@@ -15,6 +15,7 @@ mod index;
 mod info;
 mod line;
 mod lists;
+mod macros;
 mod output;
 mod prefix;
 mod ranges;
@@ -78,6 +79,7 @@ pub(crate) struct Sections {
     info: Section,
     abbrev: Section,
     line: Section,
+    macros: Section,
     aranges: Section,
     rnglists: Section,
     loclists: Section,
@@ -88,11 +90,12 @@ pub(crate) struct Sections {
 }
 
 impl Sections {
-    fn entries(&mut self) -> [(&'static str, &mut Section); 9] {
+    fn entries(&mut self) -> [(&'static str, &mut Section); 10] {
         [
             (".debug_info", &mut self.info),
             (".debug_abbrev", &mut self.abbrev),
             (".debug_line", &mut self.line),
+            (".debug_macro", &mut self.macros),
             (".debug_aranges", &mut self.aranges),
             (".debug_rnglists", &mut self.rnglists),
             (".debug_loclists", &mut self.loclists),
@@ -127,7 +130,8 @@ pub(crate) fn run<E: Target>(
 
 fn compact<E: Target>(sec: &mut Sections) -> Option<Vec<(usize, usize)>> {
     let line = line::compact::<E>(&mut sec.line)?;
-    let info = info::compact::<E>(sec, &line)?;
+    let macros = macros::compact::<E>(&mut sec.macros, &line)?;
+    let info = info::compact::<E>(sec, &line, &macros)?;
     ranges::aranges::<E>(&mut sec.aranges.data, sec.aranges.prefix, &info)?;
     Some(info)
 }
