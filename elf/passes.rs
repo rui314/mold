@@ -4473,7 +4473,9 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("write_separate_debug_file");
 
     // Open an output file early
-    let mut output = OutputFile::open_locked(&ctx.args.separate_debug_file, 0o666);
+    let path =
+        mold_common::mapped_file::apply_chroot(&ctx.args.chroot, &ctx.args.separate_debug_file);
+    let mut output = OutputFile::open_locked(&path, 0o666);
 
     // We want to write to the debug info file in the background so that the
     // user doesn't have to wait for it to complete.

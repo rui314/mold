@@ -24,3 +24,14 @@ rm -f "$output.repro.tar" "$root$output.repro.tar"
 ./mold --chroot "$root" /a.o -o "$output" --repro
 tar -tf "$root$output.repro.tar" | grep "$root/a.o\$"
 not test -e "$output.repro.tar"
+
+# Both inferred and explicit absolute debug file paths use the same root.
+output=$PWD/$t/separate
+rm -f "$output.dbg" "$root$output.dbg" "$output.debug" "$root$output.debug"
+./mold --chroot "$root" /a.o -o "$output" --separate-debug-file --no-detach
+test -f "$root$output.dbg"
+not test -e "$output.dbg"
+
+./mold --chroot "$root" /a.o -o "$output" --separate-debug-file="$output.debug" --no-detach
+test -f "$root$output.debug"
+not test -e "$output.debug"
