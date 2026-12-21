@@ -244,16 +244,24 @@ pub fn compile_bitcode<E: Target>(ctx: &mut Context<E>) -> bool {
             continue;
         }
         for g in &file.globals {
-            if let Some(name) = g.name.strip_prefix(b"__imp_") {
-                preserve.insert(name);
+            if g.kind.is_definition() && !matches!(g.kind, Kind::Common(_)) {
+                continue;
             }
-            if !matches!(file.kind, FileKind::Bitcode)
-                && matches!(g.kind, Kind::Undefined | Kind::Weak(..) | Kind::Common(_))
+            // LLVM sees the reference to the original name, but an
+            // /alternatename fallback is known only to the linker.
+            let id = ctx.canonical(g.id);
+            let sym = &ctx.symbols[id];
+            // A dllimport declaration of f names f in the IR. Codegen
+            // references __imp_f, which can be an actual bitcode definition
+            // or a pointer to a local definition of f made by the linker.
+            if let Origin::LocalImport(target) = sym.origin {
+                preserve.insert(ctx.symbols[ctx.canonical(target)].name);
+            } else if matches!(sym.origin, Origin::Bitcode | Origin::Common(_))
+                && (!matches!(file.kind, FileKind::Bitcode)
+                    || id != g.id
+                    || g.name.starts_with(b"__imp_"))
             {
-                let sym = &ctx.symbols[ctx.canonical(g.id)];
-                if matches!(sym.origin, Origin::Bitcode | Origin::Common(_)) {
-                    preserve.insert(sym.name);
-                }
+                preserve.insert(sym.name);
             }
         }
     }
