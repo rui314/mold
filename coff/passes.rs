@@ -57,7 +57,7 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
     }
 }
 
-fn origin(files: &[InputFile], def: Definition) -> Origin {
+fn origin(files: &[InputFile], def: Definition, scope: Scope<'_>) -> Origin {
     match def.kind(files) {
         Kind::Defined(raw, value) => {
             let index = files[def.file.index()].section_map.get(raw).unwrap();
@@ -67,15 +67,18 @@ fn origin(files: &[InputFile], def: Definition) -> Origin {
         Kind::Common(_) => Origin::Common,
         Kind::Import(thunk) => Origin::Import(def.file, thunk),
         Kind::Bitcode | Kind::ComdatBitcode { .. } | Kind::WeakBitcode => Origin::Bitcode,
-        Kind::Weak(index, _) => {
+        Kind::Weak(index, search) => {
             let file = &files[def.file.index()];
             let id = file.symbols[index as usize];
             if id.is_global() {
                 Origin::Alias(id)
             } else if id == SymbolId::LOCAL {
                 file.local_origin(def.file, index)
-            } else {
+            } else if search == IMAGE_WEAK_EXTERN_SEARCH_ALIAS || scope == Scope::Live {
                 fatal!("{}: weak external refers to an auxiliary record", file.input);
+            } else {
+                // An unselected member's private fallback may never be used.
+                Origin::Undefined
             }
         }
         _ => unreachable!(),
@@ -207,7 +210,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
             }
         }
         sym.set_owner(def);
-        sym.origin = origin(files, def);
+        sym.origin = origin(files, def, scope);
     });
 
     // Guard table addresses, counts and flags aren't known until after
@@ -258,7 +261,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
         if available && sym.origin != Origin::Undefined {
             Origin::Alias(id)
         } else {
-            origin(files, def)
+            origin(files, def, scope)
         }
     });
 }
