@@ -78,7 +78,10 @@ function Test-ExitCode([int] $Expected, [string] $Program = '.\test.exe') {
 function Test-LinkError([string] $Pattern) {
     # Windows PowerShell turns redirected stderr lines into error records.
     $ErrorActionPreference = 'Continue'
-    $log = & $env:mold /entry:start /subsystem:console /out:bad.exe @args 2>&1 | Out-String
+    # Stringify the records before formatting so PowerShell does not
+    # repeat the first diagnostic in its category and source location.
+    $log = & $env:mold /entry:start /subsystem:console /out:bad.exe @args 2>&1 |
+        ForEach-Object { "$_" } | Out-String
     $status = $LASTEXITCODE
     Write-Output $log
     if ($status -ne 1) { throw "linker exited with $status, expected 1" }

@@ -762,8 +762,9 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     for (e, id) in ctx.args.directives.exports.iter_mut().zip(state.exports) {
         e.symbol = id;
     }
+    let mut reported = HashSet::new();
     for id in ctx.resolution_roots() {
-        if ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined {
+        if ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined && reported.insert(id) {
             error!("undefined symbol: {}", display(ctx.symbols[id].name));
         }
     }
