@@ -70,7 +70,7 @@ impl InputFile {
         let mut file = Self {
             input,
             kind: FileKind::Resource,
-            alive: input.archive.is_none() || whole_archive,
+            alive: input.archive.is_none(),
             replaced: false,
             features: 0,
             directives: &[],
@@ -130,12 +130,44 @@ impl InputFile {
             FileType::Resource => (),
             _ => return Err("unknown file type (expected a COFF object or archive)".into()),
         }
+
+        // /wholearchive extracts ordinary objects even from a library
+        // that also contains imports. A direct call may still resolve
+        // locally, so defer the imports and build the DLL's tables from
+        // just the symbols we end up importing.
+        if !file.alive && whole_archive && !file.is_import_member() {
+            file.alive = true;
+        }
+
         // Merely reading a member's symbol table doesn't put the member
         // in the link. A library may contain objects for other machines.
         if file.alive {
             file.check_machine::<E>()?;
         }
         Ok(file)
+    }
+
+    fn is_import_member(&self) -> bool {
+        let obj = match self.kind {
+            FileKind::Import(_) => return true,
+            FileKind::Object(obj) => obj,
+            _ => return false,
+        };
+
+        // An import library has a descriptor and two terminators, each
+        // defining a single external symbol in an .idata subsection.
+        let mut defs = self.globals.iter().filter(|g| g.kind.is_definition());
+        let Some(g) = defs.next() else { return false };
+        let Kind::Defined(index, 0) = g.kind else { return false };
+        if defs.next().is_some() {
+            return false;
+        }
+        match &obj.sections[index as usize].name {
+            b".idata$2" => g.name.starts_with(b"__IMPORT_DESCRIPTOR_"),
+            b".idata$3" => g.name == b"__NULL_IMPORT_DESCRIPTOR",
+            b".idata$5" => g.name.starts_with(b"\x7f") && g.name.ends_with(b"_NULL_THUNK_DATA"),
+            _ => false,
+        }
     }
 
     fn machine(&self) -> u16 {
