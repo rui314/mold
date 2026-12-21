@@ -2,10 +2,16 @@
 //! distinct steps. We can read all the symbol tables in parallel, even
 //! for a link in which very few archive members are ultimately used.
 
-use std::fmt;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::{fmt, io};
 
-use mold_common::bytes::{display, split_once};
+use mold_common::archive_file;
+use mold_common::bytes::{display, os_str, split_once};
+use mold_common::fatal;
+use mold_common::mapped_file::read_contents;
 use mold_common::mem::leak_bytes;
+use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::cmdline::Args;
@@ -29,6 +35,49 @@ pub struct Input {
     pub name: &'static [u8],
     pub archive: Option<&'static [u8]>,
     pub data: &'static [u8],
+}
+
+pub fn read(path: &Path) -> io::Result<&'static [u8]> {
+    let file = File::open(path)?;
+    Ok(read_contents(&file, &file.metadata()?, path))
+}
+
+pub fn must_read(path: &Path) -> &'static [u8] {
+    read(path).unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
+}
+
+impl Input {
+    pub fn open(path: PathBuf) -> Self {
+        let data = must_read(&path);
+        let name = leak_bytes(path.into_os_string().into_encoded_bytes());
+        Self { name, archive: None, data }
+    }
+
+    pub fn path(&self) -> &'static Path {
+        Path::new(os_str(self.name))
+    }
+
+    /// A regular archive already contains the bytes of each member.
+    /// Thin archives name external objects relative to the archive.
+    /// Open them in parallel, preserving their order for symbol resolution.
+    pub fn members(&self) -> impl Iterator<Item = Self> {
+        let archive = Some(self.name);
+        let path = self.path();
+        let entries = archive_file::members(path, self.data);
+        if !self.data.starts_with(b"!<thin>\n") {
+            return rayon::iter::Either::Left(entries.map(move |m| Self {
+                name: m.name,
+                archive,
+                data: m.data,
+            }));
+        }
+        let names: Vec<_> = entries.map(|m| m.name).collect();
+        let inputs: Vec<_> = names
+            .into_par_iter()
+            .map(|name| Self { archive, ..Self::open(path.with_file_name(os_str(name))) })
+            .collect();
+        rayon::iter::Either::Right(inputs.into_iter())
+    }
 }
 
 impl fmt::Display for Input {

@@ -7,10 +7,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use hashbrown::HashSet;
-use mold_common::archive_file;
 use mold_common::bytes::display;
 use mold_common::fatal;
-use mold_common::mapped_file::MappedFile;
 use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 
@@ -71,7 +69,7 @@ fn find_file(args: &Args, path: &Path) -> PathBuf {
     fatal!("cannot open {}", path.display());
 }
 
-pub(crate) fn open(args: &Args, path: &Path, default: bool) -> &'static MappedFile {
+pub(crate) fn open(args: &Args, path: &Path, default: bool) -> Input {
     // link.exe assumes .obj for a positional input and .lib for a
     // default library. Keep accepting literal extensionless Unix paths.
     let file = if default {
@@ -81,7 +79,7 @@ pub(crate) fn open(args: &Args, path: &Path, default: bool) -> &'static MappedFi
     } else {
         find_file(args, path)
     };
-    MappedFile::must_open(file)
+    Input::open(file)
 }
 
 /// Keep library lookup separate from the parallel parsing pass. The
@@ -135,23 +133,23 @@ impl Reader {
         if !default {
             for (path, mf) in paths.iter().zip(&opened) {
                 if ctx.args.whole_archive_files.contains(path) {
-                    whole_archives.insert(archive_key(&mf.name));
+                    whole_archives.insert(archive_key(mf.path()));
                 }
             }
         }
 
         let mut inputs = vec![];
         for mf in opened {
-            if !matches!(get_file_type(mf.data()), FileType::Archive | FileType::ThinArchive) {
+            if !matches!(get_file_type(mf.data), FileType::Archive | FileType::ThinArchive) {
                 inputs.push((mf, true));
                 continue;
             }
             // An explicit path such as "sdk/foo.lib" satisfies a later
             // /defaultlib:foo even if sdk isn't on the library search path.
-            if !default && mf.name.extension().is_some_and(|s| s.eq_ignore_ascii_case("lib")) {
-                self.requested.insert(mf.name.file_name().unwrap().to_ascii_lowercase());
+            if !default && mf.path().extension().is_some_and(|s| s.eq_ignore_ascii_case("lib")) {
+                self.requested.insert(mf.path().file_name().unwrap().to_ascii_lowercase());
             }
-            let key = archive_key(&mf.name);
+            let key = archive_key(mf.path());
             let whole = ctx.args.whole_archive || whole_archives.contains(&key);
             if self.seen.insert(key) {
                 inputs.push((mf, whole));
@@ -161,37 +159,15 @@ impl Reader {
         let batches: Vec<_> = inputs
             .par_iter()
             .map(|&(mf, whole)| {
-                let name = mf.name.as_os_str().as_encoded_bytes();
-                let data = mf.data();
-                match get_file_type(data) {
-                    FileType::Archive => archive_file::members(&mf.name, data)
-                        .filter(|member| {
-                            !matches!(
-                                member.name,
-                                b"lib.rmeta" | b"lib.rmeta-link" | b"/<ECSYMBOLS>/"
-                            )
-                        })
-                        .map(|member| {
-                            (
-                                Input { name: member.name, archive: Some(name), data: member.data },
-                                whole,
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                    FileType::ThinArchive => archive_file::read_archive_members(Path::new(""), mf)
-                        .map(|child| {
-                            (
-                                Input {
-                                    name: child.name.as_os_str().as_encoded_bytes(),
-                                    archive: Some(name),
-                                    data: child.data(),
-                                },
-                                whole,
-                            )
-                        })
-                        .collect(),
-                    _ => vec![(Input { name, archive: None, data }, true)],
+                if !matches!(get_file_type(mf.data), FileType::Archive | FileType::ThinArchive) {
+                    return vec![(mf, true)];
                 }
+                mf.members()
+                    .filter(|member| {
+                        !matches!(member.name, b"lib.rmeta" | b"lib.rmeta-link" | b"/<ECSYMBOLS>/")
+                    })
+                    .map(|member| (member, whole))
+                    .collect()
             })
             .collect();
 
@@ -402,11 +378,11 @@ mod tests {
         let lib = input.with_extension("lib");
         std::fs::write(&obj, b"object").unwrap();
         std::fs::write(&lib, b"library").unwrap();
-        assert_eq!(open(&args, name, false).name, obj);
-        assert_eq!(open(&args, name, true).name, lib);
+        assert_eq!(open(&args, name, false).path(), obj);
+        assert_eq!(open(&args, name, true).path(), lib);
 
         std::fs::write(&input, b"extensionless").unwrap();
-        assert_eq!(open(&args, &input, false).name, if cfg!(windows) { obj } else { input });
+        assert_eq!(open(&args, &input, false).path(), if cfg!(windows) { obj } else { input });
         std::fs::remove_dir_all(root).unwrap();
     }
 

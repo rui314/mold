@@ -3,13 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
-use mold_common::mapped_file::MappedFile;
-
 use super::{Args, Export, Result, number, response, version};
+use crate::input_files::must_read;
 
 pub(super) fn read(path: &Path, args: &mut Args) -> Result<()> {
-    let mf = MappedFile::must_open(path);
-    let bytes = response::decode(mf.data()).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes =
+        response::decode(must_read(path)).map_err(|e| format!("{}: {e}", path.display()))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|_| format!("{}: invalid UTF-8", path.display()))?;
     parse(text, args).map_err(|e| format!("{}:{e}", path.display()))

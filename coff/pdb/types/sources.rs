@@ -8,7 +8,6 @@ use bstr::ByteSlice;
 use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16};
-use mold_common::mapped_file::MappedFile;
 use mold_common::warn;
 use rayon::prelude::*;
 
@@ -176,11 +175,15 @@ impl<'a> Server<'a> {
     fn find(&self) -> Result<&'static [u8], String> {
         let mut error = None;
         for path in &self.paths {
-            if !path.is_file() {
-                continue;
-            }
-            let Some(file) = MappedFile::open(path) else { continue };
-            let info = match read_stream(file.data(), 1) {
+            let data = match crate::input_files::read(path) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    error = Some(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            let info = match read_stream(data, 1) {
                 Ok(info) => info,
                 Err(e) => {
                     error = Some(format!("{}: {e}", path.display()));
@@ -188,7 +191,7 @@ impl<'a> Server<'a> {
                 }
             };
             if info.len() >= 28 && info[12..28] == self.guid && read_ul32(&info[8..]) >= self.age {
-                return Ok(file.data());
+                return Ok(data);
             }
             error = Some(format!("{} does not match the object file", path.display()));
         }

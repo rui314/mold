@@ -7,7 +7,8 @@ use std::ffi::OsString;
 
 use mold_common::bytes::{is_space, os_str};
 use mold_common::fatal;
-use mold_common::mapped_file::MappedFile;
+
+use crate::input_files::must_read;
 
 fn separator(c: u8) -> bool {
     is_space(c) || c == 0
@@ -88,9 +89,7 @@ fn expand_one(arg: &[u8], depth: usize, out: &mut Vec<OsString>) {
     if depth >= 10 {
         fatal!("{}: response file nesting too deep", path.display());
     }
-    let mf = MappedFile::must_open(&path);
-    mf.set_dependency(false);
-    let buf = decode(mf.data()).unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
+    let buf = decode(must_read(&path)).unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
     let data = buf.strip_suffix(&[0]).unwrap_or(&buf);
     if data.contains(&0) {
         fatal!("{}: response file contains a NUL byte", path.display());

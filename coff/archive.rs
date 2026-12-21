@@ -6,15 +6,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use hashbrown::{HashMap, HashSet};
-use mold_common::archive_file::read_archive_members;
-use mold_common::mapped_file::MappedFile;
 use mold_common::mem::leak_bytes;
 use mold_common::output_file::{OutputFile, split_at_offsets};
-use mold_common::path::{clean_path, path_bytes};
+use mold_common::path::clean_path;
 use rayon::prelude::*;
 
 use crate::cmdline::Args;
 use crate::coff::*;
+use crate::input_files::Input;
 use crate::{lto, reader};
 
 pub fn write(args: &Args, thin: bool) -> Result<(), String> {
@@ -25,18 +24,15 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     let mut seen = HashSet::new();
     let mut members = Vec::new();
     for file in files {
-        if !seen.insert(file.name.as_os_str()) {
+        if !seen.insert(file.name) {
             continue;
         }
-        match get_file_type(file.data()) {
+        match get_file_type(file.data) {
             FileType::Archive if thin => {
-                return Err(format!(
-                    "{}: cannot reference embedded objects in a thin archive",
-                    file.name.display()
-                ));
+                return Err(format!("{file}: cannot reference embedded objects in a thin archive"));
             }
             FileType::Archive | FileType::ThinArchive => {
-                members.extend(read_archive_members(Path::new(""), file));
+                members.extend(file.members());
             }
             _ => members.push(file),
         }
@@ -44,7 +40,7 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
 
     let output = if args.output.as_os_str().is_empty() {
         let first = members.first().ok_or("cannot infer output name for an empty archive")?;
-        first.name.with_extension("lib")
+        first.path().with_extension("lib")
     } else {
         args.output.clone()
     };
@@ -54,7 +50,7 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     members.reverse();
     let symbols: Vec<_> = members
         .par_iter()
-        .map(|file| symbols(file).map_err(|err| format!("{}: {err}", file.name.display())))
+        .map(|file| symbols(file).map_err(|err| format!("{file}: {err}")))
         .collect::<Result<_, _>>()?;
 
     let mut names = Vec::new();
@@ -63,7 +59,7 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
         let dir = clean_path(&cwd.join(&output));
         let dir = dir.parent().ok_or("invalid output path")?;
         for file in &members {
-            names.push(relative_path(&cwd, dir, &file.name));
+            names.push(relative_path(&cwd, dir, file.path()));
         }
     }
 
@@ -71,11 +67,11 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     let mut defined = HashSet::new();
     let mut headers = Vec::with_capacity(members.len());
     for (i, file) in members.iter().enumerate() {
-        let name = if thin { &names[i] } else { path_bytes(&file.name) };
-        if file.size() as u64 > 9_999_999_999 {
-            return Err(format!("{}: archive member is too large", file.name.display()));
+        let name: &[u8] = if thin { &names[i] } else { file.name };
+        if file.data.len() as u64 > 9_999_999_999 {
+            return Err(format!("{file}: archive member is too large"));
         }
-        headers.push(index.add(name, file.size()));
+        headers.push(index.add(name, file.data.len()));
         for &sym in &symbols[i] {
             if !index.coff || defined.insert(sym) {
                 index.symbol(b"", sym);
@@ -92,9 +88,9 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
             let (buf, data) = buf.split_at_mut(60);
             buf.copy_from_slice(&header);
             if !thin {
-                data[..file.size()].copy_from_slice(file.data());
-                if data.len() != file.size() {
-                    data[file.size()] = b'\n';
+                data[..file.data.len()].copy_from_slice(file.data);
+                if data.len() != file.data.len() {
+                    data[file.data.len()] = b'\n';
                 }
             }
         },
@@ -129,8 +125,8 @@ fn relative_path(cwd: &Path, dir: &Path, path: &Path) -> Vec<u8> {
     name
 }
 
-fn symbols(file: &'static MappedFile) -> Result<Vec<&'static [u8]>, String> {
-    let data = file.data();
+fn symbols(file: &Input) -> Result<Vec<&'static [u8]>, String> {
+    let data = file.data;
     let mut names = Vec::new();
     let machine = match get_file_type(data) {
         FileType::Object => {
@@ -161,7 +157,7 @@ fn symbols(file: &'static MappedFile) -> Result<Vec<&'static [u8]>, String> {
             imp.machine
         }
         FileType::Bitcode => {
-            let module = lto::parse(&file.name.to_string_lossy(), data)?;
+            let module = lto::parse(&file.to_string(), data)?;
             for sym in module.symbols {
                 if matches!(sym.kind, lto::Kind::Defined | lto::Kind::Weak | lto::Kind::Common(_)) {
                     names.push(sym.name);
