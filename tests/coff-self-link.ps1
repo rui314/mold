@@ -60,8 +60,10 @@ try {
         if ($LASTEXITCODE -or !(Test-Path -LiteralPath $map)) {
             throw "stage $stage failed to link mold"
         }
-        if ($ThinLTO -and !(Select-String -Quiet -LiteralPath $map -Pattern ' lto\.\d+\.obj$')) {
-            throw "stage $stage produced no symbols from LLVM bitcode"
+        # Full LTO emits just lto.0.obj. A ThinLTO build of mold
+        # must contain code from more than one generated object.
+        if ($ThinLTO -and !(Select-String -Quiet -LiteralPath $map -Pattern ' lto\.[1-9]\d*\.obj$')) {
+            throw "stage $stage produced no symbols from ThinLTO"
         }
 
         # Inspect rustc's actual outputs. Cargo's top-level PDB can be

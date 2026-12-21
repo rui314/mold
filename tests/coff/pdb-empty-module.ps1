@@ -10,6 +10,7 @@ Invoke-TestTool rustc @flags main.rs -o test.exe
 Test-ExitCode 42
 $exe = (Get-FileHash test.exe).Hash
 $pdb = (Get-FileHash test.pdb).Hash
+Remove-Item test.exe, test.pdb
 Invoke-TestTool rustc @flags main.rs -o test.exe
 Test-ExitCode 42
 if ($pdb -ne (Get-FileHash test.pdb).Hash) { throw 'empty module changed PDB' }

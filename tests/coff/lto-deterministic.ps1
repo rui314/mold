@@ -13,10 +13,14 @@ foreach ($mode in 'full', 'thin') {
     Invoke-TestTool clang.exe --driver-mode=cl /nologo /GS- /Zl /Z7 /O2 /c "/clang:-flto=$mode" main.c add.c
     $expected = @{}
     foreach ($n in 1, 4, 2) {
+        if (Test-Path test.exe) { Remove-Item test.exe, test.pdb, test.map }
         $flags = @('/debug', '/map:test.map', "/threads:$n", "/opt:lldltojobs=$n")
         if ($mode -eq 'thin' -and $n -ne 1) { $flags += '/lldltocache:cache' }
         New-TestExe main.obj add.obj @flags
         Test-ExitCode 42
+        if ($mode -eq 'thin' -and $n -eq 4 -and !(Get-ChildItem -File cache/llvmcache-*)) {
+            throw 'ThinLTO did not populate the cache'
+        }
         foreach ($file in 'test.exe', 'test.pdb', 'test.map') {
             $hash = (Get-FileHash $file).Hash
             if ($n -eq 1) { $expected[$file] = $hash }

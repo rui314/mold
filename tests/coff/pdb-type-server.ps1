@@ -18,6 +18,7 @@ Invoke-TestTool lib.exe /nologo /out:package\sample.lib main.obj sum.obj
 New-TestExe package\sample.lib /debug:full /wx
 Test-ExitCode 42
 $pdb = (Get-FileHash test.pdb).Hash
+Remove-Item test.exe, test.pdb
 Move-Item build\types.pdb package
 'incomplete' | Set-Content -Encoding ASCII build\types.pdb
 New-TestExe package\sample.lib /debug:full /wx

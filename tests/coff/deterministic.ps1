@@ -23,6 +23,7 @@ $pe = [BitConverter]::ToInt32($image, 0x3c)
 if ([BitConverter]::ToUInt32($image, $pe + 8) -ne 0) { throw 'unexpected PE timestamp' }
 $exe = (Get-FileHash test.exe).Hash
 $pdb = (Get-FileHash test.pdb).Hash
+Remove-Item test.exe, test.pdb
 New-TestExe main.obj a.lib /threads:4 /debug
 Test-ExitCode 42
 if ($exe -ne (Get-FileHash test.exe).Hash) { throw 'nondeterministic EXE' }
