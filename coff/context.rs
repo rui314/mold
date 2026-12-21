@@ -60,19 +60,23 @@ impl<E: Target> Context<E> {
     }
 
     #[inline]
-    pub fn canonical(&self, mut id: SymbolId) -> SymbolId {
+    pub fn try_canonical(&self, mut id: SymbolId) -> Option<SymbolId> {
         let mut n = 0;
         while let Origin::Alias(other) = self.symbols[id].origin {
             id = other;
             n += 1;
             if n > 256 {
-                fatal!(
-                    "cyclic or too long symbol alias chain for {}",
-                    display(self.symbols[id].name)
-                );
+                return None;
             }
         }
-        id
+        Some(id)
+    }
+
+    #[inline]
+    pub fn canonical(&self, id: SymbolId) -> SymbolId {
+        self.try_canonical(id).unwrap_or_else(|| {
+            fatal!("cyclic or too long symbol alias chain for {}", display(self.symbols[id].name))
+        })
     }
 
     #[inline]

@@ -226,7 +226,12 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
             }
             let name = sym.name.strip_prefix(b"__imp_")?;
             let other = ctx.symbols.lookup(name)?;
-            match ctx.symbols[other].origin {
+            // Clang emits a weak definition of f as an alias for
+            // .weak.f.default. Check the target, ignoring cycles in
+            // unused archive members. Keep the reference to f so we
+            // extract the member defining the alias as well.
+            let target = ctx.try_canonical(other)?;
+            match ctx.symbols[target].origin {
                 Origin::Section(..) | Origin::Common(_) | Origin::Bitcode => Some((id, other)),
                 _ => None,
             }
