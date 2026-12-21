@@ -2382,7 +2382,7 @@ pub fn integrate_objects<E: Target>(
 /// take by copying themselves whole (the 57 MB of symbols and 82 MB of
 /// subsections of ASan iTerm2, 10 ms). The room left over costs address
 /// space until it is written.
-fn reserve_arena<T>(v: &mut Vec<T>, additional: usize) {
+pub(crate) fn reserve_arena<T>(v: &mut Vec<T>, additional: usize) {
     if v.capacity() - v.len() < additional {
         v.reserve_exact(additional + (v.len() + additional) / 8);
     }

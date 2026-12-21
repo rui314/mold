@@ -1487,7 +1487,8 @@ fn load_pending<E: Target>(ctx: &mut Context<E>, pending: Vec<PendingObject>) {
         batch.extend_from_slice(&st.globals);
     }
     let t = ctx.timer("gather");
-    let ids = ctx.symbols.gather(&batch);
+    let num_locals = staged.iter().map(|st| st.mach_syms.len()).sum::<usize>() - batch.len();
+    let ids = ctx.symbols.gather(&batch, num_locals);
     drop(batch);
     drop(t);
 

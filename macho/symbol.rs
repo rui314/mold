@@ -953,7 +953,7 @@ impl SymbolTable {
     /// Each shard numbers its new symbols in order of first appearance.
     /// Once we know the counts we can lay out the shards consecutively,
     /// so the ids are independent of the order the threads run in.
-    pub fn gather(&mut self, batch: &[(&'static [u8], u64)]) -> Vec<SymbolId> {
+    pub fn gather(&mut self, batch: &[(&'static [u8], u64)], num_locals: usize) -> Vec<SymbolId> {
         if batch.is_empty() {
             return Vec::new();
         }
@@ -983,7 +983,13 @@ impl SymbolTable {
             })
             .collect();
 
+        // integrate_objects appends the locals next. Reserve space for
+        // them now so that adding them won't copy all the globals.
         let counts: Vec<usize> = new_keys.iter().map(Vec::len).collect();
+        crate::input_files::reserve_arena(
+            &mut self.syms,
+            counts.iter().sum::<usize>() + num_locals,
+        );
         let ranges = crate::input_files::spare_ranges(&mut self.syms, &counts);
         let mut total = 0;
         let mut offsets = Vec::with_capacity(NUM_SHARDS);
@@ -1082,13 +1088,13 @@ mod tests {
         let a = table.intern(b"a");
         let names: [&[u8]; 5] = [b"b", b"a", b"c", b"b", b"d"];
         let batch = names.map(|name| (name, hash_key(name)));
-        let ids = table.gather(&batch);
+        let ids = table.gather(&batch, 1);
         assert_eq!(ids[1], a);
         assert_eq!(ids[0], ids[3]);
         assert_eq!(table.syms.len(), 4);
         let local = table.add_local(b"b");
         assert_ne!(local, ids[0]);
-        assert_eq!(table.gather(&batch), ids);
+        assert_eq!(table.gather(&batch, 0), ids);
         for (name, id) in names.into_iter().zip(ids) {
             assert_eq!(table.lookup(name), Some(id));
             assert_eq!(table[id].name(), name);
