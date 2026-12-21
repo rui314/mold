@@ -102,14 +102,14 @@ pub(crate) fn append_tail(osec: &mut OutputSection, p2align: u32, tail: Tail, ta
 /// start by the largest alignment shifts the whole group by that much.
 /// A smaller shift either fits in the padding or pushes the end by
 /// exactly one alignment.
-struct Group {
+pub(crate) struct Group {
     size: u64,  // End if the group starts at zero
     align: u64, // Largest alignment
     slack: u64, // Largest start that still gives the same end
 }
 
 impl Group {
-    fn new(isecs: &InputSections, members: &[InputSectionId]) -> Self {
+    pub(crate) fn new(isecs: &InputSections, members: &[InputSectionId]) -> Self {
         let (mut size, mut align, mut slack) = (0, 1, 0);
         for &id in members {
             let isec = &isecs[id];
@@ -123,12 +123,16 @@ impl Group {
         Self { size, align, slack }
     }
 
-    fn end(&self, start: u64) -> u64 {
+    pub(crate) fn end(&self, start: u64) -> u64 {
         self.size + align_to(start.saturating_sub(self.slack), self.align)
     }
 }
 
-fn place_members(isecs: &InputSections, members: &[InputSectionId], mut off: u64) -> u64 {
+pub(crate) fn place_members(
+    isecs: &InputSections,
+    members: &[InputSectionId],
+    mut off: u64,
+) -> u64 {
     for &id in members {
         let isec = &isecs[id];
         off = isec.align_offset(off);

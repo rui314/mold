@@ -6,15 +6,17 @@
 # main and far_func are separated by 136 MiB of code, more than the
 # +-128 MiB reach of a b/bl instruction: main's call forward to
 # far_func, far_func's call back to near_func and main's call to
-# printf's stub after them all each go through a thunk.
+# printf's stub after them all each go through a thunk. Use 64 KiB
+# subsections so the placement limit cuts through a group of 512
+# members after several complete groups.
 cat <<EOF2 | $CC -o $t/a.o -c -xassembler -
 .subsections_via_symbols
 .macro pad
 _pad\@:
   .long \@
-  .space 0x100000 - 4
+  .space 0x10000 - 4
 .endm
-.rept 136
+.rept 2176
 pad
 .endr
 EOF2
