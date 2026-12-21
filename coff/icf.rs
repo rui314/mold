@@ -118,6 +118,14 @@ fn mark_significant<E: Target>(ctx: &Context<E>, mark: impl Fn(SectionId) + Sync
         }
     };
 
+    // GC already checked every live relocation. An unused weak alias
+    // cycle has no target whose address needs to be protected.
+    let visit_global = |id| {
+        if let Some(target) = ctx.try_canonical(id) {
+            visit(ctx.symbols[target].origin);
+        }
+    };
+
     // The roots include exports, whose addresses may be used in
     // another image.
     for &root in &ctx.roots {
@@ -137,7 +145,12 @@ fn mark_significant<E: Target>(ctx: &Context<E>, mark: impl Fn(SectionId) + Sync
                 if file.symbols.get(index as usize).is_none_or(|s| *s == SymbolId::AUX) {
                     fatal!("{}: invalid symbol index {index} in .llvm_addrsig", file.input);
                 }
-                visit(ctx.origin(id, index));
+                let sym = file.symbols[index as usize];
+                if sym.is_global() {
+                    visit_global(sym);
+                } else {
+                    visit(file.local_origin(id, index));
+                }
             }
         } else {
             // No table: conservatively protect all definitions and
@@ -147,7 +160,7 @@ fn mark_significant<E: Target>(ctx: &Context<E>, mark: impl Fn(SectionId) + Sync
                 mark(SectionId::new(id, index));
             }
             for sym in &file.globals {
-                visit(ctx.symbols[ctx.canonical(sym.id)].origin);
+                visit_global(sym.id);
             }
         }
     });

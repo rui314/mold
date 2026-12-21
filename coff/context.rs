@@ -11,7 +11,7 @@ use crate::arch::{Address, Target};
 use crate::cmdline::Args;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
-use crate::symbol::{Origin, SymbolId, SymbolTable};
+use crate::symbol::{Origin, Symbol, SymbolId, SymbolTable};
 
 pub struct Context<E: Target> {
     pub args: Args,
@@ -64,24 +64,43 @@ impl<E: Target> Context<E> {
         &mut self.files[id.file.index()].sections[id.index as usize]
     }
 
+    // An archive walk also visits the owners of aliases and follows
+    // locally resolved imports. Ordinary lookups stop at the import slot.
+    // Use Brent's cycle detection to allow long chains without allocating
+    // storage or traversing any link twice in an acyclic chain.
     #[inline]
-    pub fn try_canonical(&self, mut id: SymbolId) -> Option<SymbolId> {
-        let mut n = 0;
-        while let Origin::Alias(other) = self.symbols[id].origin {
-            id = other;
-            n += 1;
-            if n > 256 {
+    pub fn follow_aliases(
+        &self,
+        mut id: SymbolId,
+        mut next: impl FnMut(&Symbol) -> Option<SymbolId>,
+    ) -> Option<SymbolId> {
+        let mut checkpoint = id;
+        let mut steps = 0usize;
+        while let Some(other) = next(&self.symbols[id]) {
+            if other == checkpoint {
                 return None;
+            }
+            id = other;
+            steps += 1;
+            if steps.is_power_of_two() {
+                checkpoint = id;
             }
         }
         Some(id)
     }
 
     #[inline]
-    pub fn canonical(&self, id: SymbolId) -> SymbolId {
-        self.try_canonical(id).unwrap_or_else(|| {
-            fatal!("cyclic or too long symbol alias chain for {}", display(self.symbols[id].name))
+    pub fn try_canonical(&self, id: SymbolId) -> Option<SymbolId> {
+        self.follow_aliases(id, |sym| match sym.origin {
+            Origin::Alias(target) => Some(target),
+            _ => None,
         })
+    }
+
+    #[inline]
+    pub fn canonical(&self, id: SymbolId) -> SymbolId {
+        self.try_canonical(id)
+            .unwrap_or_else(|| fatal!("cyclic alias for {}", display(self.symbols[id].name)))
     }
 
     #[inline]

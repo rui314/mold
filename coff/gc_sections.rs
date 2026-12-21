@@ -36,7 +36,13 @@ fn visit_symbol<E: Target>(
     missing: &AtomicBool,
 ) -> Option<SectionId> {
     loop {
-        let sym = &ctx.symbols[ctx.canonical(id)];
+        // An alias cycle in a weak external can be reached first by
+        // a relocation. Diagnose it in input order with undefined names.
+        let Some(target) = ctx.try_canonical(id) else {
+            missing.store(true, Relaxed);
+            return None;
+        };
+        let sym = &ctx.symbols[target];
         if sym.referenced.load(Relaxed) {
             return None;
         }

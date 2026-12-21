@@ -461,10 +461,9 @@ fn visit_symbol<'s, E: Target>(
     scope: &rayon::Scope<'s>,
     marked: &'s [AtomicBool],
     cycle: &'s Mutex<Option<(usize, SymbolId)>>,
-    mut id: SymbolId,
+    id: SymbolId,
 ) -> Option<SymbolId> {
-    for _ in 0..256 {
-        let sym = &ctx.symbols[id];
+    let target = ctx.follow_aliases(id, |sym| {
         if let Some(def) = sym.owner {
             let i = def.file.index();
             let file = &ctx.files[i];
@@ -489,11 +488,11 @@ fn visit_symbol<'s, E: Target>(
             }
         }
         match sym.origin {
-            Origin::Alias(target) | Origin::LocalImport(target) => id = target,
-            _ => return None,
+            Origin::Alias(target) | Origin::LocalImport(target) => Some(target),
+            _ => None,
         }
-    }
-    Some(id)
+    });
+    target.is_none().then_some(id)
 }
 
 fn mark_live_objects<E: Target>(
