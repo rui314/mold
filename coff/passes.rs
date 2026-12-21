@@ -95,6 +95,8 @@ fn select_comdat(
     };
     let x = selection_of(old);
     let y = selection_of(new);
+    // The MS ABI uses ANY for vftables compiled with /GR- and LARGEST
+    // for the same tables with /GR. Keep the extra RTTI pointer.
     let selection = if x == y {
         x
     } else if matches!(x, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
