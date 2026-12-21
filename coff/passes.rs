@@ -157,11 +157,7 @@ enum Scope<'a> {
     Live,
 }
 
-fn select_definitions<E: Target>(
-    ctx: &mut Context<E>,
-    scope: Scope<'_>,
-    dirs: &mut DirectiveSymbols,
-) {
+fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: &mut Resolution) {
     let (name, changed) = match scope {
         Scope::Changed(mask) => ("update_definitions", Some(mask)),
         _ => ("resolve_symbols_pass", None),
@@ -210,7 +206,7 @@ fn select_definitions<E: Target>(
     }
     ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
 
-    for &(from, to) in &dirs.alternates {
+    for &(from, to) in &state.alternates {
         if ctx.symbols[from].origin == Origin::Undefined {
             ctx.symbols[from].origin = Origin::Alias(to);
         }
@@ -218,15 +214,22 @@ fn select_definitions<E: Target>(
 
     // A dllexported function can also be declared dllimport by another
     // TU in the same image. Give __imp_F a local pointer to F.
-    let local: Vec<_> = ctx
-        .symbols
-        .par_iter()
-        .filter_map(|(id, sym)| {
+    state.imports.extend(ctx.symbols.take_imports().map(|id| (id, None)));
+    let local: Vec<_> = state
+        .imports
+        .par_iter_mut()
+        .filter_map(|(id, target)| {
+            let id = *id;
+            let sym = &ctx.symbols[id];
             if sym.origin != Origin::Undefined {
                 return None;
             }
-            let name = sym.name.strip_prefix(b"__imp_")?;
-            let other = ctx.symbols.lookup(name)?;
+            // A later default library can supply a missing F. Its ID
+            // stays valid even when a different definition wins.
+            if target.is_none() {
+                *target = ctx.symbols.lookup(&sym.name[b"__imp_".len()..]);
+            }
+            let other = (*target)?;
             // Clang emits a weak definition of f as an alias for
             // .weak.f.default. Check the target, ignoring cycles in
             // unused archive members. Keep the reference to f so we
@@ -394,13 +397,14 @@ fn entry_name<E: Target>(ctx: &Context<E>) -> &'static [u8] {
 /// prevailing definitions. Intern only the newly added names. An ID
 /// always refers to the current definition of the same name.
 #[derive(Default)]
-struct DirectiveSymbols {
+struct Resolution {
     includes: Vec<SymbolId>,
     alternates: Vec<(SymbolId, SymbolId)>,
     exports: Vec<Option<SymbolId>>,
+    imports: Vec<(SymbolId, Option<SymbolId>)>,
 }
 
-impl DirectiveSymbols {
+impl Resolution {
     fn update<E: Target>(&mut self, ctx: &mut Context<E>) {
         let args = &mut ctx.args.directives;
         for name in args.includes.drain(..) {
@@ -429,7 +433,7 @@ impl DirectiveSymbols {
     }
 }
 
-fn find_roots<E: Target>(ctx: &mut Context<E>, dirs: &DirectiveSymbols) {
+fn find_roots<E: Target>(ctx: &mut Context<E>, state: &Resolution) {
     let _t = ctx.timer("find_roots");
     ctx.roots.clear();
     if !ctx.args.no_entry {
@@ -438,8 +442,8 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, dirs: &DirectiveSymbols) {
         ctx.entry = Some(id);
         ctx.roots.push(id);
     }
-    ctx.roots.extend_from_slice(&dirs.includes);
-    ctx.roots.extend(dirs.exports.iter().flatten().copied());
+    ctx.roots.extend_from_slice(&state.includes);
+    ctx.roots.extend(state.exports.iter().flatten().copied());
 
     for id in [ctx.syms.tls_used, ctx.syms.load_config] {
         if let Some(def) = ctx.symbols[id].owner
@@ -569,11 +573,7 @@ fn mark_live_objects<E: Target>(
 
 /// Loading a default library or extracting a member may add directives.
 /// Keep following them until all archive references are resolved.
-fn resolve_archives<E: Target>(
-    ctx: &mut Context<E>,
-    reader: &mut Reader,
-    dirs: &mut DirectiveSymbols,
-) {
+fn resolve_archives<E: Target>(ctx: &mut Context<E>, reader: &mut Reader, state: &mut Resolution) {
     let mut selected: Option<Vec<bool>> = None;
     let mut refs = Vec::new();
     loop {
@@ -588,18 +588,18 @@ fn resolve_archives<E: Target>(
                 break;
             }
         }
-        dirs.update(ctx);
+        state.update(ctx);
         if let Some(changed) = &mut selected {
             // Loading a member can only improve the rank of its
             // definitions. Only newly selected members and newly added
             // default libraries can supply better definitions.
             changed.resize(ctx.files.len(), true);
-            select_definitions(ctx, Scope::Changed(changed), dirs);
+            select_definitions(ctx, Scope::Changed(changed), state);
         } else {
             // First pass or after LTO, which can retire old definitions.
-            select_definitions(ctx, Scope::All, dirs);
+            select_definitions(ctx, Scope::All, state);
         }
-        find_roots(ctx, dirs);
+        find_roots(ctx, state);
         selected = mark_live_objects(ctx, selected.as_deref(), &mut refs);
         if selected.is_none() {
             return;
@@ -608,14 +608,14 @@ fn resolve_archives<E: Target>(
 }
 
 pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
-    let mut dirs = DirectiveSymbols::default();
+    let mut state = Resolution::default();
     let _t = ctx.timer("resolve_symbols");
 
     // Code generation changes both definitions and references. Repeat
     // archive extraction with the new objects in place of the bitcode.
     let mut lto = Lto::default();
     loop {
-        resolve_archives(ctx, &mut reader, &mut dirs);
+        resolve_archives(ctx, &mut reader, &mut state);
         if !lto.run(ctx) {
             break;
         }
@@ -632,9 +632,9 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         }
     }
     eliminate_comdats(ctx);
-    select_definitions(ctx, Scope::Live, &mut dirs);
-    find_roots(ctx, &dirs);
-    for (e, id) in ctx.args.directives.exports.iter_mut().zip(dirs.exports) {
+    select_definitions(ctx, Scope::Live, &mut state);
+    find_roots(ctx, &state);
+    for (e, id) in ctx.args.directives.exports.iter_mut().zip(state.exports) {
         e.symbol = id;
     }
     for id in ctx.resolution_roots() {

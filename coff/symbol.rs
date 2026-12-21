@@ -162,6 +162,7 @@ struct Shard {
     table: HashTable<Entry>,
     symbols: Vec<Symbol>,
     definitions: Vec<(SymbolId, Definition)>,
+    imports: Vec<SymbolId>,
 }
 
 impl Shard {
@@ -180,6 +181,9 @@ impl Shard {
             .or_insert_with(|| {
                 let name = save(name);
                 let id = SymbolId::new(hash as usize % SHARDS, self.symbols.len());
+                if name.starts_with(b"__imp_") {
+                    self.imports.push(id);
+                }
                 self.symbols.push(Symbol {
                     name,
                     owner: None,
@@ -231,10 +235,10 @@ impl SymbolTable {
         })
     }
 
-    pub fn par_iter(&self) -> impl ParallelIterator<Item = (SymbolId, &Symbol)> {
-        self.shards.par_iter().enumerate().flat_map_iter(|(s, shard)| {
-            shard.symbols.iter().enumerate().map(move |(i, sym)| (SymbolId::new(s, i), sym))
-        })
+    // Report each new import pointer once, including names that came
+    // from directives instead of symbol tables.
+    pub fn take_imports(&mut self) -> impl Iterator<Item = SymbolId> + '_ {
+        self.shards.iter_mut().flat_map(|shard| shard.imports.drain(..))
     }
 
     /// Add a batch of files without changing any previously assigned id.
