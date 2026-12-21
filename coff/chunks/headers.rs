@@ -118,6 +118,9 @@ impl Headers {
         }
 
         let version = |(major, minor)| [U16::new(major), U16::new(minor)];
+        // An object can supply a late /subsystem directive. Apply the
+        // default OS version only after all directives have been read.
+        let subsystem_version = args.subsystem_version.unwrap_or((6, 0));
         OptionalHeader {
             magic: U16::new(0x20b),
             linker_version: [14, 0],
@@ -129,9 +132,9 @@ impl Headers {
             image_base: U64::new(self.image_base),
             section_align: U32::new(args.section_align),
             file_align: U32::new(args.file_align),
-            os_version: version(args.os_version),
+            os_version: version(args.os_version.unwrap_or(subsystem_version)),
             image_version: version(args.version),
-            subsystem_version: version(args.subsystem_version.unwrap_or((6, 0))),
+            subsystem_version: version(subsystem_version),
             image_size: U32::new(self.image_size),
             headers_size: U32::new(self.headers_size),
             subsystem: U16::new(self.subsystem),
@@ -233,7 +236,7 @@ mod tests {
         let args = Args {
             section_align: 4096,
             file_align: 512,
-            os_version: (6, 3),
+            os_version: Some((6, 3)),
             subsystem_version: Some((6, 1)),
             version: (11, 5),
             timestamp: 777,

@@ -333,8 +333,8 @@ fn add_directives(args: &mut Args, d: Directives) {
     dest.section_flags.extend(d.section_flags);
     dest.manifest_dependencies.extend(d.manifest_dependencies);
     args.entry = args.entry.take().or(d.entry);
-    args.subsystem = args.subsystem.or(d.subsystem);
-    args.subsystem_version = args.subsystem_version.or(d.subsystem_version);
+    args.subsystem = d.subsystem.unwrap_or(args.subsystem);
+    args.subsystem_version = d.subsystem_version.or(args.subsystem_version);
     if let Some(stack) = d.stack {
         args.stack = stack;
     }
@@ -363,34 +363,38 @@ fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
     }
 }
 
-/// Choose the CRT startup routine from the user's main function. Delay
-/// inference until the input names are interned: e.g. main can itself
-/// reside in a library.
-fn entry_name<E: Target>(ctx: &Context<E>) -> &'static [u8] {
+/// An explicit /entry overrides the CRT startup routine, but the main
+/// function still determines the subsystem when /subsystem is absent.
+fn startup<E: Target>(ctx: &Context<E>) -> (SymbolId, u16) {
+    let subsystem = ctx.args.subsystem;
     if ctx.args.dll {
-        return b"_DllMainCRTStartup";
+        return (ctx.syms.dll_startup, subsystem.unwrap_or(IMAGE_SUBSYSTEM_WINDOWS_GUI));
     }
-    let has = |s: &[u8]| {
-        ctx.symbols
-            .lookup(s)
-            .and_then(|id| ctx.symbols[id].owner)
-            .is_some_and(|def| ctx.files[def.file.index()].is_compatible::<E>())
+
+    let names = &ctx.syms.startup;
+    let choices = match subsystem {
+        Some(IMAGE_SUBSYSTEM_WINDOWS_GUI) => &names[2..],
+        Some(_) => &names[..2],
+        None => &names[..],
     };
-    let gui = ctx.args.subsystem.map_or_else(
-        || !(has(b"main") || has(b"wmain")) && (has(b"WinMain") || has(b"wWinMain")),
-        |s| s == IMAGE_SUBSYSTEM_WINDOWS_GUI,
-    );
-    if gui {
-        if has(b"wWinMain") && !has(b"WinMain") {
-            b"wWinMainCRTStartup"
-        } else {
-            b"WinMainCRTStartup"
-        }
-    } else if has(b"wmain") && !has(b"main") {
-        b"wmainCRTStartup"
-    } else {
-        b"mainCRTStartup"
-    }
+
+    // A user-supplied /alternatename alone does not declare a main
+    // function. A weak external counts if its fallback is defined.
+    let defined = |id| ctx.symbols[id].owner.is_some() && ctx.is_defined(id);
+    let found = choices.iter().find(|&&(id, _)| defined(id));
+    // Also recognize a global C++ function, but not a method named main.
+    let found = found.or_else(|| {
+        choices.iter().find(|&&(id, _)| {
+            let name = ctx.symbols[id].name;
+            ctx.symbols.mangled_candidates(name).iter().any(|&id| {
+                ctx.symbols[id].name[name.len() + 1..].starts_with(b"@@Y") && defined(id)
+            })
+        })
+    });
+    let &(_, entry) = found.unwrap_or(&choices[0]);
+    let gui = entry == names[2].1 || entry == names[3].1;
+    let default = if gui { IMAGE_SUBSYSTEM_WINDOWS_GUI } else { IMAGE_SUBSYSTEM_WINDOWS_CUI };
+    (entry, subsystem.unwrap_or(default))
 }
 
 /// Archive extraction and LTO can add directives or change the
@@ -398,6 +402,7 @@ fn entry_name<E: Target>(ctx: &Context<E>) -> &'static [u8] {
 /// always refers to the current definition of the same name.
 #[derive(Default)]
 struct Resolution {
+    entry: Option<SymbolId>,
     includes: Vec<SymbolId>,
     alternates: Vec<(SymbolId, SymbolId)>,
     exports: Vec<Option<SymbolId>>,
@@ -408,6 +413,11 @@ struct Resolution {
 
 impl Resolution {
     fn update<E: Target>(&mut self, ctx: &mut Context<E>) {
+        if self.entry.is_none()
+            && let Some(entry) = &ctx.args.entry
+        {
+            self.entry = Some(ctx.symbols.intern(entry.as_bytes()));
+        }
         let args = &mut ctx.args.directives;
         for name in args.includes.drain(..) {
             self.includes.push(ctx.symbols.intern(name.as_bytes()));
@@ -435,12 +445,18 @@ impl Resolution {
     }
 }
 
-fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
+fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) -> u16 {
     let _t = ctx.timer("find_roots");
     ctx.roots.clear();
+    let (entry, subsystem) = match (state.entry, ctx.args.subsystem) {
+        (Some(entry), Some(subsystem)) => (entry, subsystem),
+        (requested, _) => {
+            let (default, subsystem) = startup(ctx);
+            (requested.unwrap_or(default), subsystem)
+        }
+    };
     if !ctx.args.no_entry {
-        let entry = ctx.args.entry.as_ref().map_or_else(|| entry_name(ctx), |s| s.as_bytes());
-        let id = ctx.symbols.intern(entry);
+        let id = ctx.find_mangled(entry).unwrap_or(entry);
         ctx.entry = Some(id);
         ctx.roots.push(id);
     }
@@ -476,6 +492,7 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
     {
         ctx.delay_helper = Some(ctx.symbols.intern(b"__delayLoadHelper2"));
     }
+    subsystem
 }
 
 fn references(file: &InputFile) -> impl Iterator<Item = SymbolId> + '_ {
@@ -590,7 +607,11 @@ fn mark_live_objects<E: Target>(
 
 /// Loading a default library or extracting a member may add directives.
 /// Keep following them until all archive references are resolved.
-fn resolve_archives<E: Target>(ctx: &mut Context<E>, reader: &mut Reader, state: &mut Resolution) {
+fn resolve_archives<E: Target>(
+    ctx: &mut Context<E>,
+    reader: &mut Reader,
+    state: &mut Resolution,
+) -> u16 {
     let mut selected: Option<Vec<bool>> = None;
     let mut refs = Vec::new();
     loop {
@@ -616,10 +637,10 @@ fn resolve_archives<E: Target>(ctx: &mut Context<E>, reader: &mut Reader, state:
             // First pass or after LTO, which can retire old definitions.
             select_definitions(ctx, Scope::All, state);
         }
-        find_roots(ctx, state);
+        let subsystem = find_roots(ctx, state);
         selected = mark_live_objects(ctx, selected.as_deref(), &mut refs);
         if selected.is_none() {
-            return;
+            return subsystem;
         }
     }
 }
@@ -633,8 +654,12 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     // archive extraction with the new objects in place of the bitcode.
     let mut lto = Lto::default();
     loop {
-        resolve_archives(ctx, &mut reader, &mut state);
+        let subsystem = resolve_archives(ctx, &mut reader, &mut state);
         if !lto.run(ctx) {
+            // Keep the roots chosen during extraction. A main function
+            // in an archive can select a startup routine even when that
+            // routine never references the member itself.
+            ctx.args.subsystem = Some(subsystem);
             break;
         }
     }
@@ -651,7 +676,6 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     }
     eliminate_comdats(ctx);
     select_definitions(ctx, Scope::Live, &mut state);
-    find_roots(ctx, &mut state);
     for (i, plain) in state.undecorated {
         let id = state.exports[i].unwrap();
         if id != plain {
@@ -665,13 +689,6 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         if ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined {
             error!("undefined symbol: {}", display(ctx.symbols[id].name));
         }
-    }
-    if ctx.args.subsystem.is_none() {
-        let gui = ctx.entry.is_some_and(|id| {
-            matches!(ctx.symbols[id].name, b"WinMainCRTStartup" | b"wWinMainCRTStartup")
-        });
-        ctx.args.subsystem =
-            Some(if gui { IMAGE_SUBSYSTEM_WINDOWS_GUI } else { IMAGE_SUBSYSTEM_WINDOWS_CUI });
     }
     if ctx.args.verbose {
         notice!(

@@ -22,6 +22,8 @@ pub struct SyntheticSymbols {
     pub load_config: SymbolId,
     pub guard: [[SymbolId; 2]; 4],
     pub guard_flags: SymbolId,
+    pub dll_startup: SymbolId,
+    pub startup: [(SymbolId, SymbolId); 4],
 }
 
 pub struct Context<E: Target> {
@@ -56,6 +58,13 @@ impl<E: Target> Context<E> {
                 [sym(b"__guard_eh_cont_table"), sym(b"__guard_eh_cont_count")],
             ],
             guard_flags: sym(b"__guard_flags"),
+            dll_startup: sym(b"_DllMainCRTStartup"),
+            startup: [
+                (sym(b"main"), sym(b"mainCRTStartup")),
+                (sym(b"wmain"), sym(b"wmainCRTStartup")),
+                (sym(b"WinMain"), sym(b"WinMainCRTStartup")),
+                (sym(b"wWinMain"), sym(b"wWinMainCRTStartup")),
+            ],
         };
         Self {
             timers: if args.perf { Timers::new() } else { Timers::disabled() },

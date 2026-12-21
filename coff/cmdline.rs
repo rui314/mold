@@ -102,7 +102,9 @@ pub struct Directives {
     pub merges: Vec<(String, String)>,
     pub section_flags: Vec<(String, u32)>,
     pub entry: Option<String>,
-    pub subsystem: Option<u16>,
+    /// Some(None) is an explicit /subsystem:default. It can cancel
+    /// a subsystem specified by the command line or an earlier object.
+    pub subsystem: Option<Option<u16>>,
     pub subsystem_version: Option<(u16, u16)>,
     pub stack: Option<(u64, u64)>,
     pub checksum: bool,
@@ -143,7 +145,7 @@ pub struct Args {
     pub entry: Option<String>,
     pub subsystem: Option<u16>,
     pub subsystem_version: Option<(u16, u16)>,
-    pub os_version: (u16, u16),
+    pub os_version: Option<(u16, u16)>,
     pub version: (u16, u16),
     pub dll: bool,
     pub no_entry: bool,
@@ -388,7 +390,7 @@ fn boolean(value: Option<&str>) -> Result<bool> {
 impl Directives {
     fn parse_subsystem(&mut self, s: &str) -> Result<()> {
         let (name, ver) = s.split_once(',').map_or((s, None), |(n, v)| (n, Some(v)));
-        self.subsystem = match name.to_ascii_lowercase().as_str() {
+        self.subsystem = Some(match name.to_ascii_lowercase().as_str() {
             "default" => None,
             "console" => Some(IMAGE_SUBSYSTEM_WINDOWS_CUI),
             "windows" => Some(IMAGE_SUBSYSTEM_WINDOWS_GUI),
@@ -400,7 +402,7 @@ impl Directives {
             "efi_rom" => Some(IMAGE_SUBSYSTEM_EFI_ROM),
             "boot_application" => Some(IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION),
             _ => return Err(format!("unknown subsystem: {name}")),
-        };
+        });
         self.subsystem_version = ver.map(version).transpose()?;
         Ok(())
     }
@@ -456,6 +458,12 @@ fn directive(data: &[u8], d: &mut Directives, exports: &mut HashSet<String>) -> 
             d.parse("export", Some(arg))?;
             exports.insert(arg.to_owned());
         }
+    } else if key.eq_ignore_ascii_case("subsystem") {
+        // Unlike repeated CLI options, a directive can change the
+        // subsystem while keeping the previous directive's version.
+        let previous = d.subsystem_version;
+        d.parse_subsystem(required(value)?)?;
+        d.subsystem_version = d.subsystem_version.or(previous);
     } else if !d.parse(&key.to_ascii_lowercase(), value)? {
         return Err("unsupported option in .drectve".into());
     }
@@ -538,7 +546,6 @@ struct Overrides {
     icf: Option<bool>,
     dynamic_base: Option<bool>,
     ts_aware: Option<bool>,
-    os_version: Option<(u16, u16)>,
     default_manifest_id: bool,
     profile: bool,
     warnings: Vec<String>,
@@ -671,7 +678,7 @@ impl Args {
             "?" | "??" | "help" => show_help(true),
             "version" | "v" if value.is_none() => show_help(false),
             "version" => self.version = version(required(value)?)?,
-            "osversion" => opts.os_version = Some(version(required(value)?)?),
+            "osversion" => self.os_version = Some(version(required(value)?)?),
             "machine" => {
                 let machine = required(value)?;
                 if !matches!(machine.to_ascii_lowercase().as_str(), "x64" | "amd64") {
@@ -798,9 +805,8 @@ impl Args {
             warn!("{warning}");
         }
         self.entry = self.directives.entry.take();
-        self.subsystem = self.directives.subsystem.take();
+        self.subsystem = self.directives.subsystem.take().flatten();
         self.subsystem_version = self.directives.subsystem_version.take();
-        self.os_version = opts.os_version.or(self.subsystem_version).unwrap_or((6, 0));
         self.checksum = std::mem::take(&mut self.directives.checksum);
         if let Some(stack) = self.directives.stack.take() {
             self.stack = stack;
@@ -1037,7 +1043,7 @@ mod tests {
         assert_eq!(a.libpaths, [Path::new("With Spaces"), Path::new(r"C:\SDK\Lib")]);
         assert_eq!(a.entry.as_deref(), Some("MyEntry"));
         assert_eq!(a.output, Path::new("/Output.Dir/MyFile.exe"));
-        assert_eq!(a.os_version, (6, 1));
+        assert_eq!(a.os_version, None);
         assert_eq!(a.subsystem_version, Some((6, 1)));
         assert_eq!(a.subsystem, Some(IMAGE_SUBSYSTEM_WINDOWS_CUI));
     }
