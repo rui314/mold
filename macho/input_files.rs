@@ -2311,7 +2311,8 @@ fn arena_bases<E: Target>(ctx: &Context<E>, staged: &[StagedObject]) -> Vec<Aren
         next.fde += st.fdes.len();
         next.unwind += st.unwind.len();
         next.locals += st.local_names.len();
-        next.ids += st.globals.len();
+        // load_pending has already moved the global names into the batch.
+        next.ids += st.mach_syms.len() - st.local_names.len();
     }
     bases
 }
@@ -2407,7 +2408,7 @@ pub(crate) fn spare_ranges<'a, T>(
 }
 
 /// Appends `parts` to `v`, in order, moving the parts in parallel.
-fn append_in_parallel<T: Send>(v: &mut Vec<T>, parts: impl Iterator<Item = Vec<T>>) {
+pub(crate) fn append_in_parallel<T: Send>(v: &mut Vec<T>, parts: impl Iterator<Item = Vec<T>>) {
     let parts: Vec<Vec<T>> = parts.collect();
     let lens: Vec<usize> = parts.iter().map(Vec::len).collect();
     let old_len = v.len();

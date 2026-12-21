@@ -1462,7 +1462,7 @@ fn load_pending<E: Target>(ctx: &mut Context<E>, pending: Vec<PendingObject>) {
     let relocatable = ctx.args.relocatable;
     let kept_fdes = input_files::KeptFdes::of(&ctx.args);
     let t = ctx.timer("stage");
-    let staged: Vec<input_files::StagedObject> = pending
+    let mut staged: Vec<input_files::StagedObject> = pending
         .par_iter()
         .map(|p| {
             input_files::stage_object::<E>(
@@ -1482,11 +1482,12 @@ fn load_pending<E: Target>(ctx: &mut Context<E>, pending: Vec<PendingObject>) {
 
     // Intern the objects' globals in input order. Staging has already
     // collected their names and hashes in parallel.
-    let mut batch = Vec::with_capacity(staged.iter().map(|st| st.globals.len()).sum());
-    for st in &staged {
-        batch.extend_from_slice(&st.globals);
-    }
     let t = ctx.timer("gather");
+    let mut batch = Vec::new();
+    input_files::append_in_parallel(
+        &mut batch,
+        staged.iter_mut().map(|st| std::mem::take(&mut st.globals)),
+    );
     let num_locals = staged.iter().map(|st| st.mach_syms.len()).sum::<usize>() - batch.len();
     let ids = ctx.symbols.gather(&batch, num_locals);
     drop(batch);
