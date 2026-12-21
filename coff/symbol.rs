@@ -165,7 +165,12 @@ struct Shard {
 }
 
 impl Shard {
-    fn intern(&mut self, hash: u32, name: &'static [u8]) -> SymbolId {
+    fn intern<'a>(
+        &mut self,
+        hash: u32,
+        name: &'a [u8],
+        save: impl FnOnce(&'a [u8]) -> &'static [u8],
+    ) -> SymbolId {
         let entry = self.table.entry(
             table_hash(hash),
             |ent| ent.hash == hash && ent.name == name,
@@ -173,6 +178,7 @@ impl Shard {
         );
         entry
             .or_insert_with(|| {
+                let name = save(name);
                 let id = SymbolId::new(hash as usize % SHARDS, self.symbols.len());
                 self.symbols.push(Symbol {
                     name,
@@ -212,11 +218,11 @@ impl SymbolTable {
     }
 
     pub fn intern(&mut self, name: &[u8]) -> SymbolId {
-        if let Some(id) = self.lookup(name) {
-            return id;
-        }
+        // Directive strings need a persistent copy only if this is the
+        // first occurrence of the name. Object names already live in
+        // mapped input files and can be used in place.
         let hash = name_hash(name);
-        self.shards[hash as usize % SHARDS].intern(hash, leak_bytes(name.to_vec()))
+        self.shards[hash as usize % SHARDS].intern(hash, name, |s| leak_bytes(s.to_vec()))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (SymbolId, &Symbol)> {
@@ -286,7 +292,7 @@ impl SymbolTable {
 
             for slot in bins.into_iter().flatten() {
                 let sym = slot.global;
-                sym.id = shard.intern(sym.hash, sym.name);
+                sym.id = shard.intern(sym.hash, sym.name, |s| s);
                 if sym.kind.is_definition() || matches!(sym.kind, Kind::Weak(..)) {
                     shard.definitions.push((sym.id, slot.def));
                 }
@@ -423,11 +429,11 @@ mod tests {
     fn a_hash_match_still_checks_the_name() {
         let mut shard = Shard::default();
         let hash = name_hash(b"first");
-        let first = shard.intern(hash, b"first");
-        let second = shard.intern(hash, b"other");
+        let first = shard.intern(hash, b"first", |s| s);
+        let second = shard.intern(hash, b"other", |s| s);
         assert_ne!(first, second);
-        assert_eq!(shard.intern(hash, b"first"), first);
-        assert_eq!(shard.intern(hash, b"other"), second);
+        assert_eq!(shard.intern(hash, b"first", |_| unreachable!()), first);
+        assert_eq!(shard.intern(hash, b"other", |_| unreachable!()), second);
     }
 
     #[test]
