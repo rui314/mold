@@ -24,7 +24,15 @@ pub fn run(dir: &Path, mold: &Path) -> ExitCode {
     let targets = vec![Target {
         label: "x86_64-pc-windows-msvc".to_owned(),
         arch: None,
-        env: vec![("mold", Some(work_dir.join("mold-link.exe").display().to_string()))],
+        // Keep the SDK paths, but let each test supply its own compiler
+        // and linker options, including those set by lib-env.ps1.
+        env: vec![
+            ("mold", Some(work_dir.join("mold-link.exe").display().to_string())),
+            ("CL", None),
+            ("_CL_", None),
+            ("LINK", None),
+            ("_LINK_", None),
+        ],
     }];
     if options.list {
         return print_inventory(&tests, &work_dir, targets, &[]);
