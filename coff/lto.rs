@@ -164,7 +164,9 @@ impl Lto {
                     }
                     // LLVM sees the IR reference, but not a fallback
                     // from /alternatename or a local dllimport pointer.
-                    let id = ctx.canonical(g.id);
+                    // A weak alias cycle has no IR definition to preserve.
+                    // Let GC diagnose it if a live relocation reaches it.
+                    let id = ctx.try_canonical(g.id)?;
                     if f.is_lto_input() && id == g.id && !g.name.starts_with(b"__imp_") {
                         return None;
                     }
