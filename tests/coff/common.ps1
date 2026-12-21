@@ -26,6 +26,26 @@ function Invoke-Mold {
     Invoke-TestTool $env:mold /nologo @args
 }
 
+# The SDK installs Debugging Tools for Windows separately. Use a private
+# symbol path so that CDB reads the PDB produced by this test.
+function Invoke-TestCdb([string] $Program, [int] $Expected) {
+    $cdb = Get-Command cdb.exe -ErrorAction SilentlyContinue
+    if (!$cdb -and $env:WindowsSdkDir) {
+        $cdb = Get-Command "$env:WindowsSdkDir\Debuggers\x64\cdb.exe" -ErrorAction SilentlyContinue
+    }
+    if (!$cdb) {
+        Write-Host 'cdb.exe unavailable, skipped'
+        exit 0
+    }
+
+    $input | Set-Content -Encoding ASCII commands.txt
+    $log = & $cdb -lines -y . -srcpath . -cf commands.txt $Program | Out-String
+    $status = $LASTEXITCODE
+    Write-Host $log
+    if ($status -ne $Expected) { throw "debuggee exited with $status, expected $Expected" }
+    return $log
+}
+
 # Returning from a raw entry point terminates only the initial thread.
 # Loader workers can keep the process alive, so call ExitProcess with
 # the return value of start(). This lets small tests omit the CRT.
