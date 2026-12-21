@@ -25,7 +25,7 @@ use crate::arch::{Address, Target};
 use crate::coff::{IMPORT_CODE, ImportObject, dll_stem};
 use crate::context::Context;
 use crate::input_files::{FileKind, ImportTableSymbol};
-use crate::symbol::{Origin, SymbolId, SymbolTable};
+use crate::symbol::{SymbolId, SymbolTable};
 
 const DESCRIPTOR_SIZE: u32 = 20;
 const ORDINAL_FLAG: u64 = 1 << 63;
@@ -45,39 +45,35 @@ impl Imports {
         let mut regular = vec![];
         let mut table_symbols = vec![];
         let mut delays = vec![];
-        for (i, file) in ctx.files.iter().enumerate().filter(|(_, f)| f.alive) {
-            if !file.is_import_member() {
-                continue;
-            }
-            let prevailing =
-                |id| matches!(ctx.symbols[id].origin, Origin::Import(file, _) if file.index() == i);
-            let live = |id| !ctx.args.gc || ctx.symbols[id].referenced.load(Relaxed);
-            let first = file.globals[0].id;
+        let live = |id| !ctx.args.gc || ctx.symbols[id].referenced.load(Relaxed);
+        for file in ctx.files.iter().filter(|f| f.alive) {
             match file.kind {
                 FileKind::ImportTable(_, symbol) => {
-                    if prevailing(first) && live(first) {
-                        table_symbols.push((first, symbol));
+                    let id = file.globals[0].id;
+                    if live(id) {
+                        table_symbols.push((id, symbol));
                     }
                 }
                 FileKind::Import(obj) => {
-                    // The first symbol is __imp_f, the second (if present) is f.
-                    let iat = prevailing(first).then_some(first);
-                    let direct =
-                        file.globals.get(1).map(|g| g.id).filter(|&id| prevailing(id) && live(id));
-                    if iat.is_some_and(live) || direct.is_some() {
-                        let delayed = file.is_delayed(&ctx.args);
-                        if delayed && obj.ty != IMPORT_CODE {
-                            fatal!(
-                                "cannot delay-load {}: {} is a data import",
-                                display(obj.dll),
-                                display(obj.name)
-                            );
-                        }
-                        let imports = if delayed { &mut delays } else { &mut regular };
-                        imports.push(Import::new(obj, iat, direct));
+                    // Resolution has already rejected duplicate definitions.
+                    // Every selected short import supplies its own IAT slot.
+                    let iat = file.globals[0].id;
+                    let direct = file.globals.get(1).map(|g| g.id).filter(|&id| live(id));
+                    if !live(iat) && direct.is_none() {
+                        continue;
                     }
+                    let delayed = file.is_delayed(&ctx.args);
+                    if delayed && obj.ty != IMPORT_CODE {
+                        fatal!(
+                            "cannot delay-load {}: {} is a data import",
+                            display(obj.dll),
+                            display(obj.name)
+                        );
+                    }
+                    let imports = if delayed { &mut delays } else { &mut regular };
+                    imports.push(Import::new(obj, iat, direct));
                 }
-                _ => unreachable!(),
+                _ => (),
             }
         }
         let mut imports = Imports::new(&regular, &table_symbols);
@@ -154,12 +150,12 @@ pub(super) struct Import {
     name: &'static [u8],
     hint: u16,
     code: bool,
-    pub iat: Option<SymbolId>,
+    pub iat: SymbolId,
     direct: Option<SymbolId>,
 }
 
 impl Import {
-    fn new(obj: ImportObject<'static>, iat: Option<SymbolId>, direct: Option<SymbolId>) -> Self {
+    fn new(obj: ImportObject<'static>, iat: SymbolId, direct: Option<SymbolId>) -> Self {
         Self {
             dll: obj.dll,
             name: obj.import_name,
@@ -379,9 +375,7 @@ impl Tables {
         }
         for (slot, import) in self.slots() {
             let addr = data.plus(self.iat + slot);
-            if let Some(id) = import.iat {
-                symbols[id].addr = Some(addr);
-            }
+            symbols[import.iat].addr = Some(addr);
             // IMPORT_CONST defines two names for the same slot.
             if !import.code
                 && let Some(id) = import.direct
@@ -450,7 +444,7 @@ impl Import {
         obj: ImportObject<'static>,
         direct: bool,
     ) -> Self {
-        let iat = Some(symbols.intern(&[b"__imp_".as_slice(), obj.name].concat()));
+        let iat = symbols.intern(&[b"__imp_".as_slice(), obj.name].concat());
         let direct = direct.then(|| symbols.intern(obj.name));
         Self::new(obj, iat, direct)
     }
@@ -523,7 +517,7 @@ mod tests {
         imports.write_thunks::<X86_64>(&mut text, 0x1000, 0x2000);
         assert_eq!(&text[6..16], &[0xcc; 10]);
         assert_eq!(&text[16..18], &[0xff, 0x25]);
-        let slot = table[g.iat.unwrap()].addr.unwrap().offset;
+        let slot = table[g.iat].addr.unwrap().offset;
         assert_eq!(0x1016 + read_il32(&text[18..]), 0x2000 + slot as i32);
     }
 
@@ -537,8 +531,8 @@ mod tests {
         let imports = Imports::new(&[f], &[]);
         let data = Address { rva: 0x2010, section: 2, offset: 16 };
         imports.assign_addresses::<X86_64>(&mut table, data, Address::default());
-        assert_eq!(table[f.iat.unwrap()].addr, Some(data.plus(imports.iat().0)));
-        assert_eq!(table[f.direct.unwrap()].addr, table[f.iat.unwrap()].addr);
+        assert_eq!(table[f.iat].addr, Some(data.plus(imports.iat().0)));
+        assert_eq!(table[f.direct.unwrap()].addr, table[f.iat].addr);
         assert_eq!(imports.thunk_size::<X86_64>(), 0);
     }
 
@@ -584,11 +578,11 @@ mod tests {
         // Only the directly called function needs a thunk. Test a jump
         // with a negative displacement from .text to its IAT slot.
         imports.assign_addresses::<X86_64>(&mut table, Address::default(), Address::default());
-        let offset = |id: Option<SymbolId>| table[id.unwrap()].addr.unwrap().offset;
+        let offset = |id: SymbolId| table[id].addr.unwrap().offset;
         assert_eq!(offset(ordinal.iat), 104);
         assert_eq!(offset(alias.iat), 112);
         assert_eq!(offset(data.iat), 128);
-        assert_eq!(offset(ordinal.direct), 0);
+        assert_eq!(offset(ordinal.direct.unwrap()), 0);
         assert_eq!(imports.thunk_size::<X86_64>(), 6);
         let mut thunk = [0; 6];
         imports.write_thunks::<X86_64>(&mut thunk, 0x4000, rva);

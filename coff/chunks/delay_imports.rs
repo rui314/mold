@@ -116,7 +116,7 @@ impl DelayImports {
     /// Before the first call each IAT slot points to a resolver thunk.
     /// CFG needs these targets for address-taken imports in .giats$y.
     pub fn loaders(&self) -> impl Iterator<Item = (SymbolId, u32)> + '_ {
-        self.tables.slots().filter_map(|(slot, import)| import.iat.map(|id| (id, 2 * slot)))
+        self.tables.slots().map(|(slot, import)| (import.iat, 2 * slot))
     }
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
@@ -380,7 +380,7 @@ mod tests {
         let stub = read_ul32(&pdata) - RVAS.text;
         let mut loaders = d.loaders();
         for (import, slot, desc, tail) in [(f, 0, 0, 32), (g, 8, 0, 32), (h, 24, 32, 64)] {
-            let id = import.iat.unwrap();
+            let id = import.iat;
             assert_eq!(table[id].addr.unwrap().offset, slot);
             let addr = read_ul64(&data[slot as usize..]);
             let leaf = (addr - RVAS.image_base) as u32 - RVAS.text;

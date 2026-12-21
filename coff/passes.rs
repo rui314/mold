@@ -276,9 +276,10 @@ fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Defi
     // Extracting a short import for __imp_f also defines f. Silently
     // accepting a local definition of f could send direct calls to the
     // local function and dllimport calls to a different one in the DLL.
+    // Two short imports can also conflict if a data import provides
+    // __imp_f and a function import is extracted for f.
     if matches!(a, Kind::Common(_) | Kind::Weak(..))
         || matches!(b, Kind::Common(_) | Kind::Weak(..))
-        || matches!((a, b), (Kind::Import(_), Kind::Import(_)))
         || matches!(a, Kind::Absolute(_)) && a == b
     {
         return;
