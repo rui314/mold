@@ -93,6 +93,9 @@ impl Image {
 
         use ChunkId as C;
         let mut layout = Layout::new(ctx);
+        let local_size = u32::try_from(ctx.local_imports.len() * 8)
+            .unwrap_or_else(|_| fatal!("local import table too large"));
+        layout.add_chunk(C::LocalIat, b".rdata", local_size, 8, RDATA);
         layout.add_chunk(C::Imports, b".idata", imports.size(), 8, RDATA);
         layout.add_chunk(C::Thunks, b".text", imports.thunk_size::<E>(), 16, CODE);
         layout.add_chunk(C::Delay, b".didat", delay.size(), 8, RDATA);
@@ -129,10 +132,12 @@ impl Image {
                 Origin::Absolute(v) => Some(Address::absolute(v)),
                 // The image base is relocatable, but outside the sections.
                 Origin::ImageBase => Some(Address { rva: 0, offset: 0, section: u16::MAX }),
-                Origin::Import(..) | Origin::LocalImport(_) => sym.addr,
                 _ => None,
             }
         });
+        for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
+            ctx.symbols[id].addr = Some(base(ChunkId::LocalIat).plus(i as u32 * 8));
+        }
         self.imports.assign_addresses::<E>(
             &mut ctx.symbols,
             base(ChunkId::Imports),
@@ -158,17 +163,17 @@ impl Image {
         use ChunkId as C;
         let id = match piece {
             Piece::Input(id) => return ctx.section(id).write_to(ctx, id.file, buf),
-            Piece::LocalImport(id) => {
-                let Origin::LocalImport(target) = ctx.symbols[id].origin else { unreachable!() };
-                let addr = ctx.symbol_addr(target).unwrap();
-                write_ul64(buf, ctx.image_base + u64::from(addr.rva));
-                return;
-            }
             Piece::Synthetic(id) => id,
         };
         let loc = self.layout.location(id);
         let rva = loc.addr.rva;
         match id {
+            C::LocalIat => {
+                for (&(_, target), slot) in ctx.local_imports.iter().zip(buf.chunks_mut(8)) {
+                    let addr = ctx.symbol_addr(target).unwrap();
+                    write_ul64(slot, ctx.image_base + u64::from(addr.rva));
+                }
+            }
             C::Imports => self.imports.write(buf, rva),
             C::Thunks => {
                 self.imports.write_thunks::<E>(buf, rva, self.layout.location(C::Imports).addr.rva)

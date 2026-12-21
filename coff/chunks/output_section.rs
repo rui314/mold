@@ -2,8 +2,6 @@
 //! and .CRT$XCZ are three ordered contributions to a single .CRT, even
 //! when a /merge option puts the entire list in .rdata.
 
-use std::sync::atomic::Ordering::Relaxed;
-
 use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::fatal;
@@ -16,7 +14,6 @@ use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::FileId;
 use crate::input_sections::SectionId;
-use crate::symbol::{Origin, SymbolId};
 
 pub const CODE: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
 pub const RDATA: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
@@ -33,6 +30,7 @@ const ATTRS: u32 = IMAGE_SCN_MEM_READ
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkId {
+    LocalIat,
     Imports,
     Thunks,
     Delay,
@@ -56,7 +54,6 @@ pub struct Location {
 #[derive(Clone, Copy, Debug)]
 pub enum Piece {
     Input(SectionId),
-    LocalImport(SymbolId),
     Synthetic(ChunkId),
 }
 
@@ -333,11 +330,6 @@ impl Layout {
         if let Some(tls) = layout.sections.iter().find(|o| o.name == b".tls") {
             layout.tls_alignment = tls.members.iter().map(|m| m.align).max().unwrap_or(1);
         }
-        for (id, sym) in ctx.symbols.iter() {
-            if matches!(sym.origin, Origin::LocalImport(_)) && sym.referenced.load(Relaxed) {
-                layout.section(b".rdata").push(Piece::LocalImport(id), 8, 8, RDATA);
-            }
-        }
         layout
     }
 
@@ -395,7 +387,7 @@ impl Layout {
         self.sections.iter().map(|s| s.hdr).collect()
     }
 
-    pub fn assign_addresses<E: Target>(&mut self, ctx: &mut Context<E>) {
+    pub fn assign_addresses<E: Target>(&mut self, ctx: &Context<E>) {
         let _t = ctx.timer("assign_addresses");
         self.merge_sections(&ctx.args);
         self.sections.sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
@@ -430,13 +422,12 @@ impl Layout {
         });
     }
 
-    fn assign_members<E: Target>(&mut self, ctx: &mut Context<E>) {
+    fn assign_members<E: Target>(&mut self, ctx: &Context<E>) {
         // Assign input addresses in parallel both across and within
         // output sections. Only the linker-created pieces and the
         // extent of the exception directory need a second pass.
         #[derive(Default)]
         struct Locations {
-            symbols: Vec<(SymbolId, Address)>,
             chunks: Vec<(ChunkId, Location)>,
             pdata: Location,
         }
@@ -446,7 +437,6 @@ impl Layout {
             .par_iter()
             .enumerate()
             .flat_map(|(i, out)| {
-                let ctx = &*ctx;
                 let base = Address {
                     rva: out.hdr.virtual_address.get(),
                     section: i as u16 + 1,
@@ -461,7 +451,6 @@ impl Layout {
                     };
                     match m.piece {
                         Piece::Input(id) => ctx.section(id).set_addr(addr),
-                        Piece::LocalImport(id) => part.symbols.push((id, addr)),
                         Piece::Synthetic(id) => part.chunks.push((id, loc())),
                     }
                     if m.pdata {
@@ -476,9 +465,6 @@ impl Layout {
         // the middle of the exception table.
         for part in parts {
             self.pdata.append_pdata(part.pdata);
-            for (id, addr) in part.symbols {
-                ctx.symbols[id].addr = Some(addr);
-            }
             for (id, loc) in part.chunks {
                 self.locations[id as usize] = loc;
             }
@@ -511,6 +497,8 @@ impl Layout {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
     use super::*;
 
     #[test]
@@ -567,7 +555,7 @@ mod tests {
 
         let mut layout = Layout::new(&ctx);
         layout.add_chunk(ChunkId::DelayPdata, b".pdata", 12, 4, RDATA);
-        layout.assign_addresses(&mut ctx);
+        layout.assign_addresses(&ctx);
         assert_eq!(layout.pdata.size, 12 * (n + 1));
         for (a, b) in ctx.files[0].sections.iter().zip(&ctx.files[n as usize].sections) {
             assert_eq!(a.addr(), b.addr());

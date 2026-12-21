@@ -32,7 +32,11 @@ pub fn collect<E: Target>(ctx: &Context<E>, layout: &Layout, delay: &DelayImport
                             }
                         }
                     }
-                    Piece::LocalImport(_) => v.push((rva, IMAGE_REL_BASED_DIR64)),
+                    Piece::Synthetic(ChunkId::LocalIat) => {
+                        for off in (0..member.size).step_by(8) {
+                            v.push((rva + off, IMAGE_REL_BASED_DIR64));
+                        }
+                    }
                     _ => (),
                 }
                 v

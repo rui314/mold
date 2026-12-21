@@ -32,6 +32,8 @@ pub struct Context<E: Target> {
     pub symbols: SymbolTable,
     pub syms: SyntheticSymbols,
     pub roots: Vec<SymbolId>,
+    /// Pairs of __imp_f and f defined in the same image.
+    pub local_imports: Vec<(SymbolId, SymbolId)>,
     pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
     pub image_base: u64,
@@ -73,6 +75,7 @@ impl<E: Target> Context<E> {
             symbols,
             syms,
             roots: vec![],
+            local_imports: vec![],
             delay_helper: None,
             entry: None,
             image_base,

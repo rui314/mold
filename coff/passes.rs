@@ -241,8 +241,13 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
             }
         })
         .collect();
-    for (id, target) in local {
+    for &(id, target) in &local {
         ctx.symbols[id].origin = Origin::LocalImport(target);
+    }
+    // A later archive member can still define __imp_f itself.
+    // Keep just the pairs from the final round for layout.
+    if scope == Scope::Live {
+        ctx.local_imports = local;
     }
 }
 

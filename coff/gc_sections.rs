@@ -203,7 +203,7 @@ fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<(SymbolId, SectionId
     out
 }
 
-pub fn gc_sections<E: Target>(ctx: &Context<E>) {
+pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("gc_sections");
     if trace(ctx) {
         for (id, sec, offset) in undefined_references(ctx) {
@@ -216,6 +216,12 @@ pub fn gc_sections<E: Target>(ctx: &Context<E>) {
         }
     }
     error::checkpoint();
+
+    // Even with /OPT:NOREF, a declaration alone doesn't need a slot.
+    // Order slots by name so layout is independent of symbol table sharding.
+    ctx.local_imports.retain(|&(id, _)| ctx.symbols[id].referenced.load(Relaxed));
+    ctx.local_imports.par_sort_unstable_by_key(|&(id, _)| ctx.symbols[id].name);
+
     if ctx.args.verbose {
         let n = ctx.files.iter().flat_map(|f| &f.sections).filter(|s| s.is_output()).count();
         notice!("mold: {n} live input sections");
