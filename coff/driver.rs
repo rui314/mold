@@ -59,6 +59,10 @@ pub fn link<E: Target>(argv: Vec<OsString>) {
     writer::write(&mut ctx);
     error::checkpoint();
 
+    {
+        let _t = ctx.timers.start("drop_mappings");
+        mold_common::mapped_file::drop_mappings();
+    }
     drop(total);
     if ctx.args.perf {
         ctx.timers.print(&mut std::io::stdout());

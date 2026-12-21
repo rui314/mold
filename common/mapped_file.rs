@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(not(windows))]
 use rayon::prelude::*;
 
 use crate::error::strerror;
@@ -31,6 +30,7 @@ static FILE_POOL: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
 
 /// The files that are memory-mapped, for [`drop_mappings`].
 static MMAPPED_FILES: Mutex<Vec<&'static MappedFile>> = Mutex::new(Vec::new());
+static READ_ONLY_MAPS: Mutex<Vec<&'static [u8]>> = Mutex::new(Vec::new());
 
 /// The device and inode numbers of the memory-mapped files, for
 /// [`is_mmapped`].
@@ -53,20 +53,42 @@ pub fn file_pool() -> Vec<&'static MappedFile> {
 /// mappings are discarded, so this must be the last use of the input data.
 pub fn drop_mappings() {
     let files = std::mem::take(&mut *MMAPPED_FILES.lock().unwrap());
+    let maps = std::mem::take(&mut *READ_ONLY_MAPS.lock().unwrap());
     #[cfg(windows)]
-    let _ = files;
+    {
+        // Leave private, possibly dirty ELF mappings alone. Trimming
+        // those could cause writes to the paging file.
+        let _ = files;
+        drop_read_only_maps(&maps);
+    }
     #[cfg(not(windows))]
-    files.par_iter().for_each(|mf| {
+    files.par_iter().map(|mf| mf.data()).chain(maps).for_each(|data| {
         // SAFETY: the range is a whole mapping of the file that lives for
         // the rest of the process; MADV_DONTNEED only discards the pages,
         // which are faulted in again if they are ever read.
         unsafe {
-            libc::madvise(
-                mf.data().as_ptr() as *mut libc::c_void,
-                mf.data().len(),
-                libc::MADV_DONTNEED,
-            )
+            libc::madvise(data.as_ptr() as *mut libc::c_void, data.len(), libc::MADV_DONTNEED)
         };
+    });
+}
+
+#[cfg(windows)]
+fn drop_read_only_maps(maps: &[&[u8]]) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualUnlock(addr: *const libc::c_void, size: usize) -> i32;
+    }
+
+    // Trimming the working set stops scaling at a few workers. On a
+    // large Chrome DLL, going from 8 to 32 workers more than doubled
+    // the CPU time for this step for a small saving in elapsed time.
+    maps.par_chunks(maps.len().div_ceil(8).max(1)).for_each(|chunk| {
+        for data in chunk {
+            // SAFETY: each range is a complete, read-only mapping.
+            // On unlocked pages VirtualUnlock trims the working set
+            // and sets ERROR_NOT_LOCKED. The view remains valid.
+            unsafe { VirtualUnlock(data.as_ptr().cast(), data.len()) };
+        }
     });
 }
 
@@ -140,7 +162,9 @@ pub fn read_contents(file: &File, metadata: &Metadata, path: &Path) -> &'static 
     #[cfg(target_os = "macos")]
     let _ = map.advise(memmap2::Advice::Random);
 
-    leak(map)
+    let data: &'static [u8] = leak(map);
+    READ_ONLY_MAPS.lock().unwrap().push(data);
+    data
 }
 
 // MappedFile represents an input file that is either mmap'ed or read into
