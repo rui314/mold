@@ -2,6 +2,7 @@
 //! job. Its place on the command line and its position in the archive
 //! determine its priority even if the jobs finish out of order.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use hashbrown::HashSet;
@@ -22,6 +23,22 @@ use crate::symbol::{Kind, Origin};
 
 fn library_name(path: &Path) -> PathBuf {
     if path.extension().is_none() { path.with_extension("lib") } else { path.to_owned() }
+}
+
+/// /nodefaultlib refers to the requested library name, before a search
+/// through /libpath. "foo" and "FOO.lib" are interchangeable, but
+/// "a/foo.lib" and "b/foo.lib" are different requests.
+fn library_key(path: &Path) -> OsString {
+    library_name(path).as_os_str().to_ascii_lowercase()
+}
+
+/// /wholearchive, on the other hand, applies to a particular input file.
+/// Use its resolved path even if it first appeared under another spelling.
+fn archive_key(path: &Path) -> PathBuf {
+    let key = path.canonicalize().unwrap_or_else(|_| mold_common::path::clean_path(path));
+    #[cfg(windows)]
+    let key = PathBuf::from(key.as_os_str().to_ascii_lowercase());
+    key
 }
 
 fn find_file(args: &Args, path: &Path) -> PathBuf {
@@ -67,7 +84,7 @@ fn open(args: &Args, path: &Path, default: bool) -> &'static MappedFile {
 #[derive(Default)]
 pub struct Reader {
     seen: HashSet<PathBuf>,
-    requested: HashSet<String>,
+    requested: HashSet<OsString>,
     default_index: usize,
 }
 
@@ -82,22 +99,14 @@ impl Reader {
         if dirs.no_default_libs || dirs.default_libs.len() == self.default_index {
             return false;
         }
+        let excluded: HashSet<_> =
+            dirs.excluded_libs.iter().map(|s| library_key(Path::new(s))).collect();
         let mut paths = vec![];
         for name in &dirs.default_libs[self.default_index..] {
-            let path = library_name(Path::new(name));
-            let key = path.to_string_lossy().to_ascii_lowercase();
-            if !self.requested.insert(key)
-                || dirs.excluded_libs.iter().any(|s| {
-                    let excluded = library_name(Path::new(s));
-                    excluded.as_os_str().eq_ignore_ascii_case(&path)
-                        || excluded.file_name().is_some_and(|e| {
-                            path.file_name().is_some_and(|p| p.eq_ignore_ascii_case(e))
-                        })
-                })
-            {
-                continue;
+            let key = library_key(Path::new(name));
+            if !excluded.contains(&key) && self.requested.insert(key) {
+                paths.push(PathBuf::from(name));
             }
-            paths.push(path);
         }
         self.default_index = dirs.default_libs.len();
         let len = ctx.files.len();
@@ -110,33 +119,43 @@ impl Reader {
             return;
         }
         let _t = ctx.timers.start("read_input_files");
-        let mut opened: Vec<_> = paths.par_iter().map(|p| open(&ctx.args, p, default)).collect();
-        opened.retain(|mf| {
-            if !matches!(get_file_type(mf.data()), FileType::Archive | FileType::ThinArchive) {
-                return true;
-            }
-            let path = mold_common::path::clean_path(&mf.name);
-            #[cfg(windows)]
-            let path = {
-                let mut p = path;
-                p.as_mut_os_str().make_ascii_lowercase();
-                p
-            };
-            self.seen.insert(path)
-        });
+        let opened: Vec<_> = paths.par_iter().map(|p| open(&ctx.args, p, default)).collect();
 
-        let batches: Vec<_> = opened
+        // Each /wholearchive:file also occurs in the list of inputs. Find
+        // all such archives before removing duplicates, so an ordinary
+        // occurrence earlier on the command line gets the flag as well.
+        let mut whole_archives = HashSet::new();
+        if !default {
+            for (path, mf) in paths.iter().zip(&opened) {
+                if ctx.args.whole_archive_files.contains(path) {
+                    whole_archives.insert(archive_key(&mf.name));
+                }
+            }
+        }
+
+        let mut inputs = vec![];
+        for mf in opened {
+            if !matches!(get_file_type(mf.data()), FileType::Archive | FileType::ThinArchive) {
+                inputs.push((mf, true));
+                continue;
+            }
+            // An explicit path such as "sdk/foo.lib" satisfies a later
+            // /defaultlib:foo even if sdk isn't on the library search path.
+            if !default && mf.name.extension().is_some_and(|s| s.eq_ignore_ascii_case("lib")) {
+                self.requested.insert(mf.name.file_name().unwrap().to_ascii_lowercase());
+            }
+            let key = archive_key(&mf.name);
+            let whole = ctx.args.whole_archive || whole_archives.contains(&key);
+            if self.seen.insert(key) {
+                inputs.push((mf, whole));
+            }
+        }
+
+        let batches: Vec<_> = inputs
             .par_iter()
-            .map(|&mf| {
+            .map(|&(mf, whole)| {
                 let name = mf.name.as_os_str().as_encoded_bytes();
                 let data = mf.data();
-                let whole = ctx.args.whole_archive
-                    || ctx.args.whole_archive_files.iter().any(|p| {
-                        p.as_os_str().eq_ignore_ascii_case(mf.name.as_os_str())
-                            || p.file_name().is_some_and(|f| {
-                                mf.name.file_name().is_some_and(|n| f.eq_ignore_ascii_case(n))
-                            })
-                    });
                 match get_file_type(data) {
                     FileType::Archive => archive_file::members(&mf.name, data)
                         .filter(|member| {
@@ -243,4 +262,62 @@ pub fn compile_bitcode<E: Target>(ctx: &mut Context<E>) -> bool {
     }
     ctx.symbols.gather(&mut ctx.files, first);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::X86_64;
+
+    #[test]
+    fn default_library_names() {
+        assert_eq!(library_key(Path::new("foo")), library_key(Path::new("FOO.lib")));
+        assert_ne!(library_key(Path::new("a/foo")), library_key(Path::new("b/FOO.LIB")));
+        assert_ne!(library_key(Path::new("a/foo.lib")), library_key(Path::new("FOO")));
+    }
+
+    #[test]
+    fn same_basename_in_two_directories() {
+        let root = std::env::temp_dir().join(format!("mold-coff-reader-{}", std::process::id()));
+        let a = root.join("a");
+        let b = root.join("b");
+        let name = Path::new("mold-reader-test.lib");
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir).unwrap();
+            // An archive containing a single object with no sections.
+            let mut data = b"!<arch>\n".to_vec();
+            data.extend_from_slice(
+                b"a.obj/          0           0     0     0       20        \x60\n",
+            );
+            data.extend_from_slice(&crate::coff::IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+            data.extend_from_slice(&[0; 18]);
+            std::fs::write(dir.join(name), data).unwrap();
+        }
+
+        // Resolve /wholearchive via /libpath and use the position of
+        // the first occurrence of the same file to break symbol ties.
+        let mut ctx = Context::<X86_64>::new(Args {
+            inputs: vec![a.join(".").join(name), b.join(name), name.to_owned()],
+            libpaths: vec![a.clone()],
+            whole_archive_files: vec![name.to_owned()],
+            ..Args::default()
+        });
+        let mut reader = Reader::default();
+        reader.read_inputs(&mut ctx);
+        assert_eq!(ctx.files.len(), 2);
+        assert!(ctx.files[0].alive);
+        assert!(!ctx.files[1].alive);
+
+        let mut ctx =
+            Context::<X86_64>::new(Args { inputs: vec![b.join(name)], ..Args::default() });
+        let mut reader = Reader::default();
+        reader.read_inputs(&mut ctx);
+        ctx.args.directives.default_libs.push("MOLD-READER-TEST".to_owned());
+        ctx.args.directives.default_libs.push(a.join(name).to_string_lossy().into_owned());
+        ctx.args.directives.excluded_libs.push(b.join(name).to_string_lossy().into_owned());
+        assert!(reader.read_defaults(&mut ctx));
+        assert_eq!(ctx.files.len(), 2);
+        assert_eq!(ctx.files[1].input.archive, Some(a.join(name).as_os_str().as_encoded_bytes()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
