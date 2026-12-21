@@ -9,6 +9,7 @@ use std::sync::atomic::AtomicBool;
 use hashbrown::HashTable;
 use mold_common::bytes::display;
 use mold_common::error;
+use mold_common::hyperloglog::HyperLogLog;
 use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
@@ -146,6 +147,25 @@ struct Shard {
 }
 
 impl Shard {
+    // As in ELF, estimate the number of distinct names before inserting
+    // them to avoid rehashing long C++ names as the table grows. Skip
+    // the sketch for small batches to avoid scanning its 2048 registers.
+    fn reserve(&mut self, bins: &[Vec<Slot>]) {
+        let count: usize = bins.iter().map(Vec::len).sum();
+        if count < 2048 {
+            return;
+        }
+        let mut sketch = HyperLogLog::default();
+        for slot in bins.iter().flatten() {
+            // The sketch chooses its register by the low hash bits, which
+            // must vary within a shard just as the hash table buckets do.
+            sketch.insert(table_hash(slot.hash));
+        }
+        let estimate = count.min(sketch.cardinality() as usize);
+        self.table.reserve(estimate, |id| table_hash(xxh3_64(self.symbols[id.index()].name)));
+        self.symbols.reserve_exact(estimate);
+    }
+
     fn intern(&mut self, hash: u64, name: &'static [u8]) -> SymbolId {
         let entry = self.table.entry(
             table_hash(hash),
@@ -208,17 +228,36 @@ impl SymbolTable {
     /// operation is needed per symbol.
     pub fn gather(&mut self, files: &mut [InputFile], first: usize) {
         let files = &mut files[first..];
-        if files.is_empty() {
+        // A few thousand large objects can precede hundreds of thousands of
+        // small import library members. Divide the work by symbol count,
+        // preserving the order of files and of symbols within each file.
+        let total: usize = files.iter().map(|f| f.globals.len()).sum();
+        if total == 0 {
             return;
         }
-        let chunk = files.len().div_ceil(rayon::current_num_threads() * 4).max(1);
-        let batches: Vec<_> = files
-            .par_chunks_mut(chunk)
-            .enumerate()
-            .map(|(n, chunk_files)| {
+        let chunk = total.div_ceil(rayon::current_num_threads() * 4);
+        let mut groups = Vec::new();
+        let mut rest = &mut *files;
+        let mut offset = first;
+        while !rest.is_empty() {
+            let mut len = 0;
+            let mut count = 0;
+            while len < rest.len() && count < chunk {
+                count += rest[len].globals.len();
+                len += 1;
+            }
+            let (head, tail) = rest.split_at_mut(len);
+            groups.push((offset, head));
+            offset += len;
+            rest = tail;
+        }
+
+        let batches: Vec<_> = groups
+            .into_par_iter()
+            .map(|(offset, chunk_files)| {
                 let mut bins: Vec<Vec<Slot>> = (0..SHARDS).map(|_| Vec::new()).collect();
                 for (i, file) in chunk_files.iter_mut().enumerate() {
-                    let file_id = FileId((first + n * chunk + i) as u32);
+                    let file_id = FileId((offset + i) as u32);
                     for (j, global) in file.globals.iter_mut().enumerate() {
                         let hash = xxh3_64(global.name);
                         let def = Definition { file: file_id, index: j as u32 };
@@ -236,6 +275,7 @@ impl SymbolTable {
             }
         }
         self.shards.par_iter_mut().zip(bins).for_each(|(shard, bins)| {
+            shard.reserve(&bins);
             for slot in bins.into_iter().flatten() {
                 let sym = slot.global;
                 sym.id = shard.intern(slot.hash, sym.name);
@@ -307,6 +347,58 @@ impl IndexMut<SymbolId> for SymbolTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gather_preserves_input_order() {
+        use crate::arch::X86_64;
+        use crate::coff::*;
+        use crate::input_files::Input;
+
+        fn object(name: [u8; 8], count: u32) -> InputFile {
+            let header = FileHeader {
+                machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+                symbol_offset: U32::new(size_of::<FileHeader>() as u32),
+                num_symbols: U32::new(count),
+                ..Default::default()
+            };
+            let symbol = Symbol16 {
+                name,
+                section_number: U16::new(IMAGE_SYM_ABSOLUTE as u16),
+                storage_class: IMAGE_SYM_CLASS_EXTERNAL,
+                ..Default::default()
+            };
+            let mut data = header.as_bytes().to_vec();
+            for _ in 0..count {
+                data.extend_from_slice(symbol.as_bytes());
+            }
+            data.extend_from_slice(&4u32.to_le_bytes());
+            let input = Input { name: b"test.obj", archive: None, data: leak_bytes(data) };
+            InputFile::parse::<X86_64>(input, false).unwrap()
+        }
+
+        // Append a large object between two small ones. Its references
+        // to a previously interned name must use the original symbol ID.
+        let mut files = vec![object(*b"existing", 1)];
+        let mut table = SymbolTable::new();
+        table.gather(&mut files, 0);
+        let old = table.lookup(b"existing").unwrap();
+        files.extend([
+            object(*b"repeated", 1),
+            object(*b"existing", 4096),
+            object(*b"repeated", 1),
+        ]);
+        table.gather(&mut files, 1);
+        assert!(files[2].symbols.iter().all(|&id| id == old));
+        let new = table.lookup(b"repeated").unwrap();
+        assert_eq!(files[1].symbols, [new]);
+        assert_eq!(files[3].symbols, [new]);
+        table.resolve(|s, def| {
+            assert!(s.owner.is_none_or(|prev| prev < def));
+            s.owner = Some(def);
+        });
+        assert_eq!(table[old].owner, Some(Definition { file: FileId(2), index: 4095 }));
+        assert_eq!(table[new].owner, Some(Definition { file: FileId(3), index: 0 }));
+    }
 
     #[test]
     fn shard_hash_distributes_buckets_and_lookup_tags() {
