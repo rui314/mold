@@ -381,7 +381,7 @@ fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
 
 /// An explicit /entry overrides the CRT startup routine, but the main
 /// function still determines the subsystem when /subsystem is absent.
-fn startup<E: Target>(ctx: &Context<E>, state: &mut Resolution) -> (SymbolId, u16) {
+fn startup<E: Target>(ctx: &Context<E>, state: &mut Resolution) -> (SymbolId, u16, bool) {
     let names = &ctx.syms.startup;
     let choices = match ctx.args.subsystem {
         _ if ctx.args.dll || (state.entry.is_some() && ctx.args.subsystem.is_some()) => &[][..],
@@ -421,7 +421,8 @@ fn startup<E: Target>(ctx: &Context<E>, state: &mut Resolution) -> (SymbolId, u1
     let startup = found.or_else(|| choices.first()).map(|&(_, id)| id);
     let gui = ctx.args.dll || startup == Some(names[2].1) || startup == Some(names[3].1);
     let default = if gui { IMAGE_SUBSYSTEM_WINDOWS_GUI } else { IMAGE_SUBSYSTEM_WINDOWS_CUI };
-    (entry.or(startup).unwrap(), ctx.args.subsystem.unwrap_or(default))
+    // Without a plain main, a later library may change the CRT choice.
+    (entry.or(startup).unwrap(), ctx.args.subsystem.unwrap_or(default), known.is_none())
 }
 
 /// Archive extraction and LTO can add directives or change the
@@ -473,7 +474,10 @@ impl Resolution {
     }
 }
 
-fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) -> u16 {
+fn find_roots<E: Target>(
+    ctx: &mut Context<E>,
+    state: &mut Resolution,
+) -> (Result<u16, String>, usize) {
     let _t = ctx.timer("find_roots");
     ctx.roots.clear();
     // Only /export and .def accept undecorated C++ names. A compiler's
@@ -486,18 +490,32 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) -> u16 {
             state.undecorated.push((i, id));
         }
     }
-    let (entry, subsystem) = startup(ctx, state);
-    if !ctx.args.no_entry {
-        let id = ctx.resolve_undecorated(&state.cpp, entry);
-        ctx.entry = Some(id);
-        ctx.roots.push(id);
-    }
-    ctx.roots.extend_from_slice(&state.includes);
-
-    // A later library can define the exact name, superseding a C++ match.
+    let (entry, subsystem, provisional) = startup(ctx, state);
+    // Other roots can pull in a library with an exact definition.
+    // Defer an ambiguous C++ match until archive extraction is complete.
+    let mut result = Ok(subsystem);
+    let mut fallbacks = Vec::new();
+    let mut resolve = |plain, index: Option<usize>| match ctx.resolve_undecorated(&state.cpp, plain)
+    {
+        Ok(id) if id != plain || (index.is_none() && provisional) => {
+            fallbacks.push((index, id));
+            None
+        }
+        Ok(id) => Some(id),
+        Err(err) => {
+            if result.is_ok() {
+                result = Err(err);
+            }
+            None
+        }
+    };
+    let entry = if ctx.args.no_entry { None } else { resolve(entry, None) };
     for &(i, id) in &state.undecorated {
-        state.exports[i] = Some(ctx.resolve_undecorated(&state.cpp, id));
+        state.exports[i] = resolve(id, Some(i));
     }
+    ctx.entry = entry;
+    ctx.roots.extend(entry);
+    ctx.roots.extend_from_slice(&state.includes);
     ctx.roots.extend(state.exports.iter().flatten().copied());
 
     for id in [ctx.syms.tls_used, ctx.syms.load_config] {
@@ -514,7 +532,17 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) -> u16 {
     {
         ctx.delay_helper = Some(ctx.symbols.intern(b"__delayLoadHelper2"));
     }
-    subsystem
+    // Visit provisional roots at the same priority as /alternatename.
+    let direct = ctx.roots.len();
+    for (index, id) in fallbacks {
+        if let Some(i) = index {
+            state.exports[i] = Some(id);
+        } else {
+            ctx.entry = Some(id);
+        }
+        ctx.roots.push(id);
+    }
+    (result, direct)
 }
 
 fn references(file: &InputFile) -> impl Iterator<Item = SymbolId> + '_ {
@@ -540,8 +568,8 @@ fn visit_symbol<'s, E: Target>(
     marked: &'s [AtomicU8],
     cycle: &'s Mutex<Option<(usize, SymbolId)>>,
     id: SymbolId,
+    mut priority: u8,
 ) -> Option<SymbolId> {
-    let mut priority = DIRECT;
     let target = ctx.follow_aliases(id, |sym| {
         if let Some(def) = sym.owner {
             let i = def.file.index();
@@ -556,7 +584,7 @@ fn visit_symbol<'s, E: Target>(
                     scope.spawn(move |scope| {
                         let mut refs = references(file);
                         if let Some(id) =
-                            refs.find_map(|id| visit_symbol(ctx, scope, marked, cycle, id))
+                            refs.find_map(|id| visit_symbol(ctx, scope, marked, cycle, id, DIRECT))
                         {
                             // Report the first cycle in file order regardless
                             // of which worker found its member first.
@@ -588,6 +616,7 @@ fn mark_live_objects<E: Target>(
     ctx: &mut Context<E>,
     changed: Option<&[bool]>,
     refs: &mut Vec<SymbolId>,
+    direct: usize,
 ) -> Option<Vec<bool>> {
     let _t = ctx.timer("mark_live_objects");
 
@@ -605,11 +634,16 @@ fn mark_live_objects<E: Target>(
     let mut marked: Vec<_> = (0..ctx.files.len()).map(|_| AtomicU8::new(0)).collect();
     let cycle = Mutex::new(None);
     let error = rayon::scope(|scope| {
-        ctx.roots
+        let (roots, fallbacks) = ctx.roots.split_at(direct);
+        roots
             .par_iter()
             .chain(ctx.delay_helper.par_iter())
             .chain(refs.par_iter())
-            .find_map_first(|&id| visit_symbol(ctx, scope, &marked, &cycle, id))
+            .map(|&id| (id, DIRECT))
+            .chain(fallbacks.par_iter().map(|&id| (id, FALLBACK)))
+            .find_map_first(|(id, priority)| {
+                visit_symbol(ctx, scope, &marked, &cycle, id, priority)
+            })
     });
     if let Some(id) = error.or_else(|| cycle.into_inner().unwrap().map(|(_, id)| id)) {
         fatal!("cyclic alias for {}", display(ctx.symbols[id].name));
@@ -669,10 +703,10 @@ fn resolve_archives<E: Target>(
             // First pass or after LTO, which can retire old definitions.
             select_definitions(ctx, Scope::All, state);
         }
-        let subsystem = find_roots(ctx, state);
-        selected = mark_live_objects(ctx, selected.as_deref(), &mut refs);
+        let (subsystem, direct) = find_roots(ctx, state);
+        selected = mark_live_objects(ctx, selected.as_deref(), &mut refs, direct);
         if selected.is_none() {
-            return subsystem;
+            return subsystem.unwrap_or_else(|err| fatal!("{err}"));
         }
     }
 }

@@ -184,22 +184,26 @@ impl<E: Target> Context<E> {
     /// Ordinary C references to that name still require a C definition.
     /// Keep the original ID if there is no match. A library added in
     /// the next round can still provide a definition of that name.
-    pub fn resolve_undecorated(&self, names: &MangledNames, plain: SymbolId) -> SymbolId {
+    pub fn resolve_undecorated(
+        &self,
+        names: &MangledNames,
+        plain: SymbolId,
+    ) -> Result<SymbolId, String> {
         let name = self.symbols[plain].name;
         if self.is_defined(plain) {
-            return plain;
+            return Ok(plain);
         }
         let mut matches = names.get(name).iter().copied().filter(|&id| self.is_defined(id));
-        let Some(id) = matches.next() else { return plain };
+        let Some(id) = matches.next() else { return Ok(plain) };
         if let Some(other) = matches.next() {
-            fatal!(
+            return Err(format!(
                 "cannot find unique match for symbol {}: {} and {}",
                 display(name),
                 display(self.symbols[id].name),
                 display(self.symbols[other].name)
-            );
+            ));
         }
-        id
+        Ok(id)
     }
 
     #[inline]
@@ -261,19 +265,19 @@ mod tests {
         names.find(&ctx.symbols, [plain, other, cpp].into_iter());
         ctx.symbols[alt].origin = Origin::Absolute(1);
         ctx.symbols[other].origin = Origin::Alias(missing);
-        assert_eq!(ctx.resolve_undecorated(&names, plain), plain);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
 
         // A decorated alternate does not add an overload, even when
         // its target exists. A plain alternate is a last resort.
         ctx.symbols[other].origin = Origin::Alias(alt);
-        assert_eq!(ctx.resolve_undecorated(&names, other), other);
-        assert_eq!(ctx.resolve_undecorated(&names, plain), plain);
+        assert_eq!(ctx.resolve_undecorated(&names, other).unwrap(), other);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
         ctx.symbols[plain].origin = Origin::Alias(alt);
-        assert_eq!(ctx.resolve_undecorated(&names, plain), plain);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
         ctx.symbols[cpp].origin = Origin::Absolute(2);
-        assert_eq!(ctx.resolve_undecorated(&names, plain), cpp);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), cpp);
         ctx.symbols[plain].origin = Origin::Absolute(3);
-        assert_eq!(ctx.resolve_undecorated(&names, plain), plain);
-        assert_eq!(ctx.resolve_undecorated(&names, cpp), cpp);
+        assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
+        assert_eq!(ctx.resolve_undecorated(&names, cpp).unwrap(), cpp);
     }
 }

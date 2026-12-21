@@ -68,7 +68,8 @@ void run_test(void) { ExitProcess(start()); }
 }
 
 function Test-ExitCode([int] $Expected, [string] $Program = '.\test.exe') {
-    & $Program
+    # A pipeline makes PowerShell wait for GUI programs as well.
+    & $Program | Out-Host
     if ($LASTEXITCODE -ne $Expected) {
         throw "$Program exited with $LASTEXITCODE, expected $Expected"
     }
