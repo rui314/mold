@@ -57,7 +57,17 @@ fn encode_path(basedir: &OsStr, path: &Path) -> Vec<u8> {
     name.push("/");
     name.push(path);
     let path = clean_path(Path::new(&name));
-    let bytes = path.as_os_str().as_encoded_bytes();
+    let binary = path.to_str().is_none();
+    let mut bytes = path.into_os_string().into_encoded_bytes();
+    // Archive members use '/' even when the host uses backslashes.
+    // On Unix a backslash is an ordinary filename character.
+    if cfg!(windows) {
+        for c in &mut bytes {
+            if *c == b'\\' {
+                *c = b'/';
+            }
+        }
+    }
     let len = b" path=\n".len() + bytes.len();
     let total = len + len.to_string().len();
     let total = len + total.to_string().len();
@@ -68,13 +78,19 @@ fn encode_path(basedir: &OsStr, path: &Path) -> Vec<u8> {
     // don't declare it for every file because GNU tar doesn't know the
     // keyword and prints a warning for each occurrence.
     let mut out = Vec::new();
-    if path.to_str().is_none() {
+    if binary {
         out.extend_from_slice(b"21 hdrcharset=BINARY\n");
     }
     out.extend_from_slice(format!("{total} path=").as_bytes());
-    out.extend_from_slice(bytes);
+    out.extend_from_slice(&bytes);
     out.push(b'\n');
     out
+}
+
+#[test]
+fn archive_path_separators() {
+    let path = Path::new("dir").join("a.obj");
+    assert_eq!(encode_path(OsStr::new("base"), &path), b"23 path=base/dir/a.obj\n");
 }
 
 impl TarWriter {
