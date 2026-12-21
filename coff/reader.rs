@@ -226,17 +226,15 @@ impl Reader {
 /// Optimize only selected bitcode. References from native code and
 /// command-line roots must remain externally visible to the linker.
 pub fn compile_bitcode<E: Target>(ctx: &mut Context<E>) -> bool {
-    let modules: Vec<_> = ctx
+    let inputs: Vec<_> = ctx
         .files
         .iter()
         .filter(|file| file.alive && matches!(file.kind, FileKind::Bitcode))
-        .map(|f| (f.input.to_string(), f.input.data))
         .collect();
-    if modules.is_empty() {
+    if inputs.is_empty() {
         return false;
     }
     let _t = ctx.timers.start("lto");
-    let inputs: Vec<_> = modules.iter().map(|(name, data)| (name.as_str(), *data)).collect();
     let mut preserve = HashSet::new();
     for &id in &ctx.roots {
         preserve.insert(ctx.symbols[ctx.canonical(id)].name);

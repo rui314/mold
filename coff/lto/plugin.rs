@@ -10,6 +10,8 @@ use rayon::prelude::*;
 
 use super::{Kind, Module, Symbol};
 use crate::cmdline::Args;
+use crate::input_files::InputFile;
+use crate::symbol::Kind as GlobalKind;
 
 type Handle = *mut c_void;
 const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
@@ -147,6 +149,7 @@ api! {
     thinlto_codegen_set_pic_model(Handle, u32) -> bool;
     thinlto_codegen_set_cache_dir(Handle, *const c_char);
     thinlto_codegen_add_must_preserve_symbol(Handle, *const c_char, c_int);
+    thinlto_codegen_add_cross_referenced_symbol(Handle, *const c_char, c_int);
     thinlto_codegen_add_module(Handle, *const c_char, *const c_char, c_int);
     thinlto_codegen_process(Handle);
     thinlto_module_get_num_objects(Handle) -> u32;
@@ -347,15 +350,15 @@ fn read_module(cg: &Generator, path: &str, data: &[u8]) -> Result<Module, String
     })
 }
 
-type Input<'a> = (&'a str, &'static [u8]);
+type Input = (String, &'static [u8]);
 
-fn full(cg: &Generator, inputs: &[Input<'_>], preserve: &[&[u8]]) -> Result<Vec<u8>, String> {
+fn full(cg: &Generator, inputs: &[Input], preserve: &[&[u8]]) -> Result<Vec<u8>, String> {
     let p = cg.plugin;
     // SAFETY: cg.handle is a live generator and the model is valid.
     if unsafe { (p.lto_codegen_set_pic_model)(cg.handle, LTO_CODEGEN_PIC_MODEL_DYNAMIC) } {
         return Err(format!("LTO: {}", p.error()));
     }
-    for &(path, data) in inputs {
+    for (path, data) in inputs {
         cg.with_module(path, data, |m| {
             // SAFETY: m and cg use the same context. add_module transfers
             // the IR to cg but leaves the module handle for us to dispose.
@@ -393,8 +396,9 @@ impl Drop for ThinGenerator<'_> {
 
 fn thin(
     p: &Plugin,
-    inputs: &[Input<'_>],
+    inputs: &[Input],
     preserve: &[&[u8]],
+    cross: &[&[u8]],
     args: &Args,
 ) -> Result<Vec<Vec<u8>>, String> {
     // Identifiers are unique even when distinct archives have members
@@ -429,7 +433,11 @@ fn thin(
             let size = c_int::try_from(sym.len()).map_err(|_| "ThinLTO: symbol name too long")?;
             (p.thinlto_codegen_add_must_preserve_symbol)(handle, sym.as_ptr().cast(), size);
         }
-        for (&(path, data), id) in inputs.iter().zip(&ids) {
+        for &sym in cross {
+            let size = c_int::try_from(sym.len()).map_err(|_| "ThinLTO: symbol name too long")?;
+            (p.thinlto_codegen_add_cross_referenced_symbol)(handle, sym.as_ptr().cast(), size);
+        }
+        for ((path, data), id) in inputs.iter().zip(&ids) {
             let size = c_int::try_from(data.len())
                 .map_err(|_| format!("{path}: ThinLTO module too large"))?;
             (p.thinlto_codegen_add_module)(handle, id.as_ptr(), data.as_ptr().cast(), size);
@@ -450,29 +458,8 @@ fn thin(
     }
 }
 
-/// Keep definitions visible across the full/ThinLTO boundary in a mixed
-/// link. The sets of native references are the same for both compilers.
-fn add_references(
-    cg: &Generator,
-    roots: &mut Vec<&[u8]>,
-    inputs: &[Input<'_>],
-) -> Result<(), String> {
-    for &(path, data) in inputs {
-        let module = match super::symtab::read(data) {
-            Some((_, module)) => module,
-            None => read_module(cg, path, data)?,
-        };
-        for sym in module.symbols {
-            if matches!(sym.kind, Kind::Undefined | Kind::WeakUndefined | Kind::Common(_)) {
-                roots.push(sym.name);
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn compile(
-    inputs: &[Input<'_>],
+    inputs: &[&InputFile],
     preserve: &[&[u8]],
     args: &Args,
 ) -> Result<Vec<Vec<u8>>, String> {
@@ -481,8 +468,10 @@ pub(super) fn compile(
     let reader = p.version();
     let classified: Vec<_> = inputs
         .par_iter()
-        .map(|&(path, data)| {
-            let ir = super::bitcode(data).ok_or_else(|| format!("{path}: invalid LLVM bitcode"))?;
+        .map(|file| {
+            let path = file.input.to_string();
+            let ir = super::bitcode(file.input.data)
+                .ok_or_else(|| format!("{path}: invalid LLVM bitcode"))?;
             // LLVM reads bitcode from older releases. In the other direction
             // an old library may read the module but crash processing a
             // newer ThinLTO summary, so diagnose that combination up front.
@@ -494,15 +483,27 @@ pub(super) fn compile(
                      Set MOLD_LTO_LIBRARY to the matching library"
                 ));
             }
-            p.is_thin(path, ir).map(|is_thin| ((path, ir), is_thin))
+            let is_thin = p.is_thin(&path, ir)?;
+            Ok(((path, ir), is_thin))
         })
         .collect::<Result<_, _>>()?;
     let mut full_inputs = Vec::new();
     let mut thin_inputs = Vec::new();
-    for (input, is_thin) in classified {
+    let mut thin_roots = preserve.to_vec();
+    let mut cross = Vec::new();
+    for (file, (input, is_thin)) in inputs.iter().zip(classified) {
+        // Full and ThinLTO must keep definitions visible to each other.
+        // ThinLTO also needs references across its own modules, or it can
+        // internalize a callee that it decided not to import or inline.
+        let refs = file.globals.iter().filter_map(|g| match g.kind {
+            GlobalKind::Undefined | GlobalKind::Optional | GlobalKind::Common(_) => Some(g.name),
+            _ => None,
+        });
         if is_thin {
+            cross.extend(refs);
             thin_inputs.push(input);
         } else {
+            thin_roots.extend(refs);
             full_inputs.push(input);
         }
     }
@@ -512,13 +513,11 @@ pub(super) fn compile(
     let mut objects = Vec::new();
     if !full_inputs.is_empty() {
         let mut roots = preserve.to_vec();
-        add_references(&cg, &mut roots, &thin_inputs)?;
+        roots.extend_from_slice(&cross);
         objects.push(full(&cg, &full_inputs, &roots)?);
     }
     if !thin_inputs.is_empty() {
-        let mut roots = preserve.to_vec();
-        add_references(&cg, &mut roots, &full_inputs)?;
-        objects.extend(thin(p, &thin_inputs, &roots, args)?);
+        objects.extend(thin(p, &thin_inputs, &thin_roots, &cross, args)?);
     }
     Ok(objects)
 }

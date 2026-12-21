@@ -98,6 +98,11 @@ to link and run a new Rust program. Each link uses a fresh, absolute
 linker path and a distinct map file. Omitting `-AllTargets` restricts
 the build to the x86-64 ELF, Mach-O and PE/COFF backends.
 
+To exercise ThinLTO on mold itself, set `MOLD_LTO_LIBRARY` to a library
+compatible with the LLVM version shown by `rustc -vV`, then run
+`./tests/coff-self-link.ps1 -Release -ThinLTO`. The script checks both
+link maps for symbols from LLVM-generated objects.
+
 ## Implementation
 
 Like the ELF linker, the COFF driver runs a sequence of parallel passes.

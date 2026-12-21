@@ -76,7 +76,7 @@ pub fn parse(path: &str, data: &'static [u8]) -> Result<Module, String> {
 /// one object per module. `preserve` names the symbols that must still be
 /// visible to the rest of the link.
 pub fn compile(
-    inputs: &[(&str, &'static [u8])],
+    inputs: &[&crate::input_files::InputFile],
     preserve: &[&[u8]],
     args: &crate::cmdline::Args,
 ) -> Result<Vec<Vec<u8>>, String> {
