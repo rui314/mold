@@ -201,8 +201,12 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
 
 fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Definition) {
     let (a, b) = (old.kind(files), new.kind(files));
-    if matches!(a, Kind::Common(_) | Kind::Import(_) | Kind::Weak(..))
-        || matches!(b, Kind::Common(_) | Kind::Import(_) | Kind::Weak(..))
+    // Extracting a short import for __imp_f also defines f. Silently
+    // accepting a local definition of f could send direct calls to the
+    // local function and dllimport calls to a different one in the DLL.
+    if matches!(a, Kind::Common(_) | Kind::Weak(..))
+        || matches!(b, Kind::Common(_) | Kind::Weak(..))
+        || matches!((a, b), (Kind::Import(_), Kind::Import(_)))
         || matches!(a, Kind::Absolute(_)) && a == b
     {
         return;
