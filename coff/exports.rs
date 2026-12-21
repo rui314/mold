@@ -19,6 +19,8 @@ pub struct Exports {
     dll: Vec<u8>,
     timestamp: u32,
     entries: Vec<Export>,
+    // Keep user-specified ordinals in Export for the import library.
+    ordinals: Vec<u16>,
     base: u16,
     num_addresses: usize,
     num_names: usize,
@@ -39,12 +41,16 @@ impl Exports {
         entries.par_sort_by(|a, b| a.name.cmp(&b.name));
         entries.dedup_by(|a, b| a.name == b.name);
 
-        // Reserve the user-specified ordinals. As in lld-link, assign the
-        // remaining ones in name order starting above the highest reserved
-        // ordinal. Gaps in the ordinal range have a zero address.
+        // Reserve explicit ordinals before assigning any automatic ones.
+        let count =
+            u16::try_from(entries.len()).map_err(|_| "too many exported symbols (max 65535)")?;
         let mut used = hashbrown::HashSet::new();
-        let mut max = 0;
-        for e in &entries {
+        let mut base = u16::MAX;
+        let mut ordinals = vec![0; entries.len()];
+        let mut pending = Vec::new();
+        let mut num_names = 0;
+        let mut strings = dll.len() + 1;
+        for (i, e) in entries.iter().enumerate() {
             if e.name.is_empty()
                 || e.name.contains('\0')
                 || e.import_symbol.as_ref().is_some_and(|s| s.is_empty() || s.contains('\0'))
@@ -59,24 +65,13 @@ impl Exports {
                 if !used.insert(ord) {
                     return Err(format!("duplicate export ordinal {ord} for {}", e.name));
                 }
-                max = max.max(ord);
+                base = base.min(ord);
+                ordinals[i] = ord;
             } else if e.noname {
                 return Err(format!("NONAME export needs an ordinal: {}", e.name));
-            }
-        }
-
-        let mut base = u16::MAX;
-        let mut num_names = 0;
-        let mut strings = dll.len() + 1;
-        for e in &mut entries {
-            let ord = if let Some(ord) = e.ordinal {
-                ord
             } else {
-                max = max.checked_add(1).ok_or("too many exported symbols (max 65535)")?;
-                e.ordinal = Some(max);
-                max
-            };
-            base = base.min(ord);
+                pending.push(i);
+            }
             if !e.noname {
                 num_names += 1;
                 strings += e.name.len() + 1;
@@ -86,14 +81,29 @@ impl Exports {
             }
         }
 
-        let num_addresses = if entries.is_empty() { 0 } else { usize::from(max - base) + 1 };
+        // link.exe fills gaps starting at the lowest explicit ordinal.
+        // Lower the base if necessary to fit all exports below 65536.
+        base = if used.is_empty() { 1 } else { base.min(u16::MAX - count + 1) };
+
+        // EXPORTAS changes the name in the PE name table, but automatic
+        // ordinals are assigned in the order of the original names.
+        if entries.iter().any(|e| e.import_symbol.is_some()) {
+            pending.par_sort_by_key(|&i| {
+                entries[i].import_symbol.as_ref().unwrap_or(&entries[i].name)
+            });
+        }
+        let mut free = (base..=u16::MAX).filter(|n| !used.contains(n));
+        for i in pending {
+            ordinals[i] = free.next().unwrap();
+        }
+        let num_addresses = ordinals.iter().max().map_or(0, |&max| usize::from(max - base) + 1);
         let size = if entries.is_empty() {
             0
         } else {
             u32::try_from(DIRECTORY_SIZE + 4 * num_addresses + 6 * num_names + strings)
                 .map_err(|_| "export table is too large")?
         };
-        Ok(Self { dll, timestamp, entries, base, num_addresses, num_names, size })
+        Ok(Self { dll, timestamp, entries, ordinals, base, num_addresses, num_names, size })
     }
 
     pub fn size(&self) -> u32 {
@@ -131,8 +141,8 @@ impl Exports {
 
         strings += write_cstr(&mut buf[strings..], &self.dll);
         let mut name_idx = 0;
-        for e in &self.entries {
-            let slot = e.ordinal.unwrap() - self.base;
+        for (e, &ordinal) in self.entries.iter().zip(&self.ordinals) {
+            let slot = ordinal - self.base;
             // An address inside the export directory points to a forwarder
             // string (e.g. KERNEL32.Sleep). All other addresses are RVAs
             // of functions or data in this image.
@@ -177,13 +187,19 @@ impl Exports {
         // exports occupy a slot there even though they have no member here.
         let mut name_idx = 0;
         for e in &self.entries {
-            let (name_type, hint) = if e.noname {
-                (IMPORT_ORDINAL, e.ordinal.unwrap())
+            // An explicit ordinal requests import by ordinal even when
+            // the DLL also exports the symbol by name.
+            let (name_type, hint) = if let Some(ordinal) = e.ordinal {
+                (IMPORT_ORDINAL, ordinal)
             } else {
-                let i = name_idx;
-                name_idx += 1;
-                (if e.import_symbol.is_some() { IMPORT_NAME_EXPORTAS } else { IMPORT_NAME }, i)
+                (
+                    if e.import_symbol.is_some() { IMPORT_NAME_EXPORTAS } else { IMPORT_NAME },
+                    name_idx,
+                )
             };
+            if !e.noname {
+                name_idx += 1;
+            }
             if e.private {
                 continue;
             }
@@ -371,7 +387,7 @@ mod tests {
     fn export_directory() {
         let entries = [
             Export { forward_to: Some("other.#1".into()), ..export("z") },
-            Export { noname: true, ordinal: Some(12), ..export("hidden") },
+            Export { noname: true, ordinal: Some(14), ..export("hidden") },
             Export { private: true, ordinal: Some(9), ..export("private") },
             Export { target: "real".into(), ..export("alias") },
             export("private"),
@@ -398,14 +414,14 @@ mod tests {
 
         let addresses = offset(28);
         assert_eq!(word(addresses), 0x1030);
-        assert_eq!(word(addresses + 4), 0);
-        assert_eq!(word(addresses + 8), 0);
-        assert_eq!(word(addresses + 12), 0x1020);
-        assert_eq!(word(addresses + 16), 0x1010);
-        assert_eq!(cstr_at(&buf, offset(addresses + 20)), b"other.#1");
+        assert_eq!(word(addresses + 4), 0x1010);
+        assert_eq!(cstr_at(&buf, offset(addresses + 8)), b"other.#1");
+        assert_eq!(word(addresses + 12), 0);
+        assert_eq!(word(addresses + 16), 0);
+        assert_eq!(word(addresses + 20), 0x1020);
         let names = offset(32);
         let ordinals = offset(36);
-        for (i, (name, slot)) in [("alias", 4), ("private", 0), ("z", 5)].iter().enumerate() {
+        for (i, (name, slot)) in [("alias", 1), ("private", 0), ("z", 2)].iter().enumerate() {
             assert_eq!(cstr_at(&buf, offset(names + i * 4)), name.as_bytes());
             assert_eq!(read_ul16(&buf[ordinals + i * 2..]), *slot);
         }
@@ -416,7 +432,11 @@ mod tests {
         let last = Export { ordinal: Some(65535), ..export("last") };
         let duplicate = Export { ordinal: Some(65535), ..export("dup") };
         assert!(Exports::new(b"a.dll", &[last.clone(), duplicate], 0).is_err());
-        assert!(Exports::new(b"a.dll", &[last, export("overflow")], 0).is_err());
+        let renamed = Export { import_symbol: Some("a".into()), ..export("z") };
+        let entries = [last, renamed, export("b")];
+        let exports = Exports::new(b"a.dll", &entries, 0).unwrap();
+        assert_eq!(exports.base, 65533);
+        assert_eq!(exports.ordinals, [65534, 65535, 65533]);
         let no_ordinal = Export { noname: true, ..export("foo") };
         assert!(Exports::new(b"a.dll", &[no_ordinal], 0).is_err());
         let empty = Exports::new(b"a.dll", &[], 0).unwrap();
@@ -450,7 +470,7 @@ mod tests {
         let entries = [
             Export { private: true, ..export("A") },
             Export { data: true, ..export("B") },
-            Export { constant: true, ..export("C") },
+            Export { constant: true, ordinal: Some(11), ..export("C") },
             Export { noname: true, ordinal: Some(23), ..export("D") },
             Export { import_symbol: Some("sym".into()), ..export("E") },
         ];
@@ -494,8 +514,11 @@ mod tests {
         assert_eq!(import(3).name, b"B");
         assert_eq!(import(3).hint, 1);
         assert_eq!(import(4).ty, IMPORT_CONST);
+        assert_eq!(import(4).name_type, IMPORT_ORDINAL);
+        assert_eq!(import(4).hint, 11);
         assert_eq!(import(5).name_type, IMPORT_ORDINAL);
         assert_eq!(import(5).hint, 23);
+        assert_eq!(import(6).hint, 3);
         assert_eq!(import(6).name, b"sym");
         assert_eq!(import(6).import_name, b"E");
         assert_eq!(import(6).dll, dll);
