@@ -291,7 +291,9 @@ impl Target for Ppc64V2 {
             }
 
             match rel.r_type() {
-                R_PPC64_GOT_TPREL16_HA | R_PPC64_GOT_TPREL_PCREL34 => sym.add_flags(NEEDS_GOTTP),
+                R_PPC64_GOT_TPREL16_DS | R_PPC64_GOT_TPREL16_HA | R_PPC64_GOT_TPREL_PCREL34 => {
+                    sym.add_flags(NEEDS_GOTTP)
+                }
                 R_PPC64_REL24 => {
                     if sym.is_imported() {
                         sym.add_flags(NEEDS_PLT);
@@ -307,6 +309,8 @@ impl Target for Ppc64V2 {
                 | R_PPC64_GOT16_LO
                 | R_PPC64_GOT16_HI
                 | R_PPC64_GOT16_HA
+                | R_PPC64_GOT16_DS
+                | R_PPC64_GOT16_LO_DS
                 | R_PPC64_PLT16_HA
                 | R_PPC64_PLT_PCREL34
                 | R_PPC64_PLT_PCREL34_NOTOC
@@ -439,6 +443,12 @@ impl Target for Ppc64V2 {
                 R_PPC64_GOT16_LO => write_ul16(loc, lo(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
                 R_PPC64_GOT16_HI => write_ul16(loc, hi(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
                 R_PPC64_GOT16_HA => write_ul16(loc, ha(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
+                R_PPC64_GOT16_DS => {
+                    let val = sym.got_addr(ctx).wrapping_sub(toc);
+                    isec.check_range(ctx, rel, val as i64, -(1 << 15), 1 << 15);
+                    or16(loc, val & 0xfffc);
+                }
+                R_PPC64_GOT16_LO_DS => or16(loc, sym.got_addr(ctx).wrapping_sub(toc) & 0xfffc),
                 R_PPC64_PLT16_HA => write_ul16(loc, ha(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
                 R_PPC64_PLT16_HI => write_ul16(loc, hi(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
                 R_PPC64_PLT16_LO => write_ul16(loc, lo(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
@@ -447,6 +457,11 @@ impl Target for Ppc64V2 {
                     write34(loc, sym.got_addr(ctx).wrapping_sub(p))
                 }
                 R_PPC64_PCREL34 => write34(loc, pcrel),
+                R_PPC64_GOT_TPREL16_DS => {
+                    let val = sym.gottp_addr(ctx).wrapping_sub(toc);
+                    isec.check_range(ctx, rel, val as i64, -(1 << 15), 1 << 15);
+                    or16(loc, val & 0xfffc);
+                }
                 R_PPC64_GOT_TPREL16_HA => {
                     write_ul16(loc, ha(sym.gottp_addr(ctx).wrapping_sub(toc)) as u16)
                 }
