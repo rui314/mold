@@ -1,15 +1,20 @@
-//! Turn an object's relocated CodeView .debug$S sections into a PDB module
-//! stream. Each object has its own type and string indices. We can fix the
-//! types now. Collect the string references to fix once the parallel pass
-//! over modules finishes and we can assign offsets in /names in input order.
+//! An object can have many .debug$S sections, e.g. one per COMDAT. Each
+//! contains a sequence of tagged subsections. A PDB module stream instead
+//! starts with all the symbol records, followed by the C13 subsections
+//! (line numbers, inlinees and file checksums) and a global reference list.
+//!
+//! Each object has its own type and string indices. When we reach this
+//! point the PDB type tables are complete, so we can translate the types
+//! in parallel. We collect references to strings and patch them later,
+//! once we can assign offsets in /names in input order.
 
 use std::path::Path;
 
-use mold_common::bytes::display;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 
+use super::names::Names;
 use super::types::{TypeMap, numeric_size};
-use super::{Module, WriteBytes, absolute_path};
+use super::{WriteBytes, append_path};
 
 const C13: u32 = 4;
 const SYMBOLS: u32 = 0xf1;
@@ -57,11 +62,35 @@ pub(super) struct ModuleData {
     pub stream: Vec<u8>,
     pub sym_bytes: u32,
     pub c13_bytes: u32,
-    pub global_records: Vec<u8>,
+    global_records: Vec<u8>,
     globals: Vec<Global>,
-    /// (offset of a u32 in stream, bytes to intern in /names).
-    pub string_fixups: Vec<(u32, Vec<u8>)>,
+    strings: StringFixups,
     num_files: usize,
+}
+
+// Large C++ programs reference millions of source files across all their
+// modules. Pack the names into a single buffer per module. Each fixup is
+// just the location of a u32 in the stream and the end of the name in
+// bytes. Its start is implicit in the order in which we store the names.
+#[derive(Default)]
+struct StringFixups {
+    bytes: Vec<u8>,
+    fixups: Vec<(u32, u32)>,
+}
+
+impl StringFixups {
+    fn push(&mut self, pos: usize, name: &[u8], root: Option<&Path>) -> Result<()> {
+        append_path(&mut self.bytes, name, root);
+        self.fixups.push((offset(pos)?, offset(self.bytes.len())?));
+        Ok(())
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = (u32, &[u8])> {
+        self.fixups.iter().enumerate().map(|(i, &(pos, end))| {
+            let start = if i == 0 { 0 } else { self.fixups[i - 1].1 };
+            (pos, &self.bytes[start as usize..end as usize])
+        })
+    }
 }
 
 // A GSI entry needs a lookup key and a symbol. Store both together. The
@@ -100,9 +129,9 @@ fn proc_ref(buf: &mut Vec<u8>, kind: u16, module: u16, sym_offset: u32, name: &[
     let len = (14 + name.len() + 1).next_multiple_of(4);
     buf.u16((len - 2) as u16);
     buf.u16(if kind == S_GPROC32 { S_PROCREF } else { S_LPROCREF });
-    buf.u32(0);
+    buf.u32(0); // unused checksum
     buf.u32(sym_offset);
-    buf.u16(module);
+    buf.u16(module); // one-based module index
     buf.cstring(name);
     buf.align4();
 }
@@ -110,7 +139,7 @@ fn proc_ref(buf: &mut Vec<u8>, kind: u16, module: u16, sym_offset: u32, name: &[
 // A procedure in the object may refer to a function ID. In a PDB a
 // procedure refers to the type that the ID record names. Inline sites
 // and the various call lists keep their ID references in the IPI stream.
-fn remap(kind: u16, buf: &mut [u8], types: &TypeMap) -> Result<u16> {
+fn remap_types(kind: u16, buf: &mut [u8], types: &TypeMap) -> Result<u16> {
     let (pos, is_id) = match kind {
         S_GPROC32_ID | S_LPROC32_ID => {
             let kind = if kind == S_GPROC32_ID { S_GPROC32 } else { S_LPROC32 };
@@ -161,7 +190,28 @@ fn discarded(kind: u16, data: &[u8]) -> Result<bool> {
     Ok(matches!(segment, 0 | 0xffff))
 }
 
+fn opens_scope(kind: u16) -> bool {
+    matches!(
+        kind,
+        S_LPROC32
+            | S_GPROC32
+            | S_LPROC32_ID
+            | S_GPROC32_ID
+            | S_BLOCK32
+            | S_THUNK32
+            | S_SEPCODE
+            | S_INLINESITE
+            | S_INLINESITE2
+    )
+}
+
 impl ModuleData {
+    pub fn fix_strings<'a>(&'a mut self, names: &mut Names<'a>) {
+        for (pos, name) in self.strings.iter() {
+            write_ul32(&mut self.stream[pos as usize..], names.insert(name));
+        }
+    }
+
     pub fn globals(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> {
         self.globals.iter().map(|g| {
             let data = &self.global_records[g.offset as usize..];
@@ -174,8 +224,8 @@ impl ModuleData {
     pub fn files(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         // The checksum subsection comes last, so its filename references
         // occupy the tail of the string fixups in DBI file order.
-        let first = self.string_fixups.len() - self.num_files;
-        self.string_fixups[first..].iter().map(|(_, name)| name.as_slice())
+        let first = self.strings.fixups.len() - self.num_files;
+        self.strings.iter().skip(first).map(|(_, name)| name)
     }
 
     fn symbols(
@@ -199,20 +249,12 @@ impl ModuleData {
             let kind = read_ul16(&sym[2..]);
             let start = self.stream.len();
 
-            // A zero on the stack marks a scope in discarded code. Drop
-            // everything through its matching end, including nested scopes.
-            let opening = matches!(
-                kind,
-                S_LPROC32
-                    | S_GPROC32
-                    | S_LPROC32_ID
-                    | S_GPROC32_ID
-                    | S_BLOCK32
-                    | S_THUNK32
-                    | S_SEPCODE
-                    | S_INLINESITE
-                    | S_INLINESITE2
-            );
+            // A scope starts with two links, Parent and End. Both are
+            // byte offsets from the start of this module stream. Record
+            // Parent as we enter and patch End when we see its terminator.
+            // Offset zero holds the C13 signature, so we can use zero on
+            // the stack to discard a scope and all its nested scopes.
+            let opening = opens_scope(kind);
             if matches!(kind, S_END | S_PROC_ID_END | S_INLINESITE_END) {
                 let open = scopes.pop().ok_or("unmatched end of scope")?;
                 if open == 0 {
@@ -228,7 +270,7 @@ impl ModuleData {
 
             append_symbol(&mut self.stream, sym)?;
             let buf = &mut self.stream[start..start + size];
-            let kind = remap(kind, buf, types)?;
+            let kind = remap_types(kind, buf, types)?;
             if opening {
                 if buf.len() < 12 {
                     return Err("short scope record");
@@ -251,9 +293,12 @@ impl ModuleData {
                     continue;
                 }
                 S_FILESTATIC => {
+                    // ModuleFilename names the defining compilation unit.
+                    // Keep its spelling even when /pdbsourcepath redirects
+                    // the paths used to find source files.
                     let index = read_ul32(sym.get(8..12).ok_or("short file static")?);
                     let name = string(strings, index as usize)?;
-                    self.string_fixups.push((offset(start + 8)?, name.to_vec()));
+                    self.strings.push(start + 8, name, None)?;
                     continue;
                 }
                 S_GDATA32 | S_GTHREAD32 | S_PROCREF | S_LPROCREF => 14,
@@ -296,7 +341,7 @@ impl ModuleData {
                 return Err("short checksum header");
             }
             let name = string(strings, read_ul32(data) as usize)?;
-            self.string_fixups.push((offset(self.stream.len())?, absolute_path(name, source_path)));
+            self.strings.push(self.stream.len(), name, source_path)?;
             self.num_files += 1;
             let size = (6 + data[4] as usize).next_multiple_of(4);
             let (entry, rest) = data.split_at_checked(size).ok_or("short checksum")?;
@@ -336,6 +381,9 @@ impl ModuleData {
     }
 
     fn inlinees(&mut self, data: &[u8], types: &TypeMap) -> Result<()> {
+        // Each record gives the inlinee ID, file checksum offset and line
+        // number. Signature 1 adds a counted array of extra file offsets.
+        // The offsets stay valid because we preserve the checksum layout.
         let signature = read_ul32(data.get(..4).ok_or("short inlinee header")?);
         if signature > 1 {
             return Err("unknown inlinee signature");
@@ -361,8 +409,8 @@ impl ModuleData {
     }
 }
 
-fn build(
-    module: &Module<'_>,
+pub(super) fn merge(
+    symbols: &[Vec<u8>],
     module_index: u16,
     types: &TypeMap,
     source_path: Option<&Path>,
@@ -372,7 +420,7 @@ fn build(
     let mut sections = Vec::new();
     let mut strings = &[][..];
     let mut checksums = None;
-    for section in &module.symbols {
+    for section in symbols {
         if section.is_empty() {
             continue;
         }
@@ -396,14 +444,27 @@ fn build(
     }
 
     let mut result = ModuleData::default();
+    // Most of the input string table consists of absolute source paths
+    // that we will use verbatim in the checksum fixups.
+    if checksums.is_some() {
+        result.strings.bytes.reserve_exact(strings.len());
+    }
     result.stream.u32(C13);
     let mut scopes = Vec::new();
+    let mut c13_size = checksums.map_or(0, |data| 8 + data.len());
     for &(kind, data) in &sections {
         if kind == SYMBOLS {
             result.symbols(data, module_index, types, strings, &mut scopes)?;
+        } else {
+            c13_size += 8 + data.len().next_multiple_of(4);
         }
     }
     result.sym_bytes = offset(result.stream.len())?;
+
+    // Line tables can be larger than the symbols. Their input size gives
+    // us an upper bound, so no module needs to double its allocation as
+    // we append the C13 subsections and the final four-byte length.
+    result.stream.reserve_exact(c13_size + 4);
     for &(kind, data) in &sections {
         match kind {
             LINES => result.lines(data)?,
@@ -419,16 +480,6 @@ fn build(
     Ok(result)
 }
 
-pub(super) fn merge(
-    module: &Module<'_>,
-    module_index: u16,
-    types: &TypeMap,
-    source_path: Option<&Path>,
-) -> std::result::Result<ModuleData, String> {
-    build(module, module_index, types, source_path)
-        .map_err(|e| format!("{}: malformed .debug$S: {e}", display(module.name)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,10 +492,6 @@ mod tests {
         buf.extend_from_slice(bytes);
         buf.align4();
         buf
-    }
-
-    fn module(symbols: Vec<Vec<u8>>) -> Module<'static> {
-        Module { name: b"test.obj", archive: None, symbols, types: None, contributions: Vec::new() }
     }
 
     #[test]
@@ -466,7 +513,7 @@ mod tests {
 
         let live = section(SYMBOLS, &syms);
         write_ul16(&mut syms[36..], 0);
-        let input = module(vec![section(SYMBOLS, &syms), live]);
+        let input = [section(SYMBOLS, &syms), live];
         let data = merge(&input, 3, &TypeMap::default(), None).unwrap();
         assert_eq!(data.sym_bytes, 72);
         assert_eq!(read_ul16(&data.stream[4..]), 42);
@@ -509,7 +556,7 @@ mod tests {
         syms.u16(2);
         syms.u16(S_END);
 
-        let input = module(vec![section(SYMBOLS, &syms)]);
+        let input = [section(SYMBOLS, &syms)];
         let data = merge(&input, 7, &TypeMap::default(), None).unwrap();
         // File-scope static data must appear in both streams. Global data
         // and constants move to the GSI and leave no gap in the module.
@@ -538,11 +585,11 @@ mod tests {
         syms.u32(6); // src.c
         syms.u16(0);
         syms.cstring(b"v");
-        let input = module(vec![
+        let input = [
             section(SYMBOLS, &syms),
             section(FILE_CHECKSUMS, &[6, 0, 0, 0, 0, 0, 0, 0]),
             section(STRING_TABLE, b"\0skip\0src.c\0"),
-        ]);
+        ];
         let root = Some(Path::new(r"Z:\src"));
         let data = merge(&input, 1, &TypeMap::default(), root).unwrap();
         assert_eq!(data.files().collect::<Vec<_>>(), [br"Z:\src\src.c"]);
@@ -569,17 +616,17 @@ mod tests {
         lines.u32(20);
         lines.u32(0);
         lines.u32(123);
-        let input = module(vec![
+        let input = [
             section(LINES, &lines),
             section(FILE_CHECKSUMS, &[1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]),
             section(STRING_TABLE, b"\0/x.rs\0/y.rs\0"),
-        ]);
+        ];
         let data = merge(&input, 1, &TypeMap::default(), None).unwrap();
         assert_eq!(data.sym_bytes, 4);
         assert_eq!(data.c13_bytes, 64);
         assert_eq!(&data.stream[12..44], lines);
         assert_eq!(data.files().collect::<Vec<_>>(), [b"/x.rs", b"/y.rs"]);
-        assert_eq!(data.string_fixups, [(52, b"/x.rs".to_vec()), (60, b"/y.rs".to_vec())]);
+        assert_eq!(data.strings.iter().collect::<Vec<_>>(), [(52, &b"/x.rs"[..]), (60, b"/y.rs")]);
     }
 
     #[test]
@@ -594,7 +641,7 @@ mod tests {
             section(LINES, &[0; 11]),
             section(LINES, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
         ] {
-            assert!(merge(&module(vec![section]), 1, &types, None).is_err());
+            assert!(merge(&[section], 1, &types, None).is_err());
         }
     }
 }

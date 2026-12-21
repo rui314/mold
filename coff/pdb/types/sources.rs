@@ -43,24 +43,32 @@ fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
 impl Source {
     fn read(&mut self, mut bytes: &[u8], prefix: &[u32], table: &Interner) -> Result<(), String> {
         let mut buf = Vec::new();
+        // Usually a record only refers backwards, so both collections
+        // stay empty. For a forward reference, defer the original bytes
+        // under one unresolved index. Retry the record once that index
+        // is known. A second unresolved reference can defer it again.
         let mut waiting = HashMap::<u32, Vec<_>>::new();
         let mut ready = Vec::new();
+        // A type server restarts the numbering for IPI. A /Yu object
+        // starts after the indices supplied by its precompiled header.
         let base = self.indices.first_id.unwrap_or(0);
         while !bytes.is_empty() {
             let rec = next_record(&mut bytes)?;
-            let slot = self.indices.values.len();
+            let slot = self.indices.slots.len();
             if read_ul16(&rec[2..]) == LF_ENDPRECOMP {
                 let sig = read_ul32(rec.get(4..8).ok_or("truncated LF_ENDPRECOMP")?);
                 self.end_pch = Some((sig, slot));
                 // The marker consumes a slot in the producer, but is
                 // not itself emitted to the PDB.
-                self.indices.values.push(NOT_TRANSLATED);
+                self.indices.slots.push(NOT_TRANSLATED);
                 continue;
             }
-            self.indices.values.push(0);
+            self.indices.slots.push(0);
 
             let mut next = Some((slot, rec));
             while let Some((slot, rec)) = next {
+                // PDB records must be aligned even if the input object
+                // omitted the final LF_PAD3, LF_PAD2, LF_PAD1 sequence.
                 let len = rec.len().next_multiple_of(4);
                 buf.clear();
                 buf.extend_from_slice(rec);
@@ -86,7 +94,7 @@ impl Source {
                     self.order.get_or_insert_with(|| (0..slot).collect());
                     waiting.entry(index).or_default().push((slot, rec));
                 } else {
-                    self.indices.values[slot] = table.insert(&buf)?;
+                    self.indices.slots[slot] = table.insert(&buf)?;
                     if let Some(order) = &mut self.order {
                         order.push(slot);
                     }
@@ -115,9 +123,9 @@ impl Source {
         let bytes = read_ul32(&data[16..]) as usize;
         let records =
             data.get(header..).and_then(|s| s.get(..bytes)).ok_or("truncated type stream")?;
-        let first = self.indices.values.len();
+        let first = self.indices.slots.len();
         self.read(records, &[], table)?;
-        if end.checked_sub(FIRST) != Some((self.indices.values.len() - first) as u32) {
+        if end.checked_sub(FIRST) != Some((self.indices.slots.len() - first) as u32) {
             return Err("type stream record count mismatch".into());
         }
         Ok(())
@@ -175,9 +183,10 @@ impl<'a> Server<'a> {
                 continue;
             }
             let mut source = Source::default();
-            let tpi = read_stream(file.data(), 2)?;
-            source.read_stream(&tpi, table)?;
-            source.indices.first_id = Some(source.indices.values.len());
+            // The MSF reader gathers pages into a contiguous buffer.
+            // Release the TPI copy before loading the IPI stream.
+            source.read_stream(&read_stream(file.data(), 2)?, table)?;
+            source.indices.first_id = Some(source.indices.slots.len());
             // Some older compiler PDBs have only a type stream.
             if let Ok(ipi) = read_stream(file.data(), 4)
                 && !ipi.is_empty()
@@ -211,7 +220,7 @@ pub(super) fn load(
     table: &Interner,
 ) -> Result<(Vec<Source>, Vec<usize>), String> {
     let mut jobs = Vec::<(usize, Job<'_>)>::new();
-    let mut aliases = vec![0; modules.len()];
+    let mut module_sources = vec![0; modules.len()];
     let mut servers = HashMap::<Guid, usize>::new();
     let mut users = Vec::new();
 
@@ -238,7 +247,7 @@ pub(super) fn load(
                 let Job::Server(job) = &mut jobs[id].1 else { unreachable!() };
                 job.age = job.age.max(age);
                 job.search(name, module.archive.unwrap_or(module.name), output)?;
-                aliases[i] = id;
+                module_sources[i] = id;
             }
             LF_PRECOMP => {
                 let rec = next_record(&mut data)?;
@@ -253,7 +262,7 @@ pub(super) fn load(
                 });
             }
             _ => {
-                aliases[i] = jobs.len();
+                module_sources[i] = jobs.len();
                 jobs.push((i, Job::Object(data)));
             }
         }
@@ -285,7 +294,7 @@ pub(super) fn load(
             }
         }
         for (j, user) in users.iter().enumerate() {
-            aliases[user.module] = sources.len() + j;
+            module_sources[user.module] = sources.len() + j;
         }
         let extra = users
             .into_par_iter()
@@ -300,12 +309,12 @@ pub(super) fn load(
                 };
                 let mut source = Source { prefix: Some(i), ..Default::default() };
                 source.indices.prefix_len = user.count;
-                let prefix = &sources[i].indices.values[..user.count];
+                let prefix = &sources[i].indices.slots[..user.count];
                 source.read(user.records, prefix, table).map_err(|e| format!("{name}: {e}"))?;
                 Ok(source)
             })
             .collect::<Result<Vec<_>, _>>()?;
         sources.extend(extra);
     }
-    Ok((sources, aliases))
+    Ok((sources, module_sources))
 }

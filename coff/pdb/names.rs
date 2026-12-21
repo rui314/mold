@@ -8,7 +8,7 @@ use mold_common::endian::{read_ul32, write_ul32};
 use mold_common::warn;
 
 use super::symbols::ModuleData;
-use super::{LINK_INFO, NAMES, WriteBytes, hash_string_v1, jam_crc};
+use super::{INFO, LINK_INFO, NAMES, WriteBytes, hash_string_v1, jam_crc};
 
 // Both the mapping from names to streams and the table of injected
 // sources are linear-probing hash tables. They use 16-bit hashes and
@@ -186,12 +186,10 @@ pub(super) fn add_streams(
     let mut names = Names::new();
     add_sources(streams, natvis, &normalized, &mut names, &mut named)?;
     for module in modules {
-        for (loc, name) in &module.string_fixups {
-            write_ul32(&mut module.stream[*loc as usize..], names.insert(name));
-        }
+        module.fix_strings(&mut names);
     }
     streams[NAMES as usize] = names.finish();
-    streams[1] = info(guid, &named);
+    streams[INFO] = info(guid, &named);
     Ok(())
 }
 

@@ -1,9 +1,36 @@
-//! Microsoft Program Database output. The linker passes the live object
-//! files with their CodeView relocations applied. Only section numbers and
-//! offsets relative to the output sections occur in the PDB.
+//! A Program Database (PDB) contains the debug information for an entire
+//! PE image. One PDB holds the records from many object files. The PE's
+//! debug directory tells the debugger where to find the PDB and gives its
+//! GUID and age. We write a fresh database on every link, so the age is 1.
+//!
+//! A PDB is a set of numbered byte streams in a Multi-Stream File (MSF).
+//! For example, a debugger can read the type of a local variable without
+//! reading the types of every other variable, or find the source line for
+//! an instruction without reading the line tables for unrelated files.
+//!
+//! The two most useful ways to navigate the streams are these.
+//!
+//! * Given an instruction address, use the PE section headers to find the
+//!   section and offset within it. The debug information (DBI) stream lists
+//!   which object file contributed each range of bytes to the image. The
+//!   object's own stream holds the source lines and local symbols.
+//! * Given a symbol name, look it up in the public or global symbol index.
+//!   These point at a shared stream of CodeView records. A function record
+//!   in that stream refers back to the procedure in its object's stream.
+//!
+//! The compiler uses type indices local to each object. Before copying a
+//! symbol we have to translate its indices into the PDB's shared type (TPI)
+//! and item ID (IPI) streams. This is why type merging precedes processing
+//! the module streams. The PE addresses of the public symbols are already
+//! known, so we build the public index in parallel with type merging.
+//!
+//! Each worker can process a module independently once its type map is
+//! ready. We assign all externally visible numbers and offsets in input
+//! order, regardless of which worker finishes first.
 
 use std::path::{Path, PathBuf};
 
+use mold_common::bytes::display;
 use mold_common::endian::{read_ul16, read_ul32};
 use rayon::prelude::*;
 
@@ -16,8 +43,14 @@ mod names;
 mod symbols;
 mod types;
 
-/// Info, TPI, DBI and IPI have reserved stream indices 1 through 4. The
-/// other stream numbers are chosen here and written into their users.
+// MSF stream zero is reserved. PDB assigns fixed numbers only to streams
+// 1 through 4. The remaining streams are found by name or through fields
+// in the fixed streams. Module streams start at MODULES and are followed
+// by any embedded source files supplied with /natvis.
+const INFO: usize = 1;
+const TPI: usize = 2;
+const DBI: usize = 3;
+const IPI: usize = 4;
 const TPI_HASH: u16 = 5;
 const IPI_HASH: u16 = 6;
 const GLOBALS: u16 = 7;
@@ -40,6 +73,8 @@ pub struct Pdb<'a> {
     pub modules: Vec<Module<'a>>,
 }
 
+/// A linker-visible symbol. Its name is the spelling in the object file,
+/// which may be decorated. Its address uses a one-based PE section number.
 pub struct Public<'a> {
     pub name: &'a [u8],
     pub section: u16,
@@ -50,13 +85,13 @@ pub struct Public<'a> {
 pub struct Module<'a> {
     pub name: &'a [u8],
     pub archive: Option<&'a [u8]>,
-    /// Live .debug$S sections with relocations applied, in object order.
-    pub symbols: Vec<Vec<u8>>,
     /// .debug$T (or .debug$P for a precompiled header).
     pub types: Option<&'a [u8]>,
     pub contributions: Vec<Contribution>,
 }
 
+/// A live input section's range in a PE section. The debugger uses these
+/// ranges to decide which module has the line records for a given address.
 #[derive(Clone, Copy)]
 pub struct Contribution {
     /// One-based output section number.
@@ -115,16 +150,26 @@ fn jam_crc(bytes: &[u8]) -> u32 {
     !crc.finalize()
 }
 
+fn absolute_path(name: &[u8], source_path: Option<&Path>) -> Vec<u8> {
+    let mut path = Vec::new();
+    append_path(&mut path, name, source_path);
+    path
+}
+
 // The compilation directory and /pdbsourcepath can both use the other
 // platform's syntax. Keep absolute paths exactly as they were supplied.
-fn absolute_path(name: &[u8], source_path: Option<&Path>) -> Vec<u8> {
-    let Some(root) = source_path else { return name.to_vec() };
+pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&Path>) {
+    let Some(root) = source_path else {
+        out.extend_from_slice(name);
+        return;
+    };
     if name.is_empty()
         || name.starts_with(b"/")
         || name.starts_with(b"\\\\")
         || matches!(name, [_, b':', b'/' | b'\\', ..])
     {
-        return name.to_vec();
+        out.extend_from_slice(name);
+        return;
     }
     let root = root.as_os_str().as_encoded_bytes();
     let (prefix, sep, fixed) = if root.starts_with(b"/") {
@@ -148,7 +193,7 @@ fn absolute_path(name: &[u8], source_path: Option<&Path>) -> Vec<u8> {
             }
         }
     }
-    let mut out = Vec::with_capacity(root.len() + 1 + name.len());
+    out.reserve(root.len() + 1 + name.len());
     out.extend_from_slice(prefix);
     for (i, part) in parts.iter().enumerate() {
         if i != 0 {
@@ -156,10 +201,13 @@ fn absolute_path(name: &[u8], source_path: Option<&Path>) -> Vec<u8> {
         }
         out.extend_from_slice(part);
     }
-    out
 }
 
-fn streams(path: &Path, mut pdb: Pdb<'_>) -> Result<Vec<Vec<u8>>, String> {
+fn streams(
+    path: &Path,
+    pdb: Pdb<'_>,
+    read_symbols: impl Fn(usize) -> Vec<Vec<u8>> + Sync,
+) -> Result<Vec<Vec<u8>>, String> {
     if !pdb.section_headers.len().is_multiple_of(size_of::<SectionHeader>()) {
         return Err("invalid section table in PDB".into());
     }
@@ -179,14 +227,15 @@ fn streams(path: &Path, mut pdb: Pdb<'_>) -> Result<Vec<Vec<u8>>, String> {
     let root = pdb.source_path.or(cwd.as_deref());
     let mut data = pdb
         .modules
-        .par_iter_mut()
+        .par_iter()
         .zip(types.maps)
         .enumerate()
         .map(|(i, (module, map))| {
-            let result = symbols::merge(module, i as u16 + 1, &map, root);
-            // Release relocated input buffers as each worker finishes.
-            module.symbols.clear();
-            result
+            // S_PROCREF uses a one-based module number. Unlike a stream
+            // number it counts every module, even one without debug data.
+            let symbols = read_symbols(i);
+            symbols::merge(&symbols, i as u16 + 1, &map, root)
+                .map_err(|e| format!("{}: malformed .debug$S: {e}", display(module.name)))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -197,8 +246,8 @@ fn streams(path: &Path, mut pdb: Pdb<'_>) -> Result<Vec<Vec<u8>>, String> {
         return Err("too many PDB module streams".into());
     }
     let mut streams = vec![Vec::new(); count];
-    streams[2] = types.tpi;
-    streams[4] = types.ipi;
+    streams[TPI] = types.tpi;
+    streams[IPI] = types.ipi;
     streams[TPI_HASH as usize] = types.tpi_hash;
     streams[IPI_HASH as usize] = types.ipi_hash;
     streams[PUBLICS as usize] = psi;
@@ -209,7 +258,7 @@ fn streams(path: &Path, mut pdb: Pdb<'_>) -> Result<Vec<Vec<u8>>, String> {
         || dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data),
         || gsi::globals(&data, &mut records),
     );
-    streams[3] = dbi?;
+    streams[DBI] = dbi?;
     streams[GLOBALS as usize] = gsi?;
     streams[SYMBOLS as usize] = records;
     names::add_streams(&mut streams, pdb.guid, &mut data, pdb.natvis)?;
@@ -222,9 +271,17 @@ fn streams(path: &Path, mut pdb: Pdb<'_>) -> Result<Vec<Vec<u8>>, String> {
     Ok(streams)
 }
 
-pub fn write(path: &Path, pdb: Pdb<'_>) -> Result<(), String> {
+/// Write a complete PDB. For module i, read_symbols(i) returns its live
+/// .debug$S sections in object order with CodeView relocations applied.
+/// These copies can total many GiB on a large C++ link. Delaying each
+/// copy until its consumer runs bounds their lifetime to a single module.
+pub fn write(
+    path: &Path,
+    pdb: Pdb<'_>,
+    read_symbols: impl Fn(usize) -> Vec<Vec<u8>> + Sync,
+) -> Result<(), String> {
     let page_size = pdb.page_size;
-    let streams = streams(path, pdb)?;
+    let streams = streams(path, pdb, read_symbols)?;
     msf::write(path, &streams, page_size)
 }
 
@@ -257,7 +314,6 @@ mod tests {
         let module = |name, offset, size| Module {
             name,
             archive: None,
-            symbols: vec![],
             types: None,
             contributions: vec![Contribution {
                 section: 1,
@@ -280,7 +336,7 @@ mod tests {
                 module(b"a.obj", 0, 16),
             ],
         };
-        let streams = streams(Path::new("test.pdb"), pdb).unwrap();
+        let streams = streams(Path::new("test.pdb"), pdb, |_| vec![]).unwrap();
         // Only the synthetic linker module has its own symbol stream.
         assert_eq!(streams.len(), MODULES as usize + 1);
         assert_eq!(&streams[1][12..28], &[42; 16]);

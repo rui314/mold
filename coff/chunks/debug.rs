@@ -80,11 +80,15 @@ pub fn set_guid<E: Target>(ctx: &Context<E>, layout: &Layout, image: &mut [u8]) 
     guid
 }
 
-fn module<E: Target>(ctx: &Context<E>, id: FileId, file: &InputFile) -> Module<'static> {
+// A PDB module represents an object file, including a member extracted
+// from a library. Most of its metadata can be read directly from the
+// object. The .debug$S sections contain addresses needing relocation.
+// Keep their section IDs here so we can relocate them one object at a time.
+fn module(id: FileId, file: &InputFile) -> (Module<'static>, Vec<SectionId>) {
+    let mut symbols = Vec::new();
     let mut module = Module {
         name: file.input.name,
         archive: file.input.archive,
-        symbols: Vec::new(),
         types: None,
         contributions: Vec::new(),
     };
@@ -93,9 +97,7 @@ fn module<E: Target>(ctx: &Context<E>, id: FileId, file: &InputFile) -> Module<'
             continue;
         }
         if sec.name == b".debug$S" {
-            let mut data = sec.data.to_vec();
-            crate::writer::relocate(ctx, SectionId::new(id, i), &mut data, true);
-            module.symbols.push(data);
+            symbols.push(SectionId::new(id, i));
         } else if matches!(sec.name, b".debug$T" | b".debug$P") {
             module.types = Some(sec.data);
         } else if sec.is_output()
@@ -110,7 +112,7 @@ fn module<E: Target>(ctx: &Context<E>, id: FileId, file: &InputFile) -> Module<'
             });
         }
     }
-    module
+    (module, symbols)
 }
 
 pub fn write_pdb<E: Target>(ctx: &Context<E>, layout: &Layout, guid: [u8; 16]) {
@@ -139,13 +141,26 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, layout: &Layout, guid: [u8; 16]) {
             Some(Public { name: sym.name, section: addr.section, offset: addr.offset, function })
         })
         .collect();
-    let modules = ctx
+    let (modules, symbols): (Vec<_>, Vec<_>) = ctx
         .files
         .par_iter()
         .enumerate()
         .filter(|(_, f)| f.alive && f.object().is_some())
-        .map(|(i, file)| module(ctx, FileId(i as u32), file))
-        .collect();
+        .map(|(i, file)| module(FileId(i as u32), file))
+        .unzip();
+
+    // The module number is its index among live objects. It differs from
+    // a FileId because dead files and import records have been skipped.
+    let read_symbols = |i: usize| {
+        symbols[i]
+            .iter()
+            .map(|&id| {
+                let mut data = ctx.section(id).data.to_vec();
+                crate::writer::relocate(ctx, id, &mut data, true);
+                data
+            })
+            .collect()
+    };
     let pdb = Pdb {
         guid,
         machine: E::MACHINE,
@@ -156,5 +171,6 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, layout: &Layout, guid: [u8; 16]) {
         publics,
         modules,
     };
-    pdb::write(path, pdb).unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
+    pdb::write(path, pdb, read_symbols)
+        .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
 }
