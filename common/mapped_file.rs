@@ -149,12 +149,19 @@ pub fn read_contents(file: &File, metadata: &Metadata, path: &Path) -> &'static 
         return buf;
     }
 
-    let len = usize::try_from(metadata.len())
+    let len = isize::try_from(metadata.len())
         .unwrap_or_else(|_| fatal!("{}: file is too large to map", path.display()));
+    let data = map_read_only(file, len as usize)
+        .unwrap_or_else(|e| fatal!("{}: mmap failed: {}", path.display(), strerror(&e)));
+    READ_ONLY_MAPS.lock().unwrap().push(data);
+    data
+}
+
+#[cfg(not(windows))]
+fn map_read_only(file: &File, len: usize) -> io::Result<&'static [u8]> {
     // SAFETY: the mapping outlives every reference. As in the ELF
     // linker, inputs are expected to stay unchanged during the link.
-    let map = unsafe { memmap2::MmapOptions::new().len(len).map(file) }
-        .unwrap_or_else(|e| fatal!("{}: mmap failed: {}", path.display(), strerror(&e)));
+    let map = unsafe { memmap2::MmapOptions::new().len(len).map(file) }?;
 
     // We read the symbol table and section contents in separate passes.
     // Limiting read-ahead on macOS saved about 2 GiB of disk reads
@@ -162,9 +169,57 @@ pub fn read_contents(file: &File, metadata: &Metadata, path: &Path) -> &'static 
     #[cfg(target_os = "macos")]
     let _ = map.advise(memmap2::Advice::Random);
 
-    let data: &'static [u8] = leak(map);
-    READ_ONLY_MAPS.lock().unwrap().push(data);
-    data
+    Ok(leak(map))
+}
+
+// memmap2 supports changing permissions and flushing a view later. On
+// Windows this means probing for write and execute permissions and keeping
+// a duplicate file handle per mapping until exit. We only read these views.
+#[cfg(windows)]
+fn map_read_only(file: &File, len: usize) -> io::Result<&'static [u8]> {
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::ptr;
+
+    const PAGE_READONLY: u32 = 2;
+    const FILE_MAP_READ: u32 = 4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateFileMappingW(
+            file: RawHandle,
+            attributes: *const c_void,
+            protect: u32,
+            high: u32,
+            low: u32,
+            name: *const u16,
+        ) -> RawHandle;
+        fn MapViewOfFile(
+            mapping: RawHandle,
+            access: u32,
+            high: u32,
+            low: u32,
+            len: usize,
+        ) -> *const u8;
+    }
+
+    // SAFETY: file is open for reading. A zero maximum size maps the
+    // current length of the file. read_small_file handled empty files.
+    let handle = unsafe {
+        CreateFileMappingW(file.as_raw_handle(), ptr::null(), PAGE_READONLY, 0, 0, ptr::null())
+    };
+    if handle.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: we own this new handle and map a read-only view at offset 0.
+    let mapping = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let data = unsafe { MapViewOfFile(mapping.as_raw_handle(), FILE_MAP_READ, 0, 0, len) };
+    if data.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the view has len bytes and read_contents checked isize::MAX.
+    // Closing either handle leaves the view valid until process exit.
+    // As on Unix, input files must not change during the link.
+    Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
 
 // MappedFile represents an input file that is either mmap'ed or read into
