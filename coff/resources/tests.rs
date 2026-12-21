@@ -165,4 +165,23 @@ fn resource_object() {
     obj[196] = 73;
     let bad = CoffObject::parse(&obj).unwrap();
     assert!(Resources::default().parse_coff(&bad, "b.obj").is_err());
+
+    // The same bytes interpreted as an auxiliary record of the previous
+    // symbol must no longer be a valid target for the relocation.
+    let mut header = header;
+    header.num_symbols.set(2);
+    let rel = Reloc { symbol: U32::new(1), ..rel };
+    let parent = Symbol16 { num_aux: 1, ..Default::default() };
+    let obj = [
+        header.as_bytes(),
+        &obj[20..196],
+        rel.as_bytes(),
+        parent.as_bytes(),
+        sym.as_bytes(),
+        &[0; 4],
+    ]
+    .concat();
+    let bad = CoffObject::parse(&obj).unwrap();
+    let err = Resources::default().parse_coff(&bad, "aux.obj").unwrap_err();
+    assert!(err.contains("invalid resource symbol"));
 }

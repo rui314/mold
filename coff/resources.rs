@@ -145,15 +145,14 @@ impl Resources {
     /// null resource, even if there are no actual resources.
     pub fn parse(&mut self, bytes: &[u8], filename: &str) -> Result<(), String> {
         if bytes.len() < 32 || get_file_type(bytes) != FileType::Resource {
-            return Err(format!("{filename}: invalid .res file header"));
+            return Err("invalid .res file header".to_owned());
         }
 
         let mut rest = &bytes[32..];
         while !rest.is_empty() {
             let offset = bytes.len() - rest.len();
-            let (header, data, next) = read_entry(rest).map_err(|err| {
-                format!("{filename}: invalid resource at offset {offset:#x}: {err}")
-            })?;
+            let (header, data, next) = read_entry(rest)
+                .map_err(|err| format!("invalid resource at offset {offset:#x}: {err}"))?;
             self.insert(
                 header.ty,
                 header.name,

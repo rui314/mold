@@ -11,10 +11,6 @@ use crate::coff::{CoffObject, IMAGE_REL_AMD64_ADDR32NB};
 
 impl Resources {
     pub fn parse_coff(&mut self, obj: &CoffObject<'_>, filename: &str) -> Result<(), String> {
-        self.read_tree(obj, filename).map_err(|e| format!("{filename}: {e}"))
-    }
-
-    fn read_tree(&mut self, obj: &CoffObject<'_>, filename: &str) -> Result<(), String> {
         let mut directory = None;
         let mut data = None;
         for (i, section) in obj.sections.iter().enumerate() {
@@ -28,14 +24,22 @@ impl Resources {
         let tree = obj.section_data(section)?;
         let (data_section, data) = data.ok_or("missing .rsrc$02 section")?;
 
+        // Resource objects bypass the regular symbol table. Check that
+        // a relocation cannot refer to an auxiliary record, even if its
+        // bytes happen to name the right section.
+        let mut primary = vec![false; obj.symbols.len()];
+        for (i, _) in obj.symbols.iter() {
+            primary[i] = true;
+        }
+
         // cvtres need not sort the relocations by offset.
         let mut offsets = HashMap::new();
         for rel in obj.relocations(section)? {
             if rel.ty.get() != IMAGE_REL_AMD64_ADDR32NB {
                 return Err("expected ADDR32NB relocation in .rsrc$01".to_owned());
             }
-            let sym =
-                obj.symbols.get(rel.symbol.get() as usize).ok_or("invalid resource symbol")?;
+            let i = rel.symbol.get() as usize;
+            let sym = obj.symbols.get(i).filter(|_| primary[i]).ok_or("invalid resource symbol")?;
             if sym.section_number() != data_section {
                 return Err("resource relocation outside .rsrc$02".to_owned());
             }
