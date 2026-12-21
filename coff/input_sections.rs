@@ -1,7 +1,6 @@
 //! Sections of live object files.
 
-use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed};
 
 use mold_common::bytes::display;
 use mold_common::fatal;
@@ -46,19 +45,30 @@ pub struct InputSection {
     next_sibling: u32,
     pub live: AtomicBool,
     pub replacement: Option<SectionId>,
-    // Each live input section belongs to exactly one output member.
-    // Members can therefore set their addresses independently, even
-    // when they come from the same file.
-    addr: OnceLock<Address>,
+    // Layout gives each input exactly one writer. Readers run after the
+    // parallel layout pass has joined, as for ELF InputSection::offset.
+    // Output section numbers start at one, leaving zero for dead inputs.
+    output_section: AtomicU16,
+    offset: AtomicU32,
+    rva: AtomicU32,
 }
 
 impl InputSection {
     pub fn addr(&self) -> Option<Address> {
-        self.addr.get().copied()
+        let section = self.output_section.load(Relaxed);
+        (section != 0).then(|| Address {
+            section,
+            offset: self.offset.load(Relaxed),
+            rva: self.rva.load(Relaxed),
+        })
     }
 
     pub fn set_addr(&self, addr: Address) {
-        self.addr.set(addr).unwrap();
+        debug_assert_ne!(addr.section, 0);
+        debug_assert!(self.addr().is_none());
+        self.offset.store(addr.offset, Relaxed);
+        self.rva.store(addr.rva, Relaxed);
+        self.output_section.store(addr.section, Relaxed);
     }
 
     pub fn flags(&self) -> u32 {
@@ -70,7 +80,7 @@ impl InputSection {
     }
 
     pub fn is_live(&self) -> bool {
-        self.live.load(std::sync::atomic::Ordering::Relaxed)
+        self.live.load(Relaxed)
     }
 
     pub fn is_comdat(&self) -> bool {
@@ -363,7 +373,9 @@ impl InputFile {
                 next_sibling: NO_SECTION,
                 live: AtomicBool::new(false),
                 replacement: None,
-                addr: OnceLock::new(),
+                output_section: AtomicU16::new(0),
+                offset: AtomicU32::new(0),
+                rva: AtomicU32::new(0),
             });
         }
 
