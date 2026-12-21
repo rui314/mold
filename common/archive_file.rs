@@ -70,12 +70,19 @@ impl<'a> ArHeader<'a> {
             return cstr_at(name, 0);
         }
 
-        // SysV-style long filename
+        // SysV terminates names with "/\n", Microsoft with a NUL.
         if let Some(rest) = self.name.strip_prefix(b"/") {
             let offset = parse_decimal(rest);
             let start = strtab.get(offset..).unwrap_or(&[]);
-            let end = memchr::memmem::find(start, b"/\n").unwrap_or(start.len());
-            return &start[..end];
+            for i in memchr::memchr2_iter(0, b'\n', start) {
+                if start[i] == 0 {
+                    return &start[..i];
+                }
+                if i > 0 && start[i - 1] == b'/' {
+                    return &start[..i - 1];
+                }
+            }
+            return start;
         }
 
         // Short filename, space-padded and, in the SysV form, slash-terminated
@@ -203,4 +210,17 @@ pub fn read_archive_members<'a>(
             mf.slice(name, member.data.as_ptr() as usize - base, member.data.len())
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_names() {
+        let hdr = ArHeader { name: b"/4              ", date: 0, size: 0 };
+        for table in [b"abc\0dir/file.obj\0next\0".as_slice(), b"ab/\ndir/file.obj/\nnext/\n"] {
+            assert_eq!(hdr.read_name(table, &mut &[][..]), b"dir/file.obj");
+        }
+    }
 }
