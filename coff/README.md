@@ -100,6 +100,19 @@ performs symbol resolution, layout and relocation and writes the final
 image. Microsoft's proprietary `/GL` intermediate representation is
 outside the scope of this linker.
 
+## Reproducible links
+
+For fixed inputs and paths the output is independent of the number
+of workers. The PE timestamp defaults to zero. Use `/timestamp:N` to
+set it explicitly. The PDB identifier depends on the image and all
+the PDB streams, including source paths and embedded visualizers.
+
+When comparing links in different directories, remember that the
+executable normally records the absolute path to the PDB. Use
+`/pdbaltpath:%_PDB%` to record its basename. This option does not
+rewrite paths in the debug information itself. Keep compiler paths
+and the LLVM version fixed when comparing builds with LTO.
+
 ## Tests
 
 The native tests in [tests/coff](../tests/coff) compile, link and run
