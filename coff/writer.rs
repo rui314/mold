@@ -132,16 +132,16 @@ impl Image {
 
         use ChunkId as C;
         let mut layout = Layout::new(ctx);
-        layout.add_chunk(args, C::Imports, b".idata", imports.size(), 8, RDATA);
-        layout.add_chunk(args, C::Thunks, b".text", imports.thunk_size::<E>(), 16, CODE);
-        layout.add_chunk(args, C::Delay, b".didat", delay.size(), 8, RDATA);
-        layout.add_chunk(args, C::DelayIat, b".data", delay.data_size(), 8, DATA);
-        layout.add_chunk(args, C::DelayThunks, b".text", delay.thunk_size::<E>(), 16, CODE);
-        layout.add_chunk(args, C::DelayPdata, b".pdata", delay.pdata_size(), 4, RDATA);
-        layout.add_chunk(args, C::Exports, b".edata", exports.size(), 4, RDATA);
-        layout.add_chunk(args, C::Guard, b".rdata", guard.size(), 4, RDATA);
-        layout.add_chunk(args, C::Debug, b".rdata", debug::size(args), 4, RDATA);
-        layout.add_chunk(args, C::Resources, b".rsrc", resources.size(), 8, RDATA);
+        layout.add_chunk(C::Imports, b".idata", imports.size(), 8, RDATA);
+        layout.add_chunk(C::Thunks, b".text", imports.thunk_size::<E>(), 16, CODE);
+        layout.add_chunk(C::Delay, b".didat", delay.size(), 8, RDATA);
+        layout.add_chunk(C::DelayIat, b".data", delay.data_size(), 8, DATA);
+        layout.add_chunk(C::DelayThunks, b".text", delay.thunk_size::<E>(), 16, CODE);
+        layout.add_chunk(C::DelayPdata, b".pdata", delay.pdata_size(), 4, RDATA);
+        layout.add_chunk(C::Exports, b".edata", exports.size(), 4, RDATA);
+        layout.add_chunk(C::Guard, b".rdata", guard.size(), 4, RDATA);
+        layout.add_chunk(C::Debug, b".rdata", debug::size(args), 4, RDATA);
+        layout.add_chunk(C::Resources, b".rsrc", resources.size(), 8, RDATA);
         Self { layout, imports, delay, delayed, exports, guard, resources, relocs: Vec::new() }
     }
 
@@ -257,10 +257,17 @@ impl Image {
             );
             return;
         }
-        for m in members {
+        for (i, m) in members.iter().enumerate() {
+            let from = (m.offset - start) as usize;
+            let end = from + m.size as usize;
             if m.size != 0 {
-                let from = (m.offset - start) as usize;
-                self.write_piece(ctx, m.piece, &mut bytes[from..][..m.size as usize]);
+                self.write_piece(ctx, m.piece, &mut bytes[from..end]);
+            }
+            // Only fill alignment gaps after code. /merge may put data
+            // with implicitly zero fields in the same section as code.
+            if m.code {
+                let next = members.get(i + 1).map_or(bytes.len(), |m| (m.offset - start) as usize);
+                bytes[end..next].fill(E::PADDING);
             }
         }
     }
@@ -281,14 +288,14 @@ impl Image {
             if bytes.is_empty() {
                 return;
             }
-            if out.hdr.characteristics.get() & IMAGE_SCN_CNT_CODE != 0 {
-                bytes.fill(E::PADDING);
-            }
-            // The loader zero-fills BSS. A zero-length marker preceding
-            // it may itself be aligned past the last byte in the file.
+            // BSS can start inside the file-aligned padding after code.
+            // Leave those bytes zero. A zero-length marker preceding BSS
+            // may itself be aligned past the last byte in the file.
             let n = out.members.partition_point(|m| !m.uninitialized);
+            let end =
+                out.members.get(n).map_or(bytes.len(), |m| (m.offset as usize).min(bytes.len()));
             if let Some(last) = out.members[..n].iter().rposition(|m| m.size != 0) {
-                self.write_members(ctx, &out.members[..=last], 0, bytes);
+                self.write_members(ctx, &out.members[..=last], 0, &mut bytes[..end]);
             }
         });
     }

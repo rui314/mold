@@ -67,6 +67,7 @@ pub struct Member {
     pub offset: u32,
     pub size: u32,
     align: u32,
+    pub code: bool,
     pub uninitialized: bool,
 }
 
@@ -105,10 +106,17 @@ fn name_without_suffix(name: &[u8]) -> &[u8] {
 
 pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
     let mut name = name_without_suffix(original);
-    for _ in 0..args.directives.merges.len() + 2 {
+    // An acyclic chain can use each explicit /merge at most once.
+    // Implicit merges may occur at several points along the chain.
+    let mut remaining = args.directives.merges.len();
+    loop {
         if let Some((_, dest)) =
             args.directives.merges.iter().find(|(src, _)| src.as_bytes() == name)
         {
+            if remaining == 0 {
+                fatal!("cycle in /merge directives for {}", display(original));
+            }
+            remaining -= 1;
             name = dest.as_bytes();
             continue;
         }
@@ -118,7 +126,6 @@ pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
             _ => return name,
         };
     }
-    fatal!("cycle in /merge directives for {}", display(original));
 }
 
 fn order(name: &[u8]) -> u8 {
@@ -145,8 +152,9 @@ impl OutputSection {
     fn push(&mut self, piece: Piece, size: u32, align: u32, flags: u32) {
         let flags = flags & (CONTENTS | ATTRS);
         self.hdr.characteristics.set(self.hdr.characteristics.get() | flags);
+        let code = flags & IMAGE_SCN_CNT_CODE != 0;
         let uninitialized = flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0;
-        self.members.push(Member { piece, size, offset: 0, align, uninitialized });
+        self.members.push(Member { piece, size, offset: 0, align, code, uninitialized });
     }
 
     fn compute_size(&mut self, args: &Args) {
@@ -155,7 +163,7 @@ impl OutputSection {
             self.members.sort_by_key(|m| m.uninitialized);
         }
         let mut flags = self.hdr.characteristics.get();
-        if flags & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
+        if flags & (IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_CNT_CODE) != 0 {
             flags &= !IMAGE_SCN_CNT_UNINITIALIZED_DATA;
         }
         for (name, attrs) in &args.directives.section_flags {
@@ -165,33 +173,7 @@ impl OutputSection {
         }
         self.hdr.characteristics.set(flags);
 
-        // Lay out a block relative to its own base, prefix-sum the
-        // much smaller list of blocks, then add each block's base.
-        const BLOCK: usize = 4096;
-        let mut blocks: Vec<_> = self
-            .members
-            .par_chunks_mut(BLOCK)
-            .map(|members| {
-                let mut align = 1;
-                let mut size = 0;
-                for m in members {
-                    align = align.max(m.align);
-                    m.offset = align_to(size, m.align);
-                    size = add(m.offset, m.size);
-                }
-                (align, size)
-            })
-            .collect();
-        let mut offset = 0;
-        for (base, size) in &mut blocks {
-            *base = align_to(offset, *base);
-            offset = add(*base, *size);
-        }
-        self.members.par_chunks_mut(BLOCK).zip(blocks).for_each(|(members, (base, _))| {
-            for m in members {
-                m.offset += base;
-            }
-        });
+        let offset = assign_offsets(&mut self.members);
         // Keep an address for symbols in an otherwise empty section.
         self.hdr.virtual_size.set(offset.max(1));
         let end = self
@@ -202,6 +184,59 @@ impl OutputSection {
             .map_or(0, |m| m.offset + m.size);
         self.hdr.size.set(align_to(end, args.file_align));
     }
+}
+
+// Aligning the start of each parallel block to the largest alignment
+// within it could insert padding in the middle of a table, e.g. between
+// two .pdata records if .pdata is merged with .rdata. Give every member
+// exactly the offset it would have in a sequential layout.
+fn assign_offsets(members: &mut [Member]) -> u32 {
+    fn place(members: &mut [Member], mut offset: u32) -> u32 {
+        for m in members {
+            m.offset = align_to(offset, m.align);
+            offset = add(m.offset, m.size);
+        }
+        offset
+    }
+
+    const BLOCK: usize = 4096;
+    if members.len() <= BLOCK {
+        return place(members, 0);
+    }
+
+    // Each block maps its initial offset x to align_to(x + head, align)
+    // + tail. When the alignment increases, round the tail up to the old
+    // alignment before moving it inside the new alignment operation. This
+    // is exact because each larger alignment is a multiple of the smaller.
+    let blocks: Vec<_> = members
+        .par_chunks(BLOCK)
+        .map(|block| {
+            let (mut head, mut align, mut tail) = (0, 1, 0);
+            for m in block {
+                if m.align > align {
+                    head = add(head, align_to(tail, align));
+                    align = m.align;
+                    tail = m.size;
+                } else {
+                    tail = add(align_to(tail, m.align), m.size);
+                }
+            }
+            (head, align, tail)
+        })
+        .collect();
+    let mut offset = 0;
+    let starts: Vec<_> = blocks
+        .into_iter()
+        .map(|(head, align, tail)| {
+            let start = offset;
+            offset = add(align_to(add(offset, head), align), tail);
+            start
+        })
+        .collect();
+    members.par_chunks_mut(BLOCK).zip(starts).for_each(|(block, start)| {
+        place(block, start);
+    });
+    offset
 }
 
 impl Layout {
@@ -236,9 +271,8 @@ impl Layout {
         for group in members.chunk_by(|a, b| a.0 == b.0) {
             let name = group[0].0;
             let base = name_without_suffix(name);
-            let dest = output_name(&ctx.args, name);
-            let index = *indices.entry(dest).or_insert_with(|| {
-                layout.sections.push(OutputSection::new(dest));
+            let index = *indices.entry(base).or_insert_with(|| {
+                layout.sections.push(OutputSection::new(base));
                 layout.sections.len() - 1
             });
             let out = &mut layout.sections[index];
@@ -251,17 +285,20 @@ impl Layout {
                     b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
                     _ => sec.flags(),
                 };
-                out.push(Piece::Input(id), sec.size(), sec.align, flags);
+                // x64 RUNTIME_FUNCTION records are consecutive 12-byte
+                // entries, even when an input requests stronger alignment.
+                let align = if base == b".pdata" { 4 } else { sec.align };
+                out.push(Piece::Input(id), sec.size(), align, flags);
             }
         }
         for (id, sym) in ctx.symbols.iter() {
             match sym.origin {
                 Origin::Common(size) => {
                     let align = size.min(32).next_power_of_two();
-                    layout.section(&ctx.args, b".bss").push(Piece::Common(id), size, align, BSS);
+                    layout.section(b".bss").push(Piece::Common(id), size, align, BSS);
                 }
                 Origin::LocalImport(_) if sym.referenced.load(Relaxed) => {
-                    layout.section(&ctx.args, b".rdata").push(Piece::LocalImport(id), 8, 8, RDATA);
+                    layout.section(b".rdata").push(Piece::LocalImport(id), 8, 8, RDATA);
                 }
                 _ => (),
             }
@@ -269,26 +306,40 @@ impl Layout {
         layout
     }
 
-    fn section(&mut self, args: &Args, name: &[u8]) -> &mut OutputSection {
-        let dest = output_name(args, name);
-        let i = self.sections.iter().position(|s| s.name == dest).unwrap_or_else(|| {
-            self.sections.push(OutputSection::new(dest));
+    fn section(&mut self, name: &[u8]) -> &mut OutputSection {
+        let i = self.sections.iter().position(|s| s.name == name).unwrap_or_else(|| {
+            self.sections.push(OutputSection::new(name));
             self.sections.len() - 1
         });
         &mut self.sections[i]
     }
 
-    pub fn add_chunk(
-        &mut self,
-        args: &Args,
-        id: ChunkId,
-        name: &[u8],
-        size: u32,
-        align: u32,
-        flags: u32,
-    ) {
+    pub fn add_chunk(&mut self, id: ChunkId, name: &[u8], size: u32, align: u32, flags: u32) {
         if size != 0 {
-            self.section(args, name).push(Piece::Synthetic(id), size, align, flags);
+            self.section(name).push(Piece::Synthetic(id), size, align, flags);
+        }
+    }
+
+    // Complete each group before applying /merge. In particular the
+    // delay-load stub's unwind record must follow the input .pdata
+    // contributions directly, even if both end up inside .rdata.
+    fn merge_sections(&mut self, args: &Args) {
+        let mut groups = std::mem::take(&mut self.sections);
+        let mut indices = HashMap::new();
+        for group in &mut groups {
+            let name = output_name(args, &group.name);
+            let index = *indices.entry(name).or_insert_with(|| {
+                self.sections.push(OutputSection::new(name));
+                self.sections.len() - 1
+            });
+            let out = &mut self.sections[index];
+            let flags = out.hdr.characteristics.get() | group.hdr.characteristics.get();
+            out.hdr.characteristics.set(flags);
+            if out.members.is_empty() {
+                out.members = std::mem::take(&mut group.members);
+            } else {
+                out.members.append(&mut group.members);
+            }
         }
     }
 
@@ -302,6 +353,7 @@ impl Layout {
 
     pub fn assign_addresses<E: Target>(&mut self, ctx: &mut Context<E>) {
         let _t = ctx.timers.start("assign_addresses");
+        self.merge_sections(&ctx.args);
         self.sections.sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
         self.sections.par_iter_mut().for_each(|s| s.compute_size(&ctx.args));
         // Reserve a header slot for the base relocation table. Its
@@ -339,7 +391,10 @@ impl Layout {
                     if self.pdata.size == 0 {
                         self.pdata = loc;
                     } else {
-                        self.pdata.size = add(addr.rva, loc.size) - self.pdata.addr.rva;
+                        if add(self.pdata.addr.rva, self.pdata.size) != addr.rva {
+                            fatal!("non-contiguous .pdata records");
+                        }
+                        self.pdata.size = add(self.pdata.size, loc.size);
                     }
                 }
             }
@@ -384,5 +439,40 @@ impl Layout {
         self.file_size = add(self.file_size, out.hdr.size.get());
         self.image_size = align_to(add(self.image_size, size), args.section_align);
         self.sections.push(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_chain_with_implicit_edges() {
+        let mut args = Args::default();
+        args.directives.merges.push((".rdata".into(), ".bss".into()));
+        assert_eq!(output_name(&args, b".xdata"), b".data");
+    }
+
+    #[test]
+    fn parallel_layout_matches_sequential() {
+        let mut section = OutputSection::new(b".rdata");
+        let piece = Piece::Synthetic(ChunkId::DelayPdata);
+        // A table straddling a block boundary, followed by a member
+        // with a stronger alignment in the second block.
+        section.push(piece, 4, 4, RDATA);
+        for _ in 0..5000 {
+            section.push(piece, 12, 4, RDATA);
+        }
+        for i in 0..30000 {
+            section.push(piece, i % 17, 1 << (i % 13), RDATA);
+        }
+        let size = assign_offsets(&mut section.members);
+        let mut offset = 0u32;
+        for m in &section.members {
+            offset = offset.next_multiple_of(m.align);
+            assert_eq!(m.offset, offset);
+            offset += m.size;
+        }
+        assert_eq!(size, offset);
     }
 }
