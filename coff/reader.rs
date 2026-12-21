@@ -48,14 +48,23 @@ fn input_key(path: &Path, ty: FileType) -> Option<PathBuf> {
     Some(key)
 }
 
-fn find_file(args: &Args, path: &Path) -> PathBuf {
-    if path.is_file() {
-        return path.to_owned();
+// Try opening the file directly. On the usual successful path this
+// saves a separate file system query for every command line argument.
+fn try_open(path: &Path) -> Option<Input> {
+    match Input::open(path) {
+        Ok(input) => Some(input),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || !path.is_file() => None,
+        Err(e) => fatal!("cannot open {}: {e}", path.display()),
+    }
+}
+
+fn find_file(args: &Args, path: &Path) -> Input {
+    if let Some(input) = try_open(path) {
+        return input;
     }
     for dir in &args.libpaths {
-        let candidate = dir.join(path);
-        if candidate.is_file() {
-            return candidate;
+        if let Some(input) = try_open(&dir.join(path)) {
+            return input;
         }
     }
 
@@ -69,8 +78,9 @@ fn find_file(args: &Args, path: &Path) -> PathBuf {
                 && let Ok(entries) = std::fs::read_dir(parent)
                 && let Some(entry) =
                     entries.flatten().find(|e| e.file_name().eq_ignore_ascii_case(name))
+                && let Some(input) = try_open(&entry.path())
             {
-                return entry.path();
+                return input;
             }
         }
     }
@@ -80,14 +90,17 @@ fn find_file(args: &Args, path: &Path) -> PathBuf {
 pub(crate) fn open(args: &Args, path: &Path, default: bool) -> Input {
     // link.exe assumes .obj for a positional input and .lib for a
     // default library. Keep accepting literal extensionless Unix paths.
-    let file = if default {
-        find_file(args, &library_name(path))
-    } else if path.extension().is_none() && (cfg!(windows) || !path.is_file()) {
-        find_file(args, &path.with_extension("obj"))
-    } else {
-        find_file(args, path)
-    };
-    Input::open(file)
+    if default {
+        return find_file(args, &library_name(path));
+    }
+    if path.extension().is_some() {
+        return find_file(args, path);
+    }
+    #[cfg(not(windows))]
+    if let Some(input) = try_open(path) {
+        return input;
+    }
+    find_file(args, &path.with_extension("obj"))
 }
 
 /// Keep library lookup separate from the parallel parsing pass. The

@@ -3,7 +3,7 @@
 //! for a link in which very few archive members are ultimately used.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::{fmt, io};
 
 use mold_common::archive_file;
@@ -39,7 +39,11 @@ pub struct Input {
 
 pub fn read(path: &Path) -> io::Result<&'static [u8]> {
     let file = File::open(path)?;
-    Ok(read_contents(&file, &file.metadata()?, path))
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    Ok(read_contents(&file, &metadata, path))
 }
 
 pub fn must_read(path: &Path) -> &'static [u8] {
@@ -47,10 +51,10 @@ pub fn must_read(path: &Path) -> &'static [u8] {
 }
 
 impl Input {
-    pub fn open(path: PathBuf) -> Self {
-        let data = must_read(&path);
-        let name = leak_bytes(path.into_os_string().into_encoded_bytes());
-        Self { name, archive: None, data }
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let data = read(path)?;
+        let name = leak_bytes(path.as_os_str().as_encoded_bytes().to_vec());
+        Ok(Self { name, archive: None, data })
     }
 
     pub fn path(&self) -> &'static Path {
@@ -66,7 +70,10 @@ impl Input {
         members.into_par_iter().map(move |m| {
             let archive = Some(self.name);
             if thin {
-                Self { archive, ..Self::open(path.with_file_name(os_str(m.name))) }
+                let path = path.with_file_name(os_str(m.name));
+                let file = Self::open(&path)
+                    .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()));
+                Self { archive, ..file }
             } else {
                 Self { name: m.name, archive, data: m.data }
             }
