@@ -79,10 +79,6 @@ impl InputSection {
         self.leader.filter(|id| id.is_global())
     }
 
-    pub fn has_children(&self) -> bool {
-        self.first_child != NO_SECTION
-    }
-
     pub fn is_metadata(&self) -> bool {
         // All .debug$ subsections belong to CodeView, including those
         // the PDB writer doesn't consume. For example, clang can supply

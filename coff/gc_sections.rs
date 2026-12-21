@@ -2,13 +2,6 @@
 //! sections. In COFF, .pdata and .xdata are often associative COMDATs.
 //! Keeping a function must also keep its unwind information, even though
 //! there is no relocation pointing from the code to the unwind data.
-//!
-//! A breadth-first traversal would make all workers wait for each other
-//! at each level of the call graph. The graph can be quite deep, and
-//! there is often very little work at its first and last few levels.
-//! Instead, each worker follows references using its own stack and
-//! offers half its pending sections to another worker when it has enough
-//! to spare. Even a long chain of calls uses bounded call stack space.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -18,153 +11,161 @@ use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::context::Context;
-use crate::input_files::FileId;
-use crate::input_sections::SectionId;
+use crate::input_files::{FileId, InputFile};
+use crate::input_sections::{InputSection, SectionId};
 use crate::symbol::{Origin, SymbolId};
 
-fn mark<E: Target>(ctx: &Context<E>, id: SectionId, stack: &mut Vec<SectionId>) {
-    let sec = ctx.section(id);
-    if sec.live.load(Relaxed) {
-        return;
-    }
+fn input_files<E: Target>(ctx: &Context<E>) -> impl ParallelIterator<Item = (FileId, &InputFile)> {
+    ctx.files
+        .par_iter()
+        .enumerate()
+        .filter(|(_, file)| file.alive && !file.sections.is_empty())
+        .map(|(i, file)| (FileId(i as u32), file))
+}
 
-    // A leaf can be marked by any number of threads. For other sections
-    // only the first thread to set the live bit will visit the section.
-    if !sec.has_children() && (sec.relocs.is_empty() || sec.is_metadata()) {
-        sec.live.store(true, Relaxed);
-    } else if !sec.live.swap(true, Relaxed) {
-        stack.push(id);
-    }
+#[inline]
+fn mark_section(sec: &InputSection) -> bool {
+    !sec.is_live() && !sec.live.swap(true, Relaxed)
 }
 
 // Remember which imports need an IAT entry or a thunk. A reference to a
 // locally defined dllimport symbol also keeps the definition itself alive.
-fn mark_symbol<E: Target>(
+fn visit_symbol<E: Target>(
     ctx: &Context<E>,
     mut id: SymbolId,
     missing: &AtomicBool,
-    stack: &mut Vec<SectionId>,
-) {
+) -> Option<SectionId> {
     loop {
         let sym = &ctx.symbols[ctx.canonical(id)];
         if sym.referenced.load(Relaxed) {
-            return;
+            return None;
         }
         sym.referenced.store(true, Relaxed);
         match sym.origin {
-            Origin::LocalImport(other) => {
-                id = other;
-                continue;
-            }
+            Origin::LocalImport(other) => id = other,
             // The delay-load thunk calls the helper. Treat it as a
             // regular edge so a dead import cannot keep the helper alive.
             Origin::Import(file, _) if ctx.files[file.index()].is_delayed(&ctx.args) => {
                 id = ctx.delay_helper.unwrap();
-                continue;
             }
-            Origin::Section(sec, _) if ctx.args.gc => mark(ctx, sec, stack),
-            Origin::Undefined => missing.store(true, Relaxed),
-            _ => (),
+            Origin::Section(sec, _) => return Some(sec),
+            Origin::Undefined => {
+                missing.store(true, Relaxed);
+                return None;
+            }
+            _ => return None,
         }
-        return;
     }
 }
 
-fn scan<E: Target>(
+fn collect_root_set<E: Target>(ctx: &Context<E>, missing: &AtomicBool) -> Vec<SectionId> {
+    let roots = ctx.roots.par_iter().filter_map(|&id| visit_symbol(ctx, id, missing));
+    let sections = input_files(ctx).flat_map_iter(|(id, file)| {
+        file.sections.iter().enumerate().filter_map(move |(j, sec)| {
+            // Keep the CRT's initializer lists intact. A registration
+            // can have no normal references.
+            let root = !sec.is_comdat() || !sec.associative && sec.name.starts_with(b".CRT");
+            root.then_some(SectionId::new(id, j))
+        })
+    });
+    roots.chain(sections).filter(|&id| mark_section(ctx.section(id))).collect()
+}
+
+fn scan_relocations<E: Target>(
     ctx: &Context<E>,
     id: SectionId,
     missing: &AtomicBool,
-    stack: &mut Vec<SectionId>,
+    mut mark: impl FnMut(SectionId),
 ) {
     let sec = ctx.section(id);
-    let obj = &ctx.files[id.file.index()];
-    if ctx.args.gc {
-        for child in obj.children(sec) {
-            mark(ctx, SectionId { file: id.file, index: child }, stack);
-        }
-    }
     if sec.is_metadata() {
         return;
     }
+    let file = &ctx.files[id.file.index()];
     for rel in sec.relocs {
         if rel.ty.get() == 0 {
             continue;
         }
         let raw = rel.symbol.get();
-        let target = obj.symbols[raw as usize];
+        let target = file.symbols[raw as usize];
         if target.is_global() {
-            mark_symbol(ctx, target, missing, stack);
+            if let Some(s) = visit_symbol(ctx, target, missing) {
+                mark(s);
+            }
         } else if ctx.args.gc
-            && let Origin::Section(s, _) = obj.local_origin(id.file, raw)
+            && let Origin::Section(s, _) = file.local_origin(id.file, raw)
         {
-            mark(ctx, s, stack);
+            mark(s);
         }
     }
 }
 
+fn visit_section<E: Target>(
+    ctx: &Context<E>,
+    id: SectionId,
+    depth: usize,
+    missing: &AtomicBool,
+    next: &mut Vec<SectionId>,
+) {
+    // Follow a few edges locally before queuing more work. This bounds
+    // call stack usage without creating a Rayon task for every edge.
+    let mut mark = |target| {
+        if mark_section(ctx.section(target)) {
+            if depth < 3 {
+                visit_section(ctx, target, depth + 1, missing, next);
+            } else {
+                next.push(target);
+            }
+        }
+    };
+    let file = &ctx.files[id.file.index()];
+    for child in file.children(ctx.section(id)) {
+        mark(SectionId { file: id.file, index: child });
+    }
+    scan_relocations(ctx, id, missing, mark);
+}
+
+const GC_BATCH: usize = 16;
+
 fn visit_batch<'scope, E: Target>(
     ctx: &'scope Context<E>,
+    batch: &[SectionId],
     missing: &'scope AtomicBool,
-    mut stack: Vec<SectionId>,
     scope: &rayon::Scope<'scope>,
 ) {
-    let parallel = rayon::current_num_threads() > 1;
-    while let Some(id) = stack.pop() {
-        scan(ctx, id, missing, &mut stack);
-        if parallel && stack.len() >= 64 {
-            let batch = stack.split_off(stack.len() / 2);
-            scope.spawn(move |scope| visit_batch(ctx, missing, batch, scope));
+    let mut next = Vec::new();
+    for &id in batch {
+        visit_section(ctx, id, 0, missing, &mut next);
+        if next.len() >= GC_BATCH {
+            let found = std::mem::take(&mut next);
+            scope.spawn(move |scope| visit_batch(ctx, &found, missing, scope));
         }
+    }
+    if !next.is_empty() {
+        scope.spawn(move |scope| visit_batch(ctx, &next, missing, scope));
     }
 }
 
 fn trace<E: Target>(ctx: &Context<E>) -> bool {
-    const BLOCK: usize = 512;
     let missing = AtomicBool::new(false);
-    rayon::scope(|scope| {
-        let missing = &missing;
-        scope.spawn(move |scope| {
-            ctx.roots.par_chunks(BLOCK).for_each(|roots| {
-                let mut stack = Vec::new();
-                for &id in roots {
-                    mark_symbol(ctx, id, missing, &mut stack);
-                }
-                visit_batch(ctx, missing, stack, scope);
+    if ctx.args.gc {
+        let roots = collect_root_set(ctx, &missing);
+        rayon::scope(|scope| {
+            roots.par_chunks(GC_BATCH).for_each(|batch| visit_batch(ctx, batch, &missing, scope));
+        });
+    } else {
+        // /OPT:NOREF keeps all sections selected by COMDAT resolution.
+        // We still need to find imports and unresolved references.
+        ctx.roots.par_iter().for_each(|&id| {
+            visit_symbol(ctx, id, &missing);
+        });
+        input_files(ctx).for_each(|(id, file)| {
+            file.sections.par_iter().enumerate().for_each(|(j, sec)| {
+                sec.live.store(true, Relaxed);
+                scan_relocations(ctx, SectionId::new(id, j), &missing, |_| {});
             });
         });
-
-        // A single object produced by LTO may contain most of the
-        // program, so distribute even that file among workers.
-        ctx.files
-            .par_iter()
-            .enumerate()
-            .with_min_len(64)
-            .filter(|(_, f)| f.alive && !f.sections.is_empty())
-            .for_each(|(i, file)| {
-                let id = FileId(i as u32);
-                file.sections.par_chunks(BLOCK).enumerate().for_each(|(chunk, sections)| {
-                    let mut stack = Vec::new();
-                    for (j, sec) in sections.iter().enumerate() {
-                        let sid = SectionId::new(id, chunk * BLOCK + j);
-                        if !ctx.args.gc {
-                            // COMDAT selection has already removed duplicates.
-                            // Scan for imports and unresolved references.
-                            sec.live.store(true, Relaxed);
-                            scan(ctx, sid, missing, &mut stack);
-                        } else if !sec.is_comdat()
-                            || !sec.associative && sec.name.starts_with(b".CRT")
-                        {
-                            // Keep the CRT's initializer lists intact. A
-                            // registration can have no normal references.
-                            mark(ctx, sid, &mut stack);
-                        }
-                    }
-                    if !stack.is_empty() {
-                        visit_batch(ctx, missing, stack, scope);
-                    }
-                });
-            });
-    });
+    }
     missing.into_inner()
 }
 
@@ -222,7 +223,7 @@ mod tests {
     use super::*;
     use crate::arch::X86_64;
     use crate::coff::*;
-    use crate::input_files::{Input, InputFile};
+    use crate::input_files::Input;
 
     // Each COMDAT has one relocation to the supplied global symbol.
     fn object(target: SymbolId, names: &[&'static [u8]]) -> InputFile {
