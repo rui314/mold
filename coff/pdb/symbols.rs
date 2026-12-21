@@ -313,6 +313,21 @@ impl ModuleData {
         if matches!(read_ul16(&data[4..]), 0 | 0xffff) {
             return Ok(());
         }
+        // Every file block includes a 12-byte header, one eight-byte
+        // entry per line and, optionally, one column pair per line.
+        let stride = if read_ul16(&data[6..]) & 1 == 0 { 8 } else { 12 };
+        let mut blocks = &data[12..];
+        while !blocks.is_empty() {
+            if blocks.len() < 12 {
+                return Err("short line block");
+            }
+            let count = read_ul32(&blocks[4..]) as usize;
+            let size = read_ul32(&blocks[8..]) as usize;
+            if size < 12 || size > blocks.len() || count > (size - 12) / stride {
+                return Err("invalid line block size");
+            }
+            blocks = &blocks[size..];
+        }
         self.stream.u32(LINES);
         self.stream.u32(offset(data.len())?);
         self.stream.extend_from_slice(data);
@@ -322,6 +337,9 @@ impl ModuleData {
 
     fn inlinees(&mut self, data: &[u8], types: &TypeMap) -> Result<()> {
         let signature = read_ul32(data.get(..4).ok_or("short inlinee header")?);
+        if signature > 1 {
+            return Err("unknown inlinee signature");
+        }
         self.stream.u32(INLINEE_LINES);
         self.stream.u32(offset(data.len())?);
         let start = self.stream.len();
@@ -466,6 +484,80 @@ mod tests {
     }
 
     #[test]
+    fn global_records_and_module_offsets() {
+        let mut syms = Vec::new();
+        for (kind, name) in [(S_GDATA32, b"g"), (S_LDATA32, b"l")] {
+            syms.u16(14);
+            syms.u16(kind);
+            syms.u32(0x74); // int
+            syms.u32(0x30);
+            syms.u16(2);
+            syms.cstring(name);
+        }
+        syms.u16(14);
+        syms.u16(S_CONSTANT);
+        syms.u32(0x74);
+        syms.u16(0x8003); // LF_LONG
+        syms.u32(100000);
+        syms.cstring(b"k");
+        syms.u16(39);
+        syms.u16(S_LPROC32);
+        syms.extend_from_slice(&[0; 32]);
+        syms.u16(1);
+        syms.push(0);
+        syms.cstring(b"f");
+        syms.u16(2);
+        syms.u16(S_END);
+
+        let input = module(vec![section(SYMBOLS, &syms)]);
+        let data = merge(&input, 7, &TypeMap::default(), None).unwrap();
+        // File-scope static data must appear in both streams. Global data
+        // and constants move to the GSI and leave no gap in the module.
+        let mut globals = data.globals();
+        assert_eq!(globals.next(), Some((&b"g"[..], &syms[..16])));
+        assert_eq!(globals.next(), Some((&b"l"[..], &syms[16..32])));
+        assert_eq!(globals.next(), Some((&b"k"[..], &syms[32..48])));
+        let (name, record) = globals.next().unwrap();
+        assert_eq!(name, b"f");
+        assert_eq!(read_ul16(&record[2..]), S_LPROCREF);
+        assert_eq!(read_ul32(&record[8..]), 20);
+        assert_eq!(read_ul16(&record[12..]), 7);
+        assert!(globals.next().is_none());
+        assert_eq!(&data.stream[4..20], &syms[16..32]);
+        assert_eq!(read_ul16(&data.stream[22..]), S_LPROC32);
+    }
+
+    #[test]
+    fn file_static_and_checksum_refer_to_the_global_string_table() {
+        use super::super::{MODULES, NAMES, names};
+
+        let mut syms = Vec::new();
+        syms.u16(14);
+        syms.u16(S_FILESTATIC);
+        syms.u32(0x74);
+        syms.u32(6); // src.c
+        syms.u16(0);
+        syms.cstring(b"v");
+        let input = module(vec![
+            section(SYMBOLS, &syms),
+            section(FILE_CHECKSUMS, &[6, 0, 0, 0, 0, 0, 0, 0]),
+            section(STRING_TABLE, b"\0skip\0src.c\0"),
+        ]);
+        let root = Some(Path::new(r"Z:\src"));
+        let data = merge(&input, 1, &TypeMap::default(), root).unwrap();
+        assert_eq!(data.files().collect::<Vec<_>>(), [br"Z:\src\src.c"]);
+
+        let mut streams = vec![Vec::new(); MODULES as usize];
+        let mut modules = [data];
+        names::add_streams(&mut streams, [0; 16], &mut modules, &[]).unwrap();
+        let names = &streams[NAMES as usize][12..];
+        let stream = &modules[0].stream;
+        let lookup = |i| string(names, read_ul32(&stream[i..]) as usize).unwrap();
+        assert_eq!(lookup(12), b"src.c");
+        assert_eq!(lookup(28), br"Z:\src\src.c");
+    }
+
+    #[test]
     fn line_records_use_offsets_within_the_module_checksum_table() {
         let mut lines = Vec::new();
         lines.u32(0x134);
@@ -498,7 +590,9 @@ mod tests {
             section(SYMBOLS, &[2, 0, 6, 0]),
             section(FILE_CHECKSUMS, &[1, 0, 0, 0, 0, 0, 0, 0]),
             section(INLINEE_LINES, &[0; 5]),
+            section(INLINEE_LINES, &[2, 0, 0, 0]),
             section(LINES, &[0; 11]),
+            section(LINES, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
         ] {
             assert!(merge(&module(vec![section]), 1, &types, None).is_err());
         }

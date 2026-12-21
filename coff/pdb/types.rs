@@ -116,7 +116,7 @@ struct Shard {
 // type index in input order does not have to touch the variable data.
 struct Record {
     offset: u32,
-    len: u16,
+    len: u16, // Excludes the length field itself.
     kind: u16,
     index: u32,
 }
@@ -206,6 +206,17 @@ impl Table {
         self.0[shard].records[slot].index
     }
 
+    fn function_type(&self, temp: u32) -> u32 {
+        let (shard, slot) = Self::slot(temp);
+        let shard = &self.0[shard];
+        let record = &shard.records[slot];
+        if !matches!(record.kind, LF_FUNC_ID | LF_MFUNC_ID) {
+            return NOT_TRANSLATED;
+        }
+        let ty = read_ul32(&record.data(&shard.bytes)[8..]);
+        if ty >= FIRST { self.index(ty) } else { ty }
+    }
+
     fn prefetch(&self, temp: u32) {
         if temp >= FIRST {
             let (shard, slot) = Self::slot(temp);
@@ -232,7 +243,7 @@ impl Table {
 /// some type indices to byte offsets.
 #[derive(Default)]
 struct Stream {
-    ids: Vec<u32>,
+    records: Vec<u32>,
     size: u32,
     index_offsets: Vec<u8>,
     last_page: u32,
@@ -245,9 +256,9 @@ const NUM_BUCKETS: u32 = 0x3ffff;
 
 impl Stream {
     fn add(&mut self, temp: u32, len: u32) -> Result<u32, String> {
-        let index = FIRST + self.ids.len() as u32;
+        let index = FIRST + self.records.len() as u32;
         let end = self.size.checked_add(len).ok_or("type stream exceeds 4 GiB")?;
-        if self.ids.len().is_multiple_of(BATCH_SIZE) {
+        if self.records.len().is_multiple_of(BATCH_SIZE) {
             self.batches.push(self.size.into());
         }
         // MSVC indexes the first record starting in each 8 KiB page.
@@ -257,20 +268,26 @@ impl Stream {
             self.index_offsets.u32(self.size);
         }
         self.size = end;
-        self.ids.push(temp);
+        self.records.push(temp);
         Ok(index)
     }
 
     fn write(&self, table: &Table, hash_stream: u16) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let size = HEADER.checked_add(self.size as usize).ok_or("type stream is too large")?;
-        let mut data = Vec::with_capacity(size);
-        let hash_bytes = self.ids.len() as u32 * 4;
+        let size = self.size.checked_add(HEADER as u32).ok_or("type stream is too large")?;
+        let hash_bytes = self.records.len() as u32 * 4;
+        let hash_size = hash_bytes
+            .checked_add(self.index_offsets.len() as u32)
+            .ok_or("type hash stream is too large")?;
+        if size as usize > isize::MAX as usize || hash_size as usize > isize::MAX as usize {
+            return Err("type stream is too large for this host".into());
+        }
+        let mut data = Vec::with_capacity(size as usize);
         data.u32(20040203); // PdbTpiV80
         data.u32(HEADER as u32);
         data.u32(FIRST);
-        data.u32(FIRST + self.ids.len() as u32);
+        data.u32(FIRST + self.records.len() as u32);
         data.u32(self.size);
-        data.u16(if self.ids.is_empty() { u16::MAX } else { hash_stream });
+        data.u16(if self.records.is_empty() { u16::MAX } else { hash_stream });
         data.u16(u16::MAX); // No auxiliary hash stream.
         data.u32(4);
         data.u32(NUM_BUCKETS);
@@ -278,16 +295,16 @@ impl Stream {
         data.u32(hash_bytes);
         data.u32(hash_bytes);
         data.u32(self.index_offsets.len() as u32);
-        data.u32(hash_bytes + self.index_offsets.len() as u32);
+        data.u32(hash_size);
         data.u32(0); // No hash adjustments.
         debug_assert_eq!(data.len(), HEADER);
-        data.resize(size, 0);
+        data.resize(size as usize, 0);
 
-        let mut hashes = vec![0; hash_bytes as usize + self.index_offsets.len()];
+        let mut hashes = vec![0; hash_size as usize];
         let (keys, offsets) = hashes.split_at_mut(hash_bytes as usize);
         offsets.copy_from_slice(&self.index_offsets);
         let blocks = split_at_offsets(&mut data[HEADER..], &self.batches);
-        self.ids
+        self.records
             .par_chunks(BATCH_SIZE)
             .zip(blocks)
             .zip(keys.par_chunks_mut(BATCH_SIZE * 4))
@@ -343,20 +360,8 @@ pub(super) fn merge(modules: &[Module<'_>], output: &Path) -> Result<Types, Stri
             rayon::join(|| types.write(&table, TPI_HASH), || ids.write(&table, IPI_HASH));
         (tpi?, ipi?)
     };
-    let functions = Arc::new(
-        ids.ids
-            .par_iter()
-            .map(|&temp| {
-                let bytes = table.record(temp);
-                if matches!(read_ul16(&bytes[2..]), LF_FUNC_ID | LF_MFUNC_ID) {
-                    let ty = read_ul32(&bytes[8..]);
-                    if ty >= FIRST { table.index(ty) } else { ty }
-                } else {
-                    NOT_TRANSLATED
-                }
-            })
-            .collect::<Vec<_>>(),
-    );
+    let functions =
+        Arc::new(ids.records.par_iter().map(|&id| table.function_type(id)).collect::<Vec<_>>());
     let maps = aliases
         .into_iter()
         .map(|i| TypeMap {

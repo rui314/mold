@@ -100,16 +100,17 @@ pub(super) fn has_stream(data: &ModuleData) -> bool {
     data.sym_bytes > 4 || data.c13_bytes != 0
 }
 
-fn contribution(out: &mut Vec<u8>, c: &Contribution, index: u16) {
-    out.u16(c.section);
-    out.u16(0);
-    out.u32(c.offset);
-    out.u32(c.size);
-    out.u32(c.characteristics);
-    out.u16(index);
-    out.u16(0);
-    out.u32(0); // data CRC
-    out.u32(0); // relocation CRC
+const RECORD_SIZE: usize = 28;
+
+fn contribution(c: &Contribution, index: u16) -> [u8; RECORD_SIZE] {
+    let mut bytes = [0; RECORD_SIZE];
+    write_ul16(&mut bytes, c.section);
+    write_ul32(&mut bytes[4..], c.offset);
+    write_ul32(&mut bytes[8..], c.size);
+    write_ul32(&mut bytes[12..], c.characteristics);
+    write_ul16(&mut bytes[16..], index);
+    // Data and relocation CRCs are only needed for incremental links.
+    bytes
 }
 
 fn module_info(
@@ -125,11 +126,11 @@ fn module_info(
         let first = m.and_then(|m| m.contributions.iter().find(|c| c.size > 0));
         out.u32(i as u32);
         if let Some(c) = first {
-            contribution(&mut out, c, i as u16);
+            out.extend_from_slice(&contribution(c, i as u16));
         } else {
             let none =
                 Contribution { section: u16::MAX, offset: 0, size: u32::MAX, characteristics: 0 };
-            contribution(&mut out, &none, u16::MAX);
+            out.extend_from_slice(&contribution(&none, u16::MAX));
         }
         out.u16(0); // flags
         if has_stream(d) {
@@ -163,25 +164,15 @@ fn module_info(
     Ok(out)
 }
 
-fn contributions(modules: &[Module<'_>]) -> Vec<u8> {
-    let mut records: Vec<_> = modules
-        .iter()
-        .enumerate()
-        .flat_map(|(i, m)| m.contributions.iter().map(move |c| (i as u16, c)))
-        .filter(|(_, c)| c.size > 0)
-        .collect();
-    if records.is_empty() {
-        return vec![];
+fn contributions<'a>(modules: &'a [Module<'_>]) -> Vec<(u16, &'a Contribution)> {
+    let total = modules.iter().map(|m| m.contributions.len()).sum();
+    let mut records = Vec::with_capacity(total);
+    for (i, m) in modules.iter().enumerate() {
+        records.extend(m.contributions.iter().filter(|c| c.size > 0).map(|c| (i as u16, c)));
     }
-
     // The debugger locates a module given an address by binary search.
     records.par_sort_unstable_by_key(|(i, c)| (c.section, c.offset, *i));
-    let mut out = Vec::with_capacity(4 + 28 * records.len());
-    out.u32(0xeffe_0000 + 19970605); // DBI section contributions version 60
-    for (i, c) in records {
-        contribution(&mut out, c, i);
-    }
-    out
+    records
 }
 
 fn section_map(sections: &[SectionHeader]) -> Vec<u8> {
@@ -257,40 +248,61 @@ pub(super) fn build(
     let pdb_name = names.insert(path);
     let names = names.finish();
 
-    let (contributions, info) =
-        rayon::join(|| contributions(modules), || module_info(modules, data, pdb_name, root));
+    let (records, (info, files)) = rayon::join(
+        || contributions(modules),
+        || rayon::join(|| module_info(modules, data, pdb_name, root), || file_info(data)),
+    );
     let info = info?;
     let map = section_map(sections);
-    let files = file_info(data);
+    let size = if records.is_empty() { 0 } else { 4 + RECORD_SIZE * records.len() };
 
     // Describe the consecutive substreams in the fixed 64-byte DBI header.
-    let mut out = Vec::new();
-    out.u32(u32::MAX);
-    out.u32(19990903); // VC70
-    out.u32(1); // age
-    out.u16(GLOBALS);
-    out.u16(0x8e0b); // compatible with MSVC 14.11
-    out.u16(PUBLICS);
-    out.u16(0);
-    out.u16(SYMBOLS);
-    out.u16(0);
-    for len in [info.len(), contributions.len(), map.len(), files.len()] {
-        out.u32(i32::try_from(len).map_err(|_| "DBI substream exceeds 2 GiB")? as u32);
+    let mut header = Vec::with_capacity(64);
+    header.u32(u32::MAX);
+    header.u32(19990903); // VC70
+    header.u32(1); // age
+    header.u16(GLOBALS);
+    header.u16(0x8e0b); // compatible with MSVC 14.11
+    header.u16(PUBLICS);
+    header.u16(0);
+    header.u16(SYMBOLS);
+    header.u16(0);
+    for len in [info.len(), size, map.len(), files.len()] {
+        header.u32(i32::try_from(len).map_err(|_| "DBI substream exceeds 2 GiB")? as u32);
     }
-    out.u32(0); // type server map
-    out.u32(0); // MFC type server index
-    out.u32(22); // optional debug header
-    out.u32(names.len() as u32);
-    out.u16(0); // flags
-    out.u16(machine);
-    out.u32(0);
-    debug_assert_eq!(out.len(), 64);
+    header.u32(0); // type server map
+    header.u32(0); // MFC type server index
+    header.u32(22); // optional debug header
+    header.u32(names.len() as u32);
+    header.u16(0); // flags
+    header.u16(machine);
+    header.u32(0);
+    debug_assert_eq!(header.len(), 64);
 
-    for stream in [info, contributions, map, files, names] {
-        out.extend_from_slice(&stream);
+    // Apart from the section contributions these substreams are small.
+    // Write the contribution array directly into the final stream.
+    let len = header.len() + info.len() + size + map.len() + files.len() + names.len() + 22;
+    if len >= u32::MAX as usize {
+        return Err("DBI stream exceeds 4 GiB".into());
     }
-    for i in 0..11 {
-        out.u16(if i == 5 { SECTIONS } else { u16::MAX });
+    let mut out = vec![0; len];
+    out[..64].copy_from_slice(&header);
+    let (info_buf, rest) = out[64..].split_at_mut(info.len());
+    info_buf.copy_from_slice(&info);
+    let (contrib_buf, mut rest) = rest.split_at_mut(size);
+    if !records.is_empty() {
+        write_ul32(contrib_buf, 0xeffe_0000 + 19970605); // DBI section contributions version 60
+        contrib_buf[4..].par_chunks_exact_mut(RECORD_SIZE).zip(records).for_each(
+            |(buf, (i, c))| {
+                buf.copy_from_slice(&contribution(c, i));
+            },
+        );
     }
+    for stream in [map, files, names] {
+        rest.split_off_mut(..stream.len()).unwrap().copy_from_slice(&stream);
+    }
+    // The sixth stream in the optional debug header has the PE section headers.
+    rest.fill(0xff);
+    write_ul16(&mut rest[10..], SECTIONS);
     Ok(out)
 }

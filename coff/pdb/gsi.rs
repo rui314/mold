@@ -4,7 +4,8 @@
 use std::cmp::Ordering;
 
 use hashbrown::HashSet;
-use mold_common::endian::{read_ul16, write_ul32};
+use mold_common::endian::{read_ul16, write_ul16, write_ul32};
+use mold_common::output_file::split_at_offsets;
 use rayon::prelude::*;
 
 use super::symbols::ModuleData;
@@ -22,9 +23,9 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
-    fn new(name: &'a [u8], offset: usize) -> Self {
+    fn new(name: &'a [u8], offset: u32) -> Self {
         let bucket = (hash_string_v1(name) as usize % BUCKETS) as u16;
-        Self { name, offset: offset as u32, bucket }
+        Self { name, offset, bucket }
     }
 
     // A reader may stop searching a bucket early. In particular,
@@ -78,34 +79,73 @@ fn hash_table(mut entries: Vec<Entry<'_>>) -> Vec<u8> {
     out
 }
 
+impl Public<'_> {
+    // The largest CodeView record is 0xff00 bytes including the fixed
+    // part of S_PUB32 (14 bytes) and the terminating zero.
+    fn short_name(&self) -> &[u8] {
+        &self.name[..self.name.len().min(0xff00 - 15)]
+    }
+
+    fn size(&self) -> usize {
+        (15 + self.short_name().len()).next_multiple_of(4)
+    }
+
+    fn write(&self, record: &mut [u8]) {
+        write_ul16(record, (record.len() - 2) as u16);
+        write_ul16(&mut record[2..], S_PUB32);
+        write_ul32(&mut record[4..], if self.function { 2 } else { 0 });
+        write_ul32(&mut record[8..], self.offset);
+        write_ul16(&mut record[12..], self.section);
+        let name = self.short_name();
+        record[14..14 + name.len()].copy_from_slice(name);
+    }
+}
+
 pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Vec<u8>), String> {
     syms.par_sort_unstable_by_key(|s| (s.name, s.section, s.offset, s.function));
 
-    let mut records = Vec::new();
-    let mut entries = Vec::with_capacity(syms.len());
-    let mut addresses = Vec::with_capacity(syms.len());
-    for s in syms {
-        // A CodeView symbol is at most 0xff00 bytes. The fixed part of
-        // S_PUB32 is 14 bytes and the name has a terminating zero.
-        let name = &s.name[..s.name.len().min(0xff00 - 15)];
-        let len = (15 + name.len()).next_multiple_of(4);
-        entries.push(Entry::new(name, records.len()));
-        addresses.push((s.section, s.offset, records.len() as u32));
-        records.u16((len - 2) as u16);
-        records.u16(S_PUB32);
-        records.u32(if s.function { 2 } else { 0 });
-        records.u32(s.offset);
-        records.u16(s.section);
-        records.cstring(name);
-        records.align4();
-    }
-    if records.len() >= u32::MAX as usize {
-        return Err("public symbol stream exceeds 4 GiB".into());
+    // Assign record offsets in lexical order. The public index, the
+    // address map and the serialized records can then proceed independently.
+    let mut offsets = Vec::with_capacity(syms.len());
+    let mut total = 0u32;
+    for s in &syms {
+        offsets.push(total);
+        total = total.checked_add(s.size() as u32).ok_or("public symbol stream exceeds 4 GiB")?;
     }
 
-    // The last key in the address sort is the offset in the name-sorted
-    // records. This orders aliases by name even when ICF folded them.
-    let (hash, ()) = rayon::join(|| hash_table(entries), || addresses.par_sort_unstable());
+    let serialize = || {
+        const BATCH: usize = 1024;
+        let batches: Vec<_> = offsets.iter().step_by(BATCH).map(|&x| u64::from(x)).collect();
+        let mut data = vec![0; total as usize];
+        let blocks = split_at_offsets(&mut data, &batches);
+        syms.par_chunks(BATCH).zip(blocks).for_each(|(batch, mut dst)| {
+            for sym in batch {
+                let (record, rest) = dst.split_at_mut(sym.size());
+                sym.write(record);
+                dst = rest;
+            }
+        });
+        data
+    };
+    let by_name = || {
+        let entries = syms
+            .par_iter()
+            .zip(&offsets)
+            .map(|(s, &offset)| Entry::new(s.short_name(), offset))
+            .collect();
+        hash_table(entries)
+    };
+    let by_address = || {
+        // Record offsets break ties by name for aliases and ICF.
+        let mut addresses: Vec<_> = syms
+            .par_iter()
+            .zip(&offsets)
+            .map(|(s, &offset)| (s.section, s.offset, offset))
+            .collect();
+        addresses.par_sort_unstable();
+        addresses
+    };
+    let (hash, (addresses, records)) = rayon::join(by_name, || rayon::join(by_address, serialize));
     let mut psi = Vec::with_capacity(28 + hash.len() + addresses.len() * 4);
     psi.u32(hash.len() as u32);
     psi.u32((addresses.len() * 4) as u32);
@@ -126,7 +166,7 @@ pub(super) fn globals(modules: &[ModuleData], records: &mut Vec<u8>) -> Result<V
             if matches!(kind, S_UDT | S_CONSTANT) && !seen.insert(record) {
                 continue;
             }
-            entries.push(Entry::new(name, records.len()));
+            entries.push(Entry::new(name, records.len() as u32));
             records.extend_from_slice(record);
         }
     }
@@ -166,5 +206,24 @@ mod tests {
             indices.as_chunks::<4>().0.iter().map(|s| read_ul32(s)).collect::<Vec<_>>(),
             [16, 32, 0]
         );
+    }
+
+    #[test]
+    fn public_symbol_batches() {
+        let long = vec![b'z'; 65536];
+        let mut syms: Vec<_> = (0..1024)
+            .rev()
+            .map(|offset| Public { name: b"test", section: 1, offset, function: true })
+            .collect();
+        syms.push(Public { name: &long, section: 2, offset: 3, function: false });
+        let (_, records) = publics(syms).unwrap();
+        let (first, last) = records.split_at(20 * 1024);
+        for (i, record) in first.chunks_exact(20).enumerate() {
+            assert_eq!(read_ul32(&record[8..]), i as u32);
+            assert_eq!(&record[14..], b"test\0\0");
+        }
+        assert_eq!(last.len(), 0xff00);
+        assert_eq!(read_ul16(last), 0xfefe);
+        assert_eq!(last[0xfeff], 0);
     }
 }

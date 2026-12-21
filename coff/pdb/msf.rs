@@ -191,17 +191,32 @@ mod tests {
 
     #[test]
     fn streams_crossing_page_maps() {
-        let streams = [vec![], vec![7; 123], vec![0xab; 4096 * 4096], vec![1, 2, 3]];
-        let Layout { page_size, pages } = layout(&streams, None).unwrap();
+        let streams = [vec![], vec![7; 123], vec![0xab; 512 * 512 * 8], vec![1, 2, 3]];
+        let Layout { page_size, pages } = layout(&streams, Some(512)).unwrap();
         let mut bytes = vec![0; page_size * pages];
         fill(&mut bytes, &streams, page_size);
         for (i, stream) in streams.iter().enumerate() {
             assert_eq!(&read_stream(&bytes, i as u32).unwrap(), stream);
         }
-        // Reserved map pages must not alias an ordinary stream.
-        assert_eq!(bytes[4097 * page_size], 0xff);
-        assert_eq!(bytes[4098 * page_size], 0xff);
-        assert_eq!(bytes[2 * page_size + pages / 8], 0xff << (pages % 8));
+        // The first active map is full. Only the low bits of the
+        // second map are occupied. The inactive maps remain unused.
+        assert!(bytes[2 * page_size..3 * page_size].iter().all(|&b| b == 0));
+        assert_eq!(bytes[(page_size + 1) * page_size], 0xff);
+        let second = (page_size + 2) * page_size;
+        let used = pages - page_size * 8;
+        assert!(bytes[second..second + used / 8].iter().all(|&b| b == 0));
+        assert_eq!(bytes[second + used / 8], 0xff << (used % 8));
+        assert_eq!(bytes[(page_size * 2 + 2) * page_size], 0xff);
+    }
+
+    #[test]
+    fn directory_must_fit_in_one_map() {
+        // Even zero-sized streams need a directory entry.
+        let streams = vec![Vec::new(); 128 * 128];
+        assert!(layout(&streams, Some(512)).is_err());
+        assert!(layout(&streams, Some(1536)).is_err());
+        assert_eq!(layout(&streams, None).unwrap().page_size, 4096);
+        assert_eq!(layout(&streams, Some(16384)).unwrap().page_size, 16384);
     }
 
     #[test]

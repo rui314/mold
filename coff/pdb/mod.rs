@@ -242,4 +242,57 @@ mod tests {
         assert_eq!(absolute_path(br"..\test.cpp", root), b"/test.cpp");
         assert_eq!(absolute_path(br"c:\src\test.cpp", root), br"c:\src\test.cpp");
     }
+
+    #[test]
+    fn dbi_orders_contributions_by_address() {
+        use crate::coff::{FileRecord, IMAGE_FILE_MACHINE_AMD64, U32};
+
+        let header = SectionHeader {
+            name: *b".text\0\0\0",
+            virtual_address: U32::new(0x1000),
+            virtual_size: U32::new(48),
+            characteristics: U32::new(0x60000020),
+            ..Default::default()
+        };
+        let module = |name, offset, size| Module {
+            name,
+            archive: None,
+            symbols: vec![],
+            types: None,
+            contributions: vec![Contribution {
+                section: 1,
+                offset,
+                size,
+                characteristics: 0x60000020,
+            }],
+        };
+        let pdb = Pdb {
+            guid: [42; 16],
+            machine: IMAGE_FILE_MACHINE_AMD64,
+            page_size: None,
+            source_path: Some(Path::new(r"C:\src")),
+            section_headers: header.as_bytes(),
+            natvis: &[],
+            publics: vec![],
+            modules: vec![
+                module(b"b.obj", 16, 32),
+                module(b"empty.obj", 0, 0),
+                module(b"a.obj", 0, 16),
+            ],
+        };
+        let streams = streams(Path::new("test.pdb"), pdb).unwrap();
+        // Only the synthetic linker module has its own symbol stream.
+        assert_eq!(streams.len(), MODULES as usize + 1);
+        assert_eq!(&streams[1][12..28], &[42; 16]);
+        assert_eq!(streams[SECTIONS as usize], header.as_bytes());
+        let dbi = &streams[3];
+        let start = 64 + read_ul32(&dbi[24..]) as usize;
+        assert_eq!(read_ul32(&dbi[28..]), 4 + 2 * 28);
+        for (i, (offset, size, module)) in [(0, 16, 2), (16, 32, 0)].into_iter().enumerate() {
+            let record = &dbi[start + 4 + i * 28..];
+            assert_eq!(read_ul32(&record[4..]), offset);
+            assert_eq!(read_ul32(&record[8..]), size);
+            assert_eq!(read_ul16(&record[16..]), module);
+        }
+    }
 }
