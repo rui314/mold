@@ -350,6 +350,7 @@ impl Target for Ppc64V2 {
                 | R_PPC64_DTPREL16_LO
                 | R_PPC64_DTPREL16_LO_DS
                 | R_PPC64_DTPREL34
+                | R_PPC64_PCREL_OPT
                 | R_PPC64_ENTRY => {}
                 _ => error!(
                     "{}: unknown relocation: {}",
@@ -498,6 +499,7 @@ impl Target for Ppc64V2 {
                 | R_PPC64_TLS
                 | R_PPC64_TLSGD
                 | R_PPC64_TLSLD
+                | R_PPC64_PCREL_OPT
                 | R_PPC64_ENTRY => {}
                 _ => unreachable!("unexpected relocation {}", rel.type_name::<Self>()),
             }
