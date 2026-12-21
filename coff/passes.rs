@@ -338,12 +338,11 @@ fn add_directives(args: &mut Args, d: Directives) {
     args.checksum |= d.checksum;
 }
 
-fn process_directives<E: Target>(ctx: &mut Context<E>) {
+fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
     let _t = ctx.timers.start("parse_directives");
     // Deduplicate /EXPORT within contiguous groups of files. This keeps
     // the first occurrence in input order without synchronizing workers.
-    let directives: Vec<_> = ctx
-        .files
+    let directives: Vec<_> = ctx.files[first..]
         .par_chunks_mut(256)
         .flat_map_iter(|files| {
             let mut seen = HashSet::new();
@@ -565,8 +564,17 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     let mut selected: Option<Vec<bool>> = None;
     let mut refs = Vec::new();
     loop {
-        process_directives(ctx);
-        reader.read_defaults(ctx);
+        // /defaultlib can name a standalone object or an archive
+        // loaded with /wholearchive. Such files are already live and
+        // may request more libraries without extracting any members.
+        let mut start = 0;
+        loop {
+            process_directives(ctx, start);
+            start = ctx.files.len();
+            if !reader.read_defaults(ctx) {
+                break;
+            }
+        }
         if let Some(changed) = &mut selected {
             // Loading a member can only improve the rank of its
             // definitions. Only newly selected members and newly added
