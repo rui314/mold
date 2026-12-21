@@ -10,7 +10,7 @@ function Test-LibraryWarning([string] $Name) {
     'original' | Set-Content -Encoding ASCII $Name
     $ErrorActionPreference = 'Continue'
     $log = & $env:mold /lib /wx /debug:fastlink "/out:$Name" @args 2>&1 | Out-String
-    if (!$LASTEXITCODE -or $log -notmatch 'error:.*fastlink') { throw "expected error, got $log" }
+    if ($LASTEXITCODE -ne 1 -or $log -notmatch 'error:.*fastlink') { throw "expected error, got $log" }
     if ((Get-Content $Name) -ne 'original') { throw "overwrote $Name" }
 }
 Test-LibraryWarning a.lib a.obj

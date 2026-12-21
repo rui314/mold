@@ -21,7 +21,7 @@ int main() {
 }
 '@ | New-TestObject main.cpp /Yucoord.h /Fpcoord.pch /Z7 /MD
 
-Invoke-Mold /out:test.exe /debug main.obj header.obj
+Invoke-Mold /out:test.exe /debug /wx main.obj header.obj
 Test-ExitCode 42
 if (Get-Command llvm-pdbutil.exe -ErrorAction SilentlyContinue) {
     $types = Invoke-TestTool llvm-pdbutil.exe dump -types test.pdb | Out-String

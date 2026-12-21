@@ -2,7 +2,10 @@
 
 # A library can determine the startup routine even if that routine
 # never calls the user's main and the member remains unextracted.
-'int wmain(void) { return 1; }' | New-TestObject user.c /Zl /GS-
+@'
+#pragma comment(lib, "must-not-be-opened.lib")
+int wmain(void) { return 1; }
+'@ | New-TestObject user.c /Zl /GS-
 Invoke-Mold /lib /out:user.lib user.obj
 @'
 __declspec(dllimport) void ExitProcess(unsigned);

@@ -2,4 +2,4 @@
 
 'int conflict = 42; int start(void) { return conflict; }' | New-TestObject a.c /Zl /GS-
 'int conflict = 2;' | New-TestObject b.c /Zl /GS-
-Test-LinkError 'conflict' a.obj b.obj
+Test-LinkError 'duplicate symbol: conflict' a.obj b.obj

@@ -73,7 +73,7 @@ function Test-LinkError([string] $Pattern) {
     $log = & $env:mold /entry:start /subsystem:console /out:bad.exe @args 2>&1 | Out-String
     $status = $LASTEXITCODE
     Write-Output $log
-    if ($status -eq 0) { throw 'link should have failed' }
+    if ($status -ne 1) { throw "linker exited with $status, expected 1" }
     if ($log -match 'panicked' -or $log -notmatch $Pattern) { throw "expected $Pattern" }
 }
 

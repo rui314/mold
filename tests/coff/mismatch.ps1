@@ -8,4 +8,4 @@ int start(void) { return 0; }
 #pragma detect_mismatch("my-key", "two")
 int other(void) { return 0; }
 '@ | New-TestObject b.c /Zl /GS-
-Test-LinkError 'my-key' a.obj b.obj
+Test-LinkError 'mismatch detected for my-key' a.obj b.obj
