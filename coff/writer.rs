@@ -325,7 +325,7 @@ impl Image {
         // The runtime provides the TLS directory and the load configuration
         // as ordinary data. Now that their relocations have been applied
         // we can inspect their contents and publish their addresses.
-        if let Some(addr) = ctx.lookup_addr(b"_tls_used") {
+        if let Some(addr) = ctx.symbol_addr(ctx.syms.tls_used) {
             let tls = at_address(layout, image, addr, 40, "_tls_used");
             if layout.tls_alignment > 1 {
                 let align = (layout.tls_alignment.trailing_zeros() + 1) << 20;
@@ -334,7 +334,7 @@ impl Image {
             }
             dirs[IMAGE_DIRECTORY_ENTRY_TLS] = (addr.rva, 40);
         }
-        if let Some(addr) = ctx.lookup_addr(b"_load_config_used") {
+        if let Some(addr) = ctx.symbol_addr(ctx.syms.load_config) {
             let data = at_address(layout, image, addr, 4, "_load_config_used");
             let len = read_ul32(data);
             if len as usize > data.len() {

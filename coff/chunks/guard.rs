@@ -47,20 +47,6 @@ const IAT: usize = 1;
 const LONGJMP: usize = 2;
 const EHCONT: usize = 3;
 
-// Predefine all these symbols as zero during symbol resolution. Each
-// table has a pointer/count pair in the same order as the indices above.
-pub const GUARD_SYMBOLS: &[&[u8]] = &[
-    b"__guard_fids_table",
-    b"__guard_fids_count",
-    b"__guard_iat_table",
-    b"__guard_iat_count",
-    b"__guard_longjmp_table",
-    b"__guard_longjmp_count",
-    b"__guard_eh_cont_table",
-    b"__guard_eh_cont_count",
-    b"__guard_flags",
-];
-
 // Two distinct symbols can denote the same address, especially after
 // ICF. Key ordinary symbols by the surviving section and byte offset.
 // The linker creates the import code and data itself, so those entries
@@ -182,7 +168,7 @@ impl GuardTables {
         delay: &DelayImports,
         delay_text_rva: u32,
     ) {
-        if ctx.args.guard_cf && ctx.lookup_addr(b"_load_config_used").is_none() {
+        if ctx.args.guard_cf && ctx.symbol_addr(ctx.syms.load_config).is_none() {
             warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
         }
 
@@ -210,14 +196,12 @@ impl GuardTables {
         for (i, rvas) in self.rvas.iter().enumerate() {
             let count = rvas.len() as u32;
             let table = if count == 0 { Address::absolute(0) } else { base.plus(offset) };
-            let table_id = ctx.symbols.intern(GUARD_SYMBOLS[i * 2]);
-            let count_id = ctx.symbols.intern(GUARD_SYMBOLS[i * 2 + 1]);
+            let [table_id, count_id] = ctx.syms.guard[i];
             ctx.symbols[table_id].addr = Some(table);
             ctx.symbols[count_id].addr = Some(Address::absolute(count));
             offset += 4 * count;
         }
-        let id = ctx.symbols.intern(b"__guard_flags");
-        ctx.symbols[id].addr = Some(Address::absolute(self.flags));
+        ctx.symbols[ctx.syms.guard_flags].addr = Some(Address::absolute(self.flags));
     }
 
     pub fn write(&self, buf: &mut [u8]) {
@@ -240,9 +224,8 @@ impl GuardTables {
         if !ctx.args.guard_cf {
             return;
         }
-        if let Some(id) = ctx.symbols.lookup(b"_load_config_used")
-            && let Origin::Section(sec, off) = ctx.symbols[ctx.canonical(id)].origin
-        {
+        let id = ctx.canonical(ctx.syms.load_config);
+        if let Origin::Section(sec, off) = ctx.symbols[id].origin {
             let align = ctx.section(sec).align;
             if align < 8 {
                 warn!(
@@ -261,8 +244,8 @@ impl GuardTables {
             warn!("'_load_config_used' structure too small to include GuardFlags");
             return;
         }
-        let check = |symbol: &[u8], field: &str, actual: u64| {
-            if let Some(addr) = ctx.lookup_addr(symbol) {
+        let check = |symbol: SymbolId, field: &str, actual: u64| {
+            if let Some(addr) = ctx.symbol_addr(symbol) {
                 let base = if addr.section == 0 { 0 } else { ctx.image_base };
                 if actual != base + u64::from(addr.rva) {
                     warn!("{field} not set correctly in '_load_config_used'");
@@ -270,15 +253,15 @@ impl GuardTables {
             }
         };
         let pair = |table: usize, offset: usize, field: &str| {
-            check(GUARD_SYMBOLS[table * 2], &format!("{field}Table"), read_ul64(&data[offset..]));
+            check(ctx.syms.guard[table][0], &format!("{field}Table"), read_ul64(&data[offset..]));
             check(
-                GUARD_SYMBOLS[table * 2 + 1],
+                ctx.syms.guard[table][1],
                 &format!("{field}Count"),
                 read_ul64(&data[offset + 8..]),
             );
         };
         pair(FIDS, 128, "GuardCFFunction");
-        check(b"__guard_flags", "GuardFlags", u64::from(read_ul32(&data[144..])));
+        check(ctx.syms.guard_flags, "GuardFlags", u64::from(read_ul32(&data[144..])));
         if size >= 176 {
             pair(IAT, 160, "GuardAddressTakenIatEntry");
         }

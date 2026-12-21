@@ -13,10 +13,22 @@ use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
 use crate::symbol::{Origin, Symbol, SymbolId, SymbolTable};
 
+/// Symbols shared by symbol resolution, layout and the PE data directories.
+/// Their IDs are stable even if a later archive supplies the definition.
+pub struct SyntheticSymbols {
+    pub image_base: SymbolId,
+    pub enclave_config: SymbolId,
+    pub tls_used: SymbolId,
+    pub load_config: SymbolId,
+    pub guard: [[SymbolId; 2]; 4],
+    pub guard_flags: SymbolId,
+}
+
 pub struct Context<E: Target> {
     pub args: Args,
     pub files: Vec<InputFile>,
     pub symbols: SymbolTable,
+    pub syms: SyntheticSymbols,
     pub roots: Vec<SymbolId>,
     pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
@@ -29,11 +41,28 @@ impl<E: Target> Context<E> {
     pub fn new(args: Args) -> Self {
         let image_base =
             args.image_base.unwrap_or(if args.dll { 0x180000000 } else { 0x140000000 });
+        let mut symbols = SymbolTable::new();
+        let mut sym = |name: &[u8]| symbols.intern(name);
+        let syms = SyntheticSymbols {
+            image_base: sym(b"__ImageBase"),
+            enclave_config: sym(b"__enclave_config"),
+            tls_used: sym(b"_tls_used"),
+            load_config: sym(b"_load_config_used"),
+            // Pointer/count pairs in the order of the guard tables.
+            guard: [
+                [sym(b"__guard_fids_table"), sym(b"__guard_fids_count")],
+                [sym(b"__guard_iat_table"), sym(b"__guard_iat_count")],
+                [sym(b"__guard_longjmp_table"), sym(b"__guard_longjmp_count")],
+                [sym(b"__guard_eh_cont_table"), sym(b"__guard_eh_cont_count")],
+            ],
+            guard_flags: sym(b"__guard_flags"),
+        };
         Self {
             timers: if args.perf { Timers::new() } else { Timers::disabled() },
             args,
             files: vec![],
-            symbols: SymbolTable::new(),
+            symbols,
+            syms,
             roots: vec![],
             delay_helper: None,
             entry: None,

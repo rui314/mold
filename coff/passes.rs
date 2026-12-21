@@ -198,16 +198,13 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     });
 
     // These names have values even when there are no guard tables.
-    for name in
-        crate::chunks::guard::GUARD_SYMBOLS.iter().copied().chain([b"__enclave_config".as_slice()])
-    {
-        let id = ctx.symbols.intern(name);
+    let tables = ctx.syms.guard.into_iter().flatten();
+    for id in tables.chain([ctx.syms.guard_flags, ctx.syms.enclave_config]) {
         if ctx.symbols[id].owner.is_none() {
             ctx.symbols[id].origin = Origin::Absolute(0);
         }
     }
-    let base = ctx.symbols.intern(b"__ImageBase");
-    ctx.symbols[base].origin = Origin::ImageBase;
+    ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
 
     for (from, to) in &ctx.args.directives.alternate_names {
         let Some(id) = ctx.symbols.lookup(from.as_bytes()) else { continue };
@@ -430,16 +427,16 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, exports: &mut ExportRoots) {
     exports.count += added.len();
     ctx.roots.extend_from_slice(&exports.ids);
 
-    for name in [b"_tls_used".as_slice(), b"_load_config_used"] {
-        if let Some(id) = ctx.symbols.lookup(name)
-            && let Some(def) = ctx.symbols[id].owner
+    for id in [ctx.syms.tls_used, ctx.syms.load_config] {
+        if let Some(def) = ctx.symbols[id].owner
             && ctx.files[def.file.index()].is_compatible::<E>()
-            && (ctx.files[def.file.index()].alive || name == b"_load_config_used")
+            && (ctx.files[def.file.index()].alive || id == ctx.syms.load_config)
         {
             ctx.roots.push(id);
         }
     }
-    if !ctx.args.delay_loads.is_empty()
+    if ctx.delay_helper.is_none()
+        && !ctx.args.delay_loads.is_empty()
         && ctx.files.iter().any(|file| file.alive && file.is_delayed(&ctx.args))
     {
         ctx.delay_helper = Some(ctx.symbols.intern(b"__delayLoadHelper2"));
