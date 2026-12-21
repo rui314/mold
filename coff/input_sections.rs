@@ -169,110 +169,102 @@ pub enum Comdat {
 
 /// The section numbers in the object never change. Once COMDATs have been
 /// selected, SectionId instead indexes the dense array of retained sections.
-/// Files without discarded sections don't need a translation table.
+/// As in ELF's SectionList, zero means discarded and the other entries
+/// are dense indices plus one. Keep the table empty for an identity map.
 #[derive(Default)]
 pub struct SectionMap(Vec<u32>);
 
 impl SectionMap {
-    const DISCARDED: u32 = u32::MAX;
+    fn new(total: usize, retained: usize) -> Self {
+        if total == retained { Self::default() } else { Self(vec![0; total]) }
+    }
+
+    fn insert(&mut self, index: usize, dense: u32) {
+        if !self.0.is_empty() {
+            self.0[index] = dense + 1;
+        }
+    }
 
     #[inline]
     pub fn get(&self, index: u32) -> Option<u32> {
         if self.0.is_empty() {
             return Some(index);
         }
-        let n = self.0[index as usize];
-        (n != Self::DISCARDED).then_some(n)
+        self.0[index as usize].checked_sub(1)
     }
+}
 
-    fn select(
-        groups: &[Comdat],
-        globals: &[Global],
-        winner: impl Fn(usize, SymbolId) -> bool,
-        omit: impl Fn(usize) -> Result<bool, String>,
-    ) -> Result<(Self, usize), String> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Choice {
-            Unknown,
-            Keep,
-            Discard,
-            Debug,
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Choice {
+    Unknown,
+    Keep,
+    Discard,
+    DebugLeaf,
+}
+
+fn select_sections(
+    groups: &[Comdat],
+    globals: &[Global],
+    winner: impl Fn(usize, SymbolId) -> bool,
+    omit: impl Fn(usize) -> bool,
+) -> Result<Vec<Choice>, String> {
+    // A child can precede its parent, and associations can be nested.
+    // Follow each chain to a leader or a previously visited section,
+    // then give the same answer to every child along the way.
+    let mut choices = vec![Choice::Unknown; groups.len()];
+    let mut path = Vec::new();
+    for i in 0..groups.len() {
+        if choices[i] != Choice::Unknown {
+            continue;
         }
-
-        // A child can precede its parent, and associations can be nested.
-        // Follow each chain to a leader or a previously visited section,
-        // then give the same answer to every child along the way.
-        let mut choices = vec![Choice::Unknown; groups.len()];
-        let mut path = Vec::new();
-        for i in 0..groups.len() {
-            if choices[i] != Choice::Unknown {
-                continue;
+        let mut j = i;
+        let selected = loop {
+            if choices[j] != Choice::Unknown {
+                break choices[j] != Choice::Discard;
             }
-            let mut j = i;
-            let selected = loop {
-                if choices[j] != Choice::Unknown {
-                    break choices[j] != Choice::Discard;
-                }
-                match groups[j] {
-                    Comdat::Associative(parent) => {
-                        if path.len() == groups.len() {
-                            return Err("cyclic associative COMDAT".into());
-                        }
-                        path.push(j);
-                        j = parent as usize;
+            match groups[j] {
+                Comdat::Associative(parent) => {
+                    if path.len() == groups.len() {
+                        return Err("cyclic associative COMDAT".into());
                     }
-                    Comdat::Leader(selection, key)
-                        if key.is_global() && selection != IMAGE_COMDAT_SELECT_NODUPLICATES =>
-                    {
-                        break winner(j, key);
-                    }
-                    _ => break true,
+                    path.push(j);
+                    j = parent as usize;
                 }
-            };
-            let choice = if selected { Choice::Keep } else { Choice::Discard };
-            choices[j] = choice;
-            for n in path.drain(..) {
-                choices[n] = choice;
-            }
-
-            // A debug record is usually a leaf. If another section
-            // turns out to depend on it, the walk above promotes it
-            // to Keep so that GC can follow the association.
-            if selected && omit(i)? {
-                choices[i] = Choice::Debug;
-            }
-        }
-
-        // Even an unused debug section can define an external symbol.
-        // Keep such definitions for duplicate symbol diagnostics.
-        if choices.contains(&Choice::Debug) {
-            for g in globals {
-                if let Kind::Defined(i, _) = g.kind
-                    && choices[i as usize] == Choice::Debug
+                Comdat::Leader(selection, key)
+                    if key.is_global() && selection != IMAGE_COMDAT_SELECT_NODUPLICATES =>
                 {
-                    choices[i as usize] = Choice::Keep;
+                    break winner(j, key);
                 }
+                _ => break true,
             }
+        };
+        let choice = if selected { Choice::Keep } else { Choice::Discard };
+        choices[j] = choice;
+        for n in path.drain(..) {
+            choices[n] = choice;
         }
 
-        if choices.iter().all(|&c| c == Choice::Keep) {
-            return Ok((Self::default(), groups.len()));
+        // A debug record is usually a leaf. If another section
+        // turns out to depend on it, the walk above promotes it
+        // to Keep so that GC can follow the association.
+        if selected && omit(i) {
+            choices[i] = Choice::DebugLeaf;
         }
-        let mut count = 0;
-        let indices = choices
-            .into_iter()
-            .map(|selected| {
-                if selected == Choice::Keep {
-                    let index = count;
-                    count += 1;
-                    index
-                } else {
-                    Self::DISCARDED
-                }
-            })
-            .collect();
-        Ok((Self(indices), count as usize))
     }
+
+    // Even an unused debug section can define an external symbol.
+    // Keep such definitions for duplicate symbol diagnostics.
+    if choices.contains(&Choice::DebugLeaf) {
+        for g in globals {
+            if let Kind::Defined(i, _) = g.kind
+                && choices[i as usize] == Choice::DebugLeaf
+            {
+                choices[i as usize] = Choice::Keep;
+            }
+        }
+    }
+
+    Ok(choices)
 }
 
 impl InputFile {
@@ -280,10 +272,11 @@ impl InputFile {
         let Some(obj) = self.object() else { return Ok(Vec::new()) };
         let mut groups = vec![Comdat::None; obj.sections.len()];
         for (i, sym) in obj.symbols.iter() {
-            if sym.section_number() <= 0 {
+            let section = sym.section_number();
+            if section <= 0 {
                 continue;
             }
-            let index = sym.section_number() as usize - 1;
+            let index = section as usize - 1;
             if obj.sections[index].characteristics.get() & IMAGE_SCN_LNK_COMDAT == 0 {
                 continue;
             }
@@ -328,24 +321,27 @@ impl InputFile {
         // CodeView records aren't copied to the image. Clang can emit
         // one .debug$S per function, so avoid expanding them when the
         // user didn't ask for a PDB.
-        let omit = |i: usize| {
-            let hdr = &obj.sections[i];
-            if args.debug || !hdr.name.starts_with(b".debug$") {
-                return Ok(false);
-            }
-            // Still validate the offsets in the section header.
-            obj.section_data(hdr)?;
-            obj.relocations(hdr)?;
-            Ok(true)
-        };
-        let (map, count) = SectionMap::select(groups, &self.globals, winner, omit)?;
+        let choices = select_sections(groups, &self.globals, winner, |i| {
+            !args.debug && obj.sections[i].name.starts_with(b".debug$")
+        })?;
+        let count = choices.iter().filter(|&&c| c == Choice::Keep).count();
+        let mut map = SectionMap::new(choices.len(), count);
         self.sections.reserve_exact(count);
-        for (i, hdr) in obj.sections.iter().enumerate() {
-            if map.get(i as u32).is_none() {
+        for (i, choice) in choices.into_iter().enumerate() {
+            if choice == Choice::Discard {
                 continue;
             }
-            let name = obj.section_name(hdr)?;
+            // Validate the section's bounds even for debug sections that
+            // don't need an InputSection or a scan of their relocations.
+            let hdr = &obj.sections[i];
+            let data = obj.section_data(hdr)?;
             let relocs = obj.relocations(hdr)?;
+            if choice == Choice::DebugLeaf {
+                continue;
+            }
+
+            map.insert(i, self.sections.len() as u32);
+            let name = obj.section_name(hdr)?;
             for r in relocs {
                 let i = r.symbol.get() as usize;
                 if r.ty.get() != 0 && self.symbols.get(i).is_none_or(|&s| s == SymbolId::AUX) {
@@ -356,7 +352,7 @@ impl InputFile {
                 name,
                 hdr,
                 align: hdr.alignment(),
-                data: obj.section_data(hdr)?,
+                data,
                 relocs,
                 leader: match groups[i] {
                     Comdat::Leader(_, key) => Some(key),
@@ -441,10 +437,9 @@ mod tests {
             Comdat::Associative(3),
             Comdat::Associative(2),
         ];
-        let (map, n) = SectionMap::select(&groups, &[], |i, _| i == 5, |_| Ok(false)).unwrap();
-        assert_eq!(n, 4);
-        let indices: Vec<_> = (0..8).map(|i| map.get(i)).collect();
-        assert_eq!(indices, [None, Some(0), Some(1), None, None, Some(2), None, Some(3)]);
+        use Choice::*;
+        let choices = select_sections(&groups, &[], |i, _| i == 5, |_| false).unwrap();
+        assert_eq!(choices, [Discard, Keep, Keep, Discard, Discard, Keep, Discard, Keep]);
     }
 
     #[test]
@@ -458,10 +453,9 @@ mod tests {
             Comdat::None,
         ];
         let globals = [Global::new(b"hashes", 0, Kind::Defined(5, 0))];
-        let (map, n) = SectionMap::select(&groups, &globals, |_, _| true, |_| Ok(true)).unwrap();
-        assert_eq!(n, 4);
-        let indices: Vec<_> = (0..6).map(|i| map.get(i)).collect();
-        assert_eq!(indices, [Some(0), Some(1), None, None, Some(2), Some(3)]);
+        use Choice::*;
+        let choices = select_sections(&groups, &globals, |_, _| true, |_| true).unwrap();
+        assert_eq!(choices, [Keep, Keep, DebugLeaf, DebugLeaf, Keep, Keep]);
     }
 
     #[test]
@@ -490,7 +484,12 @@ mod tests {
             let args = Args { debug, gc, icf, ..Default::default() };
             let mut file = InputFile::parse::<X86_64>(input, false).unwrap();
             file.init_sections(&args, &groups, |_, _| true).unwrap();
-            assert_eq!(file.section_map.get(1).is_some(), debug);
+            let indices: Vec<_> = (0..4).map(|i| file.section_map.get(i)).collect();
+            if debug {
+                assert_eq!(indices, [Some(0), Some(1), Some(2), Some(3)]);
+            } else {
+                assert_eq!(indices, [Some(0), None, Some(1), Some(2)]);
+            }
             let parent = file.section_map.get(2).unwrap() as usize;
             let children: Vec<_> = file.children(&file.sections[parent]).collect();
             if !gc && !icf {
@@ -506,6 +505,6 @@ mod tests {
     #[test]
     fn cyclic_associations() {
         let groups = [Comdat::Associative(2), Comdat::Associative(0), Comdat::Associative(1)];
-        assert!(SectionMap::select(&groups, &[], |_, _| true, |_| Ok(true)).is_err());
+        assert!(select_sections(&groups, &[], |_, _| true, |_| true).is_err());
     }
 }
