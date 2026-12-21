@@ -957,9 +957,26 @@ impl SymbolTable {
         if batch.is_empty() {
             return Vec::new();
         }
+
+        // Partition blocks independently. Transpose their bins in input
+        // order so that a shard still sees names in first-use order.
+        const BLOCK: usize = 65536;
+        let blocks: Vec<_> = batch
+            .par_chunks(BLOCK)
+            .enumerate()
+            .map(|(block, names)| {
+                let mut bins = vec![Vec::new(); NUM_SHARDS];
+                for (i, &(_, hash)) in names.iter().enumerate() {
+                    bins[shard_of(hash)].push(((block * BLOCK + i) as u32, 0));
+                }
+                bins
+            })
+            .collect();
         let mut bins = vec![Vec::new(); NUM_SHARDS];
-        for (i, &(_, hash)) in batch.iter().enumerate() {
-            bins[shard_of(hash)].push((i as u32, 0));
+        for block in blocks {
+            for (bin, part) in bins.iter_mut().zip(block) {
+                bin.push(part);
+            }
         }
 
         // Provisional ids start at first in every shard, so they are
@@ -971,7 +988,7 @@ impl SymbolTable {
             .zip(&mut bins)
             .map(|(shard, bin)| {
                 let mut keys = Vec::new();
-                for (i, id) in bin {
+                for (i, id) in bin.iter_mut().flatten() {
                     let (name, hash) = batch[*i as usize];
                     let key = Key { key: name, hash };
                     *id = *shard.entry(key).or_insert_with(|| {
@@ -1018,7 +1035,7 @@ impl SymbolTable {
                 for (key, slot) in keys.into_iter().zip(range) {
                     slot.write(Symbol::new(key.key));
                 }
-                for (i, id) in bin {
+                for (i, id) in bin.into_iter().flatten() {
                     let id = if id < first as u32 { id } else { id + offset };
                     // SAFETY: each batch index occurs in exactly one bin.
                     unsafe { *out[i as usize].get() = id };
@@ -1100,6 +1117,22 @@ mod tests {
             assert_eq!(table[id].name(), name);
         }
         assert_eq!(table.syms.len(), 5);
+    }
+
+    #[test]
+    fn gather_numbers_symbols_in_first_use_order_across_blocks() {
+        // Give all three names the same hash to put them in the same shard.
+        let mut batch = vec![(b"a".as_slice(), 0); 2 * 65536 + 1];
+        batch[65535] = (b"b", 0);
+        batch[65536] = (b"c", 0);
+        batch[131072] = (b"b", 0);
+
+        let mut table = SymbolTable::default();
+        let ids = table.gather(&batch, 0);
+        assert_eq!(table.syms.len(), 3);
+        assert_eq!(&ids[65534..65538], &[0, 1, 2, 0]);
+        assert_eq!(ids[131072], 1);
+        assert_eq!(table.gather(&batch, 0), ids);
     }
 
     /// C++ template instantiations produce symbol names tens of
