@@ -4,4 +4,5 @@ pub mod arch;
 pub mod cmdline;
 pub mod coff;
 mod coff_consts;
+pub mod exports;
 mod x86_64;
