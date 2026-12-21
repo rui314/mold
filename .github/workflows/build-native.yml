@@ -33,3 +33,34 @@ jobs:
         name: ${{ matrix.target }}
         path: dist/mold-*.tar.gz
         compression-level: 0
+
+  build-macos:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+
+    - name: Build and test the macOS tarball
+      run: |
+        cargo build --release --locked -p mold
+        version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+        name=mold-$version-$(uname -m)-macos
+        DESTDIR="$PWD/target" PREFIX="/$name" ./install-mold.sh
+        mkdir dist
+        tar -czf "dist/$name.tar.gz" -C target "$name"
+
+        # clang finds the Mach-O linker by the ld64.mold symlink.
+        cd dist
+        tar -xzf "$name.tar.gz"
+        export PATH="$PWD/$name/bin:$PATH"
+        echo 'int main(void) { return 0; }' | clang -fuse-ld=mold -x c - -o hello
+        ./hello
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: macos
+        path: dist/mold-*.tar.gz
+        compression-level: 0
