@@ -93,24 +93,22 @@ fn select_comdat(
         };
         selection
     };
-    let x = selection_of(old);
-    let y = selection_of(new);
-    // The MS ABI uses ANY for vftables compiled with /GR- and LARGEST
-    // for the same tables with /GR. Keep the extra RTTI pointer.
-    let selection = if x == y {
-        x
-    } else if matches!(x, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
-        && matches!(y, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
-    {
-        IMAGE_COMDAT_SELECT_LARGEST
-    } else {
-        error!(
-            "{}: conflicting COMDAT selection for {} in {}",
-            a.input,
-            display(sym.name),
-            b.input
-        );
-        return false;
+    let selection = match (selection_of(old), selection_of(new)) {
+        (x, y) if x == y => x,
+        // MSVC uses LARGEST for vftables with RTTI and ANY without.
+        // Prefer the RTTI copy. Comparing sizes only between LARGEST
+        // copies keeps the result independent of the comparison order.
+        (IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_LARGEST) => return true,
+        (IMAGE_COMDAT_SELECT_LARGEST, IMAGE_COMDAT_SELECT_ANY) => return false,
+        _ => {
+            error!(
+                "{}: conflicting COMDAT selection for {} in {}",
+                a.input,
+                display(sym.name),
+                b.input
+            );
+            return false;
+        }
     };
     let a_obj = a.object().unwrap();
     let b_obj = b.object().unwrap();
@@ -149,7 +147,7 @@ fn select_comdat(
     // link.exe considers standalone objects before archive members,
     // including members loaded by /wholearchive. Within each group,
     // keep the first definition in input order.
-    a.input.archive.is_some() && b.input.archive.is_none()
+    (b.input.archive.is_some(), new) < (a.input.archive.is_some(), old)
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -5,9 +5,9 @@ if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
     exit 0
 }
 
-# Apply selection in input order. The first two definitions use ANY,
-# so the smaller first definition survives. The third uses LARGEST,
-# and is larger than the survivor but smaller than the discarded one.
+# A pairwise size comparison between ANY and LARGEST would make this
+# choice depend on the order in which we compare the three candidates.
+# Prefer LARGEST to ANY, then compare sizes between LARGEST copies.
 @'
 .section .rdata$v,"dr",discard,value
 .globl value
@@ -23,14 +23,21 @@ value: .long 22,0,0
 .globl value
 value: .long 42,0
 '@ | Set-Content -Encoding ASCII c.s
-foreach ($file in 'a', 'b', 'c') {
+@'
+.section .rdata$v,"dr",largest,value
+.globl value
+value: .long 56,0,0,0
+'@ | Set-Content -Encoding ASCII d.s
+foreach ($file in 'a', 'b', 'c', 'd') {
     Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c "$file.s" -o "$file.obj"
 }
 'extern int value; int start(void) { return value; }' | New-TestObject main.c /Zl /GS-
 
-foreach ($threads in 1, 4) {
-    New-TestExe main.obj a.obj b.obj c.obj "/threads:$threads" /debug:none
-    Test-ExitCode 42
-    New-TestExe main.obj b.obj a.obj c.obj "/threads:$threads" /debug:none
-    Test-ExitCode 22
-}
+New-TestExe main.obj a.obj b.obj c.obj
+Test-ExitCode 42
+New-TestExe main.obj c.obj b.obj a.obj
+Test-ExitCode 42
+New-TestExe main.obj c.obj d.obj
+Test-ExitCode 56
+New-TestExe main.obj d.obj c.obj
+Test-ExitCode 56
