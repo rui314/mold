@@ -781,6 +781,18 @@ impl Args {
         // files. A bare /def or /lib /def still requests an import library.
         let no_entry_dll = self.dll && self.no_entry && !opts.lib;
         if let Some(path) = self.def.clone() {
+            // For lib.exe, /out names the import library. The .def
+            // basename supplies both defaults, and a LIBRARY directive
+            // changes only the DLL name recorded by the short imports.
+            if opts.lib && self.inputs.is_empty() {
+                let name = Path::new(path.file_name().ok_or("cannot infer DLL name")?);
+                self.implib = Some(if self.output.as_os_str().is_empty() {
+                    name.with_extension("lib")
+                } else {
+                    std::mem::take(&mut self.output)
+                });
+                self.output = name.with_extension("dll");
+            }
             def::read(&path, self)?;
             if self.inputs.is_empty() && !no_entry_dll {
                 return self.import_library(&path);
