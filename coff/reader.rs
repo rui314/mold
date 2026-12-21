@@ -189,13 +189,28 @@ impl Reader {
             .collect();
 
         let first = ctx.files.len();
-        // Flat-map the small lists serially so an indexed parallel
-        // iterator can write the files directly in their final order.
+        // Parse members independently, preserving archive order even
+        // when workers finish out of order.
         let jobs: Vec<_> = batches.into_iter().flatten().collect();
         let batch: Vec<_> = jobs
             .into_par_iter()
-            .map(|(input, whole)| {
-                InputFile::parse::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
+            .filter_map(|(input, whole)| {
+                // Archives can contain arbitrary payloads, e.g. metadata
+                // for another tool. A member without a symbol table
+                // cannot be extracted by a reference. Standalone inputs
+                // and /wholearchive members still have to be valid.
+                if !whole
+                    && matches!(
+                        get_file_type(input.data),
+                        FileType::Unknown | FileType::Archive | FileType::ThinArchive
+                    )
+                {
+                    return None;
+                }
+                Some(
+                    InputFile::parse::<E>(input, whole)
+                        .unwrap_or_else(|err| fatal!("{input}: {err}")),
+                )
             })
             .collect();
         ctx.files.extend(batch);
@@ -319,5 +334,31 @@ mod tests {
         assert_eq!(ctx.files.len(), 2);
         assert_eq!(ctx.files[1].input.archive, Some(a.join(name).as_os_str().as_encoded_bytes()));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mixed_archive() {
+        use crate::coff::{FileHeader, FileRecord, IMAGE_FILE_MACHINE_I386, U16};
+
+        let path = std::env::temp_dir().join(format!("mold-coff-mixed-{}.lib", std::process::id()));
+        let header =
+            FileHeader { machine: U16::new(IMAGE_FILE_MACHINE_I386), ..Default::default() };
+        let mut data = b"!<arch>\n".to_vec();
+        data.extend_from_slice(b"note.txt/       0           0     0     0       4         `\n");
+        data.extend_from_slice(b"text");
+        data.extend_from_slice(b"x86.obj/        0           0     0     0       20        `\n");
+        data.extend_from_slice(header.as_bytes());
+        std::fs::write(&path, data).unwrap();
+
+        let mut ctx =
+            Context::<X86_64>::new(Args { inputs: vec![path.clone()], ..Args::default() });
+        Reader::default().read_inputs(&mut ctx);
+        assert_eq!(ctx.files.len(), 1);
+        let member = &ctx.files[0];
+        assert_eq!(member.input.name, b"x86.obj");
+        assert!(!member.alive);
+        assert!(member.check_machine::<X86_64>().is_err());
+        assert!(InputFile::parse::<X86_64>(member.input, true).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 }

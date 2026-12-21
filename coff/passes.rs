@@ -26,8 +26,13 @@ use crate::symbol::{Definition, Kind, Origin, Symbol, SymbolId};
 /// Lower is better. Files already selected have priority over lazy
 /// definitions, which in turn take precedence over tentative definitions.
 /// A weak external in a library may supply an alias (e.g. OLDNAMES.lib).
-fn rank(files: &[InputFile], def: Definition) -> (u8, u32) {
+fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
     let file = &files[def.file.index()];
+    // Prefer every compatible definition. Keep the others as a last
+    // resort so we can name the offending object if it is needed.
+    if !file.is_compatible::<E>() {
+        return (8, 0);
+    }
     let lazy = !file.alive;
     match def.kind(files) {
         Kind::Weak(..) => (if lazy { 7 } else { 6 }, 0),
@@ -136,8 +141,8 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
             if scope == Scope::Live {
                 check_duplicate(files, sym, old, def);
             }
-            let prev = rank(files, old);
-            let next = rank(files, def);
+            let prev = rank::<E>(files, old);
+            let next = rank::<E>(files, def);
             if next > prev
                 || next == prev && !(scope == Scope::Comdats && select_comdat(files, sym, old, def))
             {
@@ -279,7 +284,12 @@ fn entry_name<E: Target>(ctx: &Context<E>) -> &'static [u8] {
     if ctx.args.dll {
         return b"_DllMainCRTStartup";
     }
-    let has = |s: &[u8]| ctx.symbols.lookup(s).is_some_and(|id| ctx.symbols[id].owner.is_some());
+    let has = |s: &[u8]| {
+        ctx.symbols
+            .lookup(s)
+            .and_then(|id| ctx.symbols[id].owner)
+            .is_some_and(|def| ctx.files[def.file.index()].is_compatible::<E>())
+    };
     let gui = ctx.args.subsystem.map_or_else(
         || !(has(b"main") || has(b"wmain")) && (has(b"WinMain") || has(b"wWinMain")),
         |s| s == IMAGE_SUBSYSTEM_WINDOWS_GUI,
@@ -316,6 +326,7 @@ fn find_roots<E: Target>(ctx: &mut Context<E>) {
     for name in [b"_tls_used".as_slice(), b"_load_config_used"] {
         if let Some(id) = ctx.symbols.lookup(name)
             && let Some(def) = ctx.symbols[id].owner
+            && ctx.files[def.file.index()].is_compatible::<E>()
             && (ctx.files[def.file.index()].alive || name == b"_load_config_used")
         {
             ctx.roots.push(id);
@@ -375,6 +386,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
     let mut more = false;
     for (file, alive) in ctx.files.iter_mut().zip(live) {
         if !file.alive && alive.into_inner() {
+            file.check_machine::<E>().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
             file.alive = true;
             more = true;
             if ctx.args.verbose && !matches!(file.kind, FileKind::Import(_)) {

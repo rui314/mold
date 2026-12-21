@@ -81,7 +81,6 @@ impl InputFile {
         match get_file_type(input.data) {
             FileType::Object => {
                 let obj = CoffObject::parse(input.data)?;
-                check_machine::<E>(obj.machine)?;
                 if obj.sections.iter().any(|s| &s.name == b".rsrc$01")
                     && obj
                         .sections
@@ -89,20 +88,18 @@ impl InputFile {
                         .all(|s| s.name.starts_with(b".rsrc$") || s.name.starts_with(b".debug"))
                 {
                     file.kind = FileKind::ResourceObject(obj);
-                    return Ok(file);
-                }
-
-                file.kind = FileKind::Object(obj);
-                for hdr in obj.sections {
-                    if &hdr.name == b".drectve" {
-                        file.directives = obj.section_data(hdr)?;
+                } else {
+                    file.kind = FileKind::Object(obj);
+                    for hdr in obj.sections {
+                        if &hdr.name == b".drectve" {
+                            file.directives = obj.section_data(hdr)?;
+                        }
                     }
+                    file.read_symbols(obj)?;
                 }
-                file.read_symbols(obj)?;
             }
             FileType::Import => {
                 let imp = ImportObject::parse(input.data)?;
-                check_machine::<E>(imp.machine)?;
                 file.kind = FileKind::Import(imp);
                 let name = leak_bytes([b"__imp_".as_slice(), imp.name].concat());
                 file.globals.push(Global::new(name, 0, Kind::Import(false)));
@@ -132,7 +129,33 @@ impl InputFile {
             FileType::Resource => (),
             _ => return Err("unknown file type (expected a COFF object or archive)".into()),
         }
+        // Merely reading a member's symbol table doesn't put the member
+        // in the link. A library may contain objects for other machines.
+        if file.alive {
+            file.check_machine::<E>()?;
+        }
         Ok(file)
+    }
+
+    fn machine(&self) -> u16 {
+        match self.kind {
+            FileKind::Object(obj) | FileKind::ResourceObject(obj) => obj.machine,
+            FileKind::Import(imp) => imp.machine,
+            FileKind::Resource | FileKind::Bitcode => IMAGE_FILE_MACHINE_UNKNOWN,
+        }
+    }
+
+    pub fn is_compatible<E: Target>(&self) -> bool {
+        // OLDNAMES.lib and the CRT contain machine-independent alias objects.
+        let machine = self.machine();
+        machine == E::MACHINE || machine == IMAGE_FILE_MACHINE_UNKNOWN
+    }
+
+    pub fn check_machine<E: Target>(&self) -> Result<(), String> {
+        if self.is_compatible::<E>() {
+            return Ok(());
+        }
+        Err(format!("incompatible machine type {:#x}, expected {:#x}", self.machine(), E::MACHINE))
     }
 
     fn read_symbols(&mut self, obj: CoffObject<'static>) -> Result<(), String> {
@@ -184,12 +207,4 @@ impl InputFile {
     pub fn object(&self) -> Option<CoffObject<'static>> {
         if let FileKind::Object(obj) = self.kind { Some(obj) } else { None }
     }
-}
-
-fn check_machine<E: Target>(machine: u16) -> Result<(), String> {
-    // OLDNAMES.lib and the CRT contain machine-independent alias objects.
-    if machine == E::MACHINE || machine == IMAGE_FILE_MACHINE_UNKNOWN {
-        return Ok(());
-    }
-    Err(format!("incompatible machine type {machine:#x}, expected {:#x}", E::MACHINE))
 }
