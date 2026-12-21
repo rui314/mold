@@ -1,0 +1,82 @@
+//! The loader applies a base relocation to each absolute pointer in an
+//! image when the actual load address differs from the preferred one.
+//! Each block encodes one page, with a 4-bit type and 12-bit offset.
+
+use rayon::prelude::*;
+
+use crate::arch::Target;
+use crate::chunks::delay_imports::DelayImports;
+use crate::chunks::output_section::{ChunkId, Layout, Piece, add};
+use crate::coff::*;
+use crate::context::Context;
+
+pub fn collect<E: Target>(ctx: &Context<E>, layout: &Layout, delay: &DelayImports) -> Vec<u8> {
+    if ctx.args.fixed {
+        return Vec::new();
+    }
+    let _t = ctx.timers.start("base_relocations");
+    let mut relocs: Vec<_> = layout
+        .sections
+        .par_iter()
+        .flat_map(|out| {
+            out.members.par_iter().fold(Vec::new, |mut v, member| {
+                let rva = out.hdr.virtual_address.get() + member.offset;
+                match member.piece {
+                    Piece::Input(id) => {
+                        for r in ctx.section(id).relocs {
+                            if let Some(ty) = E::base_reloc(r.ty.get())
+                                && let Some(target) = ctx.address(id.file, r.symbol.get())
+                                && target.section != 0
+                            {
+                                v.push((add(rva, r.offset.get()), ty));
+                            }
+                        }
+                    }
+                    Piece::LocalImport(_) => v.push((rva, IMAGE_REL_BASED_DIR64)),
+                    _ => (),
+                }
+                v
+            })
+        })
+        .flatten_iter()
+        .collect();
+
+    let ro = layout.location(ChunkId::Delay).addr.rva;
+    let data = layout.location(ChunkId::DelayIat).addr.rva;
+    relocs.extend(delay.base_relocs(ro, data).map(|rva| (rva, IMAGE_REL_BASED_DIR64)));
+    relocs.par_sort_unstable();
+    encode(&relocs)
+}
+
+fn encode(relocs: &[(u32, u16)]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(2 * relocs.len());
+    for page in relocs.chunk_by(|a, b| a.0 >> 12 == b.0 >> 12) {
+        let size = (8 + 2 * page.len()).next_multiple_of(4);
+        buf.extend_from_slice(&(page[0].0 & !0xfff).to_le_bytes());
+        buf.extend_from_slice(&(size as u32).to_le_bytes());
+        for &(addr, ty) in page {
+            buf.extend_from_slice(&((ty << 12) | (addr & 0xfff) as u16).to_le_bytes());
+        }
+        if page.len() % 2 != 0 {
+            buf.extend_from_slice(&[0; 2]);
+        }
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn odd_page_size() {
+        let buf = encode(&[(0x1008, 10), (0x2123, 3), (0x2fff, 10)]);
+        assert_eq!(
+            buf,
+            [
+                0, 16, 0, 0, 12, 0, 0, 0, 8, 0xa0, 0, 0, 0, 32, 0, 0, 12, 0, 0, 0, 0x23, 0x31,
+                0xff, 0xaf,
+            ]
+        );
+    }
+}

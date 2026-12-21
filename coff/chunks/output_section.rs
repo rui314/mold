@@ -67,7 +67,7 @@ pub struct Member {
     pub offset: u32,
     pub size: u32,
     align: u32,
-    uninitialized: bool,
+    pub uninitialized: bool,
 }
 
 pub struct OutputSection {

@@ -19,6 +19,18 @@ pub const IMAGE_FILE_DEBUG_STRIPPED: u16 = 0x0200;
 pub const IMAGE_FILE_SYSTEM: u16 = 0x1000;
 pub const IMAGE_FILE_DLL: u16 = 0x2000;
 
+// DataDirectory indices in IMAGE_OPTIONAL_HEADER64
+pub const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
+pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
+pub const IMAGE_DIRECTORY_ENTRY_RESOURCE: usize = 2;
+pub const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
+pub const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
+pub const IMAGE_DIRECTORY_ENTRY_DEBUG: usize = 6;
+pub const IMAGE_DIRECTORY_ENTRY_TLS: usize = 9;
+pub const IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG: usize = 10;
+pub const IMAGE_DIRECTORY_ENTRY_IAT: usize = 12;
+pub const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: usize = 13;
+
 // PE subsystems
 pub const IMAGE_SUBSYSTEM_NATIVE: u16 = 1;
 pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;

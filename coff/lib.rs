@@ -17,4 +17,5 @@ pub mod pdb;
 pub mod reader;
 pub mod resources;
 pub mod symbol;
+pub mod writer;
 mod x86_64;
