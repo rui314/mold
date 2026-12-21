@@ -99,8 +99,8 @@ pub fn is_mmapped(_path: &Path) -> bool {
 const READ_THRESHOLD: u64 = 32 * 1024;
 
 /// Reads a small input into memory. A larger file is mapped by the
-/// caller, read-only for Mach-O and privately writable for ELF.
-pub fn read_small_file(file: &File, metadata: &Metadata, path: &Path) -> Option<&'static mut [u8]> {
+/// caller, read-only for Mach-O and COFF and privately writable for ELF.
+fn read_small_file(file: &File, metadata: &Metadata, path: &Path) -> Option<&'static mut [u8]> {
     let size = metadata.len();
     if size == 0 {
         return Some(&mut []);
@@ -117,6 +117,30 @@ pub fn read_small_file(file: &File, metadata: &Metadata, path: &Path) -> Option<
         fatal!("{}: file is shorter than its reported size", path.display());
     }
     Some(Vec::leak(buf))
+}
+
+/// Read an input that the linker never modifies. On Windows a private
+/// writable mapping would reserve commit space for a copy of every page
+/// in the input, even if the linker only reads the symbol table.
+pub fn read_contents(file: &File, metadata: &Metadata, path: &Path) -> &'static [u8] {
+    if let Some(buf) = read_small_file(file, metadata, path) {
+        return buf;
+    }
+
+    let len = usize::try_from(metadata.len())
+        .unwrap_or_else(|_| fatal!("{}: file is too large to map", path.display()));
+    // SAFETY: the mapping outlives every reference. As in the ELF
+    // linker, inputs are expected to stay unchanged during the link.
+    let map = unsafe { memmap2::MmapOptions::new().len(len).map(file) }
+        .unwrap_or_else(|e| fatal!("{}: mmap failed: {}", path.display(), strerror(&e)));
+
+    // We read the symbol table and section contents in separate passes.
+    // Limiting read-ahead on macOS saved about 2 GiB of disk reads
+    // when linking a debug build of Chromium.
+    #[cfg(target_os = "macos")]
+    let _ = map.advise(memmap2::Advice::Random);
+
+    leak(map)
 }
 
 // MappedFile represents an input file that is either mmap'ed or read into

@@ -20,7 +20,7 @@ use mold_common::archive_file::members;
 use mold_common::bytes::os_str;
 use mold_common::error::strerror;
 use mold_common::fatal;
-use mold_common::mapped_file::read_small_file;
+use mold_common::mapped_file::read_contents;
 use mold_common::mem::{leak, leak_bytes};
 
 /// Opens are memoized by path: a file named twice (a library on the
@@ -70,28 +70,6 @@ type FileId = PathBuf;
 #[cfg(windows)]
 fn file_id(path: &Path, _md: &Metadata) -> io::Result<FileId> {
     std::fs::canonicalize(path)
-}
-
-/// The contents of an open file, read or mapped.
-fn read_contents(file: &File, metadata: &Metadata, path: &Path) -> &'static [u8] {
-    if let Some(buf) = read_small_file(file, metadata, path) {
-        return buf;
-    }
-
-    let len = usize::try_from(metadata.len())
-        .unwrap_or_else(|_| fatal!("{}: file is too large to map", path.display()));
-    // SAFETY: the mapping outlives every reference. As in the ELF
-    // linker, inputs are expected to stay unchanged during the link.
-    let map = unsafe { memmap2::MmapOptions::new().len(len).map(file) }
-        .unwrap_or_else(|e| fatal!("{}: mmap failed: {}", path.display(), strerror(&e)));
-
-    // We read the symbol table and section contents in separate passes.
-    // Limiting read-ahead on macOS saved about 2 GiB of disk reads
-    // when linking a debug build of Chromium.
-    #[cfg(target_os = "macos")]
-    let _ = map.advise(memmap2::Advice::Random);
-
-    leak(map)
 }
 
 // MappedFile represents an input file that is either mmap'ed or read into

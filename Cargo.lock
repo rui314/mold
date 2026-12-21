@@ -502,7 +502,6 @@ dependencies = [
  "hashbrown",
  "libc",
  "memchr",
- "memmap2",
  "mold-common",
  "portable-atomic",
  "rayon",
