@@ -558,13 +558,13 @@ pub enum DataField {
 }
 
 /// A synthesized data record (an Objective-C one, or the table of
-/// bundle_hook), placed in the tail of the output section `sect`
-/// (mapped to its segment like an input section of that name) as the
-/// synthetic subsection `isec`.
+/// bundle_hook). The synthetic subsection `isec` takes the place of
+/// the input subsection it replaces, or goes in the tail of `sect`.
 #[derive(Debug)]
 pub struct DataBlob {
     pub sect: &'static [u8],
     pub isec: u32,
+    pub replaces: Option<u32>,
     pub fields: Vec<DataField>,
 }
 
@@ -612,13 +612,14 @@ pub fn data_blob_binds<E: Target>(ctx: &Context<E>) -> Vec<(u64, SymbolId)> {
     data_blob_fields(ctx).into_iter().filter_map(|(at, r)| Some((at, r.import(ctx)?))).collect()
 }
 
-/// Appends a synthesized record to the tail of __DATA,`sect` (a section
-/// with the given flags) and returns its subsection.
+/// Synthesizes a record in __DATA,`sect`, optionally replacing an
+/// input subsection, and returns the new subsection.
 pub(crate) fn add_data_blob<E: Target>(
     ctx: &mut Context<E>,
     sect: &'static [u8],
     flags: u32,
     fields: Vec<DataField>,
+    replaces: Option<u32>,
 ) -> u32 {
     let hdr = MachSection {
         sectname: bytes_to_name(sect),
@@ -628,8 +629,12 @@ pub(crate) fn add_data_blob<E: Target>(
         ..Default::default()
     };
     let (file, shndx) = add_synthetic_section(ctx, hdr);
-    let blob = DataBlob { sect, isec: 0, fields };
+    let blob = DataBlob { sect, isec: 0, replaces, fields };
     let isec = add_placed_isec(ctx, (file, shndx), 3, blob.size(), 0);
+    if let Some(old) = replaces {
+        ctx.isecs[old].kill();
+        ctx.isecs[old].replacement = isec;
+    }
     ctx.data_blobs.push(DataBlob { isec, ..blob });
     isec
 }
@@ -652,7 +657,7 @@ pub fn add_data_word<E: Target>(ctx: &mut Context<E>, size: u32) -> u32 {
     });
     let isec = (ctx.isecs.len() - 1) as u32;
     let fields = vec![DataField::Bytes(vec![0; size as usize])];
-    ctx.data_blobs.push(DataBlob { sect: b"__data", isec, fields });
+    ctx.data_blobs.push(DataBlob { sect: b"__data", isec, replaces: None, fields });
     isec
 }
 

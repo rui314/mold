@@ -3523,13 +3523,15 @@ fn place_replacing_blobs<E: Target>(
     text: SectionName,
     moves: &hashbrown::HashMap<u32, Move>,
 ) {
-    let blobs: hashbrown::HashSet<u32> = ctx.data_blobs.iter().map(|b| b.isec).collect();
-    let mut anchors: Vec<(u32, u32)> = (0..ctx.isecs.len())
-        .filter(|&i| blobs.contains(&ctx.isecs[i].replacement))
-        .map(|i| (i as u32, ctx.isecs[i].replacement))
+    let mut anchors: Vec<_> = ctx
+        .data_blobs
+        .iter()
+        .filter_map(|b| {
+            let old = b.replaces?;
+            (ctx.isecs[old].replacement == b.isec).then_some((old, b.isec))
+        })
         .collect();
-    let mut seen = hashbrown::HashSet::new();
-    anchors.retain(|&(_, blob)| seen.insert(blob));
+    anchors.sort_unstable();
     // Last first: a blob inserted (with its high index) then only ever
     // sits after the members the next, lower anchor is searched among.
     for (replaced, blob) in anchors.into_iter().rev() {

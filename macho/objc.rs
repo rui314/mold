@@ -1085,6 +1085,7 @@ pub fn merge_objc_categories<E: Target>(ctx: &mut Context<E>) {
             b"__objc_nlclslist",
             S_ATTR_NO_DEAD_STRIP,
             vec![DataField::Ptr(ObjcRef::Isec(cls.0, cls.1))],
+            None,
         );
     }
 }
@@ -1505,7 +1506,7 @@ impl MergedListWriter {
         }
         // ld-prime writes a merged absolute list into __objc_data (the
         // protocol and property lists stay in __objc_const).
-        add_data_blob(ctx, b"__objc_data", 0, fields)
+        add_data_blob(ctx, b"__objc_data", 0, fields, None)
     }
 }
 
@@ -1513,7 +1514,7 @@ impl MergedListWriter {
 fn add_protocol_list<E: Target>(ctx: &mut Context<E>, protocols: &[ObjcRef]) -> u32 {
     let mut fields = vec![DataField::Bytes((protocols.len() as u64).to_le_bytes().to_vec())];
     fields.extend(protocols.iter().map(|&r| DataField::Ptr(r)));
-    add_data_blob(ctx, b"__objc_const", 0, fields)
+    add_data_blob(ctx, b"__objc_const", 0, fields, None)
 }
 
 /// Writes a property list, as read_property_list reads it.
@@ -1525,7 +1526,7 @@ fn add_property_list<E: Target>(ctx: &mut Context<E>, props: &[(ObjcRef, ObjcRef
     for &(name, attrs) in props {
         fields.extend([DataField::Ptr(name), DataField::Ptr(attrs)]);
     }
-    add_data_blob(ctx, b"__objc_const", 0, fields)
+    add_data_blob(ctx, b"__objc_const", 0, fields, None)
 }
 
 /// Drops the lists the merged ones supersede - the class's own of each
@@ -1610,16 +1611,10 @@ fn rewrite_ro<E: Target>(
         b"__objc_data" => b"__objc_data",
         _ => b"__objc_const",
     };
-    let blob = add_data_blob(ctx, sect, 0, fields);
-    let isec = &mut ctx.isecs[ro.0 as usize];
-    if ro.1 == 0 && isec.size as u64 == len {
-        // The record was a subsection of its own: replace it, so its
-        // symbol names the new record too (ld64 keeps
-        // __OBJC_CLASS_RO_$_Foo).
-        isec.kill();
-        isec.replacement = blob;
-    }
-    blob
+    // If the record was a subsection of its own, replace it so its
+    // symbol names the new record too (ld64 keeps __OBJC_CLASS_RO_$_Foo).
+    let replaces = (ro.1 == 0 && isec.size as u64 == len).then_some(ro.0);
+    add_data_blob(ctx, sect, 0, fields, replaces)
 }
 
 /// Points a class's data field (class_t.data, at 32) at its new ro
@@ -1653,7 +1648,6 @@ fn rebuild_category_lists<E: Target>(
         if !list.entries.iter().any(|&(_, ci)| merged(ci)) {
             continue;
         }
-        ctx.isecs[list.isec as usize].kill();
         let survivors: Vec<DataField> = (list.entries.iter())
             .filter(|&&(_, ci)| !merged(ci))
             .map(|&(r, _)| DataField::Ptr(r))
@@ -1661,10 +1655,11 @@ fn rebuild_category_lists<E: Target>(
         // The list keeps its place: ld-prime drops the merged entries
         // from it, so the categories of the objects after it still come
         // after its others.
-        if !survivors.is_empty() {
+        if survivors.is_empty() {
+            ctx.isecs[list.isec].kill();
+        } else {
             let sect: &[u8] = if list.nonlazy { b"__objc_nlcatlist" } else { b"__objc_catlist" };
-            let blob = add_data_blob(ctx, sect, S_ATTR_NO_DEAD_STRIP, survivors);
-            ctx.isecs[list.isec as usize].replacement = blob;
+            add_data_blob(ctx, sect, S_ATTR_NO_DEAD_STRIP, survivors, Some(list.isec));
         }
     }
 }

@@ -196,8 +196,7 @@ pub struct Context<E: Target> {
     pub strtab: StrtabSection,
     pub code_signature: CodeSignatureSection,
     /// Objective-C data records the linker synthesized (see
-    /// merge_objc_categories) and the table of bundle_hook, each placed
-    /// as the tail of the output section it names.
+    /// merge_objc_categories) and the table of bundle_hook.
     pub data_blobs: Vec<crate::input_files::DataBlob>,
     /// Local symbols the linker names itself, on synthesized data:
     /// ld64's __OBJC_$_INSTANCE_METHODS_Foo(A|B) on a merged method
