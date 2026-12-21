@@ -630,15 +630,20 @@ fn mark_live_objects<E: Target>(
 ) -> Option<Vec<bool>> {
     let _t = ctx.timer("mark_live_objects");
 
-    // New definitions and directives can change the target of an
-    // earlier reference. Save its original ID and follow it again on
-    // each walk. Only newly live files can add more references.
+    // A reference to a section in a live file cannot pull in another
+    // member until LTO replaces the file. Save the original IDs of the
+    // remaining references so we can follow them after /defaultlib or
+    // /alternatename introduces a new target.
     refs.par_extend(
         ctx.files
             .par_iter()
             .enumerate()
             .filter(|(i, f)| changed.is_none_or(|mask| mask[*i]) && f.alive)
-            .flat_map_iter(|(_, f)| references(f)),
+            .flat_map_iter(|(_, f)| references(f))
+            .filter(|&id| match ctx.symbols[id].origin {
+                Origin::Section(sec, _) => !ctx.files[sec.file.index()].alive,
+                _ => true,
+            }),
     );
 
     let mut marked: Vec<_> = (0..ctx.files.len()).map(|_| AtomicU8::new(0)).collect();
