@@ -241,54 +241,46 @@ fn assign_offsets(members: &mut [Member]) -> u32 {
     offset
 }
 
-// A large C++ link has millions of sections but few distinct section
-// names. Bin a range of files at a time in parallel. Sorting only these
-// bins avoids a comparison sort of all input sections.
+// A large C++ link has millions of sections but few distinct names.
+// Bin by full name so that only the bins need to be sorted. Parallelize
+// within each file as well, as one LTO object can contain most of the
+// input sections.
 fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
-    // Skip runs of import library members before dividing up the work.
-    // A single LTO object can contain much of the program, so also split
-    // large objects into ranges of sections.
-    const BLOCK: usize = 4096;
-    let ranges: Vec<_> = ctx
+    let mut parts: Vec<_> = ctx
         .files
         .par_iter()
         .enumerate()
-        .filter(|(_, f)| f.alive)
-        .flat_map_iter(|(i, file)| {
+        .filter(|(_, f)| f.alive && !f.sections.is_empty())
+        .flat_map(|(i, file)| {
+            // Each fold creates a map, so avoid splitting small files.
+            let id = FileId(i as u32);
             file.sections
-                .chunks(BLOCK)
+                .par_iter()
                 .enumerate()
-                .map(move |(j, secs)| (FileId(i as u32), j * BLOCK, secs))
+                .with_min_len(512)
+                .map(move |(j, sec)| (SectionId::new(id, j), sec))
         })
-        .collect();
-    let mut parts: Vec<_> = ranges
-        .into_par_iter()
-        .fold(HashMap::new, |mut groups, (file, start, secs)| {
-            for (i, sec) in secs.iter().enumerate() {
-                if !sec.is_output() {
-                    continue;
-                }
-                let out = groups
-                    .entry(sec.name)
-                    .or_insert_with(|| OutputSection::new(name_without_suffix(sec.name)));
-                let flags = match out.name.as_slice() {
-                    b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
-                    _ => sec.flags(),
-                };
-                // RUNTIME_FUNCTION records must be consecutive even if
-                // an input requests stronger alignment.
-                let align = if out.name == b".pdata" { 4 } else { sec.align };
-                let id = SectionId::new(file, start + i);
-                out.push(Piece::Input(id), sec.size(), align, flags);
-            }
+        .filter(|(_, sec)| sec.is_output())
+        .fold(HashMap::new, |mut groups, (id, sec)| {
+            let out = groups
+                .entry(sec.name)
+                .or_insert_with(|| OutputSection::new(name_without_suffix(sec.name)));
+            let flags = match out.name.as_slice() {
+                b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
+                _ => sec.flags(),
+            };
+            // RUNTIME_FUNCTION records must be consecutive even if
+            // an input requests stronger alignment.
+            let align = if out.name == b".pdata" { 4 } else { sec.align };
+            out.push(Piece::Input(id), sec.size(), align, flags);
             groups
         })
-        .flat_map_iter(|groups| groups)
+        .flatten_iter()
         .collect();
 
-    // Rayon preserves the order of input ranges and each range has only
-    // one bin per full name. A stable sort therefore gives us the order
-    // of '$' suffixes, with input order breaking ties.
+    // Rayon preserves input order and each map has only one bin per
+    // full name. A stable sort therefore gives us the order of '$'
+    // suffixes, with input order breaking ties.
     parts.par_sort_by_key(|p| p.0);
     let mut indices = HashMap::new();
     let mut sections = Vec::new();
