@@ -4,10 +4,11 @@
 //! same symbol, both for interning and for choosing a prevailing definition.
 
 use std::ops::{Index, IndexMut};
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
-use hashbrown::HashTable;
-use mold_common::bytes::display;
+use hashbrown::{HashMap, HashTable};
+use mold_common::bytes::{display, split_once};
 use mold_common::error;
 use mold_common::hyperloglog::HyperLogLog;
 use mold_common::mem::leak_bytes;
@@ -198,8 +199,35 @@ impl Shard {
     }
 }
 
+// Index C++ names by the part between the leading '?' and the first
+// '@'. All overloads, including functions in different namespaces, can
+// be candidates for the same undecorated /entry or /export.
+#[derive(Default)]
+struct MangledNames {
+    names: HashMap<&'static [u8], Vec<SymbolId>>,
+    indexed: Vec<usize>,
+}
+
+impl MangledNames {
+    fn extend(&mut self, shards: &[Shard]) {
+        self.indexed.resize(shards.len(), 0);
+        for (i, shard) in shards.iter().enumerate() {
+            for (j, sym) in shard.symbols.iter().enumerate().skip(self.indexed[i]) {
+                if let Some(rest) = sym.name.strip_prefix(b"?")
+                    && !rest.starts_with(b"?")
+                    && let Some((name, _)) = split_once(rest, b'@')
+                {
+                    self.names.entry(name).or_default().push(SymbolId::new(i, j));
+                }
+            }
+            self.indexed[i] = shard.symbols.len();
+        }
+    }
+}
+
 pub struct SymbolTable {
     shards: Vec<Shard>,
+    mangled: OnceLock<MangledNames>,
 }
 
 struct Slot<'a> {
@@ -209,7 +237,18 @@ struct Slot<'a> {
 
 impl SymbolTable {
     pub fn new() -> Self {
-        Self { shards: (0..SHARDS).map(|_| Shard::default()).collect() }
+        Self { shards: (0..SHARDS).map(|_| Shard::default()).collect(), mangled: OnceLock::new() }
+    }
+
+    /// Most links never use an undecorated C++ name. Build the index only
+    /// on the first miss, then extend it when new files are gathered.
+    pub fn mangled_candidates(&self, name: &[u8]) -> &[SymbolId] {
+        let index = self.mangled.get_or_init(|| {
+            let mut index = MangledNames::default();
+            index.extend(&self.shards);
+            index
+        });
+        index.names.get(name).map_or(&[], Vec::as_slice)
     }
 
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
@@ -302,6 +341,10 @@ impl SymbolTable {
                 }
             }
         });
+        if let Some(index) = self.mangled.get_mut() {
+            index.extend(&self.shards);
+        }
+
         files.par_iter_mut().filter(|f| !f.symbols.is_empty()).for_each(|file| {
             for sym in &file.globals {
                 file.symbols[sym.raw as usize] = sym.id;
@@ -340,6 +383,7 @@ impl SymbolTable {
     /// The map file still uses owner.file, but not the index into globals.
     /// Keep raw symbol IDs for relocation and debug information.
     pub fn release_input_symbols(&mut self, files: &mut [InputFile]) {
+        self.mangled.take();
         self.shards.par_iter_mut().for_each(|shard| shard.definitions = Vec::new());
         files.par_iter_mut().for_each(|file| {
             file.globals = Vec::new();
@@ -427,6 +471,17 @@ mod tests {
         });
         assert_eq!(table[old].owner, Some(Definition { file: FileId(257), index: 4095 }));
         assert_eq!(table[new].owner, Some(Definition { file: FileId(513), index: 0 }));
+
+        // A default library can be loaded after the first C++ lookup.
+        // Extend the index without inserting old entries a second time.
+        assert!(table.mangled.get().is_none());
+        assert!(table.mangled_candidates(b"x").is_empty());
+        let first = files.len();
+        for i in first..first + 2 {
+            files.push(object(*b"?x@@3HA\0", 1));
+            table.gather(&mut files, i);
+            assert_eq!(table.mangled_candidates(b"x"), files[first].symbols);
+        }
     }
 
     #[test]

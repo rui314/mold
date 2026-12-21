@@ -126,6 +126,46 @@ impl<E: Target> Context<E> {
         })
     }
 
+    /// A weak external can have an owner without a definition of its
+    /// target. Do not let one hide a valid C++ definition.
+    pub fn is_defined(&self, id: SymbolId) -> bool {
+        self.try_canonical(id).is_some_and(|id| {
+            let sym = &self.symbols[id];
+            sym.origin != Origin::Undefined
+                && sym.owner.is_none_or(|d| self.files[d.file.index()].is_compatible::<E>())
+        })
+    }
+
+    /// A plain /entry or /export can stand for a unique C++ definition.
+    /// Do not make the undecorated name an alias in the symbol table.
+    /// Ordinary C references to that name still require a C definition.
+    pub fn find_mangled(&self, plain: SymbolId) -> Option<SymbolId> {
+        let name = self.symbols[plain].name;
+        let exact = self.is_defined(plain).then_some(plain);
+        // A fallback from /alternatename has no defining object.
+        if let Some(id) = exact
+            && (self.symbols[id].owner.is_some()
+                || !matches!(self.symbols[id].origin, Origin::Alias(_)))
+        {
+            return exact;
+        }
+        if name.starts_with(b"?") || name.contains(&b'@') {
+            return exact;
+        }
+        let mut matches =
+            self.symbols.mangled_candidates(name).iter().copied().filter(|&id| self.is_defined(id));
+        let Some(id) = matches.next() else { return exact };
+        if let Some(other) = matches.next() {
+            fatal!(
+                "cannot find unique match for symbol {}: {} and {}",
+                display(name),
+                display(self.symbols[id].name),
+                display(self.symbols[other].name)
+            );
+        }
+        Some(id)
+    }
+
     #[inline]
     pub fn canonical(&self, id: SymbolId) -> SymbolId {
         self.try_canonical(id)
@@ -165,5 +205,34 @@ impl<E: Target> Context<E> {
             Origin::Absolute(value) => Some(Address::absolute(value)),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::X86_64;
+
+    #[test]
+    fn undecorated_names() {
+        let mut ctx = Context::<X86_64>::new(Args::default());
+        let plain = ctx.symbols.intern(b"answer");
+        let cpp = ctx.symbols.intern(b"?answer@@YAHH@Z");
+        let alt = ctx.symbols.intern(b"fallback");
+        let other = ctx.symbols.intern(b"?answer@ns@@YAHH@Z");
+        let missing = ctx.symbols.intern(b"missing");
+        ctx.symbols[alt].origin = Origin::Absolute(1);
+        ctx.symbols[other].origin = Origin::Alias(missing);
+        assert_eq!(ctx.find_mangled(plain), None);
+
+        // Skip unresolved weak externals when counting overloads. An
+        // /alternatename fallback is used only in the absence of a match.
+        ctx.symbols[plain].origin = Origin::Alias(alt);
+        assert_eq!(ctx.find_mangled(plain), Some(plain));
+        ctx.symbols[cpp].origin = Origin::Absolute(2);
+        assert_eq!(ctx.find_mangled(plain), Some(cpp));
+        ctx.symbols[plain].origin = Origin::Absolute(3);
+        assert_eq!(ctx.find_mangled(plain), Some(plain));
+        assert_eq!(ctx.find_mangled(cpp), Some(cpp));
     }
 }

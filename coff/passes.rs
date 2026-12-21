@@ -401,6 +401,8 @@ struct Resolution {
     includes: Vec<SymbolId>,
     alternates: Vec<(SymbolId, SymbolId)>,
     exports: Vec<Option<SymbolId>>,
+    explicit_exports: usize,
+    undecorated: Vec<(usize, SymbolId)>,
     imports: Vec<(SymbolId, Option<SymbolId>)>,
 }
 
@@ -433,7 +435,7 @@ impl Resolution {
     }
 }
 
-fn find_roots<E: Target>(ctx: &mut Context<E>, state: &Resolution) {
+fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
     let _t = ctx.timer("find_roots");
     ctx.roots.clear();
     if !ctx.args.no_entry {
@@ -443,6 +445,21 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, state: &Resolution) {
         ctx.roots.push(id);
     }
     ctx.roots.extend_from_slice(&state.includes);
+
+    // Only /export and .def accept undecorated C++ names. A compiler's
+    // .drectve already gives the exact spelling of the symbol.
+    let count = std::mem::take(&mut state.explicit_exports);
+    for (i, &id) in state.exports[..count].iter().enumerate() {
+        if let Some(id) = id
+            && (!ctx.is_defined(id) || matches!(ctx.symbols[id].origin, Origin::Alias(_)))
+        {
+            state.undecorated.push((i, id));
+        }
+    }
+    // A later library can define the exact name, superseding a C++ match.
+    for &(i, id) in &state.undecorated {
+        state.exports[i] = Some(ctx.find_mangled(id).unwrap_or(id));
+    }
     ctx.roots.extend(state.exports.iter().flatten().copied());
 
     for id in [ctx.syms.tls_used, ctx.syms.load_config] {
@@ -608,7 +625,8 @@ fn resolve_archives<E: Target>(ctx: &mut Context<E>, reader: &mut Reader, state:
 }
 
 pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
-    let mut state = Resolution::default();
+    let mut state =
+        Resolution { explicit_exports: ctx.args.directives.exports.len(), ..Default::default() };
     let _t = ctx.timer("resolve_symbols");
 
     // Code generation changes both definitions and references. Repeat
@@ -633,7 +651,13 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     }
     eliminate_comdats(ctx);
     select_definitions(ctx, Scope::Live, &mut state);
-    find_roots(ctx, &state);
+    find_roots(ctx, &mut state);
+    for (i, plain) in state.undecorated {
+        let id = state.exports[i].unwrap();
+        if id != plain {
+            ctx.args.directives.exports[i].set_mangled(ctx.symbols[id].name);
+        }
+    }
     for (e, id) in ctx.args.directives.exports.iter_mut().zip(state.exports) {
         e.symbol = id;
     }

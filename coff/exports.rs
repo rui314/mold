@@ -86,8 +86,8 @@ impl Exports {
         // Lower the base if necessary to fit all exports below 65536.
         base = if used.is_empty() { 1 } else { base.min(u16::MAX - count + 1) };
 
-        // EXPORTAS changes the name in the PE name table, but automatic
-        // ordinals are assigned in the order of the original names.
+        // For undecorated C++ exports and EXPORTAS, link.exe orders
+        // automatic ordinals by the symbol in the import library.
         if entries.iter().any(|e| e.import_symbol.is_some()) {
             pending.par_sort_by_key(|&i| {
                 entries[i].import_symbol.as_ref().unwrap_or(&entries[i].name)
@@ -192,11 +192,12 @@ impl Exports {
             // the DLL also exports the symbol by name.
             let (name_type, hint) = if let Some(ordinal) = e.ordinal {
                 (IMPORT_ORDINAL, ordinal)
+            } else if e.undecorate {
+                (IMPORT_NAME_UNDECORATE, name_idx)
+            } else if e.import_symbol.is_some() {
+                (IMPORT_NAME_EXPORTAS, name_idx)
             } else {
-                (
-                    if e.import_symbol.is_some() { IMPORT_NAME_EXPORTAS } else { IMPORT_NAME },
-                    name_idx,
-                )
+                (IMPORT_NAME, name_idx)
             };
             if !e.noname {
                 name_idx += 1;
@@ -442,6 +443,19 @@ mod tests {
         assert!(Exports::new(b"a.dll", &[no_ordinal], 0).is_err());
         let empty = Exports::new(b"a.dll", &[], 0).unwrap();
         assert_eq!(empty.size(), 0);
+    }
+
+    #[test]
+    fn undecorated_alias() {
+        let mut alias = Export { target: "answer".into(), ..export("renamed") };
+        alias.set_mangled(b"?answer@ns@@YAHH@Z");
+        assert_eq!(alias.target, "?answer@ns@@YAHH@Z");
+        assert_eq!(alias.import_symbol.as_deref(), Some("?renamed@ns@@YAHH@Z"));
+        assert!(alias.undecorate);
+
+        // The decorated import symbol sorts before the plain C name.
+        let exports = Exports::new(b"a.dll", &[export("aaa"), alias], 0).unwrap();
+        assert_eq!(exports.ordinals, [2, 1]);
     }
 
     #[test]

@@ -77,8 +77,9 @@ pub struct Export {
     /// Filled during symbol resolution. Forwarders and standalone
     /// import libraries have no target in the current image.
     pub symbol: Option<SymbolId>,
-    /// The name to put in the import library for an EXPORTAS alias.
+    /// The symbol used by clients of an EXPORTAS or C++ export.
     pub import_symbol: Option<String>,
+    pub undecorate: bool,
     pub ordinal: Option<u16>,
     pub noname: bool,
     pub data: bool,
@@ -295,6 +296,18 @@ impl Export {
             None
         };
         Ok(Self { name: name.into(), target: target.into(), forward_to, ..Self::default() })
+    }
+
+    /// An undecorated export such as alias=foo can resolve to ?foo@@YAHH@Z.
+    /// The DLL exports alias, but C++ clients refer to ?alias@@YAHH@Z.
+    pub fn set_mangled(&mut self, decorated: &[u8]) {
+        let symbol = std::str::from_utf8(decorated)
+            .unwrap_or_else(|_| fatal!("invalid UTF-8 in C++ export: {}", display(decorated)));
+        let Some((_, suffix)) = symbol.split_once('@') else { return };
+        let name = self.import_symbol.as_deref().unwrap_or(&self.name);
+        self.undecorate = self.import_symbol.is_none();
+        self.import_symbol = Some(format!("?{name}@{suffix}"));
+        self.target = symbol.into();
     }
 
     fn attribute(&mut self, s: &str) -> Result<()> {
