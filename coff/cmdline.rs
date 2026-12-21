@@ -27,8 +27,8 @@ const HELP: &str = "Usage: mold-link [options] file...
   /dll                         Create a DLL
   /noentry                     Create a DLL without an entry point
   /export:NAME[=SYMBOL]        Export a symbol
-  /def:FILE                    Read a module-definition file (write only an
-                               import library if there are no other inputs)
+  /def:FILE                    Read a module-definition file (use /lib to
+                               write only an import library)
   /implib:FILE                 Write the import library to FILE
   /noimplib                    Suppress import library generation
   /delayload:DLL               Resolve imports from DLL on first use
@@ -777,9 +777,12 @@ impl Args {
         if (opts.thin || opts.empty) && !opts.lib {
             return Err("/llvmlibthin and /llvmlibempty require /lib".into());
         }
+        // A DLL consisting solely of forwarded exports needs no object
+        // files. A bare /def or /lib /def still requests an import library.
+        let no_entry_dll = self.dll && self.no_entry && !opts.lib;
         if let Some(path) = self.def.clone() {
             def::read(&path, self)?;
-            if self.inputs.is_empty() {
+            if self.inputs.is_empty() && !no_entry_dll {
                 return self.import_library(&path);
             }
         }
@@ -808,12 +811,13 @@ impl Args {
         self.ts_aware = opts.ts_aware.unwrap_or(!self.dll);
         self.gc = opts.gc.unwrap_or(!self.debug || opts.profile);
         self.icf = opts.icf.unwrap_or(self.gc && !opts.profile);
-        if self.inputs.is_empty() {
+        if self.inputs.is_empty() && (!no_entry_dll || self.directives.exports.is_empty()) {
             return Err("no input files".into());
         }
         if self.output.as_os_str().is_empty() {
-            let Some(first) = self.inputs[0].file_name() else {
-                return Err("cannot infer output filename".into());
+            let input = self.inputs.first().or(self.def.as_ref());
+            let Some(first) = input.and_then(|p| p.file_name()) else {
+                return Err("cannot infer output filename, specify /out".into());
             };
             self.output = Path::new(first).with_extension(if self.dll { "dll" } else { "exe" });
         }
@@ -1134,6 +1138,15 @@ mod tests {
         assert!(options(&["/lib", "/dll", "a.obj"]).is_err());
         assert!(options(&["/lib", "/llvmlibempty", "/out:test.lib"]).is_ok());
         assert!(options(&["/lib", "/llvmlibempty"]).is_err());
+    }
+
+    #[test]
+    fn forwarder_without_objects() {
+        let export = "/export:run=source.start";
+        let args = options(&["/dll", "/noentry", export, "/out:relay.dll"]).unwrap();
+        assert_eq!(args.output_kind, OutputKind::Image);
+        assert!(options(&["/dll", "/noentry", export]).unwrap_err().contains("/out"));
+        assert!(options(&["/dll", "/noentry", "/out:empty.dll"]).is_err());
     }
 
     #[test]
