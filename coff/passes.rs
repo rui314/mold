@@ -383,9 +383,21 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
                 a
             });
     }
+    // A short import has no outgoing references. Defer its extraction
+    // until we have seen the definitions in every newly selected object.
+    // For instance, an earlier import library may offer f, but an object
+    // loaded for g in the same parallel walk can also define f. Committing
+    // the import now would leave an unwanted DLL dependency under /opt:noref.
+    let extract_imports = !ctx.files.iter().zip(&live).any(|(file, marked)| {
+        !file.alive && !matches!(file.kind, FileKind::Import(_)) && marked.load(Relaxed)
+    });
+
     let mut more = false;
     for (file, alive) in ctx.files.iter_mut().zip(live) {
         if !file.alive && alive.into_inner() {
+            if !extract_imports && matches!(file.kind, FileKind::Import(_)) {
+                continue;
+            }
             file.check_machine::<E>().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
             file.alive = true;
             more = true;
