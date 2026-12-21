@@ -170,32 +170,45 @@ impl<'a> Server<'a> {
         Ok(())
     }
 
-    fn load(&self, table: &Interner) -> Result<Source, String> {
-        let mut mismatch = None;
+    // A moved object or archive can have a valid PDB next to it while
+    // a new build is still writing the file at the original path. Use
+    // only the info stream to select a file before interning any types.
+    fn find(&self) -> Result<&'static [u8], String> {
+        let mut error = None;
         for path in &self.paths {
             if !path.is_file() {
                 continue;
             }
             let Some(file) = MappedFile::open(path) else { continue };
-            let info = read_stream(file.data(), 1)?;
-            if info.len() < 28 || info[12..28] != self.guid || read_ul32(&info[8..]) < self.age {
-                mismatch = Some(format!("{} does not match the object file", path.display()));
-                continue;
+            let info = match read_stream(file.data(), 1) {
+                Ok(info) => info,
+                Err(e) => {
+                    error = Some(format!("{}: {e}", path.display()));
+                    continue;
+                }
+            };
+            if info.len() >= 28 && info[12..28] == self.guid && read_ul32(&info[8..]) >= self.age {
+                return Ok(file.data());
             }
-            let mut source = Source::default();
-            // The MSF reader gathers pages into a contiguous buffer.
-            // Release the TPI copy before loading the IPI stream.
-            source.read_stream(&read_stream(file.data(), 2)?, table)?;
-            source.indices.first_id = Some(source.indices.slots.len());
-            // Some older compiler PDBs have only a type stream.
-            if let Ok(ipi) = read_stream(file.data(), 4)
-                && !ipi.is_empty()
-            {
-                source.read_stream(&ipi, table)?;
-            }
-            return Ok(source);
+            error = Some(format!("{} does not match the object file", path.display()));
         }
-        Err(mismatch.unwrap_or_else(|| format!("{} not found", display(self.name))))
+        Err(error.unwrap_or_else(|| format!("{} not found", display(self.name))))
+    }
+
+    fn load(&self, table: &Interner) -> Result<Source, String> {
+        let data = self.find()?;
+        let mut source = Source::default();
+        // The MSF reader gathers pages into a contiguous buffer.
+        // Release the TPI copy before loading the IPI stream.
+        source.read_stream(&read_stream(data, 2)?, table)?;
+        source.indices.first_id = Some(source.indices.slots.len());
+        // Some older compiler PDBs have only a type stream.
+        if let Ok(ipi) = read_stream(data, 4)
+            && !ipi.is_empty()
+        {
+            source.read_stream(&ipi, table)?;
+        }
+        Ok(source)
     }
 }
 
