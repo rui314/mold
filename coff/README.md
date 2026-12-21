@@ -1,31 +1,133 @@
-# PE/COFF linker
+# Linking Windows programs with mold
 
-The first target is x86-64 Windows with the MSVC ABI. The driver accepts
-the link.exe command line. Invoke it as `mold-link.exe`, `link.exe` or
-`mold --coff`. The Cargo feature is `coff-x86_64`.
+The PE/COFF linker targets x86-64 Windows and the MSVC ABI. It is included
+in the default build. Run the following commands in a Developer PowerShell
+with the x64 compiler and Windows SDK on the search path.
 
-## Design
+```powershell
+cargo build --locked --release -p mold
+$mold = (Resolve-Path .\target\release\mold.exe).Path
+& $mold --coff /?
+```
 
-As in mold's ELF linker, the driver runs one pass at a time. Within a
-pass, files, symbols and sections are processed in parallel. Input order
-decides ties, independently of the order in which workers finish.
+You can pass object files and libraries to mold just as you would to
+link.exe. For example, the following program uses the dynamic CRT and
+produces a PDB containing the debug information from the object file.
 
-The archive reader sees ordinary objects, short import records and LLVM
-bitcode as distinct kinds of member. The linker gathers symbol names
-before choosing definitions and following references from the roots.
-Only a live member can contribute linker directives. A default library
-can introduce more directives, so input discovery can take several rounds.
-The linker synthesizes the import tables and thunks for short imports.
+```powershell
+@'
+#include <stdio.h>
+int main(void) { puts("Hello, world!"); }
+'@ | Set-Content -Encoding ASCII hello.c
 
-CodeView and PDB generation are part of a full link. Incremental linking,
-incremental PDB updates and ARM64 are outside the initial scope.
+cl.exe /nologo /c /MD /Z7 hello.c
+& $mold --coff /out:hello.exe /debug hello.obj
+.\hello.exe
+```
 
-## Validation plan
+The driver also selects PE/COFF when invoked as `mold-link.exe` or
+`link.exe`. This lets you select it for a single build without changing
+the system toolchain. To use it for the final link of a Rust binary, run
+the following in the binary's Cargo project.
 
-* Build the first COFF-enabled executable with the system toolchain.
-* Use that executable to link mold on Windows, then use the result to
-  link it again. Verify both generations by running real linker jobs.
-* Test PDB symbol and source lookup and cross-module optimization of
-  LLVM bitcode independently of the self-link.
-* Run the COFF integration tests with MSVC and test cross-linking on Linux.
-  Keep the existing ELF and Mach-O tests passing.
+```powershell
+$link = Join-Path (Split-Path $mold) 'mold-link.exe'
+Copy-Item $mold $link
+cargo rustc -- -C "linker=$link" -C linker-flavor=msvc
+```
+
+## Libraries
+
+Use `/dll` to build a DLL. mold writes its import library alongside the
+DLL unless you specify `/implib:FILE` or `/noimplib`. A module definition
+file by itself, as in `mold --coff /def:example.def /out:example.lib`,
+produces just an import library.
+
+To create a static library, use
+`mold --coff /lib /out:example.lib a.obj b.obj`. Adding `/llvmlibthin`
+creates a thin archive that refers to the object files by path. Keep
+those files in place when linking a client.
+
+## Debug information and LTO
+
+`/debug` writes a complete PDB. mold reads CodeView records from objects
+compiled with `/Z7` and from the compiler PDBs referenced by `/Zi` objects.
+Keep those compiler PDBs available until the link finishes. `/pdb:FILE`
+chooses the output file and `/pdbaltpath:%_PDB%` records just its basename
+in the executable.
+
+For LLVM Full LTO or ThinLTO, put the compiler's LLVM bin directory on
+`PATH` or set `MOLD_LTO_LIBRARY` to the full path of `LTO.dll`. This is
+particularly important when linking Rust and Clang bitcode from different
+toolchain installations. The LLVM library must understand the bitcode
+written by both compilers. For example, to use ThinLTO for the C program
+above, run
+
+```powershell
+clang-cl.exe /nologo /c /MD /O2 /clang:-flto=thin hello.c
+& $mold --coff /out:hello.exe hello.obj
+.\hello.exe
+```
+
+mold recognizes LLVM bitcode in ordinary inputs and archive members.
+LLVM optimizes selected modules and returns native objects to mold. mold
+performs symbol resolution, layout and relocation and writes the final
+image. Microsoft's proprietary `/GL` intermediate representation is
+outside the scope of this linker.
+
+## Tests
+
+The native tests in [tests/coff](../tests/coff) compile, link and run
+programs under Windows. Each PowerShell script covers one feature or
+regression. The Cargo test runner supplies a private working directory,
+runs the scripts in parallel and reports failures. Pass a name after
+`--` to select a subset. The DIA SDK and LLVM tools enable additional
+debugger and LTO checks.
+
+```powershell
+cargo test --locked -p mold-coff --lib
+cargo test --locked -p mold --test integration
+cargo test --locked -p mold --test integration -- delay-load
+.\tests\coff-self-link.ps1 -Release -AllTargets
+```
+
+[The self-link test](../tests/coff-self-link.ps1) builds a first linker
+with the host toolchain. It then tells rustc to use that executable to
+link mold, repeats the link with the result, and uses the third generation
+to link and run a new Rust program. Each link uses a fresh, absolute
+linker path and a distinct map file. Omitting `-AllTargets` restricts
+the build to the x86-64 ELF, Mach-O and PE/COFF backends.
+
+## Implementation
+
+Like the ELF linker, the COFF driver runs a sequence of parallel passes.
+Input order breaks ties independently of the order in which workers finish.
+
+* Read object and archive member symbol tables in parallel. Group names
+  by hash so that a single worker can intern all occurrences of a name
+  and select its definition without a per-symbol lock.
+* Start from explicit inputs, the entry point, exports and `/include`
+  symbols. Follow references to archive members. Only selected members
+  can contribute directives such as `/defaultlib`. Repeat when a new
+  library or an LTO result makes more definitions available.
+* Treat short import records as declarations of symbols supplied by a DLL.
+  Defer their selection until the ordinary archive members are known.
+  Synthesize the import directory, address tables and thunks directly.
+* Select COMDATs and their associated sections. Trace live relocations
+  with worker-local stacks and fold identical sections by refining
+  equivalence classes. Keep the compiler's unwind records with the
+  code they describe.
+* Order section contributions by name, including the suffix after `$`.
+  Assign file offsets and virtual addresses, then apply relocations and
+  write the PE image. Build PDB streams from the selected objects and
+  use the same identifier in the PDB and the image's CodeView record.
+
+`/threads:N` controls parallelism. `/time` reports the cost of each
+pass and `/verbose` shows which archive members were selected.
+
+## Scope
+
+Every invocation performs a full link, even when a build system passes
+`/incremental`. PDBs are rebuilt in full. ARM64 and 32-bit PE targets
+are unsupported. The command line covers a subset of link.exe options.
+`/manifestinput` uses the Windows SDK's `mt.exe` to merge XML manifests.

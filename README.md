@@ -17,6 +17,9 @@ internally by many companies.
 mold supports x86-64, i386, ARM 32/64, RISC-V 32/64, PowerPC 32/64, s390x,
 LoongArch 32/64, SPARC64, m68k, and SH-4.
 
+For x86-64 Windows programs built with the MSVC toolchain, see
+[Linking Windows programs with mold](coff/README.md).
+
 ## Why does linking speed matter?
 
 If you are using a compiled language such as C, C++, or Rust, a build consists
