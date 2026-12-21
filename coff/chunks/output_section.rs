@@ -239,11 +239,87 @@ fn assign_offsets(members: &mut [Member]) -> u32 {
     offset
 }
 
+// A large C++ link has millions of sections but few distinct section
+// names. Bin a range of files at a time in parallel. Sorting only these
+// bins avoids a comparison sort of all input sections.
+fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
+    // Skip runs of import library members before dividing up the work.
+    // A single LTO object can contain much of the program, so also split
+    // large objects into ranges of sections.
+    const BLOCK: usize = 4096;
+    let ranges: Vec<_> = ctx
+        .files
+        .par_iter()
+        .enumerate()
+        .filter(|(_, f)| f.alive)
+        .flat_map_iter(|(i, file)| {
+            file.sections
+                .chunks(BLOCK)
+                .enumerate()
+                .map(move |(j, secs)| (FileId(i as u32), j * BLOCK, secs))
+        })
+        .collect();
+    let mut parts: Vec<_> = ranges
+        .into_par_iter()
+        .fold(HashMap::new, |mut groups, (file, start, secs)| {
+            for (i, sec) in secs.iter().enumerate() {
+                if !sec.is_output() {
+                    continue;
+                }
+                let out = groups
+                    .entry(sec.name)
+                    .or_insert_with(|| OutputSection::new(name_without_suffix(sec.name)));
+                let flags = match out.name.as_slice() {
+                    b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
+                    _ => sec.flags(),
+                };
+                // RUNTIME_FUNCTION records must be consecutive even if
+                // an input requests stronger alignment.
+                let align = if out.name == b".pdata" { 4 } else { sec.align };
+                let id = SectionId::new(file, start + i);
+                out.push(Piece::Input(id), sec.size(), align, flags);
+            }
+            groups
+        })
+        .flat_map_iter(|groups| groups)
+        .collect();
+
+    // Rayon preserves the order of input ranges and each range has only
+    // one bin per full name. A stable sort therefore gives us the order
+    // of '$' suffixes, with input order breaking ties.
+    parts.par_sort_by_key(|p| p.0);
+    let mut indices = HashMap::new();
+    let mut sections = Vec::new();
+    for (name, part) in parts {
+        let base = name_without_suffix(name);
+        let index = *indices.entry(base).or_insert_with(|| {
+            sections.push(Vec::new());
+            sections.len() - 1
+        });
+        sections[index].push(part);
+    }
+    sections
+        .into_par_iter()
+        .map(|parts| {
+            let mut iter = parts.into_iter();
+            let mut out = iter.next().unwrap();
+            let mut flags = out.hdr.characteristics.get();
+            out.members.reserve(iter.as_slice().iter().map(|p| p.members.len()).sum());
+            for mut part in iter {
+                flags |= part.hdr.characteristics.get();
+                out.members.append(&mut part.members);
+            }
+            out.hdr.characteristics.set(flags);
+            out
+        })
+        .collect()
+}
+
 impl Layout {
     pub fn new<E: Target>(ctx: &Context<E>) -> Self {
         let _t = ctx.timers.start("bin_sections");
         let mut layout = Self {
-            sections: vec![],
+            sections: bin_sections(ctx),
             locations: [Location::default(); ChunkId::Reloc as usize + 1],
             headers_size: 0,
             file_size: 0,
@@ -251,45 +327,8 @@ impl Layout {
             tls_alignment: 1,
             pdata: Location::default(),
         };
-        // Sort by the entire input section name, including the part
-        // after '$'. Input order breaks ties.
-        let mut members: Vec<_> = ctx
-            .files
-            .par_iter()
-            .enumerate()
-            .filter(|(_, f)| f.alive)
-            .flat_map_iter(|(i, file)| {
-                file.sections
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.is_output())
-                    .map(move |(j, sec)| (sec.name, SectionId::new(FileId(i as u32), j)))
-            })
-            .collect();
-        members.par_sort_unstable();
-        let mut indices = HashMap::new();
-        for group in members.chunk_by(|a, b| a.0 == b.0) {
-            let name = group[0].0;
-            let base = name_without_suffix(name);
-            let index = *indices.entry(base).or_insert_with(|| {
-                layout.sections.push(OutputSection::new(base));
-                layout.sections.len() - 1
-            });
-            let out = &mut layout.sections[index];
-            for &(_, id) in group {
-                let sec = ctx.section(id);
-                if base == b".tls" {
-                    layout.tls_alignment = layout.tls_alignment.max(sec.align);
-                }
-                let flags = match base {
-                    b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
-                    _ => sec.flags(),
-                };
-                // x64 RUNTIME_FUNCTION records are consecutive 12-byte
-                // entries, even when an input requests stronger alignment.
-                let align = if base == b".pdata" { 4 } else { sec.align };
-                out.push(Piece::Input(id), sec.size(), align, flags);
-            }
+        if let Some(tls) = layout.sections.iter().find(|o| o.name == b".tls") {
+            layout.tls_alignment = tls.members.iter().map(|m| m.align).max().unwrap_or(1);
         }
         for (id, sym) in ctx.symbols.iter() {
             match sym.origin {
@@ -460,6 +499,59 @@ mod tests {
         let mut args = Args::default();
         args.directives.merges.push((".rdata".into(), ".bss".into()));
         assert_eq!(output_name(&args, b".xdata"), b".data");
+    }
+
+    #[test]
+    fn bin_order_and_addresses() {
+        use crate::arch::X86_64;
+        use crate::input_files::{Input, InputFile};
+
+        // Equal names must stay in input order, even within a file or
+        // across a worker boundary. Place .pdata in the same section.
+        let names = [*b".rdata$Z", *b".pdata$A", *b".rdata$A", *b".rdata$A"];
+        let header = FileHeader {
+            machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+            num_sections: U16::new(names.len() as u16),
+            ..Default::default()
+        };
+        let mut buf = header.as_bytes().to_vec();
+        let offset = buf.len() + names.len() * size_of::<SectionHeader>();
+        for name in names {
+            let hdr = SectionHeader {
+                name,
+                size: U32::new(12),
+                data_offset: U32::new(offset as u32),
+                characteristics: U32::new(RDATA | IMAGE_SCN_ALIGN_4BYTES),
+                ..Default::default()
+            };
+            buf.extend_from_slice(hdr.as_bytes());
+        }
+        buf.extend_from_slice(&[0; 12]);
+        let input =
+            Input { name: b"test.obj", archive: None, data: mold_common::mem::leak_bytes(buf) };
+        let mut args = Args { section_align: 4096, file_align: 512, ..Args::default() };
+        args.directives.merges.push((".pdata".into(), ".rdata".into()));
+        let mut ctx = Context::<X86_64>::new(args);
+        let n = 129;
+        for _ in 0..n {
+            let mut file = InputFile::parse::<X86_64>(input, false).unwrap();
+            file.parse_sections().unwrap();
+            for sec in &file.sections {
+                sec.live.store(true, Relaxed);
+            }
+            ctx.files.push(file);
+        }
+
+        let mut layout = Layout::new(&ctx);
+        layout.add_chunk(ChunkId::DelayPdata, b".pdata", 12, 4, RDATA);
+        layout.assign_addresses(&mut ctx);
+        assert_eq!(layout.pdata.size, 12 * (n + 1));
+        for (i, file) in (0..n).zip(&ctx.files) {
+            let order = [3 * n + 1 + i, i, n + 1 + 2 * i, n + 2 + 2 * i];
+            for (sec, index) in file.sections.iter().zip(order) {
+                assert_eq!(sec.addr.unwrap().offset, index * 12);
+            }
+        }
     }
 
     #[test]
