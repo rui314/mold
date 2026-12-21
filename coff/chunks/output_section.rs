@@ -69,6 +69,7 @@ pub struct Member {
     align: u32,
     pub code: bool,
     pub uninitialized: bool,
+    pdata: bool,
 }
 
 pub struct OutputSection {
@@ -154,7 +155,8 @@ impl OutputSection {
         self.hdr.characteristics.set(self.hdr.characteristics.get() | flags);
         let code = flags & IMAGE_SCN_CNT_CODE != 0;
         let uninitialized = flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0;
-        self.members.push(Member { piece, size, offset: 0, align, code, uninitialized });
+        let pdata = self.name == b".pdata";
+        self.members.push(Member { piece, size, offset: 0, align, code, uninitialized, pdata });
     }
 
     fn compute_size(&mut self, args: &Args) {
@@ -315,6 +317,22 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
         .collect()
 }
 
+impl Location {
+    fn append_pdata(&mut self, loc: Location) {
+        if loc.size == 0 {
+            return;
+        }
+        if self.size == 0 {
+            *self = loc;
+            return;
+        }
+        if add(self.addr.rva, self.size) != loc.addr.rva {
+            fatal!("non-contiguous .pdata records");
+        }
+        self.size = add(self.size, loc.size);
+    }
+}
+
 impl Layout {
     pub fn new<E: Target>(ctx: &Context<E>) -> Self {
         let _t = ctx.timers.start("bin_sections");
@@ -409,46 +427,19 @@ impl Layout {
         self.headers_size = align_to(header_size(self.sections.len() + 1), ctx.args.file_align);
         self.file_size = self.headers_size;
         self.image_size = align_to(self.headers_size, ctx.args.section_align);
-        for (i, out) in self.sections.iter_mut().enumerate() {
-            let section = i as u16 + 1;
+        for out in &mut self.sections {
             out.hdr.virtual_address.set(self.image_size);
             if out.hdr.size.get() != 0 {
                 out.hdr.data_offset.set(self.file_size);
             }
-            for m in &out.members {
-                let addr =
-                    Address { rva: add(self.image_size, m.offset), section, offset: m.offset };
-                let loc =
-                    Location { addr, file_offset: add(self.file_size, m.offset), size: m.size };
-                let pdata = match m.piece {
-                    Piece::Input(id) => {
-                        let sec = ctx.section_mut(id);
-                        sec.addr = Some(addr);
-                        name_without_suffix(sec.name) == b".pdata"
-                    }
-                    Piece::Common(id) | Piece::LocalImport(id) => {
-                        ctx.symbols[id].addr = Some(addr);
-                        false
-                    }
-                    Piece::Synthetic(id) => {
-                        self.locations[id as usize] = loc;
-                        id == ChunkId::DelayPdata
-                    }
-                };
-                if pdata && loc.size > 0 {
-                    if self.pdata.size == 0 {
-                        self.pdata = loc;
-                    } else {
-                        if add(self.pdata.addr.rva, self.pdata.size) != addr.rva {
-                            fatal!("non-contiguous .pdata records");
-                        }
-                        self.pdata.size = add(self.pdata.size, loc.size);
-                    }
-                }
-            }
             self.file_size = add(self.file_size, out.hdr.size.get());
             self.image_size =
                 align_to(add(self.image_size, out.hdr.virtual_size.get()), ctx.args.section_align);
+        }
+        self.assign_members(ctx);
+
+        if !ctx.args.icf {
+            return;
         }
         // ICF points every loser directly at its representative.
         let replacements: Vec<_> = ctx
@@ -464,6 +455,67 @@ impl Layout {
         for (from, to) in replacements {
             ctx.section_mut(from).addr = ctx.section(to).addr;
         }
+    }
+
+    fn assign_members<E: Target>(&mut self, ctx: &mut Context<E>) {
+        // Within a section of a given name, input order is preserved.
+        // Group runs of members by ranges of files so that each worker
+        // owns the sections whose addresses it writes.
+        const BLOCK: usize = 64;
+        let block = |m: &Member| match m.piece {
+            Piece::Input(id) => Some(id.file.index() / BLOCK),
+            _ => None,
+        };
+        let mut bins = vec![Vec::new(); ctx.files.len().div_ceil(BLOCK)];
+        for (i, out) in self.sections.iter().enumerate() {
+            let base =
+                Address { rva: out.hdr.virtual_address.get(), section: i as u16 + 1, offset: 0 };
+            for group in out.members.chunk_by(|a, b| a.pdata == b.pdata && block(a) == block(b)) {
+                if let Some(index) = block(&group[0]) {
+                    bins[index].push((base, group));
+                    // Only the exception directory and synthetic pieces
+                    // need their locations recorded in the layout itself.
+                    if !group[0].pdata {
+                        continue;
+                    }
+                }
+                for m in group {
+                    let addr = base.plus(m.offset);
+                    let loc = Location {
+                        addr,
+                        file_offset: add(out.hdr.data_offset.get(), m.offset),
+                        size: m.size,
+                    };
+                    match m.piece {
+                        Piece::Input(_) => (),
+                        Piece::Common(id) | Piece::LocalImport(id) => {
+                            ctx.symbols[id].addr = Some(addr)
+                        }
+                        Piece::Synthetic(id) => self.locations[id as usize] = loc,
+                    }
+                    if m.pdata {
+                        self.pdata.append_pdata(loc);
+                    }
+                }
+            }
+        }
+        // Drop empty ranges before splitting the work. Most files in
+        // large import libraries contribute no input sections.
+        let ranges: Vec<_> = ctx
+            .files
+            .chunks_mut(BLOCK)
+            .zip(bins)
+            .filter(|(_, groups)| !groups.is_empty())
+            .collect();
+        ranges.into_par_iter().for_each(|(files, groups)| {
+            for (base, group) in groups {
+                for m in group {
+                    let Piece::Input(id) = m.piece else { unreachable!() };
+                    let file = &mut files[id.file.index() % BLOCK];
+                    file.sections[id.index as usize].addr = Some(base.plus(m.offset));
+                }
+            }
+        });
     }
 
     pub fn add_relocs(&mut self, args: &Args, size: u32) {
