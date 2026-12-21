@@ -31,7 +31,9 @@ use crate::input_files::{
     DataBlob, FileId, ObjcImageInfo, ObjectOrigin, SymbolSlots, add_synthetic_section,
 };
 use crate::input_files::{is_class_or_protocol_ref_name, standard_section_flags};
-use crate::input_sections::{InputSection, InputSectionId, NO_REPLACEMENT, RelocTarget};
+use crate::input_sections::{
+    InputSection, InputSectionId, InputSections, NO_REPLACEMENT, RelocTarget,
+};
 use crate::macho::*;
 use crate::mapped_file::MappedFile;
 use crate::symbol::{NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId};
@@ -1546,20 +1548,64 @@ pub fn force_symbol_weakness<E: Target>(ctx: &mut Context<E>) {
 /// unwind info and data-in-code go with it (see
 /// ObjectFile::weak_def_losers for the copies that stay).
 pub fn coalesce_weak_defs<E: Target>(ctx: &mut Context<E>) {
-    // A C++ debug link has millions of weak-def MachSyms (every inline
-    // and template instance), so the losing copies are found in
-    // parallel, object by object. A later loser may resolve through an
-    // earlier one, so the replacements are made serially, in object
-    // order.
-    let losers: Vec<Vec<(usize, usize)>> =
+    let losers: Vec<Vec<(u32, u32)>> =
         ctx.objs.par_iter().enumerate().map(|(i, obj)| obj.weak_def_losers(ctx, i)).collect();
+
+    // A C++ debug link can discard millions of template instantiations.
+    // For sparse replacements, avoid building a table for all subsections.
+    let count: usize = losers.iter().map(Vec::len).sum();
+    if count > ctx.isecs.len() / 8 && redirect_weak_defs(&mut ctx.isecs, &losers) {
+        return;
+    }
+
+    // A later pair can refer to the winner of an earlier one. Follow
+    // the redirects in object and symbol order in that case.
     for (loser, winner) in losers.into_iter().flatten() {
-        let winner = ctx.isecs.resolve(winner);
-        let loser = ctx.isecs.resolve(loser);
-        if loser != winner && ctx.isecs[loser].replacement == NO_REPLACEMENT {
+        let winner = ctx.isecs.resolve(winner as usize);
+        let loser = ctx.isecs.resolve(loser as usize);
+        if loser != winner {
             ctx.isecs[loser].replacement = winner as u32;
         }
     }
+}
+
+/// Apply the redirects in parallel if every loser has a single winner
+/// and no winner is itself a loser. Otherwise leave the subsections
+/// untouched so the caller can resolve the pairs in input order.
+fn redirect_weak_defs(isecs: &mut InputSections, losers: &[Vec<(u32, u32)>]) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let targets: Vec<_> =
+        (0..isecs.len()).into_par_iter().map(|_| AtomicU32::new(NO_REPLACEMENT)).collect();
+    let conflict = losers.par_iter().any(|pairs| {
+        pairs.iter().any(|&(loser, winner)| {
+            let loser = isecs.resolve(loser as usize);
+            let winner = isecs.resolve(winner as usize);
+            if loser == winner {
+                return false;
+            }
+            let old = targets[loser].swap(winner as u32, Ordering::Relaxed);
+            old != NO_REPLACEMENT && old != winner as u32
+        })
+    });
+    if conflict {
+        return false;
+    }
+    let chain = targets.par_iter().any(|target| {
+        let winner = target.load(Ordering::Relaxed);
+        winner != NO_REPLACEMENT
+            && targets[winner as usize].load(Ordering::Relaxed) != NO_REPLACEMENT
+    });
+    if chain {
+        return false;
+    }
+    isecs.par_iter_mut().zip(targets).for_each(|(isec, target)| {
+        let winner = target.into_inner();
+        if winner != NO_REPLACEMENT {
+            isec.replacement = winner;
+        }
+    });
+    true
 }
 
 /// Reports the symbols live objects define strongly more than once,
@@ -5637,4 +5683,25 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
             rayon::current_num_threads(),
         );
     }
+}
+
+#[test]
+fn weak_redirects_commit_only_independent_pairs() {
+    let mut isecs = InputSections::default();
+    for _ in 0..6 {
+        isecs.push(InputSection::new(0, 1, 0, 1, &[]));
+    }
+    isecs[0u32].replacement = 1;
+    let snapshot = |v: &InputSections| v.iter().map(|s| s.replacement).collect::<Vec<_>>();
+    let before = snapshot(&isecs);
+    // Conflicts and chains need the ordered fallback. Neither may
+    // leave a partial redirect behind, even on an unrelated member.
+    for pair in [(1, 3), (2, 3), (2, 0)] {
+        assert!(!redirect_weak_defs(&mut isecs, &[vec![(0, 2), (4, 5)], vec![pair]]));
+        assert_eq!(snapshot(&isecs), before);
+    }
+    assert!(redirect_weak_defs(&mut isecs, &[vec![(0, 2), (4, 5)], vec![(1, 2), (3, 2)]]));
+    assert_eq!(isecs.resolve(0), 2);
+    assert_eq!(isecs.resolve(3), 2);
+    assert_eq!(isecs.resolve(4), 5);
 }

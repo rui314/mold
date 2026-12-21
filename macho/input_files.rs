@@ -4283,11 +4283,7 @@ impl ObjectFile {
     /// subsections. Keep the losing copy if another label needs its
     /// bytes, including one marking the end of an array in an object
     /// without subsections-via-symbols.
-    pub fn weak_def_losers<E: Target>(
-        &self,
-        ctx: &Context<E>,
-        obj_idx: usize,
-    ) -> Vec<(usize, usize)> {
+    pub fn weak_def_losers<E: Target>(&self, ctx: &Context<E>, obj_idx: usize) -> Vec<(u32, u32)> {
         let mut out = Vec::new();
         if !self.is_reachable {
             return out;
@@ -4308,7 +4304,7 @@ impl ObjectFile {
                 && sym.value == 0
                 && !ctx.isecs[loser].has_offset_label()
             {
-                out.push((loser as usize, winner as usize));
+                out.push((loser, winner));
             }
         }
         out
