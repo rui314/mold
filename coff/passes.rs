@@ -31,16 +31,21 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
     // Prefer every compatible definition. Keep the others as a last
     // resort so we can name the offending object if it is needed.
     if !file.is_compatible::<E>() {
-        return (8, 0);
+        return (7, 0);
     }
     let lazy = !file.alive && !file.replaced;
     match def.kind(files) {
         // The optimized object wins over its own bitcode input. An
         // internalized definition still beats an unselected member.
         Kind::Bitcode | Kind::WeakBitcode if file.replaced => (1, 1),
-        Kind::Weak(..) => (if lazy { 7 } else { 6 }, 0),
-        Kind::Common(size) => (if lazy { 5 } else { 4 }, !size),
-        Kind::WeakBitcode => (if lazy { 3 } else { 1 }, 0),
+        // The first library that supplies the name wins, even if its
+        // definition is weak. A strong definition can still override
+        // it when the defining object is selected for another reason.
+        Kind::WeakBitcode | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => {
+            (if lazy { 2 } else { 1 }, 0)
+        }
+        Kind::Common(size) => (if lazy { 4 } else { 3 }, !size),
+        Kind::Weak(..) => (if lazy { 6 } else { 5 }, 0),
         _ => (if lazy { 2 } else { 0 }, 0),
     }
 }
