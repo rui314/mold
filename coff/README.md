@@ -120,12 +120,15 @@ programs under Windows. Each PowerShell script covers one feature or
 regression. The Cargo test runner supplies a private working directory,
 runs the scripts in parallel and reports failures. Pass a name after
 `--` to select a subset. The DIA SDK and LLVM tools enable additional
-debugger and LTO checks.
+debugger and LTO checks. With Debugging Tools for Windows installed,
+the CDB test sets a source breakpoint in a running program, reads a
+local variable and checks the call stack using only the linked PDB.
 
 ```powershell
 cargo test --locked -p mold-coff --lib
 cargo test --locked -p mold --test integration
 cargo test --locked -p mold --test integration -- delay-load
+cargo test --locked -p mold --test integration -- cdb
 .\tests\coff-self-link.ps1 -Release -AllTargets
 ```
 
