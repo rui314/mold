@@ -325,6 +325,7 @@ pub(super) fn read(path: &str, data: &[u8]) -> Result<(&'static [u8], Module), S
                     continue; // LTO_SYMBOL_SCOPE_INTERNAL
                 }
                 let kind = match attr & 0x700 {
+                    0x100 if attr & 0x4000 != 0 => Kind::Weak, // LTO_SYMBOL_COMDAT
                     0x100 => Kind::Defined,
                     // The legacy API only reports the alignment. After
                     // codegen, the COFF symbol supplies the exact size.

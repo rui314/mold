@@ -225,26 +225,62 @@ impl Reader {
         ctx.symbols.gather(&mut ctx.files, first);
     }
 
+    // Check both input orders before LLVM can internalize a strong
+    // definition or choose a prevailing copy. Leave native-only
+    // duplicates to the usual check after COMDAT selection.
+    fn check_lto_definitions<E: Target>(&mut self, ctx: &Context<E>) -> bool {
+        let overrides: Vec<_> = ctx
+            .files
+            .par_iter()
+            .enumerate()
+            .filter(|(i, file)| {
+                let selected =
+                    file.alive || file.replaced && matches!(file.kind, FileKind::Bitcode(_));
+                selected && !self.lto_objects.contains(i)
+            })
+            .flat_map_iter(|(i, file)| {
+                let mut overrides = Vec::new();
+                for g in &file.globals {
+                    if !matches!(
+                        g.kind,
+                        Kind::Bitcode | Kind::WeakBitcode | Kind::Defined(..) | Kind::Absolute(_)
+                    ) {
+                        continue;
+                    }
+                    let sym = &ctx.symbols[g.id];
+                    let Some(def) = sym.owner else { continue };
+                    let j = def.file.index();
+                    if i == j || self.lto_objects.contains(&j) {
+                        continue;
+                    }
+                    match (g.kind, def.kind(&ctx.files)) {
+                        (Kind::Bitcode, Kind::Bitcode | Kind::Defined(..) | Kind::Absolute(_))
+                        | (Kind::Defined(..) | Kind::Absolute(_), Kind::Bitcode) => {
+                            sym.report_duplicate(&ctx.files[j], file);
+                        }
+                        // Preserve an overridden weak definition so LLVM cannot
+                        // internalize it and inline the wrong implementation.
+                        (Kind::WeakBitcode, kind) if kind != Kind::WeakBitcode => {
+                            overrides.push(g.name);
+                        }
+                        _ => (),
+                    }
+                }
+                overrides
+            })
+            .collect();
+        mold_common::error::checkpoint();
+        let count = self.lto_preserve.len();
+        self.lto_preserve.extend(overrides);
+        self.lto_preserve.len() != count
+    }
+
     // Collect definitions LLVM must leave visible outside the bitcode.
     // This set grows as code generation exposes more archive dependencies.
     // Return true if we have new inputs or a missing definition to restore.
     fn update_lto_roots<E: Target>(&mut self, ctx: &Context<E>, inputs: &[&InputFile]) -> bool {
-        let mut changed = inputs.iter().any(|f| f.alive);
-
-        // A strong definition in native code or a different LTO batch
-        // can override a weak definition. If LLVM internalizes the weak
-        // symbol it may inline the wrong implementation into callers.
-        for file in inputs {
-            for g in &file.globals {
-                if matches!(g.kind, Kind::WeakBitcode)
-                    && let Some(def) = ctx.symbols[g.id].owner
-                    && !self.lto_objects.contains(&def.file.index())
-                    && !matches!(def.kind(&ctx.files), Kind::WeakBitcode)
-                {
-                    changed |= self.lto_preserve.insert(g.name);
-                }
-            }
-        }
+        let mut changed = self.check_lto_definitions(ctx);
+        changed |= inputs.iter().any(|f| f.alive);
 
         let mut keep = |id, generated: bool| {
             let id = match ctx.symbols[id].origin {

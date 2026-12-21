@@ -7,6 +7,8 @@ use std::ops::{Index, IndexMut};
 use std::sync::atomic::AtomicBool;
 
 use hashbrown::HashTable;
+use mold_common::bytes::display;
+use mold_common::error;
 use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
@@ -116,6 +118,17 @@ pub struct Symbol {
     pub origin: Origin,
     pub addr: Option<Address>,
     pub referenced: AtomicBool,
+}
+
+impl Symbol {
+    pub fn report_duplicate(&self, first: &InputFile, second: &InputFile) {
+        error!(
+            "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
+            display(self.name),
+            first.input,
+            second.input
+        );
+    }
 }
 
 #[derive(Default)]

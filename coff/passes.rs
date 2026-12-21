@@ -209,12 +209,7 @@ fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Defi
     {
         return;
     }
-    error!(
-        "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
-        display(sym.name),
-        files[old.file.index()].input,
-        files[new.file.index()].input
-    );
+    sym.report_duplicate(&files[old.file.index()], &files[new.file.index()]);
 }
 
 fn discard_duplicates<E: Target>(ctx: &mut Context<E>) {
