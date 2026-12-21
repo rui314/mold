@@ -58,7 +58,7 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
 // from a library. Most of its metadata can be read directly from the
 // object. The .debug$S sections contain addresses needing relocation.
 // Keep their section IDs here so we can relocate them one object at a time.
-fn module(id: FileId, file: &InputFile) -> (Module<'static>, Vec<SectionId>) {
+fn module(id: FileId, file: &InputFile) -> Option<(Module<'static>, Vec<SectionId>)> {
     let mut symbols = Vec::new();
     let mut module = Module {
         name: file.input.name,
@@ -86,7 +86,15 @@ fn module(id: FileId, file: &InputFile) -> (Module<'static>, Vec<SectionId>) {
             });
         }
     }
-    (module, symbols)
+
+    // A compiler can pass the linker a temporary object containing
+    // only symbol references, e.g. rustc's symbols.o. Recording its
+    // random path would change the PDB and its GUID on every build.
+    // Keep type-only objects, including precompiled headers.
+    if module.contributions.is_empty() && module.types.is_none() && symbols.is_empty() {
+        return None;
+    }
+    Some((module, symbols))
 }
 
 pub fn prepare_pdb<E: Target>(
@@ -124,11 +132,12 @@ pub fn prepare_pdb<E: Target>(
         .par_iter()
         .enumerate()
         .filter(|(_, f)| f.alive && f.object().is_some())
-        .map(|(i, file)| module(FileId(i as u32), file))
+        .filter_map(|(i, file)| module(FileId(i as u32), file))
         .unzip();
 
     // The module number is its index among live objects. It differs from
-    // a FileId because dead files and import records have been skipped.
+    // a FileId because dead files, import records and empty objects
+    // have been skipped.
     let read_symbols = |i: usize| {
         symbols[i]
             .iter()
