@@ -215,9 +215,22 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     // consider relocations against different symbols identical.
     let tables = ctx.syms.guard.into_iter().flatten();
     for id in tables.chain([ctx.syms.guard_flags]) {
-        if ctx.symbols[id].owner.is_none() {
-            ctx.symbols[id].origin = Origin::Guard;
+        let sym = &mut ctx.symbols[id];
+        if let Some(def) = sym.owner {
+            // An explicit zero is also a placeholder. Only diagnose
+            // conflicts with definitions selected for the final link.
+            if scope != Scope::Live {
+                continue;
+            }
+            if def.kind(files) != Kind::Absolute(0) {
+                error!(
+                    "duplicate symbol: {}\n>>> defined in {}\n>>> defined by the linker",
+                    display(sym.name),
+                    files[def.file.index()].input
+                );
+            }
         }
+        sym.origin = Origin::Guard;
     }
     if ctx.symbols[ctx.syms.enclave_config].owner.is_none() {
         ctx.symbols[ctx.syms.enclave_config].origin = Origin::Absolute(0);

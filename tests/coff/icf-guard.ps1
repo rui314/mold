@@ -29,3 +29,19 @@ int start(void) {
 
 New-TestExe main.obj guard.obj '/opt:ref,icf'
 Test-ExitCode 1
+
+# Absolute zero definitions are placeholders too. The linker still
+# supplies the final values and must distinguish the two references.
+@'
+.globl __guard_flags
+.set __guard_flags, 0
+.globl __guard_fids_count
+.set __guard_fids_count, 0
+'@ | Set-Content -Encoding ASCII zero.s
+Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c zero.s -o zero.obj
+New-TestExe main.obj guard.obj zero.obj '/opt:ref,icf'
+Test-ExitCode 1
+
+".globl __guard_flags`n.set __guard_flags, 7" | Set-Content -Encoding ASCII bad.s
+Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c bad.s -o bad.obj
+Test-LinkError 'duplicate symbol: __guard_flags' main.obj guard.obj bad.obj
