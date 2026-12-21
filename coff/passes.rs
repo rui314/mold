@@ -34,19 +34,21 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
     // Prefer every compatible definition. Keep the others as a last
     // resort so we can name the offending object if it is needed.
     if !file.is_compatible::<E>() {
-        return (6, 0);
+        return (5, 0);
     }
-    let lazy = !file.alive && !file.replaced;
+    if !file.alive && !file.replaced {
+        return (3, 0);
+    }
     match def.kind(files) {
         // The optimized object wins over its own bitcode input. An
         // internalized definition still beats an unselected member.
         Kind::Bitcode | Kind::ComdatBitcode { .. } | Kind::WeakBitcode if file.replaced => (1, 1),
         Kind::ComdatBitcode { .. }
         | Kind::WeakBitcode
-        | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => (if lazy { 3 } else { 1 }, 0),
-        Kind::Common(size) if !lazy => (2, !size),
-        Kind::Weak(..) => (if lazy { 5 } else { 4 }, 0),
-        _ => (if lazy { 3 } else { 0 }, 0),
+        | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => (1, 0),
+        Kind::Common(size) => (2, !size),
+        Kind::Weak(..) => (4, 0),
+        _ => (0, 0),
     }
 }
 
@@ -163,8 +165,18 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
     let files = &ctx.files;
     ctx.symbols.resolve(changed, |sym, def| {
         let file = &files[def.file.index()];
-        if scope == Scope::Live && !file.alive {
-            return;
+        if !file.alive {
+            if scope == Scope::Live {
+                return;
+            }
+            // Only weak aliases appear in the archive index. Other weak
+            // externals provide a fallback once their object is selected,
+            // but cannot cause the object itself to be extracted.
+            if let Kind::Weak(_, search) = def.kind(files)
+                && search != IMAGE_WEAK_EXTERN_SEARCH_ALIAS
+            {
+                return;
+            }
         }
         // During extraction a late reference to a bitcode definition
         // can require another round of LTO. Ignore superseded outputs.
