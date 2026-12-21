@@ -440,65 +440,105 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, exports: &mut ExportRoots) {
     }
 }
 
-fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> Option<Vec<bool>> {
-    let _t = ctx.timers.start("mark_live_objects");
-    let live: Vec<_> = ctx.files.iter().map(|f| AtomicBool::new(f.alive)).collect();
-    let mut batch: Vec<usize> =
-        ctx.files.iter().enumerate().filter(|(_, f)| f.alive).map(|(i, _)| i).collect();
+// Visit each name and its aliases. Large DLLs can export tens of
+// thousands of names, so parallelize both roots and object references.
+fn visit_symbols<E: Target>(
+    ctx: &Context<E>,
+    marked: &[AtomicBool],
+    ids: &[SymbolId],
+    batch: &mut Vec<usize>,
+) {
     let visit = |mut id: SymbolId, out: &mut Vec<usize>| {
         for _ in 0..256 {
             let sym = &ctx.symbols[id];
             if let Some(def) = sym.owner {
                 let i = def.file.index();
-                if !live[i].load(Relaxed) && !ctx.files[i].replaced && !live[i].swap(true, Relaxed)
+                let file = &ctx.files[i];
+                if !file.alive
+                    && !file.replaced
+                    && !marked[i].load(Relaxed)
+                    && !marked[i].swap(true, Relaxed)
                 {
                     out.push(i);
                 }
             }
             match sym.origin {
                 Origin::Alias(target) | Origin::LocalImport(target) => id = target,
-                _ => return,
+                _ => return None,
             }
         }
-        fatal!("cyclic alias for {}", display(ctx.symbols[id].name));
+        Some(id)
     };
-    for id in ctx.resolution_roots() {
-        visit(id, &mut batch);
+
+    let chunks: Vec<_> = ids
+        .par_chunks(512)
+        .map(|chunk| {
+            let mut members = Vec::new();
+            let cycle = chunk.iter().find_map(|&id| visit(id, &mut members));
+            (members, cycle)
+        })
+        .collect();
+    let first = batch.len();
+    for (members, cycle) in chunks {
+        if let Some(id) = cycle {
+            fatal!("cyclic alias for {}", display(ctx.symbols[id].name));
+        }
+        batch.extend(members);
     }
-    while !batch.is_empty() {
-        batch = batch
-            .into_par_iter()
-            .fold(Vec::new, |mut out, i| {
-                for global in &ctx.files[i].globals {
-                    if matches!(
-                        global.kind,
-                        Kind::Undefined | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY)
-                    ) {
-                        visit(global.id, &mut out);
-                    }
-                }
-                out
+    // Several workers can discover the same member. Keep the order
+    // of cycle diagnostics independent of which worker claimed it.
+    batch[first..].sort_unstable();
+}
+
+fn mark_live_objects<E: Target>(
+    ctx: &mut Context<E>,
+    first: usize,
+    refs: &mut Vec<SymbolId>,
+) -> Option<Vec<bool>> {
+    let _t = ctx.timers.start("mark_live_objects");
+    let marked: Vec<_> = (0..ctx.files.len()).map(|_| AtomicBool::new(false)).collect();
+    let mut batch: Vec<usize> = (first..ctx.files.len()).filter(|&i| ctx.files[i].alive).collect();
+    let roots: Vec<_> = ctx.resolution_roots().collect();
+    visit_symbols(ctx, &marked, &roots, &mut batch);
+
+    // Scan each object's globals once. New libraries and directives can
+    // change the target of an alias, so keep the original symbol IDs.
+    // Revisit all saved names on the first step of each walk. Further
+    // steps only need the references contributed by the last batch.
+    let mut begin = 0;
+    loop {
+        refs.par_extend(batch.par_iter().with_max_len(64).flat_map_iter(|&i| {
+            ctx.files[i].globals.iter().filter_map(|g| match g.kind {
+                Kind::Undefined | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY) => Some(g.id),
+                _ => None,
             })
-            .reduce(Vec::new, |mut a, b| {
-                a.extend(b);
-                a
-            });
+        }));
+        batch.clear();
+        visit_symbols(ctx, &marked, &refs[begin..], &mut batch);
+        if batch.is_empty() {
+            break;
+        }
+        begin = refs.len();
     }
+
     // A short import has no outgoing references. Defer its extraction
     // until we have seen the definitions in every newly selected object.
     // For instance, an earlier import library may offer f, but an object
     // loaded for g in the same parallel walk can also define f. Committing
     // the import now would leave an unwanted DLL dependency under /opt:noref.
-    let extract_imports = !ctx
-        .files
+    let extract_imports = marked
         .iter()
-        .zip(&live)
-        .any(|(file, marked)| !file.alive && !file.is_import_member() && marked.load(Relaxed));
+        .enumerate()
+        .all(|(i, flag)| !flag.load(Relaxed) || ctx.files[i].is_import_member());
 
     let mut selected = None;
     let n = ctx.files.len();
-    for (i, (file, alive)) in ctx.files.iter_mut().zip(live).enumerate() {
-        if file.alive || !alive.into_inner() || !extract_imports && file.is_import_member() {
+    for (i, flag) in marked.into_iter().enumerate() {
+        if !flag.into_inner() {
+            continue;
+        }
+        let file = &mut ctx.files[i];
+        if !extract_imports && file.is_import_member() {
             continue;
         }
         file.check_machine::<E>().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
@@ -517,8 +557,12 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     reader.read_inputs(ctx);
     let _t = ctx.timers.start("resolve_symbols");
     let mut selected: Option<Vec<bool>> = None;
+    let mut refs = Vec::new();
     loop {
         process_directives(ctx);
+        // We scanned every selected member during the previous walk.
+        // Only new default libraries can add unvisited live files.
+        let first = if selected.is_some() { ctx.files.len() } else { 0 };
         reader.read_defaults(ctx);
         if let Some(mut changed) = selected {
             // Loading a member can only improve the rank of its
@@ -531,13 +575,15 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
             select_definitions(ctx, Scope::All);
         }
         find_roots(ctx, &mut exports);
-        selected = mark_live_objects(ctx);
+        selected = mark_live_objects(ctx, first, &mut refs);
         if selected.is_some() {
             continue;
         }
         if !reader.compile_bitcode(ctx) {
             break;
         }
+        // LTO retires old objects, including their references.
+        refs.clear();
     }
 
     {
