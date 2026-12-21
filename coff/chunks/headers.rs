@@ -173,6 +173,9 @@ fn dll_characteristics(args: &Args) -> u16 {
     if args.app_container {
         flags |= IMAGE_DLL_CHARACTERISTICS_APPCONTAINER;
     }
+    if args.guard_cf {
+        flags |= IMAGE_DLL_CHARACTERISTICS_GUARD_CF;
+    }
     if args.ts_aware {
         flags |= IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE;
     }
@@ -239,6 +242,7 @@ mod tests {
             dynamic_base: true,
             high_entropy_va: true,
             nx_compat: true,
+            guard_cf: true,
             allow_isolation: true,
             allow_bind: true,
             ..Default::default()
@@ -287,7 +291,7 @@ mod tests {
         assert_eq!(read_ul64(&opt[24..]), 0x180000000);
         assert_eq!(&opt[40..52], &[6, 0, 3, 0, 11, 0, 5, 0, 6, 0, 1, 0]);
         assert_eq!(read_ul32(&opt[64..]), 0);
-        assert_eq!(read_ul16(&opt[70..]), 0x160);
+        assert_eq!(read_ul16(&opt[70..]), 0x4160);
         assert_eq!(read_ul32(&opt[108..]), 16);
         assert_eq!(read_ul32(&opt[120..]), 0x3020);
         assert_eq!(read_ul32(&opt[124..]), 40);

@@ -1,8 +1,16 @@
 //! Import tables and code thunks for short import records.
 //!
-//! Each import gets a pointer-sized slot in the import address table
-//! (IAT). A reference to __imp_foo denotes that slot. A reference to the
-//! function foo itself needs a thunk that jumps through the same slot.
+//! A short import library member tells us which symbol to import from
+//! which DLL. It contains no machine code. We construct both the tables
+//! that Windows uses to look up the symbol and any code needed to call it.
+//!
+//! For example, suppose foo is defined in a DLL. If foo was declared
+//! __declspec(dllimport), the caller can make an indirect call through
+//! __imp_foo, a slot in the import address table (IAT). Without that
+//! declaration, the compiler emits a direct call to foo. We resolve foo
+//! to a thunk that jumps through __imp_foo. Both kinds of call can occur
+//! in one program, so every live import gets a slot, and only functions
+//! referenced by their ordinary name need a thunk.
 
 use hashbrown::HashMap;
 use mold_common::bytes::{display, write_cstr};
@@ -42,6 +50,12 @@ impl Imports {
         (self.tables.iat, self.tables.table_size)
     }
 
+    pub fn align_thunks(&mut self) {
+        self.tables.align_thunks = true;
+    }
+
+    /// Return a byte offset from the start of the import tables for
+    /// __imp_foo or from the start of the code thunks for foo.
     pub fn address<E: Target>(&self, file: u32, thunk: bool) -> u32 {
         self.tables.address::<E>(file, thunk)
     }
@@ -57,6 +71,10 @@ impl Imports {
     pub fn write(&self, buf: &mut [u8], rva: u32) {
         let t = &self.tables;
         t.write_names(buf, rva);
+
+        // Each IMAGE_IMPORT_DESCRIPTOR points to the DLL name and its
+        // two parallel arrays. The timestamp and forwarder chain stay 0
+        // because we leave binding to the loader.
         for (dll, desc) in t.dlls.iter().zip(buf.chunks_mut(DESCRIPTOR_SIZE as usize)) {
             write_ul32(desc, rva + t.lookup + dll.first);
             write_ul32(&mut desc[12..], rva + dll.name_offset);
@@ -95,13 +113,28 @@ impl Dll {
 }
 
 struct Location {
+    /// Byte offset shared by the lookup table and the IAT.
     slot: u32,
+    /// Index of the code thunk, if any. Its stride depends on /guard:cf.
     thunk: Option<u32>,
 }
 
 /// An ordinary import and a delay import have the same lookup entries,
 /// DLL names, hint/name records and call thunks. Delay imports have larger
 /// descriptors and keep their IAT in a separate writable chunk.
+///
+/// The first pass assigns offsets within the chunk. For example, importing
+/// two symbols from A.dll and one from B.dll gives the following layout.
+///
+/// ```text
+///    descriptors     A.dll       B.dll      null
+///    lookup table    a1  a2  0   b1  0
+///    IAT             a1  a2  0   b1  0      (separate for delay imports)
+///    strings         hint/name records and DLL names
+/// ```
+///
+/// The second pass knows the base RVA. It writes the final descriptors
+/// and fills each lookup entry with a hint/name RVA or an ordinal.
 #[derive(Default)]
 pub(super) struct Tables {
     pub dlls: Vec<Dll>,
@@ -110,8 +143,11 @@ pub(super) struct Tables {
     pub iat: u32,
     pub table_size: u32,
     pub size: u32,
+    /// Input file index to output location, used by symbol resolution.
     locations: HashMap<u32, Location>,
+    /// Code thunk index to IAT offset, used when writing .text.
     thunks: Vec<u32>,
+    pub align_thunks: bool,
 }
 
 pub(super) fn checked_size(size: u64) -> u32 {
@@ -143,6 +179,8 @@ impl Tables {
                     display(obj.name)
                 );
             }
+            // Windows compares DLL names case-insensitively. Preserve
+            // the spelling of the first member when writing the name.
             let idx = *indices.entry(obj.dll.to_ascii_lowercase()).or_insert_with(|| {
                 let idx = dlls.len();
                 dlls.push(Dll { name: obj.dll, imports: Vec::new(), name_offset: 0, first: 0 });
@@ -166,6 +204,8 @@ impl Tables {
 
         for dll in &mut dlls {
             dll.first = pos;
+            // Sort by the spelling exported by the DLL. A .lib can give
+            // that export a different name in the importing object.
             dll.imports.par_sort_unstable_by_key(|s| (s.name, s.hint, s.file));
             for sym in &dll.imports {
                 let thunk = sym.thunk.then(|| {
@@ -176,7 +216,8 @@ impl Tables {
                 pos += 8;
 
                 // Ordinals are stored directly in the lookup table.
-                // Each hint/name record starts with a 16-bit hint.
+                // Each name record consists of a 16-bit hint, a string
+                // with a terminating null, and padding to an even offset.
                 if !sym.name.is_empty() {
                     strings += (sym.name.len() as u64 + 3).next_multiple_of(2);
                 }
@@ -187,26 +228,54 @@ impl Tables {
         }
         debug_assert_eq!(pos, table_size);
         let size = checked_size(strings);
-        Self { dlls, directory_size, lookup, iat, table_size, size, locations, thunks }
+        Self {
+            dlls,
+            directory_size,
+            lookup,
+            iat,
+            table_size,
+            size,
+            locations,
+            thunks,
+            align_thunks: false,
+        }
+    }
+
+    pub fn slot(&self, file: u32) -> Option<u32> {
+        self.locations.get(&file).map(|loc| loc.slot)
+    }
+
+    fn stride<E: Target>(&self) -> u32 {
+        // With Control Flow Guard, align each potential indirect call
+        // target to 16 bytes so the loader can mark it individually.
+        if self.align_thunks {
+            E::IMPORT_THUNK_SIZE.next_multiple_of(16)
+        } else {
+            E::IMPORT_THUNK_SIZE
+        }
     }
 
     pub fn address<E: Target>(&self, file: u32, thunk: bool) -> u32 {
         let loc = &self.locations[&file];
-        if thunk { E::IMPORT_THUNK_SIZE * loc.thunk.unwrap() } else { self.iat + loc.slot }
+        if thunk { self.stride::<E>() * loc.thunk.unwrap() } else { self.iat + loc.slot }
     }
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
-        checked_size(self.thunks.len() as u64 * u64::from(E::IMPORT_THUNK_SIZE))
+        checked_size(self.thunks.len() as u64 * u64::from(self.stride::<E>()))
     }
 
     pub fn write_thunks<E: Target>(&self, buf: &mut [u8], thunk_rva: u32, data_rva: u32) {
-        let size = E::IMPORT_THUNK_SIZE;
+        let size = self.stride::<E>();
         for (i, (&offset, out)) in self.thunks.iter().zip(buf.chunks_mut(size as usize)).enumerate()
         {
             E::write_import_thunk(out, thunk_rva + i as u32 * size, data_rva + self.iat + offset);
+            out[E::IMPORT_THUNK_SIZE as usize..].fill(E::PADDING);
         }
     }
 
+    /// Write the lookup entries and strings common to both formats.
+    /// Clearing the chunk also initializes the terminators and the
+    /// unused fields of the descriptors, which the caller fills next.
     pub fn write_names(&self, buf: &mut [u8], rva: u32) {
         let buf = &mut buf[..self.size as usize];
         buf.fill(0);
@@ -214,6 +283,9 @@ impl Tables {
         for dll in &self.dlls {
             let mut off = (self.lookup + dll.first) as usize;
             for sym in &dll.imports {
+                // The high bit selects an ordinal import. Otherwise the
+                // loader uses the hint as a fast path into the DLL's
+                // export name table and searches by name on a mismatch.
                 let entry = if sym.name.is_empty() {
                     ORDINAL_FLAG | u64::from(sym.hint)
                 } else {
@@ -263,6 +335,23 @@ mod tests {
         assert_eq!(imports.iat(), (0, 0));
         assert_eq!(imports.thunk_size::<X86_64>(), 0);
         imports.write(&mut [], 0);
+    }
+
+    #[test]
+    fn aligned_thunks() {
+        let mut imports = Imports::new(&[
+            (0, import(b"a.dll", b"f", 0), true),
+            (1, import(b"a.dll", b"g", 0), true),
+        ]);
+        imports.align_thunks();
+        assert_eq!(imports.thunk_size::<X86_64>(), 32);
+        assert_eq!(imports.address::<X86_64>(1, true), 16);
+        let mut text = [0; 32];
+        imports.write_thunks::<X86_64>(&mut text, 0x1000, 0x2000);
+        assert_eq!(&text[6..16], &[0xcc; 10]);
+        assert_eq!(&text[16..18], &[0xff, 0x25]);
+        let slot = imports.address::<X86_64>(1, false);
+        assert_eq!(0x1016 + read_il32(&text[18..]), 0x2000 + slot as i32);
     }
 
     #[test]

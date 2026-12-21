@@ -46,6 +46,7 @@ const HELP: &str = "Usage: mold-link [options] file...
   /fixed[:no]                  Omit base relocations
   /dynamicbase[:no]            Enable address space layout randomization
   /nxcompat[:no]               Mark the image as compatible with DEP
+  /guard:cf[,ehcont]           Build Control Flow Guard tables
   /debug[:full|none]           Generate debug information
   /pdb:FILE                    Set the PDB filename
   /pdbaltpath:PATH             Set the PDB path recorded in the image
@@ -142,6 +143,8 @@ pub struct Args {
     pub integrity_check: bool,
     pub cet_compat: bool,
     pub guard_cf: bool,
+    pub guard_longjmp: bool,
+    pub guard_ehcont: bool,
     pub fixed: bool,
     pub timestamp: u32,
     pub checksum: bool,
@@ -712,8 +715,21 @@ impl Args {
             "guard" => {
                 for flag in required(value)?.to_ascii_lowercase().split(',') {
                     match flag {
-                        "no" => self.guard_cf = false,
-                        "cf" => self.guard_cf = true,
+                        "no" => {
+                            self.guard_cf = false;
+                            self.guard_longjmp = false;
+                            self.guard_ehcont = false;
+                        }
+                        "cf" | "longjmp" => {
+                            self.guard_cf = true;
+                            self.guard_longjmp = true;
+                        }
+                        "ehcont" => {
+                            self.guard_cf = true;
+                            self.guard_ehcont = true;
+                        }
+                        "nolongjmp" => self.guard_longjmp = false,
+                        "noehcont" => self.guard_ehcont = false,
                         _ => return Err(format!("unsupported /guard option: {flag}")),
                     }
                 }
@@ -727,9 +743,6 @@ impl Args {
         error::set_fatal_warnings(opts.fatal_warnings);
         for warning in opts.warnings {
             warn!("{warning}");
-        }
-        if self.guard_cf {
-            warn!("/guard:cf is not yet supported");
         }
         self.entry = self.directives.entry.take();
         self.subsystem = self.directives.subsystem.take();
@@ -956,6 +969,16 @@ mod tests {
             assert_eq!((a.debug, a.gc, a.icf), expected, "{flags:?}");
             assert_eq!(a.pdb.is_some(), a.debug);
         }
+    }
+
+    #[test]
+    fn control_flow_guard() {
+        let a = options(&["/GuArD:CF", "a.obj"]).unwrap();
+        assert!(a.guard_cf && a.guard_longjmp && !a.guard_ehcont);
+        let a = options(&["/guard:cf,nolongjmp,ehcont", "a.obj"]).unwrap();
+        assert!(a.guard_cf && !a.guard_longjmp && a.guard_ehcont);
+        let a = options(&["/guard:cf,ehcont", "/guard:no", "a.obj"]).unwrap();
+        assert!(!a.guard_cf && !a.guard_longjmp && !a.guard_ehcont);
     }
 
     #[test]

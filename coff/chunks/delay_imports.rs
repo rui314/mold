@@ -2,6 +2,21 @@
 //! thunk in the image. The first call passes the slot and DLL descriptor
 //! to __delayLoadHelper2, which loads the DLL and patches the slot. Later
 //! calls through that slot go straight to the resolved function.
+//!
+//! Three pieces of generated code participate in the first call. The
+//! optional call thunk for foo jumps through __imp_foo as usual.
+//! The resolver thunks put the arguments for __delayLoadHelper2 in two
+//! scratch registers. A shared stub saves the caller's arguments, calls
+//! the helper, restores the arguments and jumps to the returned address.
+//!
+//! ```text
+//!     foo -> [__imp_foo] -> resolver for foo    (r11 = &__imp_foo)
+//!                            -> resolver for DLL (r10 = &descriptor)
+//!                                -> shared stub -> real foo
+//! ```
+//!
+//! Only the stub modifies the stack. Sharing it across all functions
+//! and DLLs lets us describe the entire sequence with one unwind record.
 
 use mold_common::endian::{write_il32, write_ul32, write_ul64};
 use mold_common::fatal;
@@ -42,6 +57,10 @@ impl DelayImports {
         }
 
         let tables = Tables::new(files, DESCRIPTOR_SIZE, true);
+        // Append the unwind information and optional unload table to
+        // the read-only import names and descriptors. On unload the
+        // delay-load helper copies this original IAT over the live one,
+        // so the next call starts at the resolver again.
         let unwind = u64::from(tables.size).next_multiple_of(8);
         let mut size = unwind + UNWIND.len() as u64;
         let mut unload_offset = 0;
@@ -78,13 +97,25 @@ impl DelayImports {
 
     /// Each non-null IAT entry maps to a 16-byte leaf thunk. The null
     /// slot following a DLL's entries maps to that DLL's own leaf thunk.
-    /// This gives an immediate correspondence between data and code.
+    /// Thus an IAT byte offset of N gives a thunk byte offset of 2*N,
+    /// and the shared stub starts at twice the size of the IAT.
     fn stub(&self) -> u32 {
         checked_size(2 * u64::from(self.tables.table_size))
     }
 
+    /// Direct calls land in this final array of jumps through the IAT.
     fn call_thunks(&self) -> u32 {
         checked_size((u64::from(self.stub()) + STUB.len() as u64).next_multiple_of(16))
+    }
+
+    pub fn align_thunks(&mut self) {
+        self.tables.align_thunks = true;
+    }
+
+    /// Offset of the initial call target of a delay IAT slot. CFG needs
+    /// this address when the slot is listed in .giats$y.
+    pub fn loader(&self, file: u32) -> Option<u32> {
+        self.tables.slot(file).map(|slot| 2 * slot)
     }
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
@@ -99,6 +130,9 @@ impl DelayImports {
         if thunk { self.call_thunks() + offset } else { offset }
     }
 
+    /// Both copies of the IAT contain absolute pointers to our code.
+    /// Rebasing must adjust both copies, leaving the null terminators
+    /// untouched. All the descriptor fields are image-relative.
     pub fn base_relocs(&self, ro: u32, data: u32) -> impl Iterator<Item = u32> + '_ {
         let unload = (self.unload != 0).then_some(ro + self.unload);
         let mut bases = [Some(data), unload];
@@ -122,6 +156,9 @@ impl DelayImports {
         }
         let t = &self.tables;
         t.write_names(buf, rvas.ro);
+        // The delay-load helper uses the slot's distance from the start
+        // of this DLL's IAT as the index into the import name table.
+        // The module handle lives next to the IAT so both are writable.
         let mut handle = rvas.data + t.table_size;
         for (dll, desc) in t.dlls.iter().zip(buf.chunks_mut(DESCRIPTOR_SIZE as usize)) {
             write_ul32(desc, 1); // dlattrRva
@@ -177,6 +214,8 @@ impl DelayImports {
         let code = &mut buf[stub as usize..call_thunks as usize];
         code[..STUB.len()].copy_from_slice(STUB);
         code[STUB.len()..].fill(0xcc);
+        // The shared stub has a single call, with its four-byte
+        // displacement starting at byte 70.
         rel32(code, 70, rvas.text + stub, rvas.helper);
         self.tables.write_thunks::<E>(
             &mut buf[call_thunks as usize..],
@@ -203,9 +242,13 @@ fn rel32(buf: &mut [u8], off: u32, rva: u32, target: u32) {
     write_il32(&mut buf[off as usize..], disp);
 }
 
-fn write_leaf(buf: &mut [u8], rva: u32, reg: u8, addr: u32, next: u32) {
-    // lea r10/r11, [rip + disp32]; jmp rel32
-    buf[..3].copy_from_slice(&[0x4c, 0x8d, reg]);
+// R10 and R11 are volatile on Windows x64 and carry no arguments.
+// Both resolver thunks use the same two instructions. The ModR/M
+// byte selects R10 (0x15) or R11 (0x1d) as the destination of LEA.
+fn write_leaf(buf: &mut [u8], rva: u32, modrm: u8, addr: u32, next: u32) {
+    // lea r10/r11, [rip + disp32]
+    // jmp rel32
+    buf[..3].copy_from_slice(&[0x4c, 0x8d, modrm]);
     rel32(buf, 3, rva, addr);
     buf[7] = 0xe9;
     rel32(buf, 8, rva, next);
@@ -332,11 +375,13 @@ mod tests {
             assert_eq!(d.address::<X86_64>(file, false), slot);
             let addr = read_ul64(&data[slot as usize..]);
             let leaf = (addr - RVAS.image_base) as u32 - RVAS.text;
+            assert_eq!(d.loader(file), Some(leaf));
             assert_eq!(target(leaf + 3), RVAS.data + slot);
             assert_eq!(target(leaf + 8), RVAS.text + tail);
             assert_eq!(target(tail + 3), RVAS.ro + desc);
             assert_eq!(target(tail + 8), RVAS.text + stub);
         }
+        assert_eq!(d.loader(0), None);
         assert_eq!(target(stub + 70), RVAS.helper);
         assert_eq!(target(d.address::<X86_64>(2, true) + 2), RVAS.data + 8);
         assert_eq!(read_ul32(&pdata[4..]), RVAS.text + stub + STUB.len() as u32);

@@ -1,0 +1,610 @@
+//! Control Flow Guard (CFG) checks indirect calls at run time. To build
+//! its bitmap of valid call targets, the Windows loader reads a list of
+//! function addresses from the image's load configuration. The CRT
+//! supplies the load configuration as an ordinary COFF section, with
+//! relocations against linker-defined symbols such as __guard_fids_table.
+//!
+//! The compiler gives us four kinds of targets, each in a section of
+//! 32-bit COFF symbol indices. We turn each list into a sorted array of
+//! distinct 32-bit RVAs.
+//!
+//! ```text
+//!   .gfids$y     functions whose addresses are taken
+//!   .giats$y     IAT slots used to take the address of an import
+//!   .gljmp$y     places where longjmp can resume execution
+//!   .gehcont$y   places where exception handling can resume execution
+//! ```
+//!
+//! The size of these tables affects layout, which in turn determines
+//! the RVAs. Collect symbolic targets after GC and ICF, reserve space
+//! and align functions, then translate to RVAs once layout is fixed.
+
+use mold_common::bytes::display;
+use mold_common::endian::{read_ul32, read_ul64, write_ul32};
+use mold_common::{fatal, warn};
+use rayon::prelude::*;
+
+use super::delay_imports::DelayImports;
+use crate::arch::{Address, Target};
+use crate::coff::IMAGE_SCN_MEM_EXECUTE;
+use crate::context::Context;
+use crate::input_files::{FileId, FileKind};
+use crate::input_sections::SectionId;
+use crate::symbol::{Origin, SymbolId};
+
+// Bits of the compiler's @feat.00 symbol.
+const FEAT_GUARD_CF: u32 = 0x800;
+const FEAT_GUARD_EHCONT: u32 = 0x4000;
+
+// Bits of GuardFlags in IMAGE_LOAD_CONFIG_DIRECTORY64.
+const CF_INSTRUMENTED: u32 = 0x100;
+const CF_FUNCTION_TABLE_PRESENT: u32 = 0x400;
+const CF_LONGJUMP_TABLE_PRESENT: u32 = 0x1_0000;
+const EH_CONTINUATION_TABLE_PRESENT: u32 = 0x40_0000;
+
+const FIDS: usize = 0;
+const IAT: usize = 1;
+const LONGJMP: usize = 2;
+const EHCONT: usize = 3;
+
+// Predefine all these symbols as zero during symbol resolution. Each
+// table has a pointer/count pair in the same order as the indices above.
+pub const GUARD_SYMBOLS: &[&[u8]] = &[
+    b"__guard_fids_table",
+    b"__guard_fids_count",
+    b"__guard_iat_table",
+    b"__guard_iat_count",
+    b"__guard_longjmp_table",
+    b"__guard_longjmp_count",
+    b"__guard_eh_cont_table",
+    b"__guard_eh_cont_count",
+    b"__guard_flags",
+];
+
+// Two distinct symbols can denote the same address, especially after
+// ICF. Key ordinary symbols by the surviving section and byte offset.
+// The linker creates the import code and data itself, so those entries
+// have no input section to use as a key.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Entry {
+    Section(SectionId, u32),
+    Import(SymbolId),
+    DelayThunk(FileId),
+}
+
+type Tables = [Vec<Entry>; 4];
+
+#[derive(Default)]
+pub struct GuardTables {
+    entries: Tables,
+    flags: u32,
+    size: u32,
+    rvas: [Vec<u32>; 4],
+}
+
+impl GuardTables {
+    pub fn collect<E: Target>(ctx: &mut Context<E>) -> Self {
+        if !ctx.args.guard_cf {
+            // Even without the linker flag, MSVC marks the image as
+            // instrumented if any linked object was compiled with /guard:cf.
+            let instrumented =
+                ctx.files.iter().any(|f| f.alive && !f.replaced && f.features & FEAT_GUARD_CF != 0);
+            let flags = if instrumented { CF_INSTRUMENTED } else { 0 };
+            return Self { flags, ..Default::default() };
+        }
+
+        let mut flags = CF_INSTRUMENTED | CF_FUNCTION_TABLE_PRESENT;
+        if ctx.args.guard_longjmp {
+            flags |= CF_LONGJUMP_TABLE_PRESENT;
+        }
+        if ctx.args.guard_ehcont {
+            flags |= EH_CONTINUATION_TABLE_PRESENT;
+        }
+
+        // Keep appending to worker-local vectors while scanning files.
+        // When reducing two vectors, append the smaller one to the larger.
+        // We sort each table below, so the order of these merges is free.
+        let mut entries = ctx
+            .files
+            .par_iter()
+            .enumerate()
+            .filter(|(_, file)| file.alive && !file.replaced && !file.sections.is_empty())
+            .fold(Tables::default, |mut tables, (i, _)| {
+                collect_file(ctx, FileId(i as u32), &mut tables);
+                tables
+            })
+            .reduce(Tables::default, |mut a, b| {
+                for (dest, mut src) in a.iter_mut().zip(b) {
+                    if dest.len() < src.len() {
+                        std::mem::swap(dest, &mut src);
+                    }
+                    dest.extend(src);
+                }
+                a
+            });
+
+        // The loader and other modules can call the entry point and exports.
+        let exports = ctx
+            .args
+            .directives
+            .exports
+            .iter()
+            .filter(|e| e.forward_to.is_none())
+            .filter_map(|e| ctx.symbols.lookup(e.target.as_bytes()));
+        for id in ctx.entry.into_iter().chain(exports) {
+            if let Some(entry) = global(ctx, id, FIDS, true) {
+                entries[FIDS].push(entry);
+            }
+        }
+
+        // An address taken via a delay IAT can point to the resolver
+        // thunk until the first call to the imported function.
+        if !ctx.args.delay_loads.is_empty() {
+            let [fids, iat, ..] = &mut entries;
+            for &entry in iat.iter() {
+                if let Entry::Import(id) = entry
+                    && let Origin::Import(file, false) = ctx.symbols[id].origin
+                    && let FileKind::Import(imp) = ctx.files[file.index()].kind
+                    && ctx
+                        .args
+                        .delay_loads
+                        .iter()
+                        .any(|s| s.as_bytes().eq_ignore_ascii_case(imp.dll))
+                {
+                    fids.push(Entry::DelayThunk(file));
+                }
+            }
+        }
+
+        entries.par_iter_mut().for_each(|v| {
+            v.par_sort_unstable();
+            v.dedup();
+        });
+        // The CFG bitmap can distinguish a 16-byte aligned entry point
+        // from an arbitrary address within the same 16-byte block. Align
+        // code contributions now, before the layout pass packs them.
+        for &entry in &entries[FIDS] {
+            if let Entry::Section(id, _) = entry {
+                let sec = ctx.section_mut(id);
+                sec.align = sec.align.max(16);
+            }
+        }
+
+        let count = entries.iter().map(Vec::len).sum::<usize>();
+        let size = u32::try_from(4 * count)
+            .unwrap_or_else(|_| fatal!("Control Flow Guard tables exceed 4 GiB"));
+        Self { entries, flags, size, rvas: Default::default() }
+    }
+
+    pub fn size(&self) -> u32 {
+        self.size
+    }
+
+    pub fn finalize<E: Target>(
+        &mut self,
+        ctx: &mut Context<E>,
+        base: Address,
+        delay: &DelayImports,
+        delay_text_rva: u32,
+    ) {
+        if ctx.args.guard_cf && ctx.lookup_addr(b"_load_config_used").is_none() {
+            warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
+        }
+
+        for (rvas, entries) in self.rvas.iter_mut().zip(&self.entries) {
+            rvas.clear();
+            rvas.par_extend(entries.par_iter().with_min_len(1024).filter_map(
+                |&entry| match entry {
+                    Entry::Section(sec, offset) => {
+                        ctx.section(sec).addr.map(|a| a.plus(offset).rva)
+                    }
+                    Entry::Import(id) => ctx.symbol_addr(id).map(|a| a.rva),
+                    Entry::DelayThunk(file) => delay.loader(file.0).map(|off| delay_text_rva + off),
+                },
+            ));
+
+            // Aliases and zero-sized sections can still coincide at the
+            // same RVA. Do not include duplicates in the count.
+            rvas.par_sort_unstable();
+            rvas.dedup();
+        }
+        // The CRT refers to a nonempty table by VA. Assigning it a real
+        // section here makes the relocation pass emit a base relocation
+        // for that pointer. Counts, flags and null pointers are absolute.
+        let mut offset = 0;
+        for (i, rvas) in self.rvas.iter().enumerate() {
+            let count = rvas.len() as u32;
+            let table = if count == 0 { Address::absolute(0) } else { base.plus(offset) };
+            let table_id = ctx.symbols.intern(GUARD_SYMBOLS[i * 2]);
+            let count_id = ctx.symbols.intern(GUARD_SYMBOLS[i * 2 + 1]);
+            ctx.symbols[table_id].addr = Some(table);
+            ctx.symbols[count_id].addr = Some(Address::absolute(count));
+            offset += 4 * count;
+        }
+        let id = ctx.symbols.intern(b"__guard_flags");
+        ctx.symbols[id].addr = Some(Address::absolute(self.flags));
+    }
+
+    pub fn write(&self, buf: &mut [u8]) {
+        let mut buf = &mut buf[..self.size as usize];
+        for rvas in &self.rvas {
+            let (table, rest) = buf.split_at_mut(4 * rvas.len());
+            for (out, &rva) in table.as_chunks_mut::<4>().0.iter_mut().zip(rvas) {
+                write_ul32(out, rva);
+            }
+            buf = rest;
+        }
+        // Layout reserved an upper bound. A target can disappear if e.g.
+        // the last reference to its import thunk was garbage-collected.
+        buf.fill(0);
+    }
+
+    /// The CRT provides the load configuration, including the relocations
+    /// against our symbols. Check the relocated fields read by the loader.
+    pub fn check_load_config<E: Target>(ctx: &Context<E>, data: &[u8]) {
+        if !ctx.args.guard_cf {
+            return;
+        }
+        if let Some(id) = ctx.symbols.lookup(b"_load_config_used")
+            && let Origin::Section(sec, off) = ctx.symbols[ctx.canonical(id)].origin
+        {
+            let align = ctx.section(sec).align;
+            if align < 8 {
+                warn!(
+                    "'_load_config_used' requires 8-byte alignment (section alignment is {align})"
+                );
+            } else if !off.is_multiple_of(8) {
+                warn!("'_load_config_used' section offset {off:#x} is not aligned to 8 bytes");
+            }
+        }
+        // The load configuration has grown over time. Its first DWORD
+        // gives the size understood by this version of the CRT. Check
+        // each group of fields only if present or requested by the user.
+        let size = data.get(..4).map_or(0, read_ul32) as usize;
+        let size = size.min(data.len());
+        if size < 148 {
+            warn!("'_load_config_used' structure too small to include GuardFlags");
+            return;
+        }
+        let check = |symbol: &[u8], field: &str, actual: u64| {
+            if let Some(addr) = ctx.lookup_addr(symbol) {
+                let base = if addr.section == 0 { 0 } else { ctx.image_base };
+                if actual != base + u64::from(addr.rva) {
+                    warn!("{field} not set correctly in '_load_config_used'");
+                }
+            }
+        };
+        let pair = |table: usize, offset: usize, field: &str| {
+            check(GUARD_SYMBOLS[table * 2], &format!("{field}Table"), read_ul64(&data[offset..]));
+            check(
+                GUARD_SYMBOLS[table * 2 + 1],
+                &format!("{field}Count"),
+                read_ul64(&data[offset + 8..]),
+            );
+        };
+        pair(FIDS, 128, "GuardCFFunction");
+        check(b"__guard_flags", "GuardFlags", u64::from(read_ul32(&data[144..])));
+        if size >= 176 {
+            pair(IAT, 160, "GuardAddressTakenIatEntry");
+        }
+        if ctx.args.guard_longjmp {
+            if size < 192 {
+                warn!(
+                    "'_load_config_used' structure too small to include GuardLongJumpTargetCount"
+                );
+                return;
+            }
+            pair(LONGJMP, 176, "GuardLongJumpTarget");
+        }
+        if ctx.args.guard_ehcont {
+            if size < 280 {
+                warn!(
+                    "'_load_config_used' structure too small to include GuardEHContinuationCount"
+                );
+                return;
+            }
+            pair(EHCONT, 264, "GuardEHContinuation");
+        }
+    }
+}
+
+fn collect_file<E: Target>(ctx: &Context<E>, file_id: FileId, entries: &mut Tables) {
+    let file = &ctx.files[file_id.index()];
+    let guarded = file.features & FEAT_GUARD_CF != 0;
+
+    // An object compiled without CFG may contain thousands of relocations
+    // against a handful of functions. Resolve each referenced symbol once
+    // per file. The raw symbol indices are dense and local to this file,
+    // so one byte per symbol suffices and no synchronization is needed.
+    let mut seen = if guarded { vec![] } else { vec![false; file.symbols.len()] };
+    for sec in &file.sections {
+        // Without compiler metadata, conservatively assume that any
+        // relocation to a function takes its address. On x64 even REL32
+        // can be used for this purpose, e.g. by a RIP-relative LEA.
+        if !guarded && sec.is_output() {
+            for r in sec.relocs {
+                let raw = r.symbol.get();
+                if r.ty.get() == 0 || seen[raw as usize] {
+                    continue;
+                }
+                seen[raw as usize] = true;
+                if let Some(entry) = target(ctx, file_id, raw, FIDS, true) {
+                    entries[FIDS].push(entry);
+                }
+            }
+            continue;
+        }
+        let table = match sec.name {
+            b".gfids$y" if guarded => FIDS,
+            b".giats$y" if guarded => IAT,
+            b".gljmp$y" if guarded && ctx.args.guard_longjmp => LONGJMP,
+            b".gehcont$y" if ctx.args.guard_ehcont && file.features & FEAT_GUARD_EHCONT != 0 => {
+                EHCONT
+            }
+            _ => continue,
+        };
+        // An associative .gfids$y section can belong to a vtable. When
+        // GC drops the vtable, its entries cease to take the addresses
+        // of the virtual methods, even if those methods are still live.
+        if !sec.is_live() {
+            continue;
+        }
+        let (indices, trailing) = sec.data.as_chunks::<4>();
+        if !trailing.is_empty() {
+            warn!("{}: ignoring malformed {} section", file.input, display(sec.name));
+            continue;
+        }
+        for bytes in indices {
+            let raw = read_ul32(bytes);
+            if file.symbols.get(raw as usize).is_none_or(|&id| id == SymbolId::AUX) {
+                warn!("{}: invalid symbol index {raw} in {}", file.input, display(sec.name));
+                continue;
+            }
+            if let Some(entry) = target(ctx, file_id, raw, table, false) {
+                entries[table].push(entry);
+            }
+        }
+    }
+}
+
+// The compiler can name a label with no function type in a guard
+// section. Only check the symbol type when inferring targets from
+// ordinary relocations, the entry point and exports.
+fn target<E: Target>(
+    ctx: &Context<E>,
+    file: FileId,
+    raw: u32,
+    table: usize,
+    infer: bool,
+) -> Option<Entry> {
+    let obj = &ctx.files[file.index()];
+    let id = obj.symbols[raw as usize];
+    if id.is_global() {
+        return global(ctx, id, table, infer);
+    }
+    let Origin::Section(sec, off) = obj.local_origin(file, raw) else { return None };
+    if infer && !is_function(ctx, file, raw) {
+        return None;
+    }
+    section(ctx, sec, off, table)
+}
+
+fn global<E: Target>(ctx: &Context<E>, id: SymbolId, table: usize, infer: bool) -> Option<Entry> {
+    let id = ctx.canonical(id);
+    let sym = &ctx.symbols[id];
+    match sym.origin {
+        Origin::Section(sec, off) => {
+            if infer {
+                // A reference in this file may have no type. Inspect the
+                // prevailing definition in the file that supplied it.
+                let def = sym.owner?;
+                let raw = ctx.files[def.file.index()].globals[def.index as usize].raw;
+                if !is_function(ctx, def.file, raw) {
+                    return None;
+                }
+            }
+            section(ctx, sec, off, table)
+        }
+        Origin::Import(_, true) if table == FIDS => Some(Entry::Import(id)),
+        Origin::Import(_, false) | Origin::LocalImport(_) if table == IAT => {
+            Some(Entry::Import(id))
+        }
+        _ => None,
+    }
+}
+
+fn is_function<E: Target>(ctx: &Context<E>, file: FileId, raw: u32) -> bool {
+    // Bits 4 and 5 of Type encode the first COFF derived type.
+    // IMAGE_SYM_DTYPE_FUNCTION has value 2.
+    ctx.files[file.index()]
+        .object()
+        .and_then(|obj| obj.symbols.get(raw as usize))
+        .is_some_and(|sym| sym.ty() & 0x30 == 0x20)
+}
+
+fn section<E: Target>(ctx: &Context<E>, id: SectionId, off: u32, table: usize) -> Option<Entry> {
+    let id = ctx.section(id).replacement.unwrap_or(id);
+    let sec = ctx.section(id);
+    if !sec.is_output() || (table != IAT && sec.flags() & IMAGE_SCN_MEM_EXECUTE == 0) {
+        return None;
+    }
+    Some(Entry::Section(id, off))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::X86_64;
+    use crate::cmdline::Args;
+    use crate::coff::*;
+    use crate::input_files::{Input, InputFile};
+    use mold_common::mem::leak_bytes;
+
+    const TEXT: Address = Address { section: 1, rva: 0x1000, offset: 0 };
+    const RDATA: Address = Address { section: 2, rva: 0x2000, offset: 0 };
+
+    fn fixture() -> Context<X86_64> {
+        // Three code sections, one of which was garbage-collected, with
+        // functions, local continuation labels and an imported function.
+        let sections: &[(&[u8], &[u8])] = &[
+            (b".text", &[0x90; 8]),
+            (b".text", &[0xc3]),
+            (b".text", &[0xc3]),
+            (b".gfids$y", &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0]),
+            (b".giats$y", &[5, 0, 0, 0]),
+            (b".gljmp$y", &[2, 0, 0, 0]),
+            (b"/4", &[3, 0, 0, 0]), // .gehcont$y
+        ];
+        let mut data = vec![0; 20 + 40 * sections.len()];
+        for (i, &(name, bytes)) in sections.iter().enumerate() {
+            let mut hdr = SectionHeader::default();
+            hdr.name[..name.len()].copy_from_slice(name);
+            if name == b".text" {
+                hdr.characteristics.set(IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_ALIGN_1BYTES);
+            }
+            hdr.data_offset.set(data.len() as u32);
+            hdr.size.set(bytes.len() as u32);
+            hdr.write(&mut data[20 + 40 * i..]);
+            data.extend_from_slice(bytes);
+        }
+        FileHeader {
+            machine: U16::new(X86_64::MACHINE),
+            num_sections: U16::new(sections.len() as u16),
+            symbol_offset: U32::new(data.len() as u32),
+            num_symbols: U32::new(7),
+            ..Default::default()
+        }
+        .write(&mut data);
+        for (i, (section, value)) in
+            [(1, 0), (2, 0), (1, 4), (1, 5), (3, 0), (0, 0), (0xffff, 0x4800)]
+                .into_iter()
+                .enumerate()
+        {
+            let mut sym = Symbol16 {
+                section_number: U16::new(section),
+                value: U32::new(value),
+                storage_class: IMAGE_SYM_CLASS_STATIC,
+                ..Default::default()
+            };
+            match i {
+                0 | 1 => sym.ty.set(0x20),
+                5 => {
+                    sym.name = *b"__imp_f\0";
+                    sym.storage_class = IMAGE_SYM_CLASS_EXTERNAL;
+                }
+                6 => sym.name = *b"@feat.00",
+                _ => (),
+            }
+            data.extend_from_slice(sym.as_bytes());
+        }
+        data.extend_from_slice(b"\x0f\0\0\0.gehcont$y\0");
+
+        let mut ctx = Context::new(Args {
+            guard_cf: true,
+            guard_longjmp: true,
+            guard_ehcont: true,
+            delay_loads: vec!["LIB.dll".into()],
+            ..Default::default()
+        });
+        let input = Input { name: b"g.obj", archive: None, data: leak_bytes(data) };
+        ctx.files.push(InputFile::parse::<X86_64>(input, false).unwrap());
+        let header = ImportHeader {
+            sig2: U16::new(0xffff),
+            machine: U16::new(X86_64::MACHINE),
+            size: U32::new(10),
+            type_info: U16::new(IMPORT_NAME << 2),
+            ..Default::default()
+        };
+        let input = Input {
+            name: b"f.obj",
+            archive: None,
+            data: leak_bytes([header.as_bytes(), b"f\0lib.dll\0"].concat()),
+        };
+        ctx.files.push(InputFile::parse::<X86_64>(input, false).unwrap());
+        ctx.symbols.gather(&mut ctx.files, 0);
+        let id = ctx.symbols.lookup(b"__imp_f").unwrap();
+        ctx.symbols[id].origin = Origin::Import(FileId(1), false);
+        ctx.symbols[id].addr = Some(RDATA.plus(128));
+        let id = ctx.symbols.intern(b"_load_config_used");
+        ctx.symbols[id].addr = Some(RDATA.plus(256));
+        let file = &mut ctx.files[0];
+        file.parse_sections().unwrap();
+        for (i, sec) in file.sections.iter_mut().enumerate() {
+            *sec.live.get_mut() = i != 2;
+        }
+        file.sections[0].addr = Some(TEXT.plus(32));
+        file.sections[1].addr = Some(TEXT);
+        ctx
+    }
+
+    #[test]
+    fn guard_tables() {
+        let mut ctx = fixture();
+        let FileKind::Import(imp) = ctx.files[1].kind else { unreachable!() };
+        let delay = DelayImports::new(&[(1, imp, false)], false);
+        let mut tables = GuardTables::collect(&mut ctx);
+        assert_eq!(ctx.files[0].sections[1].align, 16);
+        assert_eq!(tables.size(), 24);
+        tables.finalize(&mut ctx, RDATA, &delay, 0x1010);
+        let mut bytes = [0; 24];
+        tables.write(&mut bytes);
+        // Two live functions and a delay resolver, an IAT slot, a longjmp
+        // destination and an exception handler continuation.
+        let values = bytes.as_chunks::<4>().0.iter().map(|a| read_ul32(a)).collect::<Vec<_>>();
+        assert_eq!(values, [0x1000, 0x1010, 0x1020, 0x2080, 0x1024, 0x1025]);
+        assert_eq!(ctx.lookup_addr(b"__guard_fids_table"), Some(RDATA));
+        assert_eq!(ctx.lookup_addr(b"__guard_fids_count"), Some(Address::absolute(3)));
+        assert_eq!(ctx.lookup_addr(b"__guard_iat_table"), Some(RDATA.plus(12)));
+        assert_eq!(ctx.lookup_addr(b"__guard_eh_cont_table"), Some(RDATA.plus(20)));
+        assert_eq!(ctx.lookup_addr(b"__guard_flags"), Some(Address::absolute(0x410500)));
+    }
+
+    #[test]
+    fn discarded_metadata() {
+        let mut ctx = fixture();
+        *ctx.files[0].sections[3].live.get_mut() = false;
+        ctx.args.guard_ehcont = false;
+        ctx.args.guard_longjmp = false;
+        ctx.args.delay_loads.clear();
+        let mut tables = GuardTables::collect(&mut ctx);
+        assert_eq!(tables.size(), 4);
+        tables.finalize(&mut ctx, RDATA, &DelayImports::default(), 0);
+        assert_eq!(ctx.lookup_addr(b"__guard_fids_count"), Some(Address::absolute(0)));
+        assert_eq!(ctx.lookup_addr(b"__guard_iat_table"), Some(RDATA));
+        assert_eq!(ctx.lookup_addr(b"__guard_flags"), Some(Address::absolute(0x500)));
+    }
+
+    #[test]
+    fn instrumented_input() {
+        let mut ctx = fixture();
+        ctx.args.guard_cf = false;
+        let mut tables = GuardTables::collect(&mut ctx);
+        assert_eq!(tables.size(), 0);
+        tables.finalize(&mut ctx, RDATA, &DelayImports::default(), 0);
+        assert_eq!(ctx.lookup_addr(b"__guard_flags"), Some(Address::absolute(0x100)));
+        assert_eq!(ctx.lookup_addr(b"__guard_fids_table"), Some(Address::absolute(0)));
+    }
+
+    #[test]
+    fn uninstrumented_input() {
+        let mut ctx = fixture();
+        let file = &mut ctx.files[0];
+        file.features = 0;
+        let reloc = |i| Reloc {
+            ty: U16::new(IMAGE_REL_AMD64_REL32),
+            symbol: U32::new(i),
+            ..Default::default()
+        };
+        file.sections[0].relocs =
+            Box::leak(Box::new([reloc(0), reloc(0), reloc(1), reloc(3), reloc(4), reloc(5)]));
+        file.sections[1].replacement = Some(SectionId::new(FileId(0), 0));
+        let mut tables = GuardTables::collect(&mut ctx);
+        // Only live function symbols. The second function folded into the first.
+        assert_eq!(tables.size(), 4);
+        tables.finalize(&mut ctx, RDATA, &DelayImports::default(), 0);
+        let mut bytes = [0; 4];
+        tables.write(&mut bytes);
+        assert_eq!(read_ul32(&bytes), 0x1020);
+        assert_eq!(ctx.lookup_addr(b"__guard_iat_table"), Some(Address::absolute(0)));
+    }
+}

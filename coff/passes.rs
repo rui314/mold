@@ -149,18 +149,9 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
     });
 
     // These names have values even when there are no guard tables.
-    for name in [
-        b"__guard_fids_count".as_slice(),
-        b"__guard_fids_table",
-        b"__guard_flags",
-        b"__guard_iat_count",
-        b"__guard_iat_table",
-        b"__guard_longjmp_count",
-        b"__guard_longjmp_table",
-        b"__guard_eh_cont_count",
-        b"__guard_eh_cont_table",
-        b"__enclave_config",
-    ] {
+    for name in
+        crate::chunks::guard::GUARD_SYMBOLS.iter().copied().chain([b"__enclave_config".as_slice()])
+    {
         let id = ctx.symbols.intern(name);
         if ctx.symbols[id].owner.is_none() {
             ctx.symbols[id].origin = Origin::Absolute(0);
