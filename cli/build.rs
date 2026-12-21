@@ -23,7 +23,12 @@ fn main() {
     // to the same machine code for several targets. Identical Code Folding
     // merges them, which roughly halves the text of a release build. GNU ld
     // doesn't support it, so we pass the option only if the linker takes it.
-    if env::var("PROFILE").unwrap() == "release" && link_succeeds("-Wl,--icf=all") {
+    // MSVC uses /OPT:ICF. link.exe merely warns about a -Wl option,
+    // so probing it with link_succeeds would give a false positive.
+    if env::var("PROFILE").unwrap() == "release"
+        && env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() != "msvc"
+        && link_succeeds("-Wl,--icf=all")
+    {
         println!("cargo:rustc-link-arg-bins=-Wl,--icf=all");
     }
 }
