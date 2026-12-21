@@ -1,9 +1,6 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
 
 # The first library satisfying a reference wins. Strength only breaks
 # ties between definitions already selected for the link.

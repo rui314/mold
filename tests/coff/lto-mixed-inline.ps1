@@ -1,9 +1,6 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
 
 # Each optimizer sees its own definitions. The program still has just
 # one inline object and one function-local static, including their guards.

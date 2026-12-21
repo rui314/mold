@@ -1,9 +1,6 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
 
 # A call can survive ThinLTO even if both modules are bitcode. The
 # defining module must still emit a body that the other one can use.

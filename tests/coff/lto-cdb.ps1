@@ -1,9 +1,6 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
 
 # Full LTO combines the two sources in one object. ThinLTO emits two
 # objects. Both PDBs should lead CDB back to the original source files.

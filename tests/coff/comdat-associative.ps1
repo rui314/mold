@@ -1,9 +1,6 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
 
 # The two definitions of value have different associated data. In b.obj
 # a reference to a local symbol crosses two more sections that come after

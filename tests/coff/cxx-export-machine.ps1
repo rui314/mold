@@ -1,10 +1,7 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue) -or
-    !(Get-Command llvm-ar.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe or llvm-ar.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
+Skip-IfToolMissing llvm-ar.exe
 
 # A weak external that resolves to an x64 definition through an i386
 # member isn't a candidate for an undecorated x64 export.

@@ -1,10 +1,7 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue) -or
-    !(Get-Command llvm-ar.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe or llvm-ar.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
+Skip-IfToolMissing llvm-ar.exe
 
 # The index includes LLVM modules for several machines. Only a selected
 # member can make this link fail a target check.

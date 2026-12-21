@@ -1,9 +1,6 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
 
 # Optimizing the call away must not hide a second strong definition.
 'int f(void) { return 42; } int start(void) { return f(); }' | Set-Content -Encoding Ascii main.c

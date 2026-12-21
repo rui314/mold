@@ -10,6 +10,13 @@ New-Item -ItemType Directory -Path $dir | Out-Null
 Set-Location -LiteralPath $dir
 [Environment]::CurrentDirectory = $PWD.Path
 
+function Skip-IfToolMissing([string] $Program) {
+    if (!(Get-Command $Program -ErrorAction SilentlyContinue)) {
+        Write-Output "$Program unavailable, skipped"
+        exit 0
+    }
+}
+
 # In Windows PowerShell, ErrorActionPreference does not make a native
 # program's nonzero exit status an error.
 function Invoke-TestTool([string] $Program) {

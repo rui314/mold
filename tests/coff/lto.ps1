@@ -1,9 +1,6 @@
 . "$PSScriptRoot/common.ps1"
 
-if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
-    Write-Output 'clang.exe unavailable, skipped'
-    exit 0
-}
+Skip-IfToolMissing clang.exe
 
 # A bitcode reference extracts a second bitcode module from an archive.
 'int answer(int n) { return n + 40; }' | Set-Content -Encoding ASCII f.c
