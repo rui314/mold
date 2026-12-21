@@ -135,9 +135,14 @@ impl<E: Target> Context<E> {
         })
     }
 
-    /// A weak external can have an owner without a definition of its
-    /// target. Do not let one hide a valid C++ definition.
+    /// Only actual definitions participate in /entry and /export name
+    /// matching. An /alternatename fallback applies to its exact spelling.
+    /// A weak external has a defining object but needs a defined target.
     pub fn is_defined(&self, id: SymbolId) -> bool {
+        let sym = &self.symbols[id];
+        if sym.owner.is_none() && matches!(sym.origin, Origin::Alias(_)) {
+            return false;
+        }
         self.try_canonical(id).is_some_and(|id| {
             let sym = &self.symbols[id];
             sym.origin != Origin::Undefined
@@ -148,22 +153,16 @@ impl<E: Target> Context<E> {
     /// A plain /entry or /export can stand for a unique C++ definition.
     /// Do not make the undecorated name an alias in the symbol table.
     /// Ordinary C references to that name still require a C definition.
-    pub fn find_mangled(&self, plain: SymbolId) -> Option<SymbolId> {
+    /// Keep the original ID if there is no match. A library added in
+    /// the next round can still provide a definition of that name.
+    pub fn resolve_undecorated(&self, plain: SymbolId) -> SymbolId {
         let name = self.symbols[plain].name;
-        let exact = self.is_defined(plain).then_some(plain);
-        // A fallback from /alternatename has no defining object.
-        if let Some(id) = exact
-            && (self.symbols[id].owner.is_some()
-                || !matches!(self.symbols[id].origin, Origin::Alias(_)))
-        {
-            return exact;
-        }
-        if name.starts_with(b"?") || name.contains(&b'@') {
-            return exact;
+        if name.starts_with(b"?") || name.contains(&b'@') || self.is_defined(plain) {
+            return plain;
         }
         let mut matches =
             self.symbols.mangled_candidates(name).iter().copied().filter(|&id| self.is_defined(id));
-        let Some(id) = matches.next() else { return exact };
+        let Some(id) = matches.next() else { return plain };
         if let Some(other) = matches.next() {
             fatal!(
                 "cannot find unique match for symbol {}: {} and {}",
@@ -172,7 +171,7 @@ impl<E: Target> Context<E> {
                 display(self.symbols[other].name)
             );
         }
-        Some(id)
+        id
     }
 
     #[inline]
@@ -232,16 +231,19 @@ mod tests {
         let missing = ctx.symbols.intern(b"missing");
         ctx.symbols[alt].origin = Origin::Absolute(1);
         ctx.symbols[other].origin = Origin::Alias(missing);
-        assert_eq!(ctx.find_mangled(plain), None);
+        assert_eq!(ctx.resolve_undecorated(plain), plain);
 
-        // Skip unresolved weak externals when counting overloads. An
-        // /alternatename fallback is used only in the absence of a match.
+        // A decorated alternate does not add an overload, even when
+        // its target exists. A plain alternate is a last resort.
+        ctx.symbols[other].origin = Origin::Alias(alt);
+        assert_eq!(ctx.resolve_undecorated(other), other);
+        assert_eq!(ctx.resolve_undecorated(plain), plain);
         ctx.symbols[plain].origin = Origin::Alias(alt);
-        assert_eq!(ctx.find_mangled(plain), Some(plain));
+        assert_eq!(ctx.resolve_undecorated(plain), plain);
         ctx.symbols[cpp].origin = Origin::Absolute(2);
-        assert_eq!(ctx.find_mangled(plain), Some(cpp));
+        assert_eq!(ctx.resolve_undecorated(plain), cpp);
         ctx.symbols[plain].origin = Origin::Absolute(3);
-        assert_eq!(ctx.find_mangled(plain), Some(plain));
-        assert_eq!(ctx.find_mangled(cpp), Some(cpp));
+        assert_eq!(ctx.resolve_undecorated(plain), plain);
+        assert_eq!(ctx.resolve_undecorated(cpp), cpp);
     }
 }

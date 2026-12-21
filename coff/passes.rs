@@ -456,7 +456,7 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) -> u16 {
         }
     };
     if !ctx.args.no_entry {
-        let id = ctx.find_mangled(entry).unwrap_or(entry);
+        let id = ctx.resolve_undecorated(entry);
         ctx.entry = Some(id);
         ctx.roots.push(id);
     }
@@ -474,7 +474,7 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) -> u16 {
     }
     // A later library can define the exact name, superseding a C++ match.
     for &(i, id) in &state.undecorated {
-        state.exports[i] = Some(ctx.find_mangled(id).unwrap_or(id));
+        state.exports[i] = Some(ctx.resolve_undecorated(id));
     }
     ctx.roots.extend(state.exports.iter().flatten().copied());
 
