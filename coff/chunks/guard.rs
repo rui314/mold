@@ -356,7 +356,7 @@ fn global<E: Target>(ctx: &Context<E>, id: SymbolId, table: usize, infer: bool) 
             if infer {
                 // A reference in this file may have no type. Inspect the
                 // prevailing definition in the file that supplied it.
-                let def = sym.owner?;
+                let def = sym.owner()?;
                 let raw = ctx.files[def.file.index()].globals[def.index as usize].raw;
                 if !is_function(ctx, def.file, raw) {
                     return None;

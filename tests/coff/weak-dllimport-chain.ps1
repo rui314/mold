@@ -21,6 +21,13 @@ Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c weak.s -o weak.obj
 
 Invoke-Mold /lib /out:def.lib def.obj
 
+# Extracting this member would introduce an undefined /include.
+@'
+#pragma comment(linker, "/include:unused")
+int other(void) { return 88; }
+'@ | New-TestObject other.c /GS- /Zl
+Invoke-Mold /lib /out:other.lib other.obj
+
 # Change w from SEARCH_ALIAS to SEARCH_NOLIBRARY or SEARCH_LIBRARY.
 $data = [IO.File]::ReadAllBytes('weak.obj')
 $weak = Get-WeakExternal $data w
@@ -30,6 +37,8 @@ foreach ($search in 1, 2) {
     New-TestExe main.obj weak.obj '/opt:ref,icf'
     Test-ExitCode 42
     New-TestExe main.obj weak.obj /alternatename:w=missing '/opt:ref,icf'
+    Test-ExitCode 42
+    New-TestExe main.obj weak.obj other.lib /alternatename:w=other
     Test-ExitCode 42
     New-TestExe main.obj weak.obj def.obj '/opt:ref,icf'
     Test-ExitCode 17

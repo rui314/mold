@@ -193,7 +193,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
         {
             return;
         }
-        if let Some(old) = sym.owner {
+        if let Some(old) = sym.owner() {
             if old == def {
                 return;
             }
@@ -206,7 +206,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
                 return;
             }
         }
-        sym.owner = Some(def);
+        sym.set_owner(def);
         sym.origin = origin(files, def);
     });
 
@@ -216,7 +216,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     let tables = ctx.syms.guard.into_iter().flatten();
     for id in tables.chain([ctx.syms.guard_flags]) {
         let sym = &mut ctx.symbols[id];
-        if let Some(def) = sym.owner {
+        if let Some(def) = sym.owner() {
             // An explicit zero is also a placeholder. Only diagnose
             // conflicts with definitions selected for the final link.
             if scope != Scope::Live {
@@ -232,12 +232,35 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
         }
         sym.origin = Origin::Guard;
     }
-    if ctx.symbols[ctx.syms.enclave_config].owner.is_none() {
+    if ctx.symbols[ctx.syms.enclave_config].owner().is_none() {
         ctx.symbols[ctx.syms.enclave_config].origin = Origin::Absolute(0);
     }
-    if ctx.symbols[ctx.syms.image_base].owner.is_none() {
+    if ctx.symbols[ctx.syms.image_base].owner().is_none() {
         ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
     }
+
+    // Bind the weak references used by aliases before /entry, /export
+    // or LTO inspects them. A definition in a newly selected member
+    // supersedes a private fallback. A prior /alternatename does not.
+    ctx.symbols.bind_weak_references(|id, sym, def| {
+        if scope == Scope::Live && !files[def.file.index()].alive {
+            return Origin::Undefined;
+        }
+        let available = match sym.owner() {
+            Some(owner) => {
+                let file = &files[owner.file.index()];
+                file.alive
+                    || file.replaced
+                    || matches!(def.kind(files), Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY))
+            }
+            None => !matches!(sym.origin, Origin::Alias(_)),
+        };
+        if available && sym.origin != Origin::Undefined {
+            Origin::Alias(id)
+        } else {
+            origin(files, def)
+        }
+    });
 }
 
 fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
@@ -261,7 +284,7 @@ fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
             // __imp_g wins. Otherwise prefer a local pointer to f, even
             // if g is also defined locally. Check all aliases before
             // installing any local pointers so the order cannot matter.
-            if sym.owner.is_some()
+            if sym.owner().is_some()
                 || ctx.symbols[ctx.try_canonical(id)?].origin != Origin::Undefined
             {
                 return None;
@@ -421,7 +444,7 @@ fn startup<E: Target>(ctx: &Context<E>, state: &mut Resolution) -> (SymbolId, u1
 
     // A user-supplied /alternatename alone does not declare a main
     // function. A weak external counts if its fallback is defined.
-    let defined = |id| ctx.symbols[id].owner.is_some() && ctx.is_defined(id);
+    let defined = |id| ctx.symbols[id].owner().is_some() && ctx.is_defined(id);
     let found = choices.iter().find(|&&(id, _)| defined(id));
     let entry = state.entry.or(ctx.args.dll.then_some(ctx.syms.dll_startup));
     let known = entry.or_else(|| found.map(|&(_, id)| id));
@@ -548,7 +571,7 @@ fn find_roots<E: Target>(
     ctx.roots.extend(state.exports.iter().flatten().copied());
 
     for id in [ctx.syms.tls_used, ctx.syms.load_config] {
-        if let Some(def) = ctx.symbols[id].owner
+        if let Some(def) = ctx.symbols[id].owner()
             && ctx.files[def.file.index()].is_compatible::<E>()
             && (ctx.files[def.file.index()].alive || id == ctx.syms.load_config)
         {
@@ -599,30 +622,31 @@ fn visit_symbol<'s, E: Target>(
     id: SymbolId,
     priority: u8,
 ) -> Option<SymbolId> {
-    // Follow only linker-supplied aliases. An alias in an object has a
-    // real owner. Its target is another symbol in that object, so let
-    // references() decide whether it should trigger an archive search.
-    // Following it here would bypass SEARCH_NOLIBRARY.
-    let Some(target) = ctx.follow_aliases(id, |sym| match sym.origin {
-        Origin::Alias(t) | Origin::LocalImport(t) if sym.owner.is_none() => Some(t),
-        _ => None,
-    }) else {
-        return Some(id);
+    // SEARCH_LIBRARY looks for a real definition of the public name.
+    // Its private fallback takes precedence over an /alternatename or
+    // local import, so neither should pull in an archive member.
+    let (target, priority) = if let Some(name) = ctx.symbols[id].weak_target() {
+        (name, priority)
+    } else {
+        // Stop at the first real owner. The target of an object alias
+        // is another symbol in that object. Its search type determines
+        // whether references() will request it from an archive.
+        let Some(target) = ctx.follow_aliases(id, |sym| match sym.origin {
+            Origin::Alias(t) | Origin::LocalImport(t) if sym.owner().is_none() => Some(t),
+            _ => None,
+        }) else {
+            return Some(id);
+        };
+        (target, if target == id { priority } else { FALLBACK })
     };
-    let i = ctx.symbols[target].owner?.file.index();
+    let i = ctx.symbols[target].owner()?.file.index();
     let file = &ctx.files[i];
     if file.alive || file.replaced {
         return None;
     }
 
     // Concurrent direct references must win over fallbacks.
-    let mark = if file.is_import_member() {
-        IMPORT
-    } else if target != id {
-        FALLBACK
-    } else {
-        priority
-    };
+    let mark = if file.is_import_member() { IMPORT } else { priority };
     if marked[i].load(Relaxed) < mark && marked[i].fetch_max(mark, Relaxed) < mark && mark == DIRECT
     {
         scope.spawn(move |scope| {
@@ -661,7 +685,9 @@ fn mark_live_objects<E: Target>(
             .filter(|(i, f)| changed.is_none_or(|mask| mask[*i]) && f.alive)
             .flat_map_iter(|(_, f)| references(f))
             .filter(|&id| match ctx.symbols[id].origin {
-                Origin::Section(sec, _) => !ctx.files[sec.file.index()].alive,
+                Origin::Section(sec, _) if ctx.symbols[id].owner().is_some() => {
+                    !ctx.files[sec.file.index()].alive
+                }
                 _ => true,
             }),
     );
@@ -776,20 +802,8 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
             }
         }
     }
-    let weak = ctx.symbols.allocate_weak_references(&mut ctx.files);
     eliminate_comdats(ctx);
     select_definitions(ctx, Scope::Live);
-
-    // A weak reference has its own fallback. Bind it before applying
-    // /alternatename and before deciding which local import pointers
-    // to synthesize. An import may refer to an alias of this reference.
-    for (id, global, def) in weak {
-        ctx.symbols[id].origin = if ctx.symbols[global].origin == Origin::Undefined {
-            origin(&ctx.files, def)
-        } else {
-            Origin::Alias(global)
-        };
-    }
     resolve_fallbacks(ctx, &mut state);
 
     for (i, plain) in state.undecorated {

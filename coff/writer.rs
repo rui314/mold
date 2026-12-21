@@ -386,7 +386,7 @@ fn write_map<E: Target>(ctx: &Context<E>, layout: &Layout) -> std::io::Result<()
         .iter()
         .filter_map(|(_, s)| {
             let addr = s.addr?;
-            let def = s.owner?;
+            let def = s.owner()?;
             (addr.section != 0).then_some((addr.rva, s.name, def.file, addr))
         })
         .collect();

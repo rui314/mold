@@ -144,7 +144,7 @@ pub enum Origin {
 
 pub struct Symbol {
     pub name: &'static [u8],
-    pub owner: Option<Definition>,
+    binding: Binding<SymbolId>,
     pub origin: Origin,
     pub addr: Option<Address>,
     pub referenced: AtomicBool,
@@ -155,12 +155,24 @@ impl Symbol {
     fn new(name: &'static [u8]) -> Self {
         Self {
             name,
-            owner: None,
+            binding: Binding::Undefined,
             origin: Origin::Undefined,
             addr: None,
             referenced: AtomicBool::new(false),
             lto_preserved: false,
         }
+    }
+
+    pub fn owner(&self) -> Option<Definition> {
+        if let Binding::Definition(def) = self.binding { Some(def) } else { None }
+    }
+
+    pub fn set_owner(&mut self, def: Definition) {
+        self.binding = Binding::Definition(def);
+    }
+
+    pub fn weak_target(&self) -> Option<SymbolId> {
+        if let Binding::WeakReference(id) = self.binding { Some(id) } else { None }
     }
 
     pub fn report_duplicate(&self, first: &InputFile, second: &InputFile) {
@@ -186,7 +198,7 @@ struct Shard {
     table: HashTable<Entry>,
     symbols: Vec<Symbol>,
     definitions: Vec<(SymbolId, Definition)>,
-    weak_references: Vec<Definition>,
+    weak_references: Vec<(SymbolId, Definition)>,
     imports: Vec<SymbolId>,
 }
 
@@ -256,7 +268,8 @@ impl MangledNames {
                 shard.symbols.iter().enumerate().skip(first).filter_map(move |(j, sym)| {
                     let rest = sym.name.strip_prefix(b"?")?;
                     let (name, _) = split_once(rest, b'@')?;
-                    names.contains_key(name).then_some((name, SymbolId::new(i, j)))
+                    (sym.weak_target().is_none() && names.contains_key(name))
+                        .then_some((name, SymbolId::new(i, j)))
                 })
             })
             .collect();
@@ -278,13 +291,16 @@ struct Slot<'a> {
     name: &'static [u8],
     hash: u32,
     target: &'a mut SymbolId,
-    binding: Binding,
+    binding: Binding<Definition>,
 }
 
-enum Binding {
+// In a parser slot a weak reference identifies its source in the
+// input. In the resolved symbol it points to the shared public name.
+#[derive(Clone, Copy)]
+enum Binding<T> {
     Undefined,
     Definition(Definition),
-    WeakReference(Definition),
+    WeakReference(T),
 }
 
 impl SymbolTable {
@@ -311,7 +327,12 @@ impl SymbolTable {
 
     pub fn iter(&self) -> impl Iterator<Item = (SymbolId, &Symbol)> {
         self.shards.iter().enumerate().flat_map(|(s, shard)| {
-            shard.symbols.iter().enumerate().map(move |(i, sym)| (SymbolId::new(s, i), sym))
+            shard
+                .symbols
+                .iter()
+                .enumerate()
+                .filter(|(_, sym)| sym.weak_target().is_none())
+                .map(move |(i, sym)| (SymbolId::new(s, i), sym))
         })
     }
 
@@ -395,40 +416,41 @@ impl SymbolTable {
 
             for slot in bins.into_iter().flatten() {
                 let id = shard.intern(slot.hash, slot.name, |s| s);
-                *slot.target = id;
-                match slot.binding {
-                    Binding::Definition(def) => shard.definitions.push((id, def)),
-                    Binding::WeakReference(def) => shard.weak_references.push(def),
-                    Binding::Undefined => (),
-                }
+                *slot.target = match slot.binding {
+                    Binding::Definition(def) => {
+                        shard.definitions.push((id, def));
+                        id
+                    }
+                    Binding::WeakReference(def) => {
+                        // Unlike SEARCH_ALIAS, this symbol is a reference
+                        // with its own fallback, including when another
+                        // weak external in the object points at it.
+                        let private = SymbolId::new(id.shard(), shard.symbols.len());
+                        shard.symbols.push(Symbol {
+                            binding: Binding::WeakReference(id),
+                            ..Symbol::new(slot.name)
+                        });
+                        shard.weak_references.push((private, def));
+                        private
+                    }
+                    Binding::Undefined => id,
+                };
             }
         });
     }
 
-    /// SEARCH_LIBRARY and SEARCH_NOLIBRARY provide a fallback for just
-    /// this reference, never for another object's undefined symbol or
-    /// for /include. Keep the global ID for library searches, but point
-    /// relocations at a private alias. Bind it after final resolution.
-    pub fn allocate_weak_references(
+    // Each private symbol resides in the same shard as its public name.
+    pub fn bind_weak_references(
         &mut self,
-        files: &mut [InputFile],
-    ) -> Vec<(SymbolId, SymbolId, Definition)> {
-        let mut refs = vec![];
-        for (i, shard) in self.shards.iter_mut().enumerate() {
-            for def in shard.weak_references.drain(..) {
-                let file = &mut files[def.file.index()];
-                if file.alive {
-                    let g = &file.globals[def.index as usize];
-                    let slot = &mut file.symbols[g.raw as usize];
-                    let global = *slot;
-                    let name = shard.symbols[global.index()].name;
-                    *slot = SymbolId::new(i, shard.symbols.len());
-                    refs.push((*slot, global, def));
-                    shard.symbols.push(Symbol::new(name));
-                }
+        bind: impl Fn(SymbolId, &Symbol, Definition) -> Origin + Sync,
+    ) {
+        self.shards.par_iter_mut().for_each(|shard| {
+            for &(private, def) in &shard.weak_references {
+                let id = shard.symbols[private.index()].weak_target().unwrap();
+                let origin = bind(id, &shard.symbols[id.index()], def);
+                shard.symbols[private.index()].origin = origin;
             }
-        }
-        refs
+        });
     }
 
     /// Ranking is local to a name. In particular there is no dependence on
@@ -443,7 +465,9 @@ impl SymbolTable {
         self.shards.par_iter_mut().for_each(|shard| {
             if changed.is_none() {
                 for sym in &mut shard.symbols {
-                    sym.owner = None;
+                    if sym.owner().is_some() {
+                        sym.binding = Binding::Undefined;
+                    }
                     sym.origin = Origin::Undefined;
                 }
             }
@@ -460,7 +484,10 @@ impl SymbolTable {
     /// The map file still uses owner.file, but not the index into globals.
     /// Keep raw symbol IDs for relocation and debug information.
     pub fn release_input_symbols(&mut self, files: &mut [InputFile]) {
-        self.shards.par_iter_mut().for_each(|shard| shard.definitions = Vec::new());
+        self.shards.par_iter_mut().for_each(|shard| {
+            shard.definitions = Vec::new();
+            shard.weak_references = Vec::new();
+        });
         files.par_iter_mut().for_each(|file| {
             file.globals = Vec::new();
             if !file.alive || file.object().is_none() {
@@ -545,11 +572,11 @@ mod tests {
         assert_eq!(files[1].symbols, [new]);
         assert_eq!(files[513].symbols, [new]);
         table.resolve(None, |_, s, def| {
-            assert!(s.owner.is_none_or(|prev| prev < def));
-            s.owner = Some(def);
+            assert!(s.owner().is_none_or(|prev| prev < def));
+            s.set_owner(def);
         });
-        assert_eq!(table[old].owner, Some(Definition { file: FileId(257), index: 4095 }));
-        assert_eq!(table[new].owner, Some(Definition { file: FileId(513), index: 0 }));
+        assert_eq!(table[old].owner(), Some(Definition { file: FileId(257), index: 4095 }));
+        assert_eq!(table[new].owner(), Some(Definition { file: FileId(513), index: 0 }));
 
         // A default library can be loaded after the first C++ lookup.
         // Extend the index without inserting old entries a second time.

@@ -430,7 +430,7 @@ impl InputFile {
             let Kind::Common(size) = g.kind else { continue };
             let sym = &mut symbols[self.symbols[g.raw as usize]];
             if sym.origin != Origin::Common
-                || sym.owner != Some(Definition { file: id, index: i as u32 })
+                || sym.owner() != Some(Definition { file: id, index: i as u32 })
             {
                 continue;
             }

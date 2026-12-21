@@ -160,14 +160,14 @@ impl<E: Target> Context<E> {
     /// A weak external has a defining object but needs a defined target.
     pub fn is_defined(&self, id: SymbolId) -> bool {
         let sym = &self.symbols[id];
-        if sym.owner.is_none() && matches!(sym.origin, Origin::Alias(_)) {
+        if sym.owner().is_none() && matches!(sym.origin, Origin::Alias(_)) {
             return false;
         }
         // A weak external in an unselected library member can refer
         // to a definition in another file. Check every required member.
         let mut defined = false;
         self.follow_aliases(id, |sym| {
-            if sym.owner.is_some_and(|d| !self.files[d.file.index()].is_compatible::<E>()) {
+            if sym.owner().is_some_and(|d| !self.files[d.file.index()].is_compatible::<E>()) {
                 return None;
             }
             if let Origin::Alias(next) = sym.origin {

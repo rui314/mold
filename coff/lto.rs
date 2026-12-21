@@ -99,7 +99,7 @@ impl Lto {
         kind: Kind,
     ) -> bool {
         let sym = &ctx.symbols[id];
-        let Some(def) = sym.owner else { return false };
+        let Some(def) = sym.owner() else { return false };
         let j = def.file.index();
         let winner = &ctx.files[j];
         if i == j || self.outputs.contains(&j) || !(winner.alive || winner.replaced) {
@@ -139,7 +139,7 @@ impl Lto {
                 Origin::LocalImport(target) => ctx.canonical(target),
                 _ => id,
             };
-            let i = ctx.symbols[id].owner?.file.index();
+            let i = ctx.symbols[id].owner()?.file.index();
             let owner = &ctx.files[i];
             // Calls between generated objects stay within the compilation.
             (owner.is_lto_input() || !generated && self.outputs.contains(&i))
@@ -240,7 +240,7 @@ impl Lto {
         outputs.par_iter_mut().filter(|f| f.num_common_symbols != 0).for_each(|file| {
             for g in &mut file.globals {
                 if let Kind::Common(size) = &mut g.kind
-                    && let Some(def) = ctx.symbols[file.symbols[g.raw as usize]].owner
+                    && let Some(def) = ctx.symbols[file.symbols[g.raw as usize]].owner()
                     && let Kind::Common(prev) = def.kind(inputs)
                 {
                     *size = (*size).max(prev);
