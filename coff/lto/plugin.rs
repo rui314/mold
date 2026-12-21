@@ -492,23 +492,32 @@ pub(super) fn compile(
         })
         .collect::<Result<_, _>>()?;
 
+    let n_thin = classified.iter().filter(|(_, thin)| *thin).count();
+    if args.verbose {
+        mold_common::notice!("LTO: {} full, {n_thin} thin modules", inputs.len() - n_thin);
+    }
+    // A single Full LTO compilation sees every IR reference. There
+    // is no need to walk the symbol tables again to find calls across
+    // optimization boundaries.
+    if n_thin == 0 {
+        let modules: Vec<_> = classified.into_iter().map(|(input, _)| input).collect();
+        return Ok(vec![full(&cg, &modules, preserve)?]);
+    }
+
     // An inline variable or function can be defined by both Full LTO
     // and ThinLTO without any undefined reference to it. In a mixed
     // link, find the definitions to keep external in both groups so
     // COMDAT selection can leave one copy in the program.
     let mut full_weak = HashSet::new();
-    if classified.iter().any(|(_, thin)| *thin) {
-        for (file, (_, thin)) in inputs.iter().zip(&classified) {
-            if *thin {
-                continue;
-            }
+    for (file, (_, thin)) in inputs.iter().zip(&classified) {
+        if !*thin {
             let weak = file.globals.iter().filter(|g| g.kind.is_coalescible_bitcode());
             full_weak.extend(weak.map(|g| g.id));
         }
     }
 
-    let mut full_inputs = Vec::new();
-    let mut thin_inputs = Vec::new();
+    let mut full_inputs = Vec::with_capacity(inputs.len() - n_thin);
+    let mut thin_inputs = Vec::with_capacity(n_thin);
     let mut full_roots = Vec::new();
     let mut thin_roots = preserve.to_vec();
     let mut cross = Vec::new();
@@ -538,17 +547,12 @@ pub(super) fn compile(
             full_inputs.push(input);
         }
     }
-    if args.verbose {
-        mold_common::notice!("LTO: {} full, {} thin modules", full_inputs.len(), thin_inputs.len());
-    }
     let mut objects = Vec::new();
     if !full_inputs.is_empty() {
         full_roots.extend_from_slice(preserve);
         full_roots.extend_from_slice(&cross);
         objects.push(full(&cg, &full_inputs, &full_roots)?);
     }
-    if !thin_inputs.is_empty() {
-        objects.extend(thin(p, &thin_inputs, &thin_roots, &cross, args)?);
-    }
+    objects.extend(thin(p, &thin_inputs, &thin_roots, &cross, args)?);
     Ok(objects)
 }
