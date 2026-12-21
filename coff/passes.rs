@@ -1,0 +1,454 @@
+//! Symbol resolution and archive member selection.
+//!
+//! Name interning and selection of the prevailing definition are separate
+//! passes. First, all files (even archive members) are eligible. The
+//! selected definitions give us edges for a parallel reachability walk.
+//! Only reachable files can add default libraries or other options via
+//! .drectve. Finally we resolve again, excluding unextracted files and
+//! discarded COMDATs.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use hashbrown::HashMap;
+use mold_common::bytes::display;
+use mold_common::{error, fatal, notice};
+use rayon::prelude::*;
+
+use crate::arch::Target;
+use crate::cmdline::{self, Args, Directives};
+use crate::coff::*;
+use crate::context::Context;
+use crate::input_files::{FileId, FileKind, InputFile};
+use crate::input_sections::SectionId;
+use crate::reader::{self, Reader};
+use crate::symbol::{Definition, Kind, Origin, Symbol, SymbolId};
+
+/// Lower is better. Files already selected have priority over lazy
+/// definitions, which in turn take precedence over tentative definitions.
+/// A weak external in a library may supply an alias (e.g. OLDNAMES.lib).
+fn rank(files: &[InputFile], def: Definition) -> (u8, u32) {
+    let file = &files[def.file.index()];
+    let lazy = !file.alive;
+    match def.kind(files) {
+        Kind::Weak(..) => (if lazy { 7 } else { 6 }, 0),
+        Kind::Common(size) => (if lazy { 5 } else { 4 }, !size),
+        Kind::WeakBitcode => (if lazy { 3 } else { 1 }, 0),
+        _ => (if lazy { 2 } else { 0 }, 0),
+    }
+}
+
+fn origin(files: &[InputFile], def: Definition) -> Origin {
+    match def.kind(files) {
+        Kind::Defined(index, value) => Origin::Section(SectionId { file: def.file, index }, value),
+        Kind::Absolute(value) => Origin::Absolute(value),
+        Kind::Common(size) => Origin::Common(size),
+        Kind::Import(thunk) => Origin::Import(def.file, thunk),
+        Kind::Bitcode | Kind::WeakBitcode => Origin::Bitcode,
+        Kind::Weak(index, _) => {
+            let file = &files[def.file.index()];
+            let id = file.symbols[index as usize];
+            if id.is_global() {
+                Origin::Alias(id)
+            } else if id == SymbolId::LOCAL {
+                file.local_origin(def.file, index)
+            } else {
+                fatal!("{}: weak external refers to an auxiliary record", file.input);
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn select_comdat(files: &[InputFile], sym: &Symbol, old: Definition, new: Definition) -> bool {
+    let Kind::Defined(i, _) = old.kind(files) else { return false };
+    let Kind::Defined(j, _) = new.kind(files) else { return false };
+    let a = &files[old.file.index()];
+    let b = &files[new.file.index()];
+    let s = &a.sections[i as usize];
+    let t = &b.sections[j as usize];
+    if !s.is_comdat() || !t.is_comdat() {
+        return false;
+    }
+    let selection = if s.selection == t.selection {
+        s.selection
+    } else if matches!(s.selection, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
+        && matches!(t.selection, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
+    {
+        IMAGE_COMDAT_SELECT_LARGEST
+    } else {
+        error!(
+            "{}: conflicting COMDAT selection for {} in {}",
+            a.input,
+            display(sym.name),
+            b.input
+        );
+        return false;
+    };
+    match selection {
+        IMAGE_COMDAT_SELECT_LARGEST => return t.size() > s.size(),
+        IMAGE_COMDAT_SELECT_NEWEST => {
+            return b.object().unwrap().timestamp > a.object().unwrap().timestamp;
+        }
+        IMAGE_COMDAT_SELECT_SAME_SIZE if s.size() != t.size() => {
+            error!(
+                "{}: COMDAT {} has different sizes in {} and {}",
+                display(sym.name),
+                display(s.name),
+                a.input,
+                b.input
+            );
+        }
+        IMAGE_COMDAT_SELECT_EXACT_MATCH if s.size() != t.size() || s.data != t.data => {
+            error!(
+                "COMDAT {} has different contents in {} and {}",
+                display(sym.name),
+                a.input,
+                b.input
+            );
+        }
+        _ => (),
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scope {
+    All,
+    Comdats,
+    Live,
+}
+
+fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
+    let _t = ctx.timers.start("resolve_symbols_pass");
+    let files = &ctx.files;
+    ctx.symbols.resolve(|sym, def| {
+        let file = &files[def.file.index()];
+        if file.replaced || scope != Scope::All && !file.alive {
+            return;
+        }
+        if scope == Scope::Live
+            && let Kind::Defined(i, _) = def.kind(files)
+            && file.sections[i as usize].discarded
+        {
+            return;
+        }
+        if let Some(old) = sym.owner {
+            if scope == Scope::Live {
+                check_duplicate(files, sym, old, def);
+            }
+            let prev = rank(files, old);
+            let next = rank(files, def);
+            if next > prev
+                || next == prev && !(scope == Scope::Comdats && select_comdat(files, sym, old, def))
+            {
+                return;
+            }
+        }
+        sym.owner = Some(def);
+        sym.origin = origin(files, def);
+    });
+
+    // These names have values even when there are no guard tables.
+    for name in [
+        b"__guard_fids_count".as_slice(),
+        b"__guard_fids_table",
+        b"__guard_flags",
+        b"__guard_iat_count",
+        b"__guard_iat_table",
+        b"__guard_longjmp_count",
+        b"__guard_longjmp_table",
+        b"__guard_eh_cont_count",
+        b"__guard_eh_cont_table",
+        b"__enclave_config",
+    ] {
+        let id = ctx.symbols.intern(name);
+        if ctx.symbols[id].owner.is_none() {
+            ctx.symbols[id].origin = Origin::Absolute(0);
+        }
+    }
+    let base = ctx.symbols.intern(b"__ImageBase");
+    ctx.symbols[base].origin = Origin::ImageBase;
+
+    for (from, to) in &ctx.args.directives.alternate_names {
+        let Some(id) = ctx.symbols.lookup(from.as_bytes()) else { continue };
+        if ctx.symbols[id].origin == Origin::Undefined {
+            let other = ctx.symbols.intern(to.as_bytes());
+            ctx.symbols[id].origin = Origin::Alias(other);
+        }
+    }
+
+    // A dllexported function can also be declared dllimport by another
+    // TU in the same image. Give __imp_F a local pointer to F.
+    let mut local = vec![];
+    for (id, sym) in ctx.symbols.iter() {
+        if sym.origin == Origin::Undefined
+            && let Some(name) = sym.name.strip_prefix(b"__imp_")
+            && let Some(other) = ctx.symbols.lookup(name)
+            && matches!(
+                ctx.symbols[other].origin,
+                Origin::Section(..) | Origin::Common(_) | Origin::Bitcode
+            )
+        {
+            local.push((id, other));
+        }
+    }
+    for (id, target) in local {
+        ctx.symbols[id].origin = Origin::LocalImport(target);
+    }
+}
+
+fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Definition) {
+    let (a, b) = (old.kind(files), new.kind(files));
+    if matches!(a, Kind::Common(_) | Kind::Import(_) | Kind::Weak(..))
+        || matches!(b, Kind::Common(_) | Kind::Import(_) | Kind::Weak(..))
+        || matches!(a, Kind::Absolute(_)) && a == b
+    {
+        return;
+    }
+    error!(
+        "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
+        display(sym.name),
+        files[old.file.index()].input,
+        files[new.file.index()].input
+    );
+}
+
+fn discard_duplicates<E: Target>(ctx: &mut Context<E>) {
+    let _t = ctx.timers.start("eliminate_comdats");
+    ctx.files.par_iter_mut().enumerate().filter(|(_, f)| f.alive).for_each(|(i, f)| {
+        let id = FileId(i as u32);
+        let mut discard = Vec::new();
+        for (index, sec) in f.sections.iter().enumerate() {
+            if sec.parent.is_some()
+                || !sec.is_comdat()
+                || sec.selection == IMAGE_COMDAT_SELECT_NODUPLICATES
+            {
+                continue;
+            }
+            if let Some(key) = sec.leader {
+                let winner = ctx.symbols[key].origin;
+                if !matches!(winner, Origin::Section(s, _) if s == SectionId::new(id, index)) {
+                    discard.push(index as u32);
+                }
+            }
+        }
+        while let Some(n) = discard.pop() {
+            let sec = &mut f.sections[n as usize];
+            if !sec.discarded {
+                sec.discarded = true;
+                discard.extend_from_slice(&sec.children);
+            }
+        }
+    });
+}
+
+fn add_directives(args: &mut Args, d: Directives) {
+    let dest = &mut args.directives;
+    dest.default_libs.extend(d.default_libs);
+    dest.no_default_libs |= d.no_default_libs;
+    dest.excluded_libs.extend(d.excluded_libs);
+    dest.includes.extend(d.includes);
+    dest.alternate_names.extend(d.alternate_names);
+    dest.fail_if_mismatch.extend(d.fail_if_mismatch);
+    dest.exports.extend(d.exports);
+    dest.merges.extend(d.merges);
+    dest.section_flags.extend(d.section_flags);
+    dest.manifest_dependencies.extend(d.manifest_dependencies);
+    args.entry = args.entry.take().or(d.entry);
+    args.subsystem = args.subsystem.or(d.subsystem);
+    args.subsystem_version = args.subsystem_version.or(d.subsystem_version);
+    if let Some(stack) = d.stack {
+        args.stack = stack;
+    }
+    args.checksum |= d.checksum;
+}
+
+fn process_directives<E: Target>(ctx: &mut Context<E>) {
+    let _t = ctx.timers.start("parse_directives");
+    let directives: Vec<_> = ctx
+        .files
+        .par_iter_mut()
+        .filter_map(|f| {
+            if !f.alive || f.directives.is_empty() {
+                return None;
+            }
+            let data = std::mem::take(&mut f.directives);
+            Some(cmdline::parse_directives(data, &f.input.to_string()))
+        })
+        .collect();
+    for d in directives {
+        add_directives(&mut ctx.args, d);
+    }
+}
+
+/// Choose the CRT startup routine from the user's main function. Delay
+/// inference until the input names are interned: e.g. main can itself
+/// reside in a library.
+fn entry_name<E: Target>(ctx: &Context<E>) -> &'static [u8] {
+    if ctx.args.dll {
+        return b"_DllMainCRTStartup";
+    }
+    let has = |s: &[u8]| ctx.symbols.lookup(s).is_some_and(|id| ctx.symbols[id].owner.is_some());
+    let gui = ctx.args.subsystem.map_or_else(
+        || !(has(b"main") || has(b"wmain")) && (has(b"WinMain") || has(b"wWinMain")),
+        |s| s == IMAGE_SUBSYSTEM_WINDOWS_GUI,
+    );
+    if gui {
+        if has(b"wWinMain") && !has(b"WinMain") {
+            b"wWinMainCRTStartup"
+        } else {
+            b"WinMainCRTStartup"
+        }
+    } else if has(b"wmain") && !has(b"main") {
+        b"wmainCRTStartup"
+    } else {
+        b"mainCRTStartup"
+    }
+}
+
+fn find_roots<E: Target>(ctx: &mut Context<E>) {
+    ctx.roots.clear();
+    if !ctx.args.no_entry {
+        let entry = ctx.args.entry.as_ref().map_or_else(|| entry_name(ctx), |s| s.as_bytes());
+        let id = ctx.symbols.intern(entry);
+        ctx.entry = Some(id);
+        ctx.roots.push(id);
+    }
+    for name in &ctx.args.directives.includes {
+        ctx.roots.push(ctx.symbols.intern(name.as_bytes()));
+    }
+    for export in &ctx.args.directives.exports {
+        if export.forward_to.is_none() {
+            ctx.roots.push(ctx.symbols.intern(export.target.as_bytes()));
+        }
+    }
+    for name in [b"_tls_used".as_slice(), b"_load_config_used"] {
+        if let Some(id) = ctx.symbols.lookup(name)
+            && let Some(def) = ctx.symbols[id].owner
+            && (ctx.files[def.file.index()].alive || name == b"_load_config_used")
+        {
+            ctx.roots.push(id);
+        }
+    }
+    if !ctx.args.delay_loads.is_empty() && ctx.files.iter().any(|file| {
+        file.alive && matches!(file.kind, FileKind::Import(imp)
+            if ctx.args.delay_loads.iter().any(|name| imp.dll.eq_ignore_ascii_case(name.as_bytes())))
+    }) {
+        ctx.roots.push(ctx.symbols.intern(b"__delayLoadHelper2"));
+    }
+}
+
+fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
+    let _t = ctx.timers.start("mark_live_objects");
+    let live: Vec<_> = ctx.files.iter().map(|f| AtomicBool::new(f.alive)).collect();
+    let mut batch: Vec<usize> =
+        ctx.files.iter().enumerate().filter(|(_, f)| f.alive).map(|(i, _)| i).collect();
+    let visit = |mut id: SymbolId, out: &mut Vec<usize>| {
+        for _ in 0..256 {
+            let sym = &ctx.symbols[id];
+            if let Some(def) = sym.owner {
+                let i = def.file.index();
+                if !live[i].load(Relaxed) && !live[i].swap(true, Relaxed) {
+                    out.push(i);
+                }
+            }
+            match sym.origin {
+                Origin::Alias(target) | Origin::LocalImport(target) => id = target,
+                _ => return,
+            }
+        }
+        fatal!("cyclic alias for {}", display(ctx.symbols[id].name));
+    };
+    for &id in &ctx.roots {
+        visit(id, &mut batch);
+    }
+    while !batch.is_empty() {
+        batch = batch
+            .into_par_iter()
+            .fold(Vec::new, |mut out, i| {
+                for global in &ctx.files[i].globals {
+                    if matches!(
+                        global.kind,
+                        Kind::Undefined | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY)
+                    ) {
+                        visit(global.id, &mut out);
+                    }
+                }
+                out
+            })
+            .reduce(Vec::new, |mut a, b| {
+                a.extend(b);
+                a
+            });
+    }
+    let mut more = false;
+    for (file, alive) in ctx.files.iter_mut().zip(live) {
+        if !file.alive && alive.into_inner() {
+            file.alive = true;
+            more = true;
+            if ctx.args.verbose && !matches!(file.kind, FileKind::Import(_)) {
+                notice!("Loaded {}", file.input);
+            }
+        }
+    }
+    more
+}
+
+pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
+    let mut reader = Reader::default();
+    reader.read_inputs(ctx);
+    let _t = ctx.timers.start("resolve_symbols");
+    loop {
+        process_directives(ctx);
+        reader.read_defaults(ctx);
+        select_definitions(ctx, Scope::All);
+        find_roots(ctx);
+        if mark_live_objects(ctx) {
+            continue;
+        }
+        if !reader::compile_bitcode(ctx) {
+            break;
+        }
+    }
+
+    {
+        let mut values = HashMap::new();
+        for (name, val) in &ctx.args.directives.fail_if_mismatch {
+            if let Some(prev) = values.insert(name, val)
+                && prev != val
+            {
+                error!("/failifmismatch: mismatch detected for {name}: {prev} versus {val}");
+            }
+        }
+    }
+    {
+        let _t = ctx.timers.start("parse_input_sections");
+        ctx.files.par_iter_mut().filter(|f| f.alive).for_each(|file| {
+            file.parse_sections().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
+        });
+    }
+    select_definitions(ctx, Scope::Comdats);
+    discard_duplicates(ctx);
+    select_definitions(ctx, Scope::Live);
+    find_roots(ctx);
+    for &id in &ctx.roots {
+        if ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined {
+            error!("undefined symbol: {}", display(ctx.symbols[id].name));
+        }
+    }
+    if ctx.args.subsystem.is_none() {
+        let gui = ctx.entry.is_some_and(|id| {
+            matches!(ctx.symbols[id].name, b"WinMainCRTStartup" | b"wWinMainCRTStartup")
+        });
+        ctx.args.subsystem =
+            Some(if gui { IMAGE_SUBSYSTEM_WINDOWS_GUI } else { IMAGE_SUBSYSTEM_WINDOWS_CUI });
+    }
+    if ctx.args.verbose {
+        notice!(
+            "mold: selected {} of {} inputs",
+            ctx.files.iter().filter(|f| f.alive).count(),
+            ctx.files.len()
+        );
+    }
+    error::checkpoint();
+}

@@ -4,6 +4,7 @@
 //! same symbol, both for interning and for choosing a prevailing definition.
 
 use std::ops::{Index, IndexMut};
+use std::sync::atomic::AtomicBool;
 
 use hashbrown::HashTable;
 use mold_common::mem::leak_bytes;
@@ -108,6 +109,7 @@ pub struct Symbol {
     pub owner: Option<Definition>,
     pub origin: Origin,
     pub addr: Option<Address>,
+    pub referenced: AtomicBool,
 }
 
 #[derive(Default)]
@@ -132,6 +134,7 @@ impl Shard {
                     owner: None,
                     origin: Origin::Undefined,
                     addr: None,
+                    referenced: AtomicBool::new(false),
                 });
                 id
             })
