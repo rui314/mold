@@ -29,6 +29,26 @@ function New-TestObject([string] $Name) {
     Invoke-TestTool cl.exe /nologo /c $Name @args
 }
 
+# These tests use ordinary COFF objects and short symbol names. Clang
+# emits SEARCH_ALIAS and rejects cycles, so some cases need to change
+# the weak external's auxiliary record after assembly.
+function Get-WeakExternal([byte[]] $Data, [string] $Name) {
+    $start = [BitConverter]::ToInt32($Data, 8)
+    $count = [BitConverter]::ToInt32($Data, 12)
+    for ($i = 0; $i -lt $count; $i++) {
+        $pos = $start + 18 * $i
+        if ($Data[$pos + 16] -eq 105) {
+            $symbol = [Text.Encoding]::ASCII.GetString($Data, $pos, 8).TrimEnd([char]0)
+            if (!$Name -or $symbol -ceq $Name) {
+                [PSCustomObject]@{ Index = [int]$i; Aux = $pos + 18 }
+                if ($Name) { return }
+            }
+        }
+        $i += $Data[$pos + 17]
+    }
+    if ($Name) { throw "missing weak external $Name" }
+}
+
 function Invoke-Mold {
     Invoke-TestTool $env:mold /nologo @args
 }

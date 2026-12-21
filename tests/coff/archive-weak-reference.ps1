@@ -16,20 +16,14 @@ Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c weak.s -o weak.obj
 # Clang emits SEARCH_ALIAS. Try SEARCH_NOLIBRARY and SEARCH_LIBRARY
 # by changing the Characteristics field of the same auxiliary record.
 $data = [IO.File]::ReadAllBytes('weak.obj')
-$pos = [BitConverter]::ToInt32($data, 8)
-$end = $pos + 18 * [BitConverter]::ToInt32($data, 12)
-while ($pos -lt $end -and $data[$pos + 16] -ne 105) {
-    $pos += 18 * (1 + $data[$pos + 17])
-}
-if ($pos -ge $end) { throw 'missing weak external' }
+$weak = Get-WeakExternal $data f
 # The assembler may already have resolved the jump to g. Point the
 # relocation in .text back at the weak symbol f.
-$index = [int](($pos - [BitConverter]::ToInt32($data, 8)) / 18)
 $reloc = [BitConverter]::ToInt32($data, 20 + 24)
 if (!$reloc) { throw 'missing relocation' }
-[BitConverter]::GetBytes($index).CopyTo($data, $reloc + 4)
+[BitConverter]::GetBytes($weak.Index).CopyTo($data, $reloc + 4)
 foreach ($search in 1, 2) {
-    $data[$pos + 18 + 4] = $search
+    $data[$weak.Aux + 4] = $search
     [IO.File]::WriteAllBytes('weak.obj', $data)
     Invoke-Mold /lib /out:weak.lib weak.obj
     Test-LinkError 'undefined symbol: f' main.obj weak.lib

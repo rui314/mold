@@ -20,14 +20,8 @@ Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c main.s -o main.obj
 
 # The assembler rejects cycles. Make the weak external point to itself.
 $data = [IO.File]::ReadAllBytes('main.obj')
-$symbols = [BitConverter]::ToInt32($data, 8)
-$count = [BitConverter]::ToInt32($data, 12)
-for ($i = 0; $i -lt $count; $i++) {
-    $pos = $symbols + 18 * $i
-    if ($data[$pos + 16] -eq 105) {
-        [BitConverter]::GetBytes([int]$i).CopyTo($data, $pos + 18)
-    }
-    $i += $data[$pos + 17]
+foreach ($weak in (Get-WeakExternal $data)) {
+    [BitConverter]::GetBytes($weak.Index).CopyTo($data, $weak.Aux)
 }
 [IO.File]::WriteAllBytes('main.obj', $data)
 
