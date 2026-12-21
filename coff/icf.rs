@@ -56,7 +56,7 @@ fn flags(sec: &InputSection) -> u32 {
             | IMAGE_SCN_MEM_NOT_PAGED)
 }
 
-fn eligible<E: Target>(ctx: &Context<E>, sec: &InputSection, significant: bool) -> bool {
+fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection, significant: bool) -> bool {
     if !sec.is_comdat()
         || !sec.is_output()
         || sec.data.is_empty()
@@ -218,8 +218,8 @@ fn compare_static<E: Target>(ctx: &Context<E>, a: SectionId, b: SectionId) -> Or
 struct Vertex {
     key: u64,
     id: SectionId,
-    begin: u32,
-    end: u32,
+    first_edge: u32,
+    num_edges: u32,
 }
 
 struct Graph {
@@ -235,7 +235,7 @@ struct Graph {
 }
 
 impl Graph {
-    fn build<E: Target>(ctx: &Context<E>) -> (Self, Vec<Vertex>) {
+    fn new<E: Target>(ctx: &Context<E>) -> Self {
         let mut total = 0u32;
         let mut base = Vec::with_capacity(ctx.files.len());
         for file in &ctx.files {
@@ -244,121 +244,137 @@ impl Graph {
                 .checked_add(file.sections.len() as u32)
                 .unwrap_or_else(|| fatal!("too many input sections for ICF"));
         }
-        let classes: Vec<_> = (0..total).map(|_| AtomicU64::new(0)).collect();
-        let index = |id: SectionId| base[id.file.index()] + id.index;
+        let classes = (0..total).map(|_| AtomicU64::new(0)).collect();
+        Self { base, classes, edges: Vec::new() }
+    }
 
-        // Reuse the class table for address significance. An object
-        // without .llvm_addrsig can protect data in another object,
-        // so all marks must be in place before testing eligibility.
-        mark_significant(ctx, |id| classes[index(id) as usize].store(1, Relaxed));
+    fn index(&self, id: SectionId) -> u32 {
+        self.base[id.file.index()] + id.index
+    }
 
-        let mut vertices: Vec<_> = ctx
-            .files
+    fn gather_sections<E: Target>(&self, ctx: &Context<E>) -> Vec<Vertex> {
+        let _t = ctx.timers.start("gather_sections");
+
+        // An object without .llvm_addrsig can protect data in another
+        // object. Finish marking before reusing this table for classes.
+        mark_significant(ctx, |id| self.classes[self.index(id) as usize].store(1, Relaxed));
+        ctx.files
             .par_iter()
             .enumerate()
-            .filter(|(_, file)| !file.sections.is_empty())
-            .flat_map(|(i, file)| {
-                let classes = &classes;
-                file.sections.par_iter().enumerate().with_min_len(512).filter_map(
-                    move |(j, sec)| {
-                        let id = SectionId::new(FileId(i as u32), j);
-                        let class = &classes[index(id) as usize];
-                        if !eligible(ctx, sec, class.load(Relaxed) != 0) {
-                            class.store(encode(id), Relaxed);
-                            return None;
-                        }
-                        let end = u32::try_from(sec.relocs.len() + file.children(sec).count())
-                            .unwrap_or_else(|_| fatal!("{}: too many ICF edges", file.input));
-                        Some(Vertex { key: 0, id, begin: 0, end })
-                    },
-                )
+            .flat_map_iter(|(i, file)| {
+                file.sections.iter().enumerate().filter_map(move |(j, sec)| {
+                    let id = SectionId::new(FileId(i as u32), j);
+                    let class = &self.classes[self.index(id) as usize];
+                    if !is_eligible(ctx, sec, class.load(Relaxed) != 0) {
+                        class.store(encode(id), Relaxed);
+                        return None;
+                    }
+                    // Reserve one slot for each possible edge. We learn
+                    // which relocations actually refer to sections when
+                    // we compute the digest.
+                    let num_edges = u32::try_from(sec.relocs.len() + file.children(sec).count())
+                        .unwrap_or_else(|_| fatal!("{}: too many ICF edges", file.input));
+                    Some(Vertex { key: 0, id, first_edge: 0, num_edges })
+                })
             })
-            .collect();
+            .collect()
+    }
 
-        // Reserve one slot per relocation and child. Knowing a bound
-        // lets us hash and collect edges in one pass, even when a large
-        // object produced by LTO has to be split among many workers.
+    fn gather_edges<E: Target>(&mut self, ctx: &Context<E>, vertices: &mut [Vertex]) {
+        let _t = ctx.timers.start("gather_edges");
+
         let mut len = 0u32;
-        for v in &mut vertices {
-            v.begin = len;
-            len = len.checked_add(v.end).unwrap_or_else(|| fatal!("too many ICF edges"));
+        for v in vertices.iter_mut() {
+            v.first_edge = len;
+            len = len.checked_add(v.num_edges).unwrap_or_else(|| fatal!("too many ICF edges"));
         }
+
+        // Split the array at vertex boundaries so each task can write
+        // its own edges independently, even in a single large LTO object.
         let mut edges = vec![0; len as usize];
-        rayon::iter::split((vertices.as_mut_slice(), edges.as_mut_slice()), |(group, out)| {
-            if group.len() <= 128 {
+        rayon::iter::split((vertices, edges.as_mut_slice()), |(group, out)| {
+            if group.len() <= 1 {
                 return ((group, out), None);
             }
             let (a, b) = group.split_at_mut(group.len() / 2);
-            let (left, right) = out.split_at_mut((b[0].begin - a[0].begin) as usize);
+            let (left, right) = out.split_at_mut((b[0].first_edge - a[0].first_edge) as usize);
             ((a, left), Some((b, right)))
         })
-        .for_each(|(group, out)| {
-            let Some(first) = group.first() else { return };
-            let start = first.begin;
+        .for_each(|(group, mut out)| {
             for v in group {
-                let sec = ctx.section(v.id);
-                let mut h = DefaultHasher::new();
-                sec.name.hash(&mut h);
-                flags(sec).hash(&mut h);
-                xxh3_64(sec.data).hash(&mut h);
-                let mut pos = (v.begin - start) as usize;
-                for r in relocations(ctx, v.id, |to| {
-                    out[pos] = index(to);
-                    pos += 1;
-                }) {
-                    r.hash(&mut h);
-                }
-
-                // A function depends on its unwind information even
-                // though the relocations point the other way. Compare
-                // associated sections in name order, ignoring debug
-                // metadata that has no effect on the image.
-                let file = &ctx.files[v.id.file.index()];
-                let offset = base[v.id.file.index()];
-                let begin = pos;
-                for child in file.children(sec) {
-                    let s = &file.sections[child as usize];
-                    if s.is_output() && !s.name.starts_with(b".debug") {
-                        out[pos] = offset + child;
-                        pos += 1;
-                    }
-                }
-                out[begin..pos]
-                    .sort_unstable_by_key(|&n| (file.sections[(n - offset) as usize].name, n));
-                v.end = start + pos as u32;
-                v.key = h.finish();
-                classes[index(v.id) as usize].store(v.key, Relaxed);
+                let slots = out.split_off_mut(..v.num_edges as usize).unwrap();
+                self.compute_digest(ctx, v, slots);
             }
         });
-        (Self { base, classes, edges }, vertices)
+        self.edges = edges;
+    }
+
+    // Hash the fixed parts of the section and collect its edges in
+    // the same pass so we look up each relocation target only once.
+    fn compute_digest<E: Target>(&self, ctx: &Context<E>, v: &mut Vertex, edges: &mut [u32]) {
+        let sec = ctx.section(v.id);
+        let mut h = DefaultHasher::new();
+        sec.name.hash(&mut h);
+        flags(sec).hash(&mut h);
+        xxh3_64(sec.data).hash(&mut h);
+
+        let mut n = 0;
+        for r in relocations(ctx, v.id, |to| {
+            edges[n] = self.index(to);
+            n += 1;
+        }) {
+            r.hash(&mut h);
+        }
+
+        // A function depends on its unwind information even though
+        // the relocations point the other way. Compare associated
+        // sections in name order, ignoring debug metadata.
+        let file = &ctx.files[v.id.file.index()];
+        let offset = self.base[v.id.file.index()];
+        let begin = n;
+        for child in file.children(sec) {
+            let s = &file.sections[child as usize];
+            if s.is_output() && !s.name.starts_with(b".debug") {
+                edges[n] = offset + child;
+                n += 1;
+            }
+        }
+        edges[begin..n].sort_unstable_by_key(|&i| (file.sections[(i - offset) as usize].name, i));
+        v.num_edges = n as u32;
+        v.key = h.finish();
+        self.publish(v);
     }
 
     fn targets(&self, v: &Vertex) -> impl Iterator<Item = u64> {
-        let edges = &self.edges[v.begin as usize..v.end as usize];
+        let edges = &self.edges[v.first_edge as usize..][..v.num_edges as usize];
         edges.iter().map(|&i| self.classes[i as usize].load(Relaxed))
     }
 
     // Each vertex has one writer. Rayon joins the tasks before anyone
     // reads the new partition, so a round never sees a partial update.
     fn publish(&self, v: &Vertex) {
-        let i = self.base[v.id.file.index()] + v.id.index;
-        self.classes[i as usize].store(v.key, Relaxed);
+        self.classes[self.index(v.id) as usize].store(v.key, Relaxed);
+    }
+
+    fn propagate(&self, vertices: &mut [Vertex]) {
+        vertices.par_iter_mut().for_each(|v| {
+            let mut hash = v.key;
+            for target in self.targets(v) {
+                hash = hash.rotate_left(13).wrapping_add(target);
+            }
+            v.key = hash;
+        });
+        vertices.par_iter().for_each(|v| self.publish(v));
     }
 
     fn partition<E: Target>(&self, ctx: &Context<E>, vertices: &mut [Vertex]) {
-        // Propagate the hashes a short distance to break up large
-        // classes of sections such as .pdata with identical contents.
-        // We always compare the full records before merging.
-        for _ in 0..2 {
-            vertices.par_iter_mut().for_each(|v| {
-                let mut hash = v.key;
-                for target in self.targets(v) {
-                    hash = hash.rotate_left(13).wrapping_add(target);
-                }
-                v.key = hash;
-            });
-            vertices.par_iter().for_each(|v| self.publish(v));
-        }
+        let _t = ctx.timers.start("propagate");
+
+        // Most .pdata records look identical until we account for the
+        // function and the targets of that function's relocations.
+        self.propagate(vertices);
+        self.propagate(vertices);
+
         // Equal hashes need not mean identical sections. Compare
         // everything except target identities here. The next pass
         // checks those using unique class IDs instead of hashes.
@@ -373,7 +389,7 @@ impl Graph {
         // Singletons and classes without outgoing edges can never split.
         let mut active: Vec<_> = vertices
             .par_chunk_by_mut(same_class)
-            .filter(|g| g.len() > 1 && g[0].begin != g[0].end)
+            .filter(|g| g.len() > 1 && g[0].num_edges != 0)
             .collect();
         loop {
             let changed = active
@@ -430,10 +446,12 @@ fn split(
 
 pub fn fold_identical_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timers.start("icf");
-    let (graph, mut vertices) = Graph::build(ctx);
+    let mut graph = Graph::new(ctx);
+    let mut vertices = graph.gather_sections(ctx);
     if vertices.len() < 2 {
         return;
     }
+    graph.gather_edges(ctx, &mut vertices);
     graph.partition(ctx, &mut vertices);
 
     // Alignment is normally the same for all sections in a class.
@@ -671,7 +689,9 @@ mod tests {
             (b".text", &[3]),
         ]));
         ctx.files[0].sections[3].data = &[1; 12];
-        let (graph, mut vertices) = Graph::build(&ctx);
+        let mut graph = Graph::new(&ctx);
+        let mut vertices = graph.gather_sections(&ctx);
+        graph.gather_edges(&ctx, &mut vertices);
         // Force even the propagated hashes to collide. The exact
         // comparison must still find both distinct leaves and callers.
         for v in &mut vertices {
