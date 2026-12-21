@@ -143,11 +143,20 @@ impl<E: Target> Context<E> {
         if sym.owner.is_none() && matches!(sym.origin, Origin::Alias(_)) {
             return false;
         }
-        self.try_canonical(id).is_some_and(|id| {
-            let sym = &self.symbols[id];
-            sym.origin != Origin::Undefined
-                && sym.owner.is_none_or(|d| self.files[d.file.index()].is_compatible::<E>())
-        })
+        // A weak external in an unselected library member can refer
+        // to a definition in another file. Check every required member.
+        let mut defined = false;
+        self.follow_aliases(id, |sym| {
+            if sym.owner.is_some_and(|d| !self.files[d.file.index()].is_compatible::<E>()) {
+                return None;
+            }
+            if let Origin::Alias(next) = sym.origin {
+                return Some(next);
+            }
+            defined = sym.origin != Origin::Undefined;
+            None
+        });
+        defined
     }
 
     /// A plain /entry or /export can stand for a unique C++ definition.
