@@ -1,6 +1,7 @@
 //! A high-performance PE/COFF linker.
 
 pub mod arch;
+pub(crate) mod archive;
 pub(crate) mod chunks;
 pub(crate) mod cmdline;
 pub mod coff;

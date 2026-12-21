@@ -1,0 +1,13 @@
+. "$PSScriptRoot/common.ps1"
+
+# A library on the command line contributes its members to the output.
+# The second mention of the same input path is ignored.
+'int a(void) { return 20; }' | New-TestObject a.c /Zl /GS-
+'int b(void) { return 22; }' | New-TestObject b.c /Zl /GS-
+Invoke-Mold /lib a.obj
+Invoke-Mold /lib /out:both.lib a.lib b.obj b.obj
+Remove-Item a.obj, b.obj, a.lib
+
+'int a(void), b(void); int start(void) { return a() + b(); }' | New-TestObject main.c /Zl /GS-
+New-TestExe main.obj both.lib /wholearchive:both.lib
+Test-ExitCode 42

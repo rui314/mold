@@ -20,6 +20,8 @@ const HELP: &str = "Usage: mold-link [options] file...
   @FILE                        Read options and inputs from FILE
   /machine:x64                 Target x86-64 Windows
   /out:FILE                    Write the image to FILE
+  /lib                         Create a static library from object files
+  /llvmlibthin                 Store paths to the objects in a thin archive
   /entry:SYMBOL                Set the entry point
   /subsystem:NAME[,VERSION]    Set the target subsystem and version
   /dll                         Create a DLL
@@ -109,10 +111,21 @@ pub enum Manifest {
     Embed(u16),
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    #[default]
+    Image,
+    ImportLibrary,
+    Archive {
+        thin: bool,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct Args {
     pub inputs: Vec<PathBuf>,
     pub output: PathBuf,
+    pub output_kind: OutputKind,
     pub libpaths: Vec<PathBuf>,
     pub directives: Directives,
     pub whole_archive: bool,
@@ -158,7 +171,6 @@ pub struct Args {
     pub map: Option<PathBuf>,
     pub implib: Option<PathBuf>,
     pub no_implib: bool,
-    pub import_only: bool,
     pub def: Option<PathBuf>,
     pub module_name: Option<String>,
     pub manifest: Manifest,
@@ -489,6 +501,9 @@ fn parse_uac(value: &str) -> Result<Option<(String, String)>> {
 /// Resolve these after all arguments have been processed, including /def.
 #[derive(Default)]
 struct Overrides {
+    lib: bool,
+    thin: bool,
+    empty: bool,
     gc: Option<bool>,
     icf: Option<bool>,
     dynamic_base: Option<bool>,
@@ -635,7 +650,9 @@ impl Args {
                 }
             }
             "dll" if value.is_none() => self.dll = true,
-            "lib" if value.is_none() => self.import_only = true,
+            "lib" if value.is_none() => opts.lib = true,
+            "llvmlibthin" if value.is_none() => opts.thin = true,
+            "llvmlibempty" if value.is_none() => opts.empty = true,
             "delayload" => self.delay_loads.push(required(value)?.into()),
             "delay" => match required(value)?.to_ascii_lowercase().as_str() {
                 "unload" => self.delay_unload = true,
@@ -757,14 +774,29 @@ impl Args {
         if let Some(stack) = self.directives.stack.take() {
             self.stack = stack;
         }
+        if (opts.thin || opts.empty) && !opts.lib {
+            return Err("/llvmlibthin and /llvmlibempty require /lib".into());
+        }
         if let Some(path) = self.def.clone() {
             def::read(&path, self)?;
             if self.inputs.is_empty() {
                 return self.import_library(&path);
             }
         }
-        if self.import_only {
-            return Err("/lib supports only import libraries generated from /def".into());
+        if opts.lib {
+            if self.dll || self.def.is_some() {
+                return Err("/lib cannot combine object files with /dll or /def".into());
+            }
+            if self.inputs.is_empty() {
+                if !opts.empty {
+                    return Err("no input files".into());
+                }
+                if self.output.as_os_str().is_empty() {
+                    return Err("an empty library requires /out".into());
+                }
+            }
+            self.output_kind = OutputKind::Archive { thin: opts.thin };
+            return Ok(());
         }
         if self.no_entry && !self.dll {
             return Err("/noentry requires /dll".into());
@@ -813,7 +845,7 @@ impl Args {
     /// With a module-definition file alone, generate an import library
     /// without requiring the exported symbols to be defined in this link.
     fn import_library(&mut self, def: &Path) -> Result<()> {
-        self.import_only = true;
+        self.output_kind = OutputKind::ImportLibrary;
         if self.no_implib {
             return Err("/noimplib would suppress the only output".into());
         }
@@ -1092,12 +1124,25 @@ mod tests {
     }
 
     #[test]
+    fn archive() {
+        let a = options(&["/lib", "dir/a.obj", "b.obj"]).unwrap();
+        assert_eq!(a.output_kind, OutputKind::Archive { thin: false });
+        let b = options(&["/LLVMLIBTHIN", "/lib", "/out:test.lib", "a.obj"]).unwrap();
+        assert_eq!(b.output_kind, OutputKind::Archive { thin: true });
+        assert_eq!(b.output, Path::new("test.lib"));
+        assert!(options(&["/llvmlibthin", "a.obj"]).is_err());
+        assert!(options(&["/lib", "/dll", "a.obj"]).is_err());
+        assert!(options(&["/lib", "/llvmlibempty", "/out:test.lib"]).is_ok());
+        assert!(options(&["/lib", "/llvmlibempty"]).is_err());
+    }
+
+    #[test]
     fn import_only() {
         let mut a = Args::new();
         a.output = PathBuf::from("out/renamed.lib");
         a.module_name = Some("library.dll".into());
         a.import_library(Path::new("library.def")).unwrap();
-        assert!(a.import_only);
+        assert_eq!(a.output_kind, OutputKind::ImportLibrary);
         assert_eq!(a.implib.as_deref(), Some(Path::new("out/renamed.lib")));
         assert_eq!(a.module_name.as_deref(), Some("library.dll"));
         let mut b = Args::new();

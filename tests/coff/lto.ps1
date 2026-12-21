@@ -1,10 +1,8 @@
 . "$PSScriptRoot/common.ps1"
 
-foreach ($tool in 'clang.exe', 'llvm-lib.exe') {
-    if (!(Get-Command $tool -ErrorAction SilentlyContinue)) {
-        Write-Output "$tool unavailable, skipped"
-        exit 0
-    }
+if (!(Get-Command clang.exe -ErrorAction SilentlyContinue)) {
+    Write-Output 'clang.exe unavailable, skipped'
+    exit 0
 }
 
 # A bitcode reference extracts a second bitcode module from an archive.
@@ -17,7 +15,7 @@ foreach ($mode in 'full', 'thin') {
         $magic = [BitConverter]::ToString([IO.File]::ReadAllBytes($file), 0, 4)
         if ($magic -ne '42-43-C0-DE') { throw "$file is not LLVM bitcode" }
     }
-    Invoke-TestTool llvm-lib.exe /nologo /out:answer.lib f.obj
+    Invoke-Mold /lib /out:answer.lib f.obj
     New-TestExe g.obj answer.lib
     Test-ExitCode 42
 

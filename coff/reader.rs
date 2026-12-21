@@ -70,7 +70,7 @@ fn find_file(args: &Args, path: &Path) -> PathBuf {
     fatal!("cannot open {}", path.display());
 }
 
-fn open(args: &Args, path: &Path, default: bool) -> &'static MappedFile {
+pub(crate) fn open(args: &Args, path: &Path, default: bool) -> &'static MappedFile {
     // link.exe assumes .obj for a positional input and .lib for a
     // default library. Keep accepting literal extensionless Unix paths.
     let file = if default {
