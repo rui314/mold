@@ -24,7 +24,7 @@ use crate::input_files::{FileId, InputFile, par_objects_mut};
 use crate::input_sections::{Comdat, SectionId};
 use crate::lto::Lto;
 use crate::reader::Reader;
-use crate::symbol::{Definition, Kind, Origin, Symbol, SymbolId};
+use crate::symbol::{Definition, Kind, MangledNames, Origin, Symbol, SymbolId};
 
 /// Lower is better. The first library supplying the name wins, even
 /// for a COMMON or weak alias (e.g. OLDNAMES.lib). Compare strength
@@ -381,14 +381,10 @@ fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
 
 /// An explicit /entry overrides the CRT startup routine, but the main
 /// function still determines the subsystem when /subsystem is absent.
-fn startup<E: Target>(ctx: &Context<E>) -> (SymbolId, u16) {
-    let subsystem = ctx.args.subsystem;
-    if ctx.args.dll {
-        return (ctx.syms.dll_startup, subsystem.unwrap_or(IMAGE_SUBSYSTEM_WINDOWS_GUI));
-    }
-
+fn startup<E: Target>(ctx: &Context<E>, state: &mut Resolution) -> (SymbolId, u16) {
     let names = &ctx.syms.startup;
-    let choices = match subsystem {
+    let choices = match ctx.args.subsystem {
+        _ if ctx.args.dll || (state.entry.is_some() && ctx.args.subsystem.is_some()) => &[][..],
         Some(IMAGE_SUBSYSTEM_WINDOWS_GUI) => &names[2..],
         Some(_) => &names[..2],
         None => &names[..],
@@ -398,19 +394,34 @@ fn startup<E: Target>(ctx: &Context<E>) -> (SymbolId, u16) {
     // function. A weak external counts if its fallback is defined.
     let defined = |id| ctx.symbols[id].owner.is_some() && ctx.is_defined(id);
     let found = choices.iter().find(|&&(id, _)| defined(id));
+    let entry = state.entry.or(ctx.args.dll.then_some(ctx.syms.dll_startup));
+    let known = entry.or_else(|| found.map(|&(_, id)| id));
+
+    // Batch all C++ requests, including possible startup routines if
+    // we still need to infer one from a C++ main function.
+    let candidates = if found.is_none() { choices } else { &[] };
+    let wanted = state
+        .undecorated
+        .iter()
+        .map(|&(_, id)| id)
+        .chain(known.filter(|_| !ctx.args.no_entry))
+        .chain(candidates.iter().flat_map(|&(id, crt)| [id, crt]))
+        .filter(|&id| !ctx.is_defined(id));
+    state.cpp.find(&ctx.symbols, wanted);
+
     // Also recognize a global C++ function, but not a method named main.
     let found = found.or_else(|| {
         choices.iter().find(|&&(id, _)| {
             let name = ctx.symbols[id].name;
-            ctx.symbols.mangled_candidates(name).iter().any(|&id| {
+            state.cpp.get(name).iter().any(|&id| {
                 ctx.symbols[id].name[name.len() + 1..].starts_with(b"@@Y") && defined(id)
             })
         })
     });
-    let &(_, entry) = found.unwrap_or(&choices[0]);
-    let gui = entry == names[2].1 || entry == names[3].1;
+    let startup = found.or_else(|| choices.first()).map(|&(_, id)| id);
+    let gui = ctx.args.dll || startup == Some(names[2].1) || startup == Some(names[3].1);
     let default = if gui { IMAGE_SUBSYSTEM_WINDOWS_GUI } else { IMAGE_SUBSYSTEM_WINDOWS_CUI };
-    (entry, subsystem.unwrap_or(default))
+    (entry.or(startup).unwrap(), ctx.args.subsystem.unwrap_or(default))
 }
 
 /// Archive extraction and LTO can add directives or change the
@@ -424,6 +435,7 @@ struct Resolution {
     exports: Vec<Option<SymbolId>>,
     explicit_exports: usize,
     undecorated: Vec<(usize, SymbolId)>,
+    cpp: MangledNames,
     imports: Vec<(SymbolId, Option<SymbolId>)>,
 }
 
@@ -464,20 +476,6 @@ impl Resolution {
 fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) -> u16 {
     let _t = ctx.timer("find_roots");
     ctx.roots.clear();
-    let (entry, subsystem) = match (state.entry, ctx.args.subsystem) {
-        (Some(entry), Some(subsystem)) => (entry, subsystem),
-        (requested, _) => {
-            let (default, subsystem) = startup(ctx);
-            (requested.unwrap_or(default), subsystem)
-        }
-    };
-    if !ctx.args.no_entry {
-        let id = ctx.resolve_undecorated(entry);
-        ctx.entry = Some(id);
-        ctx.roots.push(id);
-    }
-    ctx.roots.extend_from_slice(&state.includes);
-
     // Only /export and .def accept undecorated C++ names. A compiler's
     // .drectve already gives the exact spelling of the symbol.
     let count = std::mem::take(&mut state.explicit_exports);
@@ -488,9 +486,17 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) -> u16 {
             state.undecorated.push((i, id));
         }
     }
+    let (entry, subsystem) = startup(ctx, state);
+    if !ctx.args.no_entry {
+        let id = ctx.resolve_undecorated(&state.cpp, entry);
+        ctx.entry = Some(id);
+        ctx.roots.push(id);
+    }
+    ctx.roots.extend_from_slice(&state.includes);
+
     // A later library can define the exact name, superseding a C++ match.
     for &(i, id) in &state.undecorated {
-        state.exports[i] = Some(ctx.resolve_undecorated(id));
+        state.exports[i] = Some(ctx.resolve_undecorated(&state.cpp, id));
     }
     ctx.roots.extend(state.exports.iter().flatten().copied());
 

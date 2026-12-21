@@ -4,7 +4,6 @@
 //! same symbol, both for interning and for choosing a prevailing definition.
 
 use std::ops::{Index, IndexMut};
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use hashbrown::{HashMap, HashTable};
@@ -212,35 +211,61 @@ impl Shard {
     }
 }
 
-// Index C++ names by the part between the leading '?' and the first
-// '@'. All overloads, including functions in different namespaces, can
-// be candidates for the same undecorated /entry or /export.
+// Search for all requested C++ names in one parallel pass. Most links
+// have no requests. Even a large DLL usually needs only a few names, so
+// keep the matches rather than indexing every overload in every library.
 #[derive(Default)]
-struct MangledNames {
+pub struct MangledNames {
     names: HashMap<&'static [u8], Vec<SymbolId>>,
     indexed: Vec<usize>,
 }
 
 impl MangledNames {
-    fn extend(&mut self, shards: &[Shard]) {
-        self.indexed.resize(shards.len(), 0);
-        for (i, shard) in shards.iter().enumerate() {
-            for (j, sym) in shard.symbols.iter().enumerate().skip(self.indexed[i]) {
-                if let Some(rest) = sym.name.strip_prefix(b"?")
-                    && !rest.starts_with(b"?")
-                    && let Some((name, _)) = split_once(rest, b'@')
-                {
-                    self.names.entry(name).or_default().push(SymbolId::new(i, j));
-                }
+    pub fn find(&mut self, symbols: &SymbolTable, ids: impl Iterator<Item = SymbolId>) {
+        let old = self.names.len();
+        for id in ids {
+            let name = symbols[id].name;
+            if !name.starts_with(b"?") && !name.contains(&b'@') {
+                self.names.entry(name).or_default();
             }
-            self.indexed[i] = shard.symbols.len();
         }
+        if self.names.is_empty() {
+            return;
+        }
+
+        // A new /entry from a library may match an earlier definition.
+        // Otherwise inspect only the names added since the last search.
+        if self.names.len() != old {
+            self.names.values_mut().for_each(Vec::clear);
+            self.indexed = vec![0; symbols.shards.len()];
+        }
+        let names = &self.names;
+        let found: Vec<_> = symbols
+            .shards
+            .par_iter()
+            .zip(&mut self.indexed)
+            .enumerate()
+            .flat_map_iter(|(i, (shard, start))| {
+                let first = std::mem::replace(start, shard.symbols.len());
+                shard.symbols.iter().enumerate().skip(first).filter_map(move |(j, sym)| {
+                    let rest = sym.name.strip_prefix(b"?")?;
+                    let (name, _) = split_once(rest, b'@')?;
+                    names.contains_key(name).then_some((name, SymbolId::new(i, j)))
+                })
+            })
+            .collect();
+        for (name, id) in found {
+            self.names.get_mut(name).unwrap().push(id);
+        }
+    }
+
+    pub fn get(&self, name: &[u8]) -> &[SymbolId] {
+        self.names.get(name).map_or(&[], Vec::as_slice)
     }
 }
 
 pub struct SymbolTable {
     shards: Vec<Shard>,
-    mangled: OnceLock<MangledNames>,
 }
 
 struct Slot<'a> {
@@ -250,18 +275,7 @@ struct Slot<'a> {
 
 impl SymbolTable {
     pub fn new() -> Self {
-        Self { shards: (0..SHARDS).map(|_| Shard::default()).collect(), mangled: OnceLock::new() }
-    }
-
-    /// Most links never use an undecorated C++ name. Build the index only
-    /// on the first miss, then extend it when new files are gathered.
-    pub fn mangled_candidates(&self, name: &[u8]) -> &[SymbolId] {
-        let index = self.mangled.get_or_init(|| {
-            let mut index = MangledNames::default();
-            index.extend(&self.shards);
-            index
-        });
-        index.names.get(name).map_or(&[], Vec::as_slice)
+        Self { shards: (0..SHARDS).map(|_| Shard::default()).collect() }
     }
 
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
@@ -358,9 +372,6 @@ impl SymbolTable {
                 }
             }
         });
-        if let Some(index) = self.mangled.get_mut() {
-            index.extend(&self.shards);
-        }
 
         files.par_iter_mut().filter(|f| !f.symbols.is_empty()).for_each(|file| {
             for sym in &file.globals {
@@ -425,7 +436,6 @@ impl SymbolTable {
     /// The map file still uses owner.file, but not the index into globals.
     /// Keep raw symbol IDs for relocation and debug information.
     pub fn release_input_symbols(&mut self, files: &mut [InputFile]) {
-        self.mangled.take();
         self.shards.par_iter_mut().for_each(|shard| shard.definitions = Vec::new());
         files.par_iter_mut().for_each(|file| {
             file.globals = Vec::new();
@@ -516,14 +526,24 @@ mod tests {
 
         // A default library can be loaded after the first C++ lookup.
         // Extend the index without inserting old entries a second time.
-        assert!(table.mangled.get().is_none());
-        assert!(table.mangled_candidates(b"x").is_empty());
+        let mut names = MangledNames::default();
+        let x = table.intern(b"x");
+        let y = table.intern(b"y");
+        let cpp_y = table.intern(b"?y@@3HA");
+        names.find(&table, [x].into_iter());
+        assert!(names.get(b"x").is_empty());
+        assert!(!names.names.contains_key(b"y".as_slice()));
         let first = files.len();
         for i in first..first + 2 {
             files.push(object(*b"?x@@3HA\0", 1));
             table.gather(&mut files, i);
-            assert_eq!(table.mangled_candidates(b"x"), files[first].symbols);
+            names.find(&table, [x].into_iter());
+            assert_eq!(names.get(b"x"), files[first].symbols);
         }
+        // A new request can refer to an existing symbol.
+        names.find(&table, [y].into_iter());
+        assert_eq!(names.get(b"y"), &[cpp_y]);
+        assert_eq!(names.get(b"x"), files[first].symbols);
     }
 
     #[test]
