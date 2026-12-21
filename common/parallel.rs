@@ -32,6 +32,40 @@ impl<T: Send + 'static> Background<T> {
     }
 }
 
+/// Applies `f` to each item and its part of `buf` in parallel. Offsets
+/// start at zero and are in nondecreasing order. Each range extends to
+/// the next offset or to the end of the buffer.
+///
+/// Split the buffer as Rayon divides the work so we don't have to
+/// allocate a separate array of mutable slices.
+pub fn for_each_range_mut<T: Sync>(
+    items: &[T],
+    buf: &mut [u8],
+    get_offset: impl Fn(&T) -> usize + Sync,
+    f: impl Fn(usize, &T, &mut [u8]) + Sync,
+) {
+    let size = buf.len();
+    let offset = |i| items.get(i).map_or(size, &get_offset);
+
+    rayon::iter::split((0..items.len(), buf), |(range, buf)| {
+        if range.len() <= 1 {
+            return ((range, buf), None);
+        }
+        let mid = range.start + range.len() / 2;
+        let (left, right) = buf.split_at_mut(offset(mid) - offset(range.start));
+        ((range.start..mid, left), Some((mid..range.end, right)))
+    })
+    .for_each(|(range, mut buf)| {
+        let mut pos = offset(range.start);
+        for i in range {
+            let end = offset(i + 1);
+            let slice = buf.split_off_mut(..end - pos).unwrap();
+            pos = end;
+            f(i, &items[i], slice);
+        }
+    });
+}
+
 /// Stably partitions a slice, returning the number of matching elements.
 /// Each block scatters into disjoint ranges computed from its match count.
 pub fn stable_partition<T: Copy + Send + Sync>(
@@ -163,6 +197,23 @@ pub fn atomic_or(atomic: &std::sync::atomic::AtomicU8, bits: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn range_slices() {
+        // Adjacent zero-sized ranges may share an offset.
+        let offsets = [0, 0, 3, 3, 3, 5, 8];
+        let mut buf = [0; 8];
+        for_each_range_mut(
+            &offsets,
+            &mut buf,
+            |&off| off,
+            |i, &off, slice| {
+                assert_eq!(slice.len(), offsets.get(i + 1).copied().unwrap_or(8) - off);
+                slice.fill(i as u8);
+            },
+        );
+        assert_eq!(buf, [1, 1, 1, 4, 4, 5, 5, 5]);
+    }
 
     #[test]
     fn background_job_joins_on_one_worker() {

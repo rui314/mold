@@ -155,29 +155,12 @@ pub(crate) fn for_each_member<E: Target>(
     buf: &mut [u8],
     f: impl Fn(usize, &InputSection<E>, &mut [u8]) + Sync,
 ) {
-    let members = &osec.members;
-    let offset = |i: usize| match members.get(i) {
-        Some(&m) => ctx.input_section(m).offset() as usize,
-        None => osec.hdr.shdr.sh_size.get() as usize,
-    };
-
-    rayon::iter::split((0..members.len(), buf), |(range, buf)| {
-        if range.len() <= 1 {
-            return ((range, buf), None);
-        }
-        let mid = range.start + range.len() / 2;
-        let (left, right) = buf.split_at_mut(offset(mid) - offset(range.start));
-        ((range.start..mid, left), Some((mid..range.end, right)))
-    })
-    .for_each(|(range, mut buf)| {
-        let mut pos = offset(range.start);
-        for i in range {
-            let end = offset(i + 1);
-            let slice = buf.split_off_mut(..end - pos).unwrap();
-            pos = end;
-            f(i, ctx.input_section(members[i]), slice);
-        }
-    });
+    mold_common::parallel::for_each_range_mut(
+        &osec.members,
+        &mut buf[..osec.hdr.shdr.sh_size.get() as usize],
+        |&id| ctx.input_section(id).offset() as usize,
+        |i, &id, slice| f(i, ctx.input_section(id), slice),
+    );
 }
 
 /// Copies the members into `buf`, fills the padding between them, and

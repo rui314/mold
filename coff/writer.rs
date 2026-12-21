@@ -18,7 +18,8 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul32, write_ul32, write_ul64};
-use mold_common::output_file::OutputFile;
+use mold_common::output_file::{OutputFile, split_ranges};
+use mold_common::parallel::for_each_range_mut;
 use mold_common::{error, fatal};
 use rayon::prelude::*;
 
@@ -27,7 +28,7 @@ use crate::chunks::delay_imports::{DelayImports, DelayRvas};
 use crate::chunks::guard::GuardTables;
 use crate::chunks::headers::{self, Headers};
 use crate::chunks::imports::Imports;
-use crate::chunks::output_section::{CODE, ChunkId, DATA, Layout, Member, Piece, RDATA};
+use crate::chunks::output_section::{CODE, ChunkId, DATA, Layout, Piece, RDATA};
 use crate::chunks::{debug, reloc};
 use crate::cmdline::Args;
 use crate::coff::*;
@@ -243,40 +244,6 @@ impl Image {
         }
     }
 
-    /// Split at member boundaries. Each task owns a disjoint range of
-    /// the output and applies its relocations immediately after copying.
-    fn write_members<E: Target>(
-        &self,
-        ctx: &Context<E>,
-        members: &[Member],
-        start: u32,
-        bytes: &mut [u8],
-    ) {
-        if members.len() > 256 || members.len() > 1 && bytes.len() > (256 << 10) {
-            let i = members.len() / 2;
-            let split = members[i].offset;
-            let (a, b) = bytes.split_at_mut((split - start) as usize);
-            rayon::join(
-                || self.write_members(ctx, &members[..i], start, a),
-                || self.write_members(ctx, &members[i..], split, b),
-            );
-            return;
-        }
-        for (i, m) in members.iter().enumerate() {
-            let from = (m.offset - start) as usize;
-            let end = from + m.size as usize;
-            if m.size != 0 {
-                self.write_piece(ctx, m.piece, &mut bytes[from..end]);
-            }
-            // Only fill alignment gaps after code. /merge may put data
-            // with implicitly zero fields in the same section as code.
-            if m.code {
-                let next = members.get(i + 1).map_or(bytes.len(), |m| (m.offset - start) as usize);
-                bytes[end..next].fill(E::PADDING);
-            }
-        }
-    }
-
     fn write_sections<E: Target>(&self, ctx: &Context<E>, image: &mut [u8]) {
         let _t = ctx.timers.start("copy_chunks");
         let ranges: Vec<_> = self
@@ -288,7 +255,7 @@ impl Image {
                 start..start + u64::from(s.hdr.size.get())
             })
             .collect();
-        let sections = mold_common::output_file::split_ranges(image, &ranges);
+        let sections = split_ranges(image, &ranges);
         self.layout.sections.par_iter().zip(sections).for_each(|(out, bytes)| {
             if bytes.is_empty() {
                 return;
@@ -299,9 +266,25 @@ impl Image {
             let n = out.members.partition_point(|m| !m.uninitialized);
             let end =
                 out.members.get(n).map_or(bytes.len(), |m| (m.offset as usize).min(bytes.len()));
-            if let Some(last) = out.members[..n].iter().rposition(|m| m.size != 0) {
-                self.write_members(ctx, &out.members[..=last], 0, &mut bytes[..end]);
-            }
+            let Some(last) = out.members[..n].iter().rposition(|m| m.size != 0) else {
+                return;
+            };
+            for_each_range_mut(
+                &out.members[..=last],
+                &mut bytes[..end],
+                |m| m.offset as usize,
+                |_, m, slice| {
+                    let (own, padding) = slice.split_at_mut(m.size as usize);
+                    if !own.is_empty() {
+                        self.write_piece(ctx, m.piece, own);
+                    }
+                    // Only fill alignment gaps after code. /merge may put data
+                    // with implicitly zero fields in the same section as code.
+                    if m.code {
+                        padding.fill(E::PADDING);
+                    }
+                },
+            );
         });
     }
 
