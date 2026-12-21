@@ -16,6 +16,7 @@ use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::arch::Address;
+use crate::coff::IMAGE_WEAK_EXTERN_SEARCH_ALIAS;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::SectionId;
 
@@ -146,6 +147,17 @@ pub struct Symbol {
 }
 
 impl Symbol {
+    fn new(name: &'static [u8]) -> Self {
+        Self {
+            name,
+            owner: None,
+            origin: Origin::Undefined,
+            addr: None,
+            referenced: AtomicBool::new(false),
+            lto_preserved: false,
+        }
+    }
+
     pub fn report_duplicate(&self, first: &InputFile, second: &InputFile) {
         error!(
             "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
@@ -169,6 +181,7 @@ struct Shard {
     table: HashTable<Entry>,
     symbols: Vec<Symbol>,
     definitions: Vec<(SymbolId, Definition)>,
+    weak_references: Vec<Definition>,
     imports: Vec<SymbolId>,
 }
 
@@ -191,14 +204,7 @@ impl Shard {
                 if name.starts_with(b"__imp_") {
                     self.imports.push(id);
                 }
-                self.symbols.push(Symbol {
-                    name,
-                    owner: None,
-                    origin: Origin::Undefined,
-                    addr: None,
-                    referenced: AtomicBool::new(false),
-                    lto_preserved: false,
-                });
+                self.symbols.push(Symbol::new(name));
                 Entry { hash, name, id }
             })
             .get()
@@ -343,8 +349,12 @@ impl SymbolTable {
             for slot in bins.into_iter().flatten() {
                 let sym = slot.global;
                 sym.id = shard.intern(sym.hash, sym.name, |s| s);
-                if sym.kind.is_definition() || matches!(sym.kind, Kind::Weak(..)) {
+                if sym.kind.is_definition()
+                    || matches!(sym.kind, Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS))
+                {
                     shard.definitions.push((sym.id, slot.def));
+                } else if matches!(sym.kind, Kind::Weak(..)) {
+                    shard.weak_references.push(slot.def);
                 }
             }
         });
@@ -357,6 +367,31 @@ impl SymbolTable {
                 file.symbols[sym.raw as usize] = sym.id;
             }
         });
+    }
+
+    /// SEARCH_LIBRARY and SEARCH_NOLIBRARY provide a fallback for just
+    /// this reference, never for another object's undefined symbol or
+    /// for /include. Keep the global ID for library searches, but point
+    /// relocations at a private alias. Bind it after final resolution.
+    pub fn allocate_weak_references(
+        &mut self,
+        files: &mut [InputFile],
+    ) -> Vec<(SymbolId, Definition)> {
+        let mut refs = vec![];
+        for (i, shard) in self.shards.iter_mut().enumerate() {
+            for def in shard.weak_references.drain(..) {
+                let file = &mut files[def.file.index()];
+                if file.alive {
+                    let g = &file.globals[def.index as usize];
+                    let slot = &mut file.symbols[g.raw as usize];
+                    refs.push((*slot, def));
+                    let name = shard.symbols[slot.index()].name;
+                    *slot = SymbolId::new(i, shard.symbols.len());
+                    shard.symbols.push(Symbol::new(name));
+                }
+            }
+        }
+        refs
     }
 
     /// Ranking is local to a name. In particular there is no dependence on

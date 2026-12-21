@@ -34,7 +34,7 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
     // Prefer every compatible definition. Keep the others as a last
     // resort so we can name the offending object if it is needed.
     if !file.is_compatible::<E>() {
-        return (5, 0);
+        return (4, 0);
     }
     if !file.alive && !file.replaced {
         return (3, 0);
@@ -51,7 +51,6 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
         // or its users in other generated objects will force a retry.
         Kind::Common(_) if file.replaced => (2, u32::MAX),
         Kind::Common(size) => (2, !size),
-        Kind::Weak(..) => (4, 0),
         _ => (0, 0),
     }
 }
@@ -169,18 +168,8 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
     let files = &ctx.files;
     ctx.symbols.resolve(changed, |sym, def| {
         let file = &files[def.file.index()];
-        if !file.alive {
-            if scope == Scope::Live {
-                return;
-            }
-            // Only weak aliases appear in the archive index. Other weak
-            // externals provide a fallback once their object is selected,
-            // but cannot cause the object itself to be extracted.
-            if let Kind::Weak(_, search) = def.kind(files)
-                && search != IMAGE_WEAK_EXTERN_SEARCH_ALIAS
-            {
-                return;
-            }
+        if scope == Scope::Live && !file.alive {
+            return;
         }
         // During extraction a late reference to a bitcode definition
         // can require another round of LTO. Ignore superseded outputs.
@@ -711,8 +700,19 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
             }
         }
     }
+    let weak = ctx.symbols.allocate_weak_references(&mut ctx.files);
     eliminate_comdats(ctx);
     select_definitions(ctx, Scope::Live, &mut state);
+    for (global, def) in weak {
+        let file = &ctx.files[def.file.index()];
+        let g = &file.globals[def.index as usize];
+        let id = file.symbols[g.raw as usize];
+        ctx.symbols[id].origin = if ctx.symbols[global].origin == Origin::Undefined {
+            origin(&ctx.files, def)
+        } else {
+            Origin::Alias(global)
+        };
+    }
     for (i, plain) in state.undecorated {
         let id = state.exports[i].unwrap();
         if id != plain {
