@@ -292,6 +292,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mold-coff"
+version = "3.0.0"
+dependencies = [
+ "blake3",
+ "bstr",
+ "crc32fast",
+ "hashbrown",
+ "libc",
+ "memchr",
+ "mold-common",
+ "portable-atomic",
+ "rayon",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "mold-common"
 version = "3.0.0"
 dependencies = [

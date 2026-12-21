@@ -1,0 +1,23 @@
+[package]
+name = "mold-coff"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "An internal crate of the mold linker, which implements its PE/COFF linker"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+blake3 = "1.8.7"
+bstr = "1"
+crc32fast = "1"
+hashbrown = "0.17.1"
+libc.workspace = true
+memchr = "2.8.3"
+mold-common.workspace = true
+portable-atomic = "1"
+rayon = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
