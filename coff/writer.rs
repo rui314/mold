@@ -97,8 +97,7 @@ impl Image {
                 continue;
             }
             let record = (i as u32, imp, thunk);
-            if ctx.args.delay_loads.iter().any(|name| imp.dll.eq_ignore_ascii_case(name.as_bytes()))
-            {
+            if file.is_delayed(&ctx.args) {
                 delayed[i] = true;
                 delays.push(record);
             } else {
@@ -150,7 +149,7 @@ impl Image {
             ro: self.layout.location(ChunkId::Delay).addr.rva,
             data: self.layout.location(ChunkId::DelayIat).addr.rva,
             text: self.layout.location(ChunkId::DelayThunks).addr.rva,
-            helper: ctx.lookup_addr(b"__delayLoadHelper2").map_or(0, |a| a.rva),
+            helper: ctx.delay_helper.and_then(|id| ctx.symbol_addr(id)).map_or(0, |a| a.rva),
             image_base: ctx.image_base,
         }
     }

@@ -236,7 +236,7 @@ pub fn compile_bitcode<E: Target>(ctx: &mut Context<E>) -> bool {
     }
     let _t = ctx.timers.start("lto");
     let mut preserve = HashSet::new();
-    for &id in &ctx.roots {
+    for id in ctx.resolution_roots() {
         preserve.insert(ctx.symbols[ctx.canonical(id)].name);
     }
     for file in &ctx.files {

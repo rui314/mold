@@ -28,7 +28,7 @@ use super::delay_imports::DelayImports;
 use crate::arch::{Address, Target};
 use crate::coff::IMAGE_SCN_MEM_EXECUTE;
 use crate::context::Context;
-use crate::input_files::{FileId, FileKind};
+use crate::input_files::FileId;
 use crate::input_sections::SectionId;
 use crate::symbol::{Origin, SymbolId};
 
@@ -144,12 +144,7 @@ impl GuardTables {
             for &entry in iat.iter() {
                 if let Entry::Import(id) = entry
                     && let Origin::Import(file, false) = ctx.symbols[id].origin
-                    && let FileKind::Import(imp) = ctx.files[file.index()].kind
-                    && ctx
-                        .args
-                        .delay_loads
-                        .iter()
-                        .any(|s| s.as_bytes().eq_ignore_ascii_case(imp.dll))
+                    && ctx.files[file.index()].is_delayed(&ctx.args)
                 {
                     fids.push(Entry::DelayThunk(file));
                 }
@@ -437,7 +432,7 @@ mod tests {
     use crate::arch::X86_64;
     use crate::cmdline::Args;
     use crate::coff::*;
-    use crate::input_files::{Input, InputFile};
+    use crate::input_files::{FileKind, Input, InputFile};
     use mold_common::mem::leak_bytes;
 
     const TEXT: Address = Address { section: 1, rva: 0x1000, offset: 0 };

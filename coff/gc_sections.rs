@@ -56,6 +56,12 @@ fn mark_symbol<E: Target>(
                 id = other;
                 continue;
             }
+            // The delay-load thunk calls the helper. Treat it as a
+            // regular edge so a dead import cannot keep the helper alive.
+            Origin::Import(file, _) if ctx.files[file.index()].is_delayed(&ctx.args) => {
+                id = ctx.delay_helper.unwrap();
+                continue;
+            }
             Origin::Section(sec, _) if ctx.args.gc => mark(ctx, sec, stack),
             Origin::Undefined => missing.store(true, Relaxed),
             _ => (),

@@ -18,6 +18,7 @@ pub struct Context<E: Target> {
     pub files: Vec<InputFile>,
     pub symbols: SymbolTable,
     pub roots: Vec<SymbolId>,
+    pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
     pub image_base: u64,
     pub timers: Timers,
@@ -34,10 +35,18 @@ impl<E: Target> Context<E> {
             files: vec![],
             symbols: SymbolTable::new(),
             roots: vec![],
+            delay_helper: None,
             entry: None,
             image_base,
             target: PhantomData,
         }
+    }
+
+    // Import thunks are synthesized after GC. Make their helper available
+    // during archive extraction and LTO, then let the live imports decide
+    // whether to keep its code.
+    pub fn resolution_roots(&self) -> impl Iterator<Item = SymbolId> + '_ {
+        self.roots.iter().copied().chain(self.delay_helper)
     }
 
     #[inline]

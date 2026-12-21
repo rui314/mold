@@ -8,6 +8,7 @@ use mold_common::bytes::display;
 use mold_common::mem::leak_bytes;
 
 use crate::arch::Target;
+use crate::cmdline::Args;
 use crate::coff::*;
 use crate::input_sections::InputSection;
 use crate::lto;
@@ -206,5 +207,10 @@ impl InputFile {
 
     pub fn object(&self) -> Option<CoffObject<'static>> {
         if let FileKind::Object(obj) = self.kind { Some(obj) } else { None }
+    }
+
+    pub fn is_delayed(&self, args: &Args) -> bool {
+        let FileKind::Import(imp) = self.kind else { return false };
+        args.delay_loads.iter().any(|name| imp.dll.eq_ignore_ascii_case(name.as_bytes()))
     }
 }

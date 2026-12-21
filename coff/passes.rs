@@ -332,11 +332,10 @@ fn find_roots<E: Target>(ctx: &mut Context<E>) {
             ctx.roots.push(id);
         }
     }
-    if !ctx.args.delay_loads.is_empty() && ctx.files.iter().any(|file| {
-        file.alive && matches!(file.kind, FileKind::Import(imp)
-            if ctx.args.delay_loads.iter().any(|name| imp.dll.eq_ignore_ascii_case(name.as_bytes())))
-    }) {
-        ctx.roots.push(ctx.symbols.intern(b"__delayLoadHelper2"));
+    if !ctx.args.delay_loads.is_empty()
+        && ctx.files.iter().any(|file| file.alive && file.is_delayed(&ctx.args))
+    {
+        ctx.delay_helper = Some(ctx.symbols.intern(b"__delayLoadHelper2"));
     }
 }
 
@@ -361,7 +360,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
         }
         fatal!("cyclic alias for {}", display(ctx.symbols[id].name));
     };
-    for &id in &ctx.roots {
+    for id in ctx.resolution_roots() {
         visit(id, &mut batch);
     }
     while !batch.is_empty() {
@@ -446,7 +445,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     discard_duplicates(ctx);
     select_definitions(ctx, Scope::Live);
     find_roots(ctx);
-    for &id in &ctx.roots {
+    for id in ctx.resolution_roots() {
         if ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined {
             error!("undefined symbol: {}", display(ctx.symbols[id].name));
         }
