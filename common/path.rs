@@ -38,13 +38,18 @@ mod tests {
 
     #[test]
     fn clean_paths() {
-        assert_eq!(path_clean("a/./b/../c"), "a/c");
-        assert_eq!(path_clean("/a/../.."), "/");
-        assert_eq!(path_clean("../a"), "../a");
-        assert_eq!(path_clean("../../a/b"), "../../a/b");
-        assert_eq!(path_clean("a/../../b"), "../b");
-        assert_eq!(path_clean("a/b/../../../c"), "../c");
-        assert_eq!(path_clean(".."), "..");
-        assert_eq!(path_clean("/.."), "/");
+        for (input, expected) in [
+            ("a/./b/../c", "a/c"),
+            ("/a/../..", "/"),
+            ("../a", "../a"),
+            ("../../a/b", "../../a/b"),
+            ("a/../../b", "../b"),
+            ("a/b/../../../c", "../c"),
+            ("..", ".."),
+            ("/..", "/"),
+        ] {
+            let expected = expected.replace('/', std::path::MAIN_SEPARATOR_STR);
+            assert_eq!(path_clean(input), expected, "{input}");
+        }
     }
 }
