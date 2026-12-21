@@ -161,7 +161,7 @@ enum Scope<'a> {
     Live,
 }
 
-fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: &mut Resolution) {
+fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     let (name, changed) = match scope {
         Scope::Changed(mask) => ("update_definitions", Some(mask)),
         _ => ("resolve_symbols_pass", None),
@@ -225,7 +225,10 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
     if ctx.symbols[ctx.syms.image_base].owner.is_none() {
         ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
     }
+}
 
+fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
+    let _t = ctx.timer("resolve_fallbacks");
     for &(from, to) in &state.alternates {
         if ctx.symbols[from].origin == Origin::Undefined {
             ctx.symbols[from].origin = Origin::Alias(to);
@@ -711,11 +714,12 @@ fn resolve_archives<E: Target>(
             // definitions. Only newly selected members and newly added
             // default libraries can supply better definitions.
             changed.resize(ctx.files.len(), true);
-            select_definitions(ctx, Scope::Changed(changed), state);
+            select_definitions(ctx, Scope::Changed(changed));
         } else {
             // First pass or after LTO, which can retire old definitions.
-            select_definitions(ctx, Scope::All, state);
+            select_definitions(ctx, Scope::All);
         }
+        resolve_fallbacks(ctx, state);
         let (subsystem, direct) = find_roots(ctx, state);
         selected = mark_live_objects(ctx, selected.as_deref(), &mut refs, direct);
         if selected.is_none() {
@@ -755,17 +759,20 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     }
     let weak = ctx.symbols.allocate_weak_references(&mut ctx.files);
     eliminate_comdats(ctx);
-    select_definitions(ctx, Scope::Live, &mut state);
-    for (global, def) in weak {
-        let file = &ctx.files[def.file.index()];
-        let g = &file.globals[def.index as usize];
-        let id = file.symbols[g.raw as usize];
+    select_definitions(ctx, Scope::Live);
+
+    // A weak reference has its own fallback. Bind it before applying
+    // /alternatename and before deciding which local import pointers
+    // to synthesize. An import may refer to an alias of this reference.
+    for (id, global, def) in weak {
         ctx.symbols[id].origin = if ctx.symbols[global].origin == Origin::Undefined {
             origin(&ctx.files, def)
         } else {
             Origin::Alias(global)
         };
     }
+    resolve_fallbacks(ctx, &mut state);
+
     for (i, plain) in state.undecorated {
         let id = state.exports[i].unwrap();
         if id != plain {

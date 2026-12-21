@@ -412,7 +412,7 @@ impl SymbolTable {
     pub fn allocate_weak_references(
         &mut self,
         files: &mut [InputFile],
-    ) -> Vec<(SymbolId, Definition)> {
+    ) -> Vec<(SymbolId, SymbolId, Definition)> {
         let mut refs = vec![];
         for (i, shard) in self.shards.iter_mut().enumerate() {
             for def in shard.weak_references.drain(..) {
@@ -420,9 +420,10 @@ impl SymbolTable {
                 if file.alive {
                     let g = &file.globals[def.index as usize];
                     let slot = &mut file.symbols[g.raw as usize];
-                    refs.push((*slot, def));
-                    let name = shard.symbols[slot.index()].name;
+                    let global = *slot;
+                    let name = shard.symbols[global.index()].name;
                     *slot = SymbolId::new(i, shard.symbols.len());
+                    refs.push((*slot, global, def));
                     shard.symbols.push(Symbol::new(name));
                 }
             }
