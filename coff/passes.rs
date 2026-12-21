@@ -395,10 +395,15 @@ fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
         .filter(|f| f.alive && !f.directives.is_empty())
         .map_init(HashSet::new, |seen, f| {
             let data = std::mem::take(&mut f.directives);
-            cmdline::parse_directives(data, &f.input.to_string(), seen)
+            cmdline::parse_directives(data, f.input, seen)
         })
         .collect();
-    for d in directives {
+    // Emit diagnostics in input order, just as we apply the directives.
+    for result in directives {
+        let (d, errors) = result.unwrap_or_else(|err| fatal!("{err}"));
+        for err in errors {
+            error!("{err}");
+        }
         add_directives(&mut ctx.args, d);
     }
 }

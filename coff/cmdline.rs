@@ -470,15 +470,20 @@ fn directive(data: &[u8], d: &mut Directives, exports: &mut HashSet<String>) -> 
     Ok(())
 }
 
-pub fn parse_directives(data: &[u8], filename: &str, exports: &mut HashSet<String>) -> Directives {
+pub fn parse_directives(
+    data: &[u8],
+    filename: impl std::fmt::Display,
+    exports: &mut HashSet<String>,
+) -> Result<(Directives, Vec<String>)> {
     let mut d = Directives::default();
-    let bytes = response::decode(data).unwrap_or_else(|err| fatal!("{filename}: .drectve: {err}"));
+    let mut errors = Vec::new();
+    let bytes = response::decode(data).map_err(|err| format!("{filename}: .drectve: {err}"))?;
     for token in response::words(&bytes) {
         if let Err(err) = directive(&token, &mut d, exports) {
-            error!("{filename}: {}: {err}", display(&token));
+            errors.push(format!("{filename}: {}: {err}", display(&token)));
         }
     }
-    d
+    Ok((d, errors))
 }
 
 fn show_help(show_options: bool) -> ! {
@@ -1119,7 +1124,8 @@ mod tests {
             /EXPORT:Alias=KERNEL32.Sleep,@7,NONAME /export:Value,DATA,PRIVATE
             /merge:.CRT=.rdata /section:.custom,er
             /manifestdependency:"type='win32' name='myAssembly'""#;
-        let d = parse_directives(data, "input.obj", &mut HashSet::new());
+        let (d, errors) = parse_directives(data, "input.obj", &mut HashSet::new()).unwrap();
+        assert!(errors.is_empty());
         assert_eq!(d.default_libs, ["My CRT.lib"]);
         assert_eq!(d.excluded_libs, ["other"]);
         assert_eq!(d.alternate_names, [("weak".into(), "Strong".into())]);
@@ -1143,14 +1149,26 @@ mod tests {
         let a = br#"/EXPORT:"api=one" /export:api=one /include:keep"#;
         let b = b"-Export:api=one /export:api=two /export:api=one,DATA /include:keep";
         let mut seen = HashSet::new();
-        let first = parse_directives(a, "a.obj", &mut seen);
-        let second = parse_directives(b, "b.obj", &mut seen);
+        let (first, errors) = parse_directives(a, "a.obj", &mut seen).unwrap();
+        assert!(errors.is_empty());
+        let (second, errors) = parse_directives(b, "b.obj", &mut seen).unwrap();
+        assert!(errors.is_empty());
         assert_eq!(first.exports.len(), 1);
         assert_eq!(first.exports[0].target, "one");
         assert_eq!(second.exports.len(), 2);
         assert_eq!(second.exports[0].target, "two");
         assert!(second.exports[1].data);
         assert_eq!(second.includes, ["keep"]);
+    }
+
+    #[test]
+    fn directive_errors() {
+        let data = b"/export:a,@0 /export:ok /export:b,BOGUS";
+        let (d, errors) = parse_directives(data, "a.obj", &mut HashSet::new()).unwrap();
+        assert_eq!(d.exports[0].name, "ok");
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].starts_with("a.obj: /export:a,@0:"));
+        assert!(errors[1].starts_with("a.obj: /export:b,BOGUS:"));
     }
 
     #[test]
