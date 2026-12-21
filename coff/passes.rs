@@ -20,7 +20,7 @@ use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::{FileId, FileKind, InputFile};
 use crate::input_sections::SectionId;
-use crate::reader::{self, Reader};
+use crate::reader::Reader;
 use crate::symbol::{Definition, Kind, Origin, Symbol, SymbolId};
 
 /// Lower is better. Files already selected have priority over lazy
@@ -33,8 +33,11 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
     if !file.is_compatible::<E>() {
         return (8, 0);
     }
-    let lazy = !file.alive;
+    let lazy = !file.alive && !file.replaced;
     match def.kind(files) {
+        // The optimized object wins over its own bitcode input. An
+        // internalized definition still beats an unselected member.
+        Kind::Bitcode | Kind::WeakBitcode if file.replaced => (1, 1),
         Kind::Weak(..) => (if lazy { 7 } else { 6 }, 0),
         Kind::Common(size) => (if lazy { 5 } else { 4 }, !size),
         Kind::WeakBitcode => (if lazy { 3 } else { 1 }, 0),
@@ -128,7 +131,12 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
     let files = &ctx.files;
     ctx.symbols.resolve(|sym, def| {
         let file = &files[def.file.index()];
-        if file.replaced || scope != Scope::All && !file.alive {
+        if scope != Scope::All && !file.alive {
+            return;
+        }
+        // During extraction a late reference to a bitcode definition
+        // can require another round of LTO. Ignore superseded outputs.
+        if file.replaced && !matches!(file.kind, FileKind::Bitcode(_)) {
             return;
         }
         if scope == Scope::Live
@@ -349,7 +357,8 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
             let sym = &ctx.symbols[id];
             if let Some(def) = sym.owner {
                 let i = def.file.index();
-                if !live[i].load(Relaxed) && !live[i].swap(true, Relaxed) {
+                if !live[i].load(Relaxed) && !ctx.files[i].replaced && !live[i].swap(true, Relaxed)
+                {
                     out.push(i);
                 }
             }
@@ -420,7 +429,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
         if mark_live_objects(ctx) {
             continue;
         }
-        if !reader::compile_bitcode(ctx) {
+        if !reader.compile_bitcode(ctx) {
             break;
         }
     }
