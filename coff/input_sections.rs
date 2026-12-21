@@ -358,8 +358,9 @@ impl InputFile {
             if choice == Choice::Discard {
                 continue;
             }
-            // Validate the section's bounds even for debug sections that
-            // don't need an InputSection or a scan of their relocations.
+            // Check the section and relocation table bounds even for
+            // unused CodeView records. GC checks individual relocations
+            // on first use, so later passes must only read live ones.
             let hdr = &obj.sections[i];
             let data = obj.section_data(hdr)?;
             let relocs = obj.relocations(hdr)?;
@@ -369,24 +370,6 @@ impl InputFile {
 
             map.insert(i, self.sections.len() as u32);
             let name = obj.section_name(hdr)?;
-            for r in relocs {
-                if r.ty.get() == 0 {
-                    continue;
-                }
-                let i = r.symbol.get() as usize;
-                if self.symbols.get(i).is_none_or(|&s| s == SymbolId::AUX) {
-                    return Err(format!("{}: invalid relocation symbol index {i}", display(name)));
-                }
-                // Base relocations are collected before writing the
-                // section. An empty section has no writer at all.
-                let off = r.offset.get();
-                if off >= hdr.size.get() {
-                    return Err(format!(
-                        "{}+{off:#x}: relocation offset out of bounds",
-                        display(name)
-                    ));
-                }
-            }
             self.sections.push(InputSection {
                 data,
                 relocs,
@@ -559,57 +542,6 @@ mod tests {
                 assert_eq!(children, [0, 2]);
             }
         }
-    }
-
-    #[test]
-    fn relocation_bounds() {
-        use crate::arch::X86_64;
-        use crate::input_files::Input;
-        use mold_common::mem::leak_bytes;
-
-        let header = FileHeader {
-            machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
-            num_sections: U16::new(1),
-            num_symbols: U32::new(2),
-            symbol_offset: U32::new(70),
-            ..Default::default()
-        };
-        let symbol = Symbol16 {
-            name: *b".bss\0\0\0\0",
-            section_number: U16::new(1),
-            storage_class: IMAGE_SYM_CLASS_STATIC,
-            num_aux: 1,
-            ..Default::default()
-        };
-        let parse = |size, offset, index, ty| {
-            let section = SectionHeader {
-                name: symbol.name,
-                size: U32::new(size),
-                num_relocs: U16::new(1),
-                reloc_offset: U32::new(60),
-                characteristics: U32::new(IMAGE_SCN_CNT_UNINITIALIZED_DATA),
-                ..Default::default()
-            };
-            let rel = Reloc { offset: U32::new(offset), symbol: U32::new(index), ty: U16::new(ty) };
-            let buf = [
-                header.as_bytes(),
-                section.as_bytes(),
-                rel.as_bytes(),
-                symbol.as_bytes(),
-                &[0; 18],
-                &[0; 4],
-            ]
-            .concat();
-            let input = Input { name: b"bounds.obj", archive: None, data: leak_bytes(buf) };
-            InputFile::parse::<X86_64>(input, false)?.parse_sections()
-        };
-        let ty = IMAGE_REL_AMD64_ADDR64;
-        assert!(parse(8, 0, 0, ty).is_ok());
-        assert!(parse(0, 0, 0, ty).unwrap_err().contains("offset out of bounds"));
-        assert!(parse(8, 8, 0, ty).unwrap_err().contains("offset out of bounds"));
-        assert!(parse(8, 0, 1, ty).unwrap_err().contains("invalid relocation symbol"));
-        assert!(parse(8, 0, 2, ty).unwrap_err().contains("invalid relocation symbol"));
-        assert!(parse(0, u32::MAX, u32::MAX, IMAGE_REL_AMD64_ABSOLUTE).is_ok());
     }
 
     #[test]

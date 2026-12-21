@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use mold_common::bytes::display;
-use mold_common::{error, notice};
+use mold_common::{error, fatal, notice};
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -73,18 +73,38 @@ fn scan_relocations<E: Target>(
     id: SectionId,
     missing: &AtomicBool,
     mut mark: impl FnMut(SectionId),
-) {
+) -> Result<(), String> {
     let sec = ctx.section(id);
-    if sec.is_metadata() {
-        return;
+    if sec.relocs.is_empty() {
+        return Ok(());
     }
     let file = &ctx.files[id.file.index()];
+    let metadata = sec.is_metadata();
     for rel in sec.relocs {
         if rel.ty.get() == 0 {
             continue;
         }
         let raw = rel.symbol.get();
-        let target = file.symbols[raw as usize];
+        let target = match file.symbols.get(raw as usize) {
+            Some(&id) if id != SymbolId::AUX => id,
+            _ => {
+                return Err(format!(
+                    "{}: invalid relocation symbol index {raw}",
+                    display(sec.name)
+                ));
+            }
+        };
+        // Base relocations are collected before we write any sections.
+        // A zero-sized section has no writer to catch an invalid offset.
+        let off = rel.offset.get();
+        if off >= sec.size {
+            return Err(format!("{}+{off:#x}: relocation offset out of bounds", display(sec.name)));
+        }
+        // A live .debug$S needs valid relocations for the PDB, but its
+        // references must not make any section or symbol live.
+        if metadata {
+            continue;
+        }
         if target.is_global() {
             if let Some(s) = visit_symbol(ctx, target, missing) {
                 mark(s);
@@ -95,6 +115,7 @@ fn scan_relocations<E: Target>(
             mark(s);
         }
     }
+    Ok(())
 }
 
 fn visit_section<E: Target>(
@@ -119,7 +140,7 @@ fn visit_section<E: Target>(
     for child in file.children(ctx.section(id)) {
         mark(SectionId { file: id.file, index: child });
     }
-    scan_relocations(ctx, id, missing, mark);
+    scan_relocations(ctx, id, missing, mark).unwrap_or_else(|e| fatal!("{}: {e}", file.input));
 }
 
 const GC_BATCH: usize = 16;
@@ -159,7 +180,8 @@ fn trace<E: Target>(ctx: &Context<E>) -> bool {
         ctx.par_objects().for_each(|(id, file)| {
             file.sections.par_iter().enumerate().for_each(|(j, sec)| {
                 sec.live.store(true, Relaxed);
-                scan_relocations(ctx, SectionId::new(id, j), &missing, |_| {});
+                scan_relocations(ctx, SectionId::new(id, j), &missing, |_| {})
+                    .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
             });
         });
     }
@@ -239,12 +261,20 @@ mod tests {
             num_sections: U16::new(names.len() as u16),
             ..Default::default()
         };
-        let section =
-            SectionHeader { characteristics: U32::new(IMAGE_SCN_LNK_COMDAT), ..Default::default() };
+        // All test sections share the same bytes. The REL32 at offset 7
+        // occupies the last four bytes.
+        let offset = size_of::<FileHeader>() + size_of::<SectionHeader>() * names.len();
+        let section = SectionHeader {
+            size: U32::new(11),
+            data_offset: U32::new(offset as u32),
+            characteristics: U32::new(IMAGE_SCN_LNK_COMDAT),
+            ..Default::default()
+        };
         let mut buf = header.as_bytes().to_vec();
         for _ in names {
             buf.extend_from_slice(section.as_bytes());
         }
+        buf.extend_from_slice(&[0; 11]);
         let input = Input { name: b"gc.obj", archive: None, data: leak_bytes(buf) };
         let mut file = InputFile::parse::<X86_64>(input, false).unwrap();
         file.parse_sections().unwrap();
@@ -258,6 +288,77 @@ mod tests {
             }]);
         }
         file
+    }
+
+    #[test]
+    fn relocation_bounds() {
+        let header = FileHeader {
+            machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+            num_sections: U16::new(1),
+            num_symbols: U32::new(2),
+            symbol_offset: U32::new(70),
+            ..Default::default()
+        };
+        let symbol = Symbol16 {
+            name: *b".bss\0\0\0\0",
+            section_number: U16::new(1),
+            storage_class: IMAGE_SYM_CLASS_STATIC,
+            num_aux: 1,
+            ..Default::default()
+        };
+        let scan = |size, offset, index, ty| {
+            let section = SectionHeader {
+                name: symbol.name,
+                size: U32::new(size),
+                num_relocs: U16::new(1),
+                reloc_offset: U32::new(60),
+                characteristics: U32::new(IMAGE_SCN_CNT_UNINITIALIZED_DATA),
+                ..Default::default()
+            };
+            let rel = Reloc { offset: U32::new(offset), symbol: U32::new(index), ty: U16::new(ty) };
+            let buf = [
+                header.as_bytes(),
+                section.as_bytes(),
+                rel.as_bytes(),
+                symbol.as_bytes(),
+                &[0; 18],
+                &[0; 4],
+            ]
+            .concat();
+            let input = Input { name: b"bounds.obj", archive: None, data: leak_bytes(buf) };
+            let mut file = InputFile::parse::<X86_64>(input, false)?;
+            file.parse_sections()?;
+            let mut ctx = Context::<X86_64>::new(Default::default());
+            ctx.push_object(file);
+            let id = SectionId::new(FileId(0), 0);
+            scan_relocations(&ctx, id, &AtomicBool::new(false), |_| {})
+        };
+        let ty = IMAGE_REL_AMD64_ADDR64;
+        assert!(scan(8, 0, 0, ty).is_ok());
+        assert!(scan(0, 0, 0, ty).unwrap_err().contains("offset out of bounds"));
+        assert!(scan(8, 8, 0, ty).unwrap_err().contains("offset out of bounds"));
+        assert!(scan(8, 0, 1, ty).unwrap_err().contains("invalid relocation symbol"));
+        assert!(scan(8, 0, 2, ty).unwrap_err().contains("invalid relocation symbol"));
+        assert!(scan(0, u32::MAX, u32::MAX, IMAGE_REL_AMD64_ABSOLUTE).is_ok());
+    }
+
+    #[test]
+    fn metadata_relocations() {
+        let mut ctx = Context::<X86_64>::new(Default::default());
+        let missing = ctx.symbols.intern(b"missing");
+        ctx.push_object(object(missing, &[b".debug$S"]));
+        let id = SectionId::new(FileId(0), 0);
+        let undefined = AtomicBool::new(false);
+        let scan =
+            |ctx: &Context<X86_64>| scan_relocations(ctx, id, &undefined, |_| unreachable!());
+        scan(&ctx).unwrap();
+        assert!(!undefined.load(Relaxed));
+        assert!(!ctx.symbols[missing].referenced.load(Relaxed));
+        let rel = ctx.section(id).relocs[0];
+        ctx.section_mut(id).relocs = leak([Reloc { symbol: U32::new(1), ..rel }]);
+        assert!(scan(&ctx).unwrap_err().contains("invalid relocation symbol"));
+        ctx.section_mut(id).relocs = leak([Reloc { offset: U32::new(11), ..rel }]);
+        assert!(scan(&ctx).unwrap_err().contains("offset out of bounds"));
     }
 
     #[test]
