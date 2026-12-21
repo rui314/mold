@@ -67,16 +67,11 @@ fn origin(files: &[InputFile], def: Definition) -> Origin {
     }
 }
 
-fn select_comdat(files: &[InputFile], sym: &Symbol, old: Definition, new: Definition) -> bool {
-    let Kind::Defined(i, _) = old.kind(files) else { return false };
-    let Kind::Defined(j, _) = new.kind(files) else { return false };
+fn select_comdat(files: &[InputFile], sym: &Symbol, old: SectionId, new: SectionId) -> bool {
     let a = &files[old.file.index()];
     let b = &files[new.file.index()];
-    let s = &a.sections[i as usize];
-    let t = &b.sections[j as usize];
-    if !s.is_comdat() || !t.is_comdat() {
-        return false;
-    }
+    let s = &a.sections[old.index as usize];
+    let t = &b.sections[new.index as usize];
     let selection = if s.selection == t.selection {
         s.selection
     } else if matches!(s.selection, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
@@ -122,7 +117,6 @@ fn select_comdat(files: &[InputFile], sym: &Symbol, old: Definition, new: Defini
 #[derive(Clone, Copy, PartialEq)]
 enum Scope {
     All,
-    Comdats,
     Live,
 }
 
@@ -131,7 +125,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
     let files = &ctx.files;
     ctx.symbols.resolve(|sym, def| {
         let file = &files[def.file.index()];
-        if scope != Scope::All && !file.alive {
+        if scope == Scope::Live && !file.alive {
             return;
         }
         // During extraction a late reference to a bitcode definition
@@ -149,11 +143,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
             if scope == Scope::Live {
                 check_duplicate(files, sym, old, def);
             }
-            let prev = rank::<E>(files, old);
-            let next = rank::<E>(files, def);
-            if next > prev
-                || next == prev && !(scope == Scope::Comdats && select_comdat(files, sym, old, def))
-            {
+            if rank::<E>(files, def) >= rank::<E>(files, old) {
                 return;
             }
         }
@@ -212,8 +202,34 @@ fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Defi
     sym.report_duplicate(&files[old.file.index()], &files[new.file.index()]);
 }
 
-fn discard_duplicates<E: Target>(ctx: &mut Context<E>) {
+fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timers.start("eliminate_comdats");
+
+    // Only COMDAT leaders compete here. If an ordinary definition
+    // of the same name appeared first, using it to discard the COMDAT
+    // would hide a duplicate symbol from the final resolution pass.
+    let files = &ctx.files;
+    ctx.symbols.resolve(|sym, def| {
+        let file = &files[def.file.index()];
+        if !file.alive {
+            return;
+        }
+        let global = &file.globals[def.index as usize];
+        let Kind::Defined(index, value) = global.kind else { return };
+        let sec = &file.sections[index as usize];
+        if sec.parent.is_some() || sec.leader != Some(global.id) {
+            return;
+        }
+        let new = SectionId { file: def.file, index };
+        if let Origin::Section(old, _) = sym.origin
+            && !select_comdat(files, sym, old, new)
+        {
+            return;
+        }
+        sym.origin = Origin::Section(new, value);
+    });
+
+    // Discard each losing section together with its associative COMDATs.
     ctx.files.par_iter_mut().enumerate().filter(|(_, f)| f.alive).for_each(|(i, f)| {
         let id = FileId(i as u32);
         let mut discard = Vec::new();
@@ -445,8 +461,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
             file.parse_sections().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
         });
     }
-    select_definitions(ctx, Scope::Comdats);
-    discard_duplicates(ctx);
+    eliminate_comdats(ctx);
     select_definitions(ctx, Scope::Live);
     find_roots(ctx);
     for id in ctx.resolution_roots() {
