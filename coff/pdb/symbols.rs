@@ -93,12 +93,41 @@ impl StringFixups {
     }
 }
 
-// A GSI entry needs a lookup key and a symbol. Store both together. The
-// name is part of the CodeView record and fits in its 16-bit length.
-struct Global {
-    offset: u32,
-    name_offset: u16,
-    name_len: u16,
+// A procedure name is already in the module's symbol stream. Keep its
+// offset until we can write S_PROCREF directly into the shared symbol
+// stream. Other globals can be removed from the module, so keep a copy.
+enum Global {
+    Procedure { offset: u32, module: u16, name_len: u16 },
+    Record { offset: u32, name_offset: u16, name_len: u16 },
+}
+
+pub(super) enum GlobalRecord<'a> {
+    Procedure { kind: u16, module: u16, offset: u32 },
+    Bytes(&'a [u8]),
+}
+
+impl GlobalRecord<'_> {
+    pub fn size(&self, name: &[u8]) -> usize {
+        match self {
+            Self::Procedure { .. } => (14 + name.len() + 1).next_multiple_of(4),
+            Self::Bytes(data) => data.len(),
+        }
+    }
+
+    pub fn write(self, name: &[u8], buf: &mut [u8]) {
+        match self {
+            Self::Procedure { kind, module, offset } => {
+                let len = buf.len();
+                write_ul16(buf, (len - 2) as u16);
+                write_ul16(&mut buf[2..], kind);
+                // The checksum, terminating zero and padding are already zero.
+                write_ul32(&mut buf[8..], offset);
+                write_ul16(&mut buf[12..], module);
+                buf[14..14 + name.len()].copy_from_slice(name);
+            }
+            Self::Bytes(data) => buf.copy_from_slice(data),
+        }
+    }
 }
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -123,17 +152,6 @@ fn append_symbol(buf: &mut Vec<u8>, data: &[u8]) -> Result<()> {
     buf.extend_from_slice(&data[2..]);
     buf.align4();
     Ok(())
-}
-
-fn proc_ref(buf: &mut Vec<u8>, kind: u16, module: u16, sym_offset: u32, name: &[u8]) {
-    let len = (14 + name.len() + 1).next_multiple_of(4);
-    buf.u16((len - 2) as u16);
-    buf.u16(if kind == S_GPROC32 { S_PROCREF } else { S_LPROCREF });
-    buf.u32(0); // unused checksum
-    buf.u32(sym_offset);
-    buf.u16(module); // one-based module index
-    buf.cstring(name);
-    buf.align4();
 }
 
 // A procedure in the object may refer to a function ID. In a PDB a
@@ -212,12 +230,22 @@ impl ModuleData {
         }
     }
 
-    pub fn globals(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> {
-        self.globals.iter().map(|g| {
-            let data = &self.global_records[g.offset as usize..];
-            let name = g.name_offset as usize;
-            let end = 2 + read_ul16(data) as usize;
-            (&data[name..name + g.name_len as usize], &data[..end])
+    pub fn globals(&self) -> impl ExactSizeIterator<Item = (&[u8], GlobalRecord<'_>)> {
+        self.globals.iter().map(|g| match *g {
+            Global::Procedure { offset, module, name_len } => {
+                let data = &self.stream[offset as usize..];
+                let kind = if read_ul16(&data[2..]) == S_GPROC32 { S_PROCREF } else { S_LPROCREF };
+                (
+                    &data[39..39 + name_len as usize],
+                    GlobalRecord::Procedure { kind, module, offset },
+                )
+            }
+            Global::Record { offset, name_offset, name_len } => {
+                let data = &self.global_records[offset as usize..];
+                let start = name_offset as usize;
+                let end = 2 + read_ul16(data) as usize;
+                (&data[start..start + name_len as usize], GlobalRecord::Bytes(&data[..end]))
+            }
         })
     }
 
@@ -284,12 +312,11 @@ impl ModuleData {
             let name_pos = match kind {
                 S_GPROC32 | S_LPROC32 => {
                     let name = string(sym, 39)?;
-                    self.globals.push(Global {
-                        offset: offset(self.global_records.len())?,
-                        name_offset: 14,
+                    self.globals.push(Global::Procedure {
+                        offset: offset(start)?,
+                        module,
                         name_len: name.len() as u16,
                     });
-                    proc_ref(&mut self.global_records, kind, module, offset(start)?, name);
                     continue;
                 }
                 S_FILESTATIC => {
@@ -310,7 +337,7 @@ impl ModuleData {
                 _ => continue,
             };
             let name = string(sym, name_pos)?;
-            self.globals.push(Global {
+            self.globals.push(Global::Record {
                 offset: offset(self.global_records.len())?,
                 name_offset: name_pos as u16,
                 name_len: name.len() as u16,
@@ -523,7 +550,9 @@ mod tests {
         assert_eq!(read_ul32(&data.stream[56..]), 64);
         assert_eq!(read_ul16(&data.stream[70..]), S_END);
         assert_eq!(data.globals().len(), 1);
-        let (name, record) = data.globals().next().unwrap();
+        let (name, global) = data.globals().next().unwrap();
+        let mut record = vec![0; global.size(name)];
+        global.write(name, &mut record);
         assert_eq!(name, b"f");
         assert_eq!(read_ul16(&record[2..]), S_PROCREF);
         assert_eq!(read_ul32(&record[8..]), 4);
@@ -560,18 +589,33 @@ mod tests {
         let data = merge(&input, 7, &TypeMap::default(), None).unwrap();
         // File-scope static data must appear in both streams. Global data
         // and constants move to the GSI and leave no gap in the module.
-        let mut globals = data.globals();
-        assert_eq!(globals.next(), Some((&b"g"[..], &syms[..16])));
-        assert_eq!(globals.next(), Some((&b"l"[..], &syms[16..32])));
-        assert_eq!(globals.next(), Some((&b"k"[..], &syms[32..48])));
-        let (name, record) = globals.next().unwrap();
-        assert_eq!(name, b"f");
-        assert_eq!(read_ul16(&record[2..]), S_LPROCREF);
-        assert_eq!(read_ul32(&record[8..]), 20);
-        assert_eq!(read_ul16(&record[12..]), 7);
-        assert!(globals.next().is_none());
         assert_eq!(&data.stream[4..20], &syms[16..32]);
         assert_eq!(read_ul16(&data.stream[22..]), S_LPROC32);
+
+        // Place two copies of this module after a public symbol. Only
+        // the first S_CONSTANT survives. Both procedures need their own
+        // S_LPROCREF, even with an empty module between them.
+        use super::super::{Public, gsi};
+        let public = Public { name: b"p", section: 1, offset: 4, function: false };
+        let (_, publics) = gsi::publics(vec![public]).unwrap();
+        let other = merge(&input, 9, &TypeMap::default(), None).unwrap();
+        let modules = [data, ModuleData::default(), other];
+        let (hash, records) = gsi::globals(&modules, publics).unwrap();
+        assert_eq!(records.len(), 128);
+        assert_eq!(&records[16..64], &syms[..48]);
+        assert_eq!(&records[80..112], &syms[..32]);
+        for (pos, module) in [(64, 7), (112, 9)] {
+            let record = &records[pos..pos + 16];
+            assert_eq!(read_ul16(&record[2..]), S_LPROCREF);
+            assert_eq!(read_ul32(&record[8..]), 20);
+            assert_eq!(read_ul16(&record[12..]), module);
+            assert_eq!(&record[14..], b"f\0");
+        }
+        assert_eq!(read_ul32(&hash[8..]), 7 * 8);
+        let mut offsets =
+            hash[16..72].as_chunks::<8>().0.iter().map(|r| read_ul32(r)).collect::<Vec<_>>();
+        offsets.sort_unstable();
+        assert_eq!(offsets, [17, 33, 49, 65, 81, 97, 113]);
     }
 
     #[test]

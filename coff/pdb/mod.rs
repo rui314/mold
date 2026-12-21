@@ -219,7 +219,7 @@ fn build_streams(
     let (types, publics) =
         rayon::join(|| types::merge(&pdb.modules, path), || gsi::publics(pdb.publics));
     let types = types?;
-    let (psi, mut records) = publics?;
+    let (psi, publics) = publics?;
 
     let cwd = std::env::current_dir().ok();
     let root = pdb.source_path.or(cwd.as_deref());
@@ -254,10 +254,11 @@ fn build_streams(
     // All output indices use input order, independent of worker count.
     let (dbi, gsi) = rayon::join(
         || dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data),
-        || gsi::globals(&data, &mut records),
+        || gsi::globals(&data, publics),
     );
     streams[DBI] = dbi?;
-    streams[GLOBALS as usize] = gsi?;
+    let (gsi, records) = gsi?;
+    streams[GLOBALS as usize] = gsi;
     streams[SYMBOLS as usize] = records;
     names::add_streams(&mut streams, &mut data, pdb.natvis)?;
 

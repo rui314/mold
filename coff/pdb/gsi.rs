@@ -8,7 +8,7 @@ use mold_common::endian::{read_ul16, write_ul16, write_ul32};
 use mold_common::output_file::split_at_offsets;
 use rayon::prelude::*;
 
-use super::symbols::ModuleData;
+use super::symbols::{GlobalRecord, ModuleData};
 use super::{Public, WriteBytes, hash_string_v1};
 
 const S_PUB32: u16 = 0x110e;
@@ -101,11 +101,35 @@ impl Public<'_> {
     }
 }
 
-pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Vec<u8>), String> {
+// The public records form the prefix of the shared symbol stream.
+// Assign their offsets now so the name and address indices can proceed
+// in parallel with type merging. Allocate the stream only once we know
+// the sizes of both the public and global records.
+pub(super) struct Publics<'a> {
+    symbols: Vec<Public<'a>>,
+    batches: Vec<u64>,
+    size: u32,
+}
+
+const BATCH: usize = 1024;
+
+impl Publics<'_> {
+    fn write(self, data: &mut [u8]) {
+        let blocks = split_at_offsets(data, &self.batches);
+        self.symbols.par_chunks(BATCH).zip(blocks).for_each(|(batch, mut dst)| {
+            for sym in batch {
+                let (record, rest) = dst.split_at_mut(sym.size());
+                sym.write(record);
+                dst = rest;
+            }
+        });
+    }
+}
+
+pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Publics<'_>), String> {
     syms.par_sort_unstable_by_key(|s| (s.name, s.section, s.offset, s.function));
 
-    // Assign record offsets in lexical order. The public index, the
-    // address map and the serialized records can then proceed independently.
+    // Assign record offsets in lexical order.
     let mut offsets = Vec::with_capacity(syms.len());
     let mut total = 0u32;
     for s in &syms {
@@ -113,20 +137,6 @@ pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Vec<u8>), S
         total = total.checked_add(s.size() as u32).ok_or("public symbol stream exceeds 4 GiB")?;
     }
 
-    let serialize = || {
-        const BATCH: usize = 1024;
-        let batches: Vec<_> = offsets.iter().step_by(BATCH).map(|&x| u64::from(x)).collect();
-        let mut data = vec![0; total as usize];
-        let blocks = split_at_offsets(&mut data, &batches);
-        syms.par_chunks(BATCH).zip(blocks).for_each(|(batch, mut dst)| {
-            for sym in batch {
-                let (record, rest) = dst.split_at_mut(sym.size());
-                sym.write(record);
-                dst = rest;
-            }
-        });
-        data
-    };
     let by_name = || {
         let entries = syms
             .par_iter()
@@ -145,7 +155,7 @@ pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Vec<u8>), S
         addresses.par_sort_unstable();
         addresses
     };
-    let (hash, (addresses, records)) = rayon::join(by_name, || rayon::join(by_address, serialize));
+    let (hash, addresses) = rayon::join(by_name, by_address);
     let mut psi = Vec::with_capacity(28 + hash.len() + addresses.len() * 4);
     psi.u32(hash.len() as u32);
     psi.u32((addresses.len() * 4) as u32);
@@ -154,26 +164,62 @@ pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Vec<u8>), S
     for (_, _, offset) in addresses {
         psi.u32(offset);
     }
-    Ok((psi, records))
+    let batches = offsets.iter().step_by(BATCH).map(|&x| u64::from(x)).collect();
+    Ok((psi, Publics { symbols: syms, batches, size: total }))
 }
 
-pub(super) fn globals(modules: &[ModuleData], records: &mut Vec<u8>) -> Result<Vec<u8>, String> {
+pub(super) fn globals(
+    modules: &[ModuleData],
+    publics: Publics<'_>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    // Assign offsets in input order. Remember which UDTs and constants
+    // survived deduplication so each module can write independently.
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
+    let mut size = publics.size;
+    let mut offsets = Vec::with_capacity(modules.len());
+    let mut keep = Vec::with_capacity(modules.len());
     for module in modules {
+        offsets.push(u64::from(size - publics.size));
+        let mut flags = Vec::with_capacity(module.globals().len());
         for (name, record) in module.globals() {
-            let kind = read_ul16(&record[2..]);
-            if matches!(kind, S_UDT | S_CONSTANT) && !seen.insert(record) {
+            if let GlobalRecord::Bytes(data) = record
+                && matches!(read_ul16(&data[2..]), S_UDT | S_CONSTANT)
+                && !seen.insert(data)
+            {
+                flags.push(false);
                 continue;
             }
-            entries.push(Entry::new(name, records.len() as u32));
-            records.extend_from_slice(record);
+            flags.push(true);
+            entries.push(Entry::new(name, size));
+            size = size
+                .checked_add(record.size(name) as u32)
+                .ok_or("PDB symbol stream exceeds 4 GiB")?;
         }
+        keep.push(flags);
     }
-    if records.len() >= u32::MAX as usize {
-        return Err("PDB symbol stream exceeds 4 GiB".into());
-    }
-    Ok(hash_table(entries))
+    drop(seen);
+
+    let mut records = vec![0; size as usize];
+    let write = || {
+        let (pubs, rest) = records.split_at_mut(publics.size as usize);
+        let write_globals = || {
+            let blocks = split_at_offsets(rest, &offsets);
+            modules.par_iter().zip(keep).zip(blocks).for_each(|((module, flags), mut dst)| {
+                for ((name, record), live) in module.globals().zip(flags) {
+                    if live {
+                        let (out, tail) = dst.split_at_mut(record.size(name));
+                        record.write(name, out);
+                        dst = tail;
+                    }
+                }
+                debug_assert!(dst.is_empty());
+            });
+        };
+        rayon::join(|| publics.write(pubs), write_globals);
+    };
+    let (hash, _) = rayon::join(|| hash_table(entries), write);
+    Ok((hash, records))
 }
 
 #[cfg(test)]
@@ -199,7 +245,8 @@ mod tests {
             Public { name: b"a", section: 2, offset: 0, function: false },
             Public { name: b"b", section: 1, offset: 4, function: true },
         ];
-        let (psi, records) = publics(syms).unwrap();
+        let (psi, pubs) = publics(syms).unwrap();
+        let (_, records) = globals(&[], pubs).unwrap();
         assert_eq!(records.len(), 48);
         let indices = &psi[28 + read_ul32(&psi) as usize..];
         assert_eq!(
@@ -216,7 +263,8 @@ mod tests {
             .map(|offset| Public { name: b"test", section: 1, offset, function: true })
             .collect();
         syms.push(Public { name: &long, section: 2, offset: 3, function: false });
-        let (_, records) = publics(syms).unwrap();
+        let (_, pubs) = publics(syms).unwrap();
+        let (_, records) = globals(&[], pubs).unwrap();
         let (first, last) = records.split_at(20 * 1024);
         for (i, record) in first.as_chunks::<20>().0.iter().enumerate() {
             assert_eq!(read_ul32(&record[8..]), i as u32);
