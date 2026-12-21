@@ -4,7 +4,8 @@
 
 use mold_common::endian::{read_ul16, read_ul32, read_ul64};
 
-use super::{Kind, Module, Symbol};
+use super::Module;
+use crate::symbol::{Global, Kind};
 
 /// LLVM emits the same abbreviation for both tables. In the first 24 bits
 /// it defines a record (literal 1, blob), then uses that abbreviation.
@@ -103,7 +104,7 @@ pub(super) fn read(data: &'static [u8]) -> Option<(&'static [u8], Module)> {
             continue;
         }
         let kind = if flags & UNDEFINED != 0 {
-            if flags & WEAK != 0 { Kind::WeakUndefined } else { Kind::Undefined }
+            if flags & WEAK != 0 { Kind::Optional } else { Kind::Undefined }
         } else if flags & COMMON != 0 {
             let size = if extra_size == 24 {
                 read_ul32(uncommon?)
@@ -114,11 +115,11 @@ pub(super) fn read(data: &'static [u8]) -> Option<(&'static [u8], Module)> {
         } else if flags & WEAK != 0 || read_ul32(&rec[16..]) != u32::MAX {
             // A COMDAT member may have ordinary external linkage in IR.
             // As with linkonce_odr, several inputs may supply a copy.
-            Kind::Weak
+            Kind::WeakBitcode
         } else {
-            Kind::Defined
+            Kind::Bitcode
         };
-        symbols.push(Symbol { name: string(rec, strtab)?, kind });
+        symbols.push(Global::new(string(rec, strtab)?, symbols.len() as u32, kind));
     }
     Some((triple, Module { symbols, directives }))
 }
@@ -170,8 +171,13 @@ mod tests {
             assert_eq!(target, b"x86_64-windows");
             assert_eq!(module.directives, b"/include:a");
             assert_eq!(module.symbols.len(), 5);
-            let kinds =
-                [Kind::Defined, Kind::Weak, Kind::Common(17), Kind::Undefined, Kind::WeakUndefined];
+            let kinds = [
+                Kind::Bitcode,
+                Kind::WeakBitcode,
+                Kind::Common(17),
+                Kind::Undefined,
+                Kind::Optional,
+            ];
             for (i, sym) in module.symbols.iter().enumerate() {
                 assert_eq!(sym.kind, kinds[i]);
                 assert_eq!(sym.name, [b'a' + i as u8]);
@@ -188,7 +194,7 @@ mod tests {
             let first_symbol = 20 + 76;
             data[first_symbol + 16..first_symbol + 20].fill(0);
             let (_, module) = read(data.leak()).unwrap();
-            assert_eq!(module.symbols[0].kind, Kind::Weak);
+            assert_eq!(module.symbols[0].kind, Kind::WeakBitcode);
         }
     }
 

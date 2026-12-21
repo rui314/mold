@@ -184,16 +184,7 @@ impl InputFile {
                 let (triple, module) = lto::parse_lazy(&input.to_string(), input.data)?;
                 file.kind = FileKind::Bitcode(triple);
                 file.directives = module.directives;
-                for (i, sym) in module.symbols.into_iter().enumerate() {
-                    let kind = match sym.kind {
-                        lto::Kind::Defined => Kind::Bitcode,
-                        lto::Kind::Weak => Kind::WeakBitcode,
-                        lto::Kind::Common(size) => Kind::Common(size),
-                        lto::Kind::Undefined => Kind::Undefined,
-                        lto::Kind::WeakUndefined => Kind::Optional,
-                    };
-                    file.globals.push(Global::new(sym.name, i as u32, kind));
-                }
+                file.globals = module.symbols;
             }
             FileType::Resource => (),
             _ => return Err("unknown file type (expected a COFF object or archive)".into()),

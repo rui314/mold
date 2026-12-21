@@ -159,7 +159,7 @@ fn symbols(file: &Input) -> Result<Vec<&'static [u8]>, String> {
         FileType::Bitcode => {
             let module = lto::parse(&file.to_string(), data)?;
             for sym in module.symbols {
-                if matches!(sym.kind, lto::Kind::Defined | lto::Kind::Weak | lto::Kind::Common(_)) {
+                if sym.kind.is_definition() {
                     names.push(sym.name);
                 }
             }

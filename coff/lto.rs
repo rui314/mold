@@ -15,24 +15,10 @@ mod symtab;
 
 use mold_common::endian::read_ul32;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    Defined,
-    Weak,
-    Common(u32),
-    Undefined,
-    WeakUndefined,
-}
+use crate::symbol::Global;
 
-#[derive(Clone, Copy, Debug)]
-pub struct Symbol {
-    pub name: &'static [u8],
-    pub kind: Kind,
-}
-
-#[derive(Debug)]
 pub struct Module {
-    pub symbols: Vec<Symbol>,
+    pub symbols: Vec<Global>,
     pub directives: &'static [u8],
 }
 

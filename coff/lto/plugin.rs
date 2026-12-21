@@ -9,10 +9,10 @@ use hashbrown::HashSet;
 use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 
-use super::{Kind, Module, Symbol};
+use super::Module;
 use crate::cmdline::Args;
 use crate::input_files::InputFile;
-use crate::symbol::Kind as GlobalKind;
+use crate::symbol::{Global, Kind};
 
 type Handle = *mut c_void;
 const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
@@ -326,18 +326,19 @@ pub(super) fn read(path: &str, data: &[u8]) -> Result<(&'static [u8], Module), S
                     continue; // LTO_SYMBOL_SCOPE_INTERNAL
                 }
                 let kind = match attr & 0x700 {
-                    0x100 if attr & 0x4000 != 0 => Kind::Weak, // LTO_SYMBOL_COMDAT
-                    0x100 => Kind::Defined,
+                    0x100 if attr & 0x4000 != 0 => Kind::WeakBitcode, // LTO_SYMBOL_COMDAT
+                    0x100 => Kind::Bitcode,
                     // The legacy API only reports the alignment. After
                     // codegen, the COFF symbol supplies the exact size.
                     0x200 => Kind::Common(1),
-                    0x300 => Kind::Weak,
+                    0x300 => Kind::WeakBitcode,
                     0x400 => Kind::Undefined,
-                    0x500 => Kind::WeakUndefined,
+                    0x500 => Kind::Optional,
                     _ => continue,
                 };
                 let name = CStr::from_ptr((p.lto_module_get_symbol_name)(m, i));
-                symbols.push(Symbol { name: leak_bytes(name.to_bytes().to_vec()), kind });
+                let name = leak_bytes(name.to_bytes().to_vec());
+                symbols.push(Global::new(name, symbols.len() as u32, kind));
             }
             let opts = (p.lto_module_get_linkeropts)(m);
             let directives: &[u8] = if opts.is_null() {
@@ -499,7 +500,7 @@ pub(super) fn compile(
             if *thin {
                 continue;
             }
-            let weak = file.globals.iter().filter(|g| g.kind == GlobalKind::WeakBitcode);
+            let weak = file.globals.iter().filter(|g| g.kind == Kind::WeakBitcode);
             full_weak.extend(weak.map(|g| g.id));
         }
     }
@@ -515,14 +516,14 @@ pub(super) fn compile(
         // internalize a callee that it decided not to import or inline.
         for g in &file.globals {
             match g.kind {
-                GlobalKind::Undefined | GlobalKind::Optional | GlobalKind::Common(_) => {
+                Kind::Undefined | Kind::Optional | Kind::Common(_) => {
                     if is_thin {
                         cross.push(g.name);
                     } else {
                         thin_roots.push(g.name);
                     }
                 }
-                GlobalKind::WeakBitcode if is_thin && full_weak.remove(&g.id) => {
+                Kind::WeakBitcode if is_thin && full_weak.remove(&g.id) => {
                     full_roots.push(g.name);
                     thin_roots.push(g.name);
                 }
