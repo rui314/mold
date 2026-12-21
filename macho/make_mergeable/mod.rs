@@ -404,13 +404,14 @@ impl<'a, E: Target> Builder<'a, E> {
         if matches!(hdr.section_type(), S_ZEROFILL | S_GB_ZEROFILL | S_THREAD_LOCAL_ZEROFILL) {
             return Content::None;
         }
+        let offset = isec.offset();
         match isec.output_section() {
-            Some(chunk) if isec.offset != u32::MAX => {
+            Some(chunk) if offset != u32::MAX => {
                 let out = self.ctx.chunk_header(chunk);
                 if out.is_zerofill() {
                     Content::None
                 } else {
-                    Content::Image(out.fileoff + isec.offset as u64)
+                    Content::Image(out.fileoff + offset as u64)
                 }
             }
             _ => Content::Pool(isec.contents()),

@@ -722,7 +722,7 @@ fn push_reloc<E: Target>(
     out: &mut Vec<MachRel>,
 ) {
     let ctx = targets.ctx;
-    let offset = (isec.offset as u64 + rel.offset as u64) as u32;
+    let offset = (isec.offset() as u64 + rel.offset as u64) as u32;
     let (idx, is_extern) = match targets.out_target(isec, rel) {
         OutTarget::Sym(idx) => {
             // An explicit addend record precedes relocations whose
@@ -996,7 +996,7 @@ fn copy_section_contents<E: Target>(
     let ranges: Vec<std::ops::Range<u64>> = jobs
         .iter()
         .map(|&(hdr, isec)| {
-            let start = hdr.fileoff + isec.offset as u64;
+            let start = hdr.fileoff + isec.offset() as u64;
             start..start + isec.contents().len() as u64
         })
         .collect();
@@ -1004,7 +1004,7 @@ fn copy_section_contents<E: Target>(
     jobs.into_par_iter().zip(slices).for_each(|((hdr, isec), out)| {
         out.copy_from_slice(isec.contents());
         for rel in isec.rels(&ctx.objs[isec.file as usize]) {
-            let here = hdr.addr + isec.offset as u64 + rel.offset as u64;
+            let here = hdr.addr + isec.offset() as u64 + rel.offset as u64;
             rewrite_field(targets, isec, rel, here, &mut out[rel.offset as usize..]);
         }
     });

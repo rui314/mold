@@ -256,8 +256,9 @@ pub struct InputSection {
     pub output_section: u32,
     /// Offset from the start of the output section (u32::MAX marks a
     /// subsection not yet placed, during thunk layout). An output
-    /// section stays well under 4 GiB, so a u32 suffices.
-    pub offset: u32,
+    /// section stays well under 4 GiB, so a u32 suffices. Atomic so
+    /// layout can assign the offsets of disjoint groups in parallel.
+    pub offset: std::sync::atomic::AtomicU32,
     /// IS_ALIVE and the transient IS_VISITED bit, in one atomic byte so
     /// the parallel dead-strip walk marks sections in place (mold's
     /// InputSection flags). Read through is_alive(); the &mut setters
@@ -320,7 +321,7 @@ impl InputSection {
             rel_offset: 0,
             nrels: 0,
             output_section: u32::MAX,
-            offset: 0,
+            offset: 0.into(),
             flags: Self::flags_alive(),
             replacement: NO_REPLACEMENT,
             unwind_offset: 0,
@@ -362,6 +363,17 @@ impl InputSection {
     pub fn is_placed(&self) -> bool {
         self.flags.load(std::sync::atomic::Ordering::Relaxed) & IS_PLACED != 0
     }
+
+    #[inline]
+    pub fn offset(&self) -> u32 {
+        self.offset.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_offset(&self, offset: u32) {
+        self.offset.store(offset, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The next output offset at or after `off` where this subsection
     /// may start. ld64 keeps each subsection at the offset it had within
     /// its input section modulo the section's alignment (an 8-byte
@@ -515,10 +527,11 @@ impl InputSection {
         let Some(chunk) = isec.output_section() else {
             return 0;
         };
-        if isec.offset == u32::MAX {
+        let offset = isec.offset();
+        if offset == u32::MAX {
             return 0;
         }
-        ctx.chunk_header(chunk).addr + isec.offset as u64
+        ctx.chunk_header(chunk).addr + offset as u64
     }
 
     /// The section ordinal (a MachSym's sect) of the chunk this

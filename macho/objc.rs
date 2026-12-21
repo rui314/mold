@@ -1448,7 +1448,7 @@ impl MergedListWriter {
         Self {
             relative,
             methlist_sect: None,
-            methlist_off: last.map_or(0, |isec| isec.offset as u64 + isec.size as u64),
+            methlist_off: last.map_or(0, |isec| isec.offset() as u64 + isec.size as u64),
         }
     }
 

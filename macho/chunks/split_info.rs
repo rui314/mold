@@ -244,7 +244,8 @@ impl<'a, E: Target> Places<'a, E> {
     pub(crate) fn isec(&self, id: usize) -> Option<Place> {
         let isec = &self.ctx.isecs[self.ctx.isecs.resolve(id)];
         let chunk = isec.output_section()?;
-        (isec.offset != u32::MAX).then(|| self.chunk(chunk, isec.offset as u64))
+        let offset = isec.offset();
+        (offset != u32::MAX).then(|| self.chunk(chunk, offset as u64))
     }
 
     /// Where a symbol's address lies, as Symbol::addr resolves it
@@ -349,10 +350,11 @@ impl<'a, E: Target> Places<'a, E> {
         let hdr = ctx.chunk_header(chunk);
         let file = &ctx.objs[isec.file as usize];
         let rels = isec.rels(file);
+        let offset = isec.offset() as u64;
         let mut i = 0;
         while i < rels.len() {
             let r = &rels[i];
-            let from = (hdr.sect_idx, isec.offset as u64 + r.offset as u64);
+            let from = (hdr.sect_idx, offset + r.offset as u64);
             let pointer = if r.size == 8 {
                 DYLD_CACHE_ADJ_V2_POINTER_64
             } else {

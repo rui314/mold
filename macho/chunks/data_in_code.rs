@@ -89,8 +89,9 @@ pub fn construct<E: Target>(
 ) -> Vec<(u32, u16, u16)> {
     let mut out: Vec<(u32, u16, u16)> = live_entries(ctx)
         .map(|(isec, off_in, len, kind)| {
-            let off =
-                pos(ctx.chunk_header(isec.output_section().unwrap())) + isec.offset as u64 + off_in;
+            let off = pos(ctx.chunk_header(isec.output_section().unwrap()))
+                + isec.offset() as u64
+                + off_in;
             (off as u32, len, kind)
         })
         .collect();

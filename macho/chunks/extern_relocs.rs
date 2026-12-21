@@ -67,7 +67,7 @@ pub fn construct<E: Target>(ctx: &mut Context<E>) {
         let Some(chunk) = isec.output_section() else {
             continue;
         };
-        let base = ctx.chunk_header(chunk).addr + isec.offset as u64;
+        let base = ctx.chunk_header(chunk).addr + isec.offset() as u64;
         let file = &ctx.objs[isec.file as usize];
         for rel in isec.rels(file) {
             let Some(id) = rel.sym(file) else {

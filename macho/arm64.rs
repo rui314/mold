@@ -576,7 +576,8 @@ fn hint_insns<'a>(
 ) -> Option<(std::ops::Range<usize>, [HintInsn<'a>; 3])> {
     let id = obj.hint_subsec(&ctx.isecs, addrs)?;
     let isec = &ctx.isecs[id];
-    if !isec.is_emitted() || isec.offset == u32::MAX {
+    let offset = isec.offset();
+    if !isec.is_emitted() || offset == u32::MAX {
         return None;
     }
 
@@ -588,11 +589,11 @@ fn hint_insns<'a>(
         let i = rels.partition_point(|r| (r.offset as u64) < off);
         *insn = HintInsn {
             off: off as usize,
-            addr: hdr.addr + isec.offset as u64 + off,
+            addr: hdr.addr + offset as u64 + off,
             rel: rels.get(i).filter(|r| r.offset as u64 == off),
         };
     }
-    let start = (hdr.fileoff + isec.offset as u64) as usize;
+    let start = (hdr.fileoff + offset as u64) as usize;
     Some((start..start + isec.size as usize, insns))
 }
 

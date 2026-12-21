@@ -3865,24 +3865,12 @@ fn report_order_file_statistics(entries: &[OrderEntry], found: &[bool]) {
 }
 
 /// Computes each input section's offset within its output section, and
-/// the output sections' sizes. Following mold's design, sections lay
-/// out in parallel: each output section's offsets depend only on its
-/// own members, so the per-section prefix sums run on all cores and the
-/// results are written back serially. Code gets range-extension thunks
-/// later, if a branch can be out of reach at all, once the order of the
-/// sections is known (see thunks.rs).
+/// the output sections' sizes. Code gets range-extension thunks later,
+/// once the order of the sections is known (see thunks.rs).
 pub fn compute_section_sizes<E: Target>(ctx: &mut Context<E>) {
-    let layouts: Vec<(Vec<u64>, u64)> = ctx
-        .output_sections
-        .par_iter()
-        .map(|osec| chunks::output_section::layout(ctx, osec))
-        .collect();
-    for (i, (offs, size)) in layouts.into_iter().enumerate() {
-        for (&id, off) in ctx.output_sections[i].members.iter().zip(offs) {
-            ctx.isecs[id].offset = off as u32;
-        }
-        ctx.output_sections[i].hdr.size = size;
-    }
+    ctx.output_sections.par_iter_mut().for_each(|osec| {
+        osec.hdr.size = chunks::output_section::layout(&ctx.isecs, &osec.members);
+    });
 }
 
 /// Creates the sections the linker synthesizes, now that the input
@@ -4094,7 +4082,7 @@ fn place_tail_blobs<E: Target>(ctx: &mut Context<E>) {
         osec.hdr.p2align = blobs.iter().map(|b| b.2).fold(osec.hdr.p2align, u32::max);
         for (isec, off) in offs {
             ctx.isecs[isec as usize].set_output_section(ChunkId::Output(id));
-            ctx.isecs[isec as usize].offset = off as u32;
+            ctx.isecs[isec as usize].set_offset(off as u32);
         }
     }
 }

@@ -104,7 +104,8 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     // classes' entries (see objc::fold_objc_classrefs).
     for i in 0..ctx.got.stand_ins.len() {
         let (stand_in, class) = ctx.got.stand_ins[i];
-        ctx.isecs[stand_in as usize].offset = ctx.symbols[class].got_idx(&ctx.symbols).unwrap() * 8;
+        ctx.isecs[stand_in as usize]
+            .set_offset(ctx.symbols[class].got_idx(&ctx.symbols).unwrap() * 8);
     }
 }
 

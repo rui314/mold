@@ -58,7 +58,7 @@ pub fn construct<E: Target>(ctx: &Context<E>) -> Vec<u8> {
             let base = osec.hdr.addr;
             let isecs = osec.members.par_iter().filter_map(move |&id| {
                 let isec = &ctx.isecs[id as usize];
-                (isec.size != 0 && isec.is_emitted()).then_some(base + isec.offset as u64)
+                (isec.size != 0 && isec.is_emitted()).then_some(base + isec.offset() as u64)
             });
             let thunks = osec.thunks.par_iter().flat_map_iter(move |thunk| {
                 (0..thunk.syms.len() as u64).map(move |i| base + thunk.offset + i * E::THUNK_SIZE)
@@ -74,7 +74,7 @@ pub fn construct<E: Target>(ctx: &Context<E>) -> Vec<u8> {
         let isec = &ctx.isecs[ctx.isecs.resolve(sym.input_section()? as usize)];
         let osec = ctx.chunk_header(isec.output_section()?);
         (isec.is_alive() && is_code(osec) && sym.value < isec.size as u64)
-            .then(|| osec.addr + isec.offset as u64 + sym.value)
+            .then(|| osec.addr + isec.offset() as u64 + sym.value)
     });
     let mut addrs: Vec<u64> = starts.chain(syms).collect();
     // No functions: the terminator alone, padded like any table.

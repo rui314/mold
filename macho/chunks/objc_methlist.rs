@@ -101,7 +101,7 @@ pub fn lay_out_objc_method_lists<E: Target>(
         let mut off = 0u64;
         for &isec in &lists {
             off = align_to(off, 8);
-            ctx.isecs[isec as usize].offset = off as u32;
+            ctx.isecs[isec as usize].set_offset(off as u32);
             off += ctx.isecs[isec as usize].size as u64;
         }
         let (chunk, base) = match dest {
@@ -118,7 +118,7 @@ pub fn lay_out_objc_method_lists<E: Target>(
         };
         for isec in lists {
             let isec = &mut ctx.isecs[isec as usize];
-            isec.offset += base as u32;
+            isec.set_offset(isec.offset() + base as u32);
             isec.set_output_section(chunk);
         }
     }
@@ -136,7 +136,7 @@ pub fn write_lists<E: Target>(ctx: &Context<E>, chunk: ChunkId, chunk_addr: u64,
     let lists = ctx.objc_methlist.lists.iter();
     for list in lists.filter(|l| ctx.isecs[l.isec as usize].output_section() == Some(chunk)) {
         let isec = &ctx.isecs[list.isec as usize];
-        let base = isec.offset as usize;
+        let base = isec.offset() as usize;
         let addr = chunk_addr + base as u64;
         let count = list.methods.len() as u32;
         buf[base..base + 4].copy_from_slice(&(12u32 | 0x8000_0000).to_le_bytes());

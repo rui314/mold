@@ -541,7 +541,7 @@ pub(crate) fn add_placed_isec<E: Target>(
 ) -> u32 {
     let (file, shndx) = sect;
     ctx.isecs.push(InputSection {
-        offset: offset as u32,
+        offset: (offset as u32).into(),
         flags: InputSection::flags_placed(),
         ..InputSection::new(file, shndx, p2align, size as u32, &[])
     });
