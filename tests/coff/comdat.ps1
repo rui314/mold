@@ -15,3 +15,11 @@ New-TestExe a.obj b.obj
 Test-ExitCode 42
 New-TestExe b.obj a.obj
 Test-ExitCode 13
+
+# The reference to address extracts b.obj from the library. A standalone
+# object takes precedence even if the library appears first.
+Invoke-TestTool lib.exe /nologo /out:b.lib b.obj
+New-TestExe b.lib a.obj
+Test-ExitCode 42
+New-TestExe /wholearchive:b.lib a.obj
+Test-ExitCode 42

@@ -88,9 +88,13 @@ fn select_comdat(files: &[InputFile], sym: &Symbol, old: SectionId, new: Section
         return false;
     };
     match selection {
-        IMAGE_COMDAT_SELECT_LARGEST => return t.size() > s.size(),
+        IMAGE_COMDAT_SELECT_LARGEST if s.size() != t.size() => return t.size() > s.size(),
         IMAGE_COMDAT_SELECT_NEWEST => {
-            return b.object().unwrap().timestamp > a.object().unwrap().timestamp;
+            let x = a.object().unwrap().timestamp;
+            let y = b.object().unwrap().timestamp;
+            if x != y {
+                return y > x;
+            }
         }
         IMAGE_COMDAT_SELECT_SAME_SIZE if s.size() != t.size() => {
             error!(
@@ -111,7 +115,11 @@ fn select_comdat(files: &[InputFile], sym: &Symbol, old: SectionId, new: Section
         }
         _ => (),
     }
-    false
+
+    // link.exe considers standalone objects before archive members,
+    // including members loaded by /wholearchive. Within each group,
+    // keep the first definition in input order.
+    a.input.archive.is_some() && b.input.archive.is_none()
 }
 
 #[derive(Clone, Copy, PartialEq)]
