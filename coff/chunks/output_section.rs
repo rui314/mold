@@ -242,23 +242,18 @@ fn assign_offsets(members: &mut [Member]) -> u32 {
 }
 
 // A large C++ link has millions of sections but few distinct names.
-// Bin by full name so that only the bins need to be sorted. Parallelize
-// within each file as well, as one LTO object can contain most of the
-// input sections.
+// Bin by full name so that only the bins need to be sorted. Iterate
+// over the sections in a file sequentially so the same hash table
+// can serve many small files in a single Rayon job.
 fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
     let mut parts: Vec<_> = ctx
         .files
         .par_iter()
         .enumerate()
-        .filter(|(_, f)| f.alive && !f.sections.is_empty())
-        .flat_map(|(i, file)| {
-            // Each fold creates a map, so avoid splitting small files.
+        .filter(|(_, file)| file.alive)
+        .flat_map_iter(|(i, file)| {
             let id = FileId(i as u32);
-            file.sections
-                .par_iter()
-                .enumerate()
-                .with_min_len(512)
-                .map(move |(j, sec)| (SectionId::new(id, j), sec))
+            file.sections.iter().enumerate().map(move |(j, sec)| (SectionId::new(id, j), sec))
         })
         .filter(|(_, sec)| sec.is_output())
         .fold(HashMap::new, |mut groups, (id, sec)| {
