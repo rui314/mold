@@ -36,7 +36,7 @@ use crate::arch::Target;
 use crate::chunks::output_section::output_name;
 use crate::coff::*;
 use crate::context::Context;
-use crate::input_files::FileId;
+use crate::input_files::{FileId, par_objects_mut};
 use crate::input_sections::{InputSection, SectionId};
 use crate::symbol::{Origin, SymbolId};
 
@@ -481,16 +481,13 @@ pub fn fold_identical_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.section_mut(id).align = align;
     }
 
-    let folded: usize = ctx
-        .files
-        .par_iter_mut()
-        .enumerate()
-        .map(|(i, file)| {
+    let folded: usize = par_objects_mut(&ctx.object_ids, &mut ctx.files)
+        .map(|(id, file)| {
             let mut n = 0;
             for (j, sec) in file.sections.iter_mut().enumerate() {
-                let class = &graph.classes[graph.base[i] as usize + j];
+                let class = &graph.classes[graph.base[id.index()] as usize + j];
                 let leader = decode(class.load(Relaxed));
-                if leader != SectionId::new(FileId(i as u32), j) {
+                if leader != SectionId::new(id, j) {
                     sec.replacement = Some(leader);
                     n += 1;
                 }

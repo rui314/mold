@@ -20,7 +20,7 @@ use crate::arch::Target;
 use crate::cmdline::{self, Args, Directives};
 use crate::coff::*;
 use crate::context::Context;
-use crate::input_files::{FileId, InputFile};
+use crate::input_files::{FileId, InputFile, par_objects_mut};
 use crate::input_sections::{Comdat, SectionId};
 use crate::lto::Lto;
 use crate::reader::Reader;
@@ -285,19 +285,21 @@ fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Defi
 fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("eliminate_comdats");
     let files = &ctx.files;
-    // The first few thousand files can supply nearly all sections in
-    // the link when a long sequence of small import members follows.
-    // Bound job sizes so that workers can share those large objects.
-    let groups: Vec<_> = files
-        .par_iter()
-        .with_max_len(64)
-        .map(|file| {
-            if !file.alive {
-                return Vec::new();
-            }
-            file.read_comdats().unwrap_or_else(|e| fatal!("{}: {e}", file.input))
-        })
+    // Archive extraction and LTO have finished. Keep the original file
+    // IDs for symbol lookups, but only divide the selected objects among
+    // workers. A long tail of import members can dwarf that list.
+    ctx.object_ids = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.alive && f.object().is_some())
+        .map(|(i, _)| FileId(i as u32))
         .collect();
+
+    let mut groups = vec![Vec::new(); files.len()];
+    par_objects_mut(&ctx.object_ids, &mut groups).for_each(|(id, groups)| {
+        let file = &files[id.index()];
+        *groups = file.read_comdats().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
+    });
 
     // Only COMDAT leaders compete here. If an ordinary definition
     // of the same name appeared first, using it to discard the COMDAT
@@ -325,26 +327,14 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     // During selection the IDs above refer to the original object file.
     // The final symbol resolution pass will assign new IDs after compaction.
     let _t = ctx.timer("parse_input_sections");
-    ctx.object_ids = ctx
-        .files
-        .par_iter_mut()
-        .zip(groups)
-        .enumerate()
-        .with_max_len(64)
-        .filter_map(|(i, (file, groups))| {
-            if !file.alive || file.object().is_none() {
-                return None;
-            }
-            let id = FileId(i as u32);
-            let winner = |index, key| {
-                let origin = ctx.symbols[key].origin;
-                matches!(origin, Origin::Section(s, _) if s == SectionId::new(id, index))
-            };
-            file.init_sections(&ctx.args, &groups, winner)
-                .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
-            Some(id)
-        })
-        .collect();
+    par_objects_mut(&ctx.object_ids, &mut ctx.files).for_each(|(id, file)| {
+        let winner = |index, key| {
+            let origin = ctx.symbols[key].origin;
+            matches!(origin, Origin::Section(s, _) if s == SectionId::new(id, index))
+        };
+        file.init_sections(&ctx.args, &groups[id.index()], winner)
+            .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
+    });
 }
 
 fn add_directives(args: &mut Args, d: Directives) {

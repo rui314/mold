@@ -30,6 +30,24 @@ impl FileId {
     }
 }
 
+/// Split a file-indexed table into disjoint entries for selected objects.
+/// The IDs are in increasing order, so a single iterator can supply
+/// the mutable references without visiting the intervening entries.
+/// As with ELF's FileList, give Rayon only the live entries to divide up.
+pub fn par_objects_mut<'a, T: Send>(
+    ids: &[FileId],
+    entries: &'a mut [T],
+) -> impl IndexedParallelIterator<Item = (FileId, &'a mut T)> {
+    let mut jobs = Vec::with_capacity(ids.len());
+    let mut entries = entries.iter_mut();
+    let mut next = 0;
+    for &id in ids {
+        jobs.push((id, entries.nth(id.index() - next).unwrap()));
+        next = id.index() + 1;
+    }
+    jobs.into_par_iter()
+}
+
 #[derive(Clone, Copy)]
 pub struct Input {
     pub name: &'static [u8],
