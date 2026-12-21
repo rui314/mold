@@ -62,10 +62,9 @@ impl Imports {
                 FileKind::Import(obj) => {
                     // The first symbol is __imp_f, the second (if present) is f.
                     let iat = prevailing(first).then_some(first);
-                    let publish_iat = iat.is_some_and(live);
                     let direct =
                         file.globals.get(1).map(|g| g.id).filter(|&id| prevailing(id) && live(id));
-                    if publish_iat || direct.is_some() {
+                    if iat.is_some_and(live) || direct.is_some() {
                         let delayed = file.is_delayed(&ctx.args);
                         if delayed && obj.ty != IMPORT_CODE {
                             fatal!(
@@ -75,7 +74,7 @@ impl Imports {
                             );
                         }
                         let imports = if delayed { &mut delays } else { &mut regular };
-                        imports.push(Import::new(obj, iat, publish_iat, direct));
+                        imports.push(Import::new(obj, iat, direct));
                     }
                 }
                 _ => unreachable!(),
@@ -148,7 +147,7 @@ impl Imports {
 
 /// An import library member defines __imp_f and optionally f.
 /// A direct call to f needs an IAT slot even when all references to
-/// __imp_f were discarded. Keep its ID for CFG metadata in that case.
+/// __imp_f were discarded. A live .giats$y can still name this slot.
 #[derive(Clone, Copy)]
 pub(super) struct Import {
     dll: &'static [u8],
@@ -156,24 +155,17 @@ pub(super) struct Import {
     hint: u16,
     code: bool,
     pub iat: Option<SymbolId>,
-    publish_iat: bool,
     direct: Option<SymbolId>,
 }
 
 impl Import {
-    fn new(
-        obj: ImportObject<'static>,
-        iat: Option<SymbolId>,
-        publish_iat: bool,
-        direct: Option<SymbolId>,
-    ) -> Self {
+    fn new(obj: ImportObject<'static>, iat: Option<SymbolId>, direct: Option<SymbolId>) -> Self {
         Self {
             dll: obj.dll,
             name: obj.import_name,
             hint: obj.hint,
             code: obj.ty == IMPORT_CODE,
             iat,
-            publish_iat,
             direct,
         }
     }
@@ -387,9 +379,7 @@ impl Tables {
         }
         for (slot, import) in self.slots() {
             let addr = data.plus(self.iat + slot);
-            if import.publish_iat
-                && let Some(id) = import.iat
-            {
+            if let Some(id) = import.iat {
                 symbols[id].addr = Some(addr);
             }
             // IMPORT_CONST defines two names for the same slot.
@@ -462,7 +452,7 @@ impl Import {
     ) -> Self {
         let iat = Some(symbols.intern(&[b"__imp_".as_slice(), obj.name].concat()));
         let direct = direct.then(|| symbols.intern(obj.name));
-        Self::new(obj, iat, true, direct)
+        Self::new(obj, iat, direct)
     }
 }
 
@@ -535,20 +525,6 @@ mod tests {
         assert_eq!(&text[16..18], &[0xff, 0x25]);
         let slot = table[g.iat.unwrap()].addr.unwrap().offset;
         assert_eq!(0x1016 + read_il32(&text[18..]), 0x2000 + slot as i32);
-    }
-
-    #[test]
-    fn direct_delay_call() {
-        // .giats$y can refer to __imp_f when only a direct call to f
-        // survived GC. CFG still needs the address of the resolver.
-        let mut table = SymbolTable::new();
-        let mut f = Import::test(&mut table, import(b"a.dll", b"f", 0), true);
-        f.publish_iat = false;
-        let delay = DelayImports::new(&[f], false);
-        delay.assign_addresses::<X86_64>(&mut table, Address::default(), Address::default());
-        assert!(table[f.iat.unwrap()].addr.is_none());
-        assert!(table[f.direct.unwrap()].addr.is_some());
-        assert_eq!(delay.loaders().next(), Some((f.iat.unwrap(), 0)));
     }
 
     #[test]

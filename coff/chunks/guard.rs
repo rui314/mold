@@ -529,6 +529,26 @@ mod tests {
     }
 
     #[test]
+    fn direct_delay_call() {
+        // Only a direct call to f survived GC. The .giats$y record is
+        // still live, so CFG needs both the IAT slot and its resolver.
+        let mut ctx = fixture();
+        ctx.args.gc = true;
+        let iat = ctx.symbols.lookup(b"__imp_f").unwrap();
+        ctx.symbols[iat].addr = None;
+        let f = ctx.symbols.lookup(b"f").unwrap();
+        ctx.symbols[f].origin = Origin::Import(FileId(1), true);
+        *ctx.symbols[f].referenced.get_mut() = true;
+        let (_, delay) = crate::chunks::imports::Imports::collect(&ctx);
+        let mut tables = GuardTables::collect(&mut ctx, &delay);
+        delay.assign_addresses::<X86_64>(&mut ctx.symbols, RDATA, TEXT.plus(16));
+        tables.finalize(&mut ctx, RDATA.plus(128), 0x1010);
+        assert_eq!(tables.rvas[IAT], [RDATA.rva]);
+        assert_eq!(tables.rvas[FIDS], [0x1000, 0x1010, 0x1020]);
+        assert!(ctx.symbols[f].addr.is_some());
+    }
+
+    #[test]
     fn exported_alias() {
         let mut ctx = fixture();
         ctx.args.delay_loads.clear();
