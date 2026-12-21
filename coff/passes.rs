@@ -40,9 +40,11 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
         return (3, 0);
     }
     match def.kind(files) {
-        // The optimized object wins over its own bitcode input. An
-        // internalized definition still beats an unselected member.
-        Kind::Bitcode | Kind::ComdatBitcode { .. } | Kind::WeakBitcode if file.replaced => (1, 1),
+        // An optimized definition wins over its own bitcode input.
+        // A late weak alias must still refer to an internalized strong
+        // definition, so that LTO can emit it on the next pass.
+        Kind::Bitcode if file.replaced => (0, 1),
+        Kind::ComdatBitcode { .. } | Kind::WeakBitcode if file.replaced => (1, 1),
         Kind::ComdatBitcode { .. }
         | Kind::WeakBitcode
         | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => (1, 0),
