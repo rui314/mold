@@ -12,50 +12,12 @@
 //! The exception is code signatures: their data structures are big-endian,
 //! and are serialized by hand in the code-signature chunk.
 
+pub use mold_common::endian::le::{U16, U32, U64};
 pub use mold_common::record::{
     FileRecord, record_from_bytes, records_from_bytes, records_from_bytes_mut,
 };
 
 pub use crate::macho_consts::*;
-
-/// A little-endian integer, at any alignment.
-macro_rules! le_integer {
-    ($name:ident, $int:ty) => {
-        #[repr(transparent)]
-        #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-        pub struct $name([u8; size_of::<$int>()]);
-
-        impl $name {
-            #[inline(always)]
-            pub const fn new(value: $int) -> Self {
-                Self(value.to_le_bytes())
-            }
-
-            #[inline(always)]
-            pub const fn get(&self) -> $int {
-                <$int>::from_le_bytes(self.0)
-            }
-
-            #[inline(always)]
-            pub fn set(&mut self, value: $int) {
-                self.0 = value.to_le_bytes();
-            }
-        }
-
-        impl std::fmt::Debug for $name {
-            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                self.get().fmt(f)
-            }
-        }
-
-        // SAFETY: a transparent wrapper around a byte array.
-        unsafe impl FileRecord for $name {}
-    };
-}
-
-le_integer!(U16, u16);
-le_integer!(U32, u32);
-le_integer!(U64, u64);
 
 // Little-endian appends of an integer to a buffer: the fields of the
 // tables the linker builds in full before writing them out (the chained
