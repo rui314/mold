@@ -163,6 +163,8 @@ jobs:
         Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
         $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
         cargo test --locked -p mold --no-default-features --features x86_64,macho-x86_64,coff-x86_64 --test integration -- --timeout 180
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        ./tests/coff-self-link.ps1
     - name: archive COFF test results
       uses: actions/upload-artifact@v7
       if: failure()
