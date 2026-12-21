@@ -225,7 +225,7 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
         let global = &file.globals[def.index as usize];
         let Kind::Defined(index, value) = global.kind else { return };
         let sec = &file.sections[index as usize];
-        if sec.parent.is_some() || sec.leader != Some(global.id) {
+        if sec.global_leader() != Some(global.id) {
             return;
         }
         let new = SectionId { file: def.file, index };
@@ -242,13 +242,10 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
         let id = FileId(i as u32);
         let mut discard = Vec::new();
         for (index, sec) in f.sections.iter().enumerate() {
-            if sec.parent.is_some()
-                || !sec.is_comdat()
-                || sec.selection == IMAGE_COMDAT_SELECT_NODUPLICATES
-            {
+            if sec.selection == IMAGE_COMDAT_SELECT_NODUPLICATES {
                 continue;
             }
-            if let Some(key) = sec.leader {
+            if let Some(key) = sec.global_leader() {
                 let winner = ctx.symbols[key].origin;
                 if !matches!(winner, Origin::Section(s, _) if s == SectionId::new(id, index)) {
                     discard.push(index as u32);

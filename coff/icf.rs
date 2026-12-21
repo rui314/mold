@@ -88,7 +88,7 @@ fn eligible<E: Target>(ctx: &Context<E>, sec: &InputSection, significant: bool) 
     !significant
         || flags(sec) & IMAGE_SCN_MEM_EXECUTE != 0
         || matches!(name, b".pdata" | b".xdata")
-        || sec.leader.is_some_and(|sym| {
+        || sec.global_leader().is_some_and(|sym| {
             let name = ctx.symbols[sym].name;
             name.starts_with(b"??_7") || name.starts_with(b"_ZTV")
         })

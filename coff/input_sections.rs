@@ -29,9 +29,9 @@ pub struct InputSection {
     pub align: u32,
     pub data: &'static [u8],
     pub relocs: &'static [Reloc],
-    /// Name of a COMDAT leader (if external). Associated sections
-    /// instead point to their leader within the same file.
-    pub leader: Option<SymbolId>,
+    /// The COMDAT leader, or SymbolId::LOCAL if the key is private to
+    /// the object. Associated sections instead have a parent section.
+    leader: Option<SymbolId>,
     pub selection: u8,
     pub parent: Option<u32>,
     pub children: Vec<u32>,
@@ -57,6 +57,10 @@ impl InputSection {
 
     pub fn is_comdat(&self) -> bool {
         self.flags() & IMAGE_SCN_LNK_COMDAT != 0
+    }
+
+    pub fn global_leader(&self) -> Option<SymbolId> {
+        self.leader.filter(|id| id.is_global())
     }
 
     pub fn is_metadata(&self) -> bool {
@@ -139,7 +143,10 @@ impl InputFile {
                     sec.parent = Some(parent);
                     self.sections[parent as usize].children.push(index as u32);
                 }
-            } else if sym.storage_class() == IMAGE_SYM_CLASS_EXTERNAL && sec.leader.is_none() {
+            } else if sec.selection != 0 && sec.parent.is_none() && sec.leader.is_none() {
+                // The first symbol in this section after its definition
+                // is the key. A local key still occupies that slot. A
+                // later external symbol is an ordinary definition.
                 sec.leader = Some(self.symbols[i]);
             }
         }
