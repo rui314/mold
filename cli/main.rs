@@ -1,5 +1,4 @@
-//! The `mold` executable: runs the ELF linker, or the Mach-O linker if
-//! invoked as `ld64.mold`, instantiated for the target the inputs are for.
+//! Select the ELF, Mach-O or PE/COFF linker and the target architecture.
 //! Each target is instantiated in a crate of its own so that the compiler
 //! can build them in parallel, and a feature per target decides which of
 //! them are built in.
@@ -97,8 +96,31 @@ fn is_ld64(argv0: &OsStr) -> bool {
     name == b"ld64" || name.starts_with(b"ld64.")
 }
 
+// The MSVC toolchain looks for link.exe. Also recognize mold-link.exe
+// so mold can be installed alongside Microsoft's linker.
+fn is_link(argv0: &OsStr) -> bool {
+    let name = Path::new(argv0).file_name().unwrap_or_default().as_encoded_bytes();
+    [b"link.exe".as_slice(), b"mold-link.exe", b"mold-link", b"link"]
+        .iter()
+        .any(|s| name.eq_ignore_ascii_case(s))
+}
+
 fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
+    let mut args: Vec<_> = std::env::args_os().collect();
+    let coff = args.get(1).is_some_and(|s| s == "--coff");
+    if coff {
+        args.remove(1);
+    }
+    if coff || args.first().is_some_and(|argv0| is_link(argv0)) {
+        #[cfg(feature = "coff-x86_64")]
+        return mold_coff_x86_64::link(args);
+        #[cfg(not(feature = "coff-x86_64"))]
+        {
+            eprintln!("mold: rebuild mold with the coff-x86_64 feature to link PE/COFF files");
+            std::process::exit(1);
+        }
+    }
+
     if args.first().is_some_and(|argv0| is_ld64(argv0)) {
         let archs = MACHO_TARGETS.iter().map(|&(name, _)| name);
         let link = |target: &str, parsed| link_fn(MACHO_TARGETS, target)(parsed);

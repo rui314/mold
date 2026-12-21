@@ -6,6 +6,7 @@ pub mod cmdline;
 pub mod coff;
 mod coff_consts;
 pub mod context;
+pub mod driver;
 pub mod exports;
 pub mod gc_sections;
 pub mod icf;
