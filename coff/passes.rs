@@ -206,19 +206,21 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
 
     // A dllexported function can also be declared dllimport by another
     // TU in the same image. Give __imp_F a local pointer to F.
-    let mut local = vec![];
-    for (id, sym) in ctx.symbols.iter() {
-        if sym.origin == Origin::Undefined
-            && let Some(name) = sym.name.strip_prefix(b"__imp_")
-            && let Some(other) = ctx.symbols.lookup(name)
-            && matches!(
-                ctx.symbols[other].origin,
-                Origin::Section(..) | Origin::Common(_) | Origin::Bitcode
-            )
-        {
-            local.push((id, other));
-        }
-    }
+    let local: Vec<_> = ctx
+        .symbols
+        .par_iter()
+        .filter_map(|(id, sym)| {
+            if sym.origin != Origin::Undefined {
+                return None;
+            }
+            let name = sym.name.strip_prefix(b"__imp_")?;
+            let other = ctx.symbols.lookup(name)?;
+            match ctx.symbols[other].origin {
+                Origin::Section(..) | Origin::Common(_) | Origin::Bitcode => Some((id, other)),
+                _ => None,
+            }
+        })
+        .collect();
     for (id, target) in local {
         ctx.symbols[id].origin = Origin::LocalImport(target);
     }
@@ -360,7 +362,17 @@ fn entry_name<E: Target>(ctx: &Context<E>) -> &'static [u8] {
     }
 }
 
-fn find_roots<E: Target>(ctx: &mut Context<E>) {
+/// The set of exports only grows as archive members contribute .drectve
+/// sections. Symbol IDs stay valid across rounds of archive extraction,
+/// even when a stronger definition takes over a name.
+#[derive(Default)]
+struct ExportRoots {
+    count: usize,
+    ids: Vec<SymbolId>,
+}
+
+fn find_roots<E: Target>(ctx: &mut Context<E>, exports: &mut ExportRoots) {
+    let _t = ctx.timers.start("find_roots");
     ctx.roots.clear();
     if !ctx.args.no_entry {
         let entry = ctx.args.entry.as_ref().map_or_else(|| entry_name(ctx), |s| s.as_bytes());
@@ -371,11 +383,24 @@ fn find_roots<E: Target>(ctx: &mut Context<E>) {
     for name in &ctx.args.directives.includes {
         ctx.roots.push(ctx.symbols.intern(name.as_bytes()));
     }
-    for export in &ctx.args.directives.exports {
+
+    // A large C++ DLL can have hundreds of thousands of /export options.
+    // Look up new names in parallel. Only a name that does not yet occur
+    // in any object or archive needs to be inserted into the table.
+    let added = &ctx.args.directives.exports[exports.count..];
+    let ids: Vec<_> = added
+        .par_iter()
+        .with_min_len(256)
+        .map(|e| ctx.symbols.lookup(e.target.as_bytes()))
+        .collect();
+    for (export, id) in added.iter().zip(ids) {
         if export.forward_to.is_none() {
-            ctx.roots.push(ctx.symbols.intern(export.target.as_bytes()));
+            exports.ids.push(id.unwrap_or_else(|| ctx.symbols.intern(export.target.as_bytes())));
         }
     }
+    exports.count += added.len();
+    ctx.roots.extend_from_slice(&exports.ids);
+
     for name in [b"_tls_used".as_slice(), b"_load_config_used"] {
         if let Some(id) = ctx.symbols.lookup(name)
             && let Some(def) = ctx.symbols[id].owner
@@ -466,13 +491,14 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
 
 pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     let mut reader = Reader::default();
+    let mut exports = ExportRoots::default();
     reader.read_inputs(ctx);
     let _t = ctx.timers.start("resolve_symbols");
     loop {
         process_directives(ctx);
         reader.read_defaults(ctx);
         select_definitions(ctx, Scope::All);
-        find_roots(ctx);
+        find_roots(ctx, &mut exports);
         if mark_live_objects(ctx) {
             continue;
         }
@@ -493,7 +519,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     }
     eliminate_comdats(ctx);
     select_definitions(ctx, Scope::Live);
-    find_roots(ctx);
+    find_roots(ctx, &mut exports);
     for id in ctx.resolution_roots() {
         if ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined {
             error!("undefined symbol: {}", display(ctx.symbols[id].name));

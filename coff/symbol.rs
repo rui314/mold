@@ -223,6 +223,12 @@ impl SymbolTable {
         })
     }
 
+    pub fn par_iter(&self) -> impl ParallelIterator<Item = (SymbolId, &Symbol)> {
+        self.shards.par_iter().enumerate().flat_map_iter(|(s, shard)| {
+            shard.symbols.iter().enumerate().map(move |(i, sym)| (SymbolId::new(s, i), sym))
+        })
+    }
+
     /// Add a batch of files without changing any previously assigned id.
     /// Transposition moves only Vec headers. No lock or atomic
     /// operation is needed per symbol.
