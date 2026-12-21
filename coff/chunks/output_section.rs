@@ -325,6 +325,15 @@ impl Layout {
     // contributions directly, even if both end up inside .rdata.
     fn merge_sections(&mut self, args: &Args) {
         let mut groups = std::mem::take(&mut self.sections);
+
+        // The compiler uses SECREL for TLS accesses. It measures from
+        // the output section's start, but the loader copies only the
+        // template starting at _tls_start. Keep those two bases equal
+        // even after /merge, preserving the order of all .tls$ inputs.
+        if let Some(i) = groups.iter().position(|g| g.name == b".tls") {
+            groups[..=i].rotate_right(1);
+        }
+
         let mut indices = HashMap::new();
         for group in &mut groups {
             let name = output_name(args, &group.name);
