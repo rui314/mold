@@ -60,14 +60,16 @@ impl InputSection {
     }
 
     pub fn is_metadata(&self) -> bool {
+        // All .debug$ subsections belong to CodeView, including those
+        // the PDB writer doesn't consume. For example, clang can supply
+        // a .debug$H hash for every type in .debug$T. Copying the hashes
+        // into the image can add megabytes to a single DLL.
         self.flags() & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
+            || self.name == b".debug"
+            || self.name.starts_with(b".debug$")
             || matches!(
                 self.name,
-                b".debug$S"
-                    | b".debug$T"
-                    | b".debug$P"
-                    | b".debug$F"
-                    | b".drectve"
+                b".drectve"
                     | b".llvm_addrsig"
                     | b".llvm.call-graph-profile"
                     | b".chks64"
