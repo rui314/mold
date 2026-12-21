@@ -46,20 +46,23 @@ impl Target for X86_64 {
         if buf.len() < size {
             return Err("relocation extends past end of section");
         }
+        // Absolute symbols already hold a VA. Subtract the image base
+        // for ADDR32NB and for comparison with the instruction's RVA.
         let base = if target.section == 0 { 0 } else { image_base };
         let va = base.wrapping_add(u64::from(target.rva));
+        let rva = va.wrapping_sub(image_base) as i64;
         match ty {
             IMAGE_REL_AMD64_ADDR64 => write_ul64(buf, va.wrapping_add(read_ul64(buf))),
             IMAGE_REL_AMD64_ADDR32 => {
                 let v = i128::from(va) + i128::from(read_il32(buf));
                 write_ul32(buf, u32::try_from(v).map_err(|_| "ADDR32 relocation out of range")?);
             }
-            IMAGE_REL_AMD64_ADDR32NB => write_ul32(buf, target.rva.wrapping_add(read_ul32(buf))),
+            IMAGE_REL_AMD64_ADDR32NB => write_ul32(buf, (rva as u32).wrapping_add(read_ul32(buf))),
             IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5 => {
                 // The displacement is relative to the end of the instruction.
                 // Up to five bytes of immediate operands may follow it.
                 let end = i64::from(place) + 4 + i64::from(ty - IMAGE_REL_AMD64_REL32);
-                let v = i64::from(target.rva) - end + i64::from(read_il32(buf));
+                let v = rva.wrapping_sub(end).wrapping_add(i64::from(read_il32(buf)));
                 write_il32(buf, i32::try_from(v).map_err(|_| "REL32 relocation out of range")?);
             }
             IMAGE_REL_AMD64_SECTION => {
@@ -82,6 +85,29 @@ impl Target for X86_64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_symbol() {
+        let place = 0x1000;
+        let base = 0x10000000;
+        let target = Address::absolute(0x12345678);
+        let apply = |ty| {
+            let mut buf = 4u64.to_le_bytes();
+            X86_64::relocate(&mut buf, ty, target, place, base).unwrap();
+            read_ul64(&buf)
+        };
+        assert_eq!(apply(IMAGE_REL_AMD64_ADDR64), 0x1234567c);
+        assert_eq!(apply(IMAGE_REL_AMD64_ADDR32), 0x1234567c);
+        assert_eq!(apply(IMAGE_REL_AMD64_ADDR32NB), 0x0234567c);
+        for i in 0..=5 {
+            assert_eq!(apply(IMAGE_REL_AMD64_REL32 + i), 0x02344678 - u64::from(i));
+        }
+        let mut buf = [0; 4];
+        let rel = IMAGE_REL_AMD64_REL32;
+        X86_64::relocate(&mut buf, rel, Address::absolute(0), place, base).unwrap();
+        assert_eq!(read_il32(&buf), -0x10001004);
+        assert!(X86_64::relocate(&mut buf, rel, target, place, 0x140000000).is_err());
+    }
 
     #[test]
     fn relocations() {
