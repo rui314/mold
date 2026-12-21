@@ -441,81 +441,70 @@ impl Layout {
         if !ctx.args.icf {
             return;
         }
-        // ICF points every loser directly at its representative.
-        let replacements: Vec<_> = ctx
-            .files
-            .par_iter()
-            .enumerate()
-            .flat_map_iter(|(i, f)| {
-                f.sections.iter().enumerate().filter_map(move |(j, sec)| {
-                    Some((SectionId::new(FileId(i as u32), j), sec.replacement?))
-                })
-            })
-            .collect();
-        for (from, to) in replacements {
-            ctx.section_mut(from).addr = ctx.section(to).addr;
-        }
+        // ICF points every loser directly at its representative, whose
+        // address is now known.
+        ctx.files.par_iter().flat_map(|f| &f.sections).for_each(|sec| {
+            if let Some(id) = sec.replacement
+                && let Some(addr) = ctx.section(id).addr()
+            {
+                sec.set_addr(addr);
+            }
+        });
     }
 
     fn assign_members<E: Target>(&mut self, ctx: &mut Context<E>) {
-        // Within a section of a given name, input order is preserved.
-        // Group runs of members by ranges of files so that each worker
-        // owns the sections whose addresses it writes.
-        const BLOCK: usize = 64;
-        let block = |m: &Member| match m.piece {
-            Piece::Input(id) => Some(id.file.index() / BLOCK),
-            _ => None,
-        };
-        let mut bins = vec![Vec::new(); ctx.files.len().div_ceil(BLOCK)];
-        for (i, out) in self.sections.iter().enumerate() {
-            let base =
-                Address { rva: out.hdr.virtual_address.get(), section: i as u16 + 1, offset: 0 };
-            for group in out.members.chunk_by(|a, b| a.pdata == b.pdata && block(a) == block(b)) {
-                if let Some(index) = block(&group[0]) {
-                    bins[index].push((base, group));
-                    // Only the exception directory and synthetic pieces
-                    // need their locations recorded in the layout itself.
-                    if !group[0].pdata {
-                        continue;
-                    }
-                }
-                for m in group {
+        // Assign input addresses in parallel both across and within
+        // output sections. Only the linker-created pieces and the
+        // extent of the exception directory need a second pass.
+        #[derive(Default)]
+        struct Locations {
+            symbols: Vec<(SymbolId, Address)>,
+            chunks: Vec<(ChunkId, Location)>,
+            pdata: Location,
+        }
+
+        let parts: Vec<_> = self
+            .sections
+            .par_iter()
+            .enumerate()
+            .flat_map(|(i, out)| {
+                let ctx = &*ctx;
+                let base = Address {
+                    rva: out.hdr.virtual_address.get(),
+                    section: i as u16 + 1,
+                    offset: 0,
+                };
+                out.members.par_iter().fold(Locations::default, move |mut part, m| {
                     let addr = base.plus(m.offset);
-                    let loc = Location {
+                    let loc = || Location {
                         addr,
                         file_offset: add(out.hdr.data_offset.get(), m.offset),
                         size: m.size,
                     };
                     match m.piece {
-                        Piece::Input(_) => (),
-                        Piece::Common(id) | Piece::LocalImport(id) => {
-                            ctx.symbols[id].addr = Some(addr)
-                        }
-                        Piece::Synthetic(id) => self.locations[id as usize] = loc,
+                        Piece::Input(id) => ctx.section(id).set_addr(addr),
+                        Piece::Common(id) | Piece::LocalImport(id) => part.symbols.push((id, addr)),
+                        Piece::Synthetic(id) => part.chunks.push((id, loc())),
                     }
                     if m.pdata {
-                        self.pdata.append_pdata(loc);
+                        part.pdata.append_pdata(loc());
                     }
-                }
+                    part
+                })
+            })
+            .collect();
+
+        // Rayon preserves member order, including across a split in
+        // the middle of the exception table.
+        for part in parts {
+            self.pdata.append_pdata(part.pdata);
+            for (id, addr) in part.symbols {
+                ctx.symbols[id].addr = Some(addr);
+            }
+            for (id, loc) in part.chunks {
+                self.locations[id as usize] = loc;
             }
         }
-        // Drop empty ranges before splitting the work. Most files in
-        // large import libraries contribute no input sections.
-        let ranges: Vec<_> = ctx
-            .files
-            .chunks_mut(BLOCK)
-            .zip(bins)
-            .filter(|(_, groups)| !groups.is_empty())
-            .collect();
-        ranges.into_par_iter().for_each(|(files, groups)| {
-            for (base, group) in groups {
-                for m in group {
-                    let Piece::Input(id) = m.piece else { unreachable!() };
-                    let file = &mut files[id.file.index() % BLOCK];
-                    file.sections[id.index as usize].addr = Some(base.plus(m.offset));
-                }
-            }
-        });
     }
 
     pub fn add_relocs(&mut self, args: &Args, size: u32) {
@@ -581,15 +570,19 @@ mod tests {
         buf.extend_from_slice(&[0; 12]);
         let input =
             Input { name: b"test.obj", archive: None, data: mold_common::mem::leak_bytes(buf) };
-        let mut args = Args { section_align: 4096, file_align: 512, ..Args::default() };
+        let mut args = Args { section_align: 4096, file_align: 512, icf: true, ..Args::default() };
         args.directives.merges.push((".pdata".into(), ".rdata".into()));
         let mut ctx = Context::<X86_64>::new(args);
         let n = 129;
-        for _ in 0..n {
+        for i in 0..=n {
             let mut file = InputFile::parse::<X86_64>(input, false).unwrap();
             file.parse_sections().unwrap();
-            for sec in &file.sections {
+            for (j, sec) in file.sections.iter_mut().enumerate() {
                 sec.live.store(true, Relaxed);
+                // Fold the last file into the first one.
+                if i == n {
+                    sec.replacement = Some(SectionId::new(FileId(0), j));
+                }
             }
             ctx.files.push(file);
         }
@@ -598,10 +591,13 @@ mod tests {
         layout.add_chunk(ChunkId::DelayPdata, b".pdata", 12, 4, RDATA);
         layout.assign_addresses(&mut ctx);
         assert_eq!(layout.pdata.size, 12 * (n + 1));
+        for (a, b) in ctx.files[0].sections.iter().zip(&ctx.files[n as usize].sections) {
+            assert_eq!(a.addr(), b.addr());
+        }
         for (i, file) in (0..n).zip(&ctx.files) {
             let order = [3 * n + 1 + i, i, n + 1 + 2 * i, n + 2 + 2 * i];
             for (sec, index) in file.sections.iter().zip(order) {
-                assert_eq!(sec.addr.unwrap().offset, index * 12);
+                assert_eq!(sec.addr().unwrap().offset, index * 12);
             }
         }
     }

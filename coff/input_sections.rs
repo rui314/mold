@@ -1,5 +1,6 @@
 //! Sections of live object files.
 
+use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use mold_common::bytes::display;
@@ -43,10 +44,21 @@ pub struct InputSection {
     next_sibling: u32,
     pub live: AtomicBool,
     pub replacement: Option<SectionId>,
-    pub addr: Option<Address>,
+    // Each live input section belongs to exactly one output member.
+    // Members can therefore set their addresses independently, even
+    // when they come from the same file.
+    addr: OnceLock<Address>,
 }
 
 impl InputSection {
+    pub fn addr(&self) -> Option<Address> {
+        self.addr.get().copied()
+    }
+
+    pub fn set_addr(&self, addr: Address) {
+        self.addr.set(addr).unwrap();
+    }
+
     pub fn flags(&self) -> u32 {
         self.hdr.characteristics.get()
     }
@@ -310,7 +322,7 @@ impl InputFile {
                 next_sibling: NO_SECTION,
                 live: AtomicBool::new(false),
                 replacement: None,
-                addr: None,
+                addr: OnceLock::new(),
             });
         }
 

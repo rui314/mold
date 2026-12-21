@@ -191,7 +191,7 @@ impl GuardTables {
             rvas.par_extend(entries.par_iter().with_min_len(1024).filter_map(
                 |&entry| match entry {
                     Entry::Section(sec, offset) => {
-                        ctx.section(sec).addr.map(|a| a.plus(offset).rva)
+                        ctx.section(sec).addr().map(|a| a.plus(offset).rva)
                     }
                     Entry::Import(id) => ctx.symbol_addr(id).map(|a| a.rva),
                     Entry::DelayThunk(file) => delay.loader(file.0).map(|off| delay_text_rva + off),
@@ -527,8 +527,8 @@ mod tests {
         for (i, sec) in file.sections.iter_mut().enumerate() {
             *sec.live.get_mut() = i != 2;
         }
-        file.sections[0].addr = Some(TEXT.plus(32));
-        file.sections[1].addr = Some(TEXT);
+        file.sections[0].set_addr(TEXT.plus(32));
+        file.sections[1].set_addr(TEXT);
         ctx
     }
 

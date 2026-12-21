@@ -107,7 +107,7 @@ impl<E: Target> Context<E> {
             return self.symbol_addr(id);
         }
         match obj.local_origin(file, raw) {
-            Origin::Section(sec, offset) => self.section(sec).addr.map(|a| a.plus(offset)),
+            Origin::Section(sec, offset) => self.section(sec).addr().map(|a| a.plus(offset)),
             Origin::Absolute(value) => Some(Address::absolute(value)),
             _ => None,
         }

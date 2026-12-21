@@ -169,7 +169,7 @@ impl Image {
         ctx.symbols.update(|sym| {
             sym.addr = match sym.origin {
                 Origin::Section(id, off) => {
-                    files[id.file.index()].sections[id.index as usize].addr.map(|a| a.plus(off))
+                    files[id.file.index()].sections[id.index as usize].addr().map(|a| a.plus(off))
                 }
                 Origin::Absolute(v) => Some(Address::absolute(v)),
                 // The image base is relocatable, but outside the sections.
@@ -407,7 +407,7 @@ fn bad_relocation<E: Target>(ctx: &Context<E>, id: SectionId, rel: &Reloc, msg: 
 
 pub(crate) fn relocate<E: Target>(ctx: &Context<E>, id: SectionId, buf: &mut [u8], debug: bool) {
     let sec = ctx.section(id);
-    let rva = sec.addr.map_or(0, |a| a.rva);
+    let rva = sec.addr().map_or(0, |a| a.rva);
     for rel in sec.relocs {
         let ty = rel.ty.get();
         if ty == 0 {
