@@ -165,6 +165,7 @@ jobs:
         Get-Command clang.exe, llvm-ar.exe -ErrorAction Stop | Out-Null
         cargo test --locked -p mold --no-default-features --features x86_64,macho-x86_64,coff-x86_64 --test integration -- --timeout 180
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        ./tests/coff-self-link.ps1 -NoPdb
         ./tests/coff-self-link.ps1
     - name: archive COFF test results
       uses: actions/upload-artifact@v7
