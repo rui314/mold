@@ -45,7 +45,7 @@ impl fmt::Display for Input {
 pub enum FileKind {
     Object(CoffObject<'static>),
     Import(ImportObject<'static>),
-    Bitcode,
+    Bitcode(&'static [u8]),
     Resource,
     ResourceObject(CoffObject<'static>),
 }
@@ -113,8 +113,8 @@ impl InputFile {
                 }
             }
             FileType::Bitcode => {
-                let module = lto::parse(&input.to_string(), input.data)?;
-                file.kind = FileKind::Bitcode;
+                let (triple, module) = lto::parse_lazy(&input.to_string(), input.data)?;
+                file.kind = FileKind::Bitcode(triple);
                 file.directives = module.directives;
                 for (i, sym) in module.symbols.into_iter().enumerate() {
                     let kind = match sym.kind {
@@ -142,17 +142,23 @@ impl InputFile {
         match self.kind {
             FileKind::Object(obj) | FileKind::ResourceObject(obj) => obj.machine,
             FileKind::Import(imp) => imp.machine,
-            FileKind::Resource | FileKind::Bitcode => IMAGE_FILE_MACHINE_UNKNOWN,
+            FileKind::Resource | FileKind::Bitcode(_) => IMAGE_FILE_MACHINE_UNKNOWN,
         }
     }
 
     pub fn is_compatible<E: Target>(&self) -> bool {
+        if let FileKind::Bitcode(triple) = self.kind {
+            return lto::supports(triple);
+        }
         // OLDNAMES.lib and the CRT contain machine-independent alias objects.
         let machine = self.machine();
         machine == E::MACHINE || machine == IMAGE_FILE_MACHINE_UNKNOWN
     }
 
     pub fn check_machine<E: Target>(&self) -> Result<(), String> {
+        if let FileKind::Bitcode(triple) = self.kind {
+            return lto::check_target(triple);
+        }
         if self.is_compatible::<E>() {
             return Ok(());
         }

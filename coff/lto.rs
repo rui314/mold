@@ -50,22 +50,32 @@ fn bitcode(mut data: &[u8]) -> Option<&[u8]> {
     (data.starts_with(BITCODE) && data.len() > 4 && data.len().is_multiple_of(4)).then_some(data)
 }
 
-fn check_target(path: &str, triple: &[u8]) -> Result<(), String> {
-    if triple.starts_with(b"x86_64-")
+pub fn supports(triple: &[u8]) -> bool {
+    triple.starts_with(b"x86_64-")
         && triple.split(|&b| b == b'-').any(|s| matches!(s, b"windows" | b"win32" | b"mingw32"))
-    {
+}
+
+pub fn check_target(triple: &[u8]) -> Result<(), String> {
+    if supports(triple) {
         return Ok(());
     }
     let target = String::from_utf8_lossy(triple);
-    Err(format!("{path}: expected x86-64 Windows bitcode, got '{target}'"))
+    Err(format!("expected x86-64 Windows bitcode, got '{target}'"))
 }
 
 /// Read external symbols and the equivalent of a native .drectve section.
 pub fn parse(path: &str, data: &'static [u8]) -> Result<Module, String> {
+    let (triple, module) = parse_lazy(path, data)?;
+    check_target(triple)?;
+    Ok(module)
+}
+
+/// Archive members may target another machine. Keep the triple with the
+/// symbol table so we can check it only if the member is selected.
+pub fn parse_lazy(path: &str, data: &'static [u8]) -> Result<(&'static [u8], Module), String> {
     let data = bitcode(data).ok_or_else(|| format!("{path}: invalid LLVM bitcode"))?;
-    if let Some((triple, module)) = symtab::read(data) {
-        check_target(path, triple)?;
-        return Ok(module);
+    if let Some(info) = symtab::read(data) {
+        return Ok(info);
     }
     // LLVM may omit the symbol table, and its on-disk format is versioned.
     // Let LLVM read the IR itself in these cases.
@@ -108,8 +118,8 @@ mod tests {
 
     #[test]
     fn targets() {
-        assert!(check_target("a.bc", b"x86_64-pc-windows-msvc19.41.0").is_ok());
-        assert!(check_target("a.bc", b"aarch64-pc-windows-msvc").is_err());
-        assert!(check_target("a.bc", b"x86_64-unknown-linux-gnu").is_err());
+        assert!(check_target(b"x86_64-pc-windows-msvc19.41.0").is_ok());
+        assert!(check_target(b"aarch64-pc-windows-msvc").is_err());
+        assert!(check_target(b"x86_64-unknown-linux-gnu").is_err());
     }
 }

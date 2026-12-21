@@ -209,7 +209,9 @@ impl Plugin {
                 return Err(format!("{path}: cannot read LLVM bitcode"));
             }
             let triple = CStr::from_ptr((self.lto_module_get_target_triple)(m)).to_bytes();
-            let thin = super::check_target(path, triple).map(|_| (self.lto_module_is_thinlto)(m));
+            let thin = super::check_target(triple)
+                .map_err(|e| format!("{path}: {e}"))
+                .map(|_| (self.lto_module_is_thinlto)(m));
             (self.lto_module_dispose)(m);
             thin
         }
@@ -300,8 +302,7 @@ impl Generator {
             if m.is_null() {
                 return Err(format!("{path}: cannot read LLVM bitcode: {}", p.error()));
             }
-            let triple = CStr::from_ptr((p.lto_module_get_target_triple)(m)).to_bytes();
-            let result = super::check_target(path, triple).and_then(|_| f(m));
+            let result = f(m);
             (p.lto_module_dispose)(m);
             result
         }
@@ -310,11 +311,8 @@ impl Generator {
 
 /// Read the complete module for bitcode that lacks a recognized symbol
 /// table. libLTO's lazy local-context reader can omit llvm.linker.options.
-pub(super) fn read(path: &str, data: &[u8]) -> Result<Module, String> {
-    read_module(&Generator::new(None)?, path, data)
-}
-
-fn read_module(cg: &Generator, path: &str, data: &[u8]) -> Result<Module, String> {
+pub(super) fn read(path: &str, data: &[u8]) -> Result<(&'static [u8], Module), String> {
+    let cg = Generator::new(None)?;
     let p = cg.plugin;
     cg.with_module(path, data, |m| {
         let mut symbols = Vec::new();
@@ -345,7 +343,8 @@ fn read_module(cg: &Generator, path: &str, data: &[u8]) -> Result<Module, String
             } else {
                 leak_bytes(CStr::from_ptr(opts).to_bytes().to_vec())
             };
-            Ok(Module { symbols, directives })
+            let triple = CStr::from_ptr((p.lto_module_get_target_triple)(m)).to_bytes();
+            Ok((leak_bytes(triple.to_vec()), Module { symbols, directives }))
         }
     })
 }

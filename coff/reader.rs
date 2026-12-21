@@ -229,7 +229,7 @@ pub fn compile_bitcode<E: Target>(ctx: &mut Context<E>) -> bool {
     let inputs: Vec<_> = ctx
         .files
         .iter()
-        .filter(|file| file.alive && matches!(file.kind, FileKind::Bitcode))
+        .filter(|file| file.alive && matches!(file.kind, FileKind::Bitcode(_)))
         .collect();
     if inputs.is_empty() {
         return false;
@@ -257,7 +257,7 @@ pub fn compile_bitcode<E: Target>(ctx: &mut Context<E>) -> bool {
             if let Origin::LocalImport(target) = sym.origin {
                 preserve.insert(ctx.symbols[ctx.canonical(target)].name);
             } else if matches!(sym.origin, Origin::Bitcode | Origin::Common(_))
-                && (!matches!(file.kind, FileKind::Bitcode)
+                && (!matches!(file.kind, FileKind::Bitcode(_))
                     || id != g.id
                     || g.name.starts_with(b"__imp_"))
             {
@@ -269,7 +269,7 @@ pub fn compile_bitcode<E: Target>(ctx: &mut Context<E>) -> bool {
     preserve.sort_unstable();
     let objs = lto::compile(&inputs, &preserve, &ctx.args).unwrap_or_else(|e| fatal!("{e}"));
     for file in &mut ctx.files {
-        if file.alive && matches!(file.kind, FileKind::Bitcode) {
+        if file.alive && matches!(file.kind, FileKind::Bitcode(_)) {
             file.alive = false;
             file.replaced = true;
         }
