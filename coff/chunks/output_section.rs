@@ -103,7 +103,7 @@ fn name_without_suffix(name: &[u8]) -> &[u8] {
     name.split(|&c| c == b'$').next().unwrap()
 }
 
-fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
+pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
     let mut name = name_without_suffix(original);
     for _ in 0..args.directives.merges.len() + 2 {
         if let Some((_, dest)) =

@@ -8,6 +8,7 @@ mod coff_consts;
 pub mod context;
 pub mod exports;
 pub mod gc_sections;
+pub mod icf;
 pub mod input_files;
 pub mod input_sections;
 pub mod lto;
