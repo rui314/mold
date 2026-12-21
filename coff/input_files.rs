@@ -115,6 +115,7 @@ pub struct InputFile {
     pub kind: FileKind,
     pub alive: bool,
     pub features: u32,
+    pub num_common_symbols: u32,
     /// LTO replaces a group of bitcode files with native objects.
     pub replaced: bool,
     pub directives: &'static [u8],
@@ -134,6 +135,7 @@ impl InputFile {
             alive: input.archive.is_none(),
             replaced: false,
             features: 0,
+            num_common_symbols: 0,
             directives: &[],
             globals: vec![],
             symbols: vec![],
@@ -293,7 +295,10 @@ impl InputFile {
             let kind = match sym.storage_class() {
                 IMAGE_SYM_CLASS_EXTERNAL => match section {
                     IMAGE_SYM_UNDEFINED if sym.value() == 0 => Kind::Undefined,
-                    IMAGE_SYM_UNDEFINED => Kind::Common(sym.value()),
+                    IMAGE_SYM_UNDEFINED => {
+                        self.num_common_symbols += 1;
+                        Kind::Common(sym.value())
+                    }
                     IMAGE_SYM_ABSOLUTE => Kind::Absolute(sym.value()),
                     n if n > 0 => Kind::Defined(n as u32 - 1, sym.value()),
                     _ => {

@@ -159,7 +159,7 @@ impl Lto {
             let i = sym.owner?.file.index();
             let missing = ctx.files[i].replaced;
             (missing
-                || matches!(sym.origin, Origin::Bitcode | Origin::Common(_))
+                || matches!(sym.origin, Origin::Bitcode | Origin::Common)
                 || !generated && outputs.contains(&i))
             .then_some((id, missing))
         };

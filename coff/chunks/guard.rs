@@ -393,7 +393,7 @@ fn is_function<E: Target>(ctx: &Context<E>, file: FileId, raw: u32) -> bool {
 fn section<E: Target>(ctx: &Context<E>, id: SectionId, off: u32, table: usize) -> Option<Entry> {
     let id = ctx.section(id).replacement.unwrap_or(id);
     let sec = ctx.section(id);
-    if !sec.is_output() || (table != IAT && sec.flags() & IMAGE_SCN_MEM_EXECUTE == 0) {
+    if !sec.is_output() || (table != IAT && sec.flags & IMAGE_SCN_MEM_EXECUTE == 0) {
         return None;
     }
     Some(Entry::Section(id, off))

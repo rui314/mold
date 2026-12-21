@@ -85,6 +85,7 @@ fn link_image<E: Target>(ctx: &mut Context<E>) {
     // following relocations. Only the remaining sections can keep other
     // sections alive or participate in identical code folding.
     passes::resolve_symbols(ctx, reader);
+    passes::convert_common_symbols(ctx);
     gc_sections::gc_sections(ctx);
     if ctx.args.icf {
         icf::fold_identical_sections(ctx);

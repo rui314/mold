@@ -129,7 +129,7 @@ impl Image {
                 Origin::Absolute(v) => Some(Address::absolute(v)),
                 // The image base is relocatable, but outside the sections.
                 Origin::ImageBase => Some(Address { rva: 0, offset: 0, section: u16::MAX }),
-                Origin::Import(..) | Origin::LocalImport(_) | Origin::Common(_) => sym.addr,
+                Origin::Import(..) | Origin::LocalImport(_) => sym.addr,
                 _ => None,
             }
         });
@@ -158,7 +158,6 @@ impl Image {
         use ChunkId as C;
         let id = match piece {
             Piece::Input(id) => return ctx.section(id).write_to(ctx, id.file, buf),
-            Piece::Common(_) => return,
             Piece::LocalImport(id) => {
                 let Origin::LocalImport(target) = ctx.symbols[id].origin else { unreachable!() };
                 let addr = ctx.symbol_addr(target).unwrap();

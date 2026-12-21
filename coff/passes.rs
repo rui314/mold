@@ -60,7 +60,7 @@ fn origin(files: &[InputFile], def: Definition) -> Origin {
             Origin::Section(SectionId { file: def.file, index }, value)
         }
         Kind::Absolute(value) => Origin::Absolute(value),
-        Kind::Common(size) => Origin::Common(size),
+        Kind::Common(_) => Origin::Common,
         Kind::Import(thunk) => Origin::Import(def.file, thunk),
         Kind::Bitcode | Kind::ComdatBitcode { .. } | Kind::WeakBitcode => Origin::Bitcode,
         Kind::Weak(index, _) => {
@@ -236,7 +236,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
             // extract the member defining the alias as well.
             let target = ctx.try_canonical(other)?;
             match ctx.symbols[target].origin {
-                Origin::Section(..) | Origin::Common(_) | Origin::Bitcode => Some((id, other)),
+                Origin::Section(..) | Origin::Common | Origin::Bitcode => Some((id, other)),
                 _ => None,
             }
         })
@@ -698,6 +698,15 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         );
     }
     error::checkpoint();
+}
+
+pub fn convert_common_symbols<E: Target>(ctx: &mut Context<E>) {
+    let _t = ctx.timer("convert_common_symbols");
+    for (i, file) in ctx.files.iter_mut().enumerate() {
+        if file.alive {
+            file.convert_common_symbols(FileId(i as u32), &mut ctx.symbols);
+        }
+    }
 }
 
 /// Count the work done by each pass before the writer releases the

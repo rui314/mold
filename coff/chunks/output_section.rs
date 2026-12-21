@@ -21,7 +21,6 @@ use crate::symbol::{Origin, SymbolId};
 pub const CODE: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
 pub const RDATA: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
 pub const DATA: u32 = RDATA | IMAGE_SCN_MEM_WRITE;
-const BSS: u32 = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
 const CONTENTS: u32 =
     IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_CNT_UNINITIALIZED_DATA;
 const ATTRS: u32 = IMAGE_SCN_MEM_READ
@@ -57,7 +56,6 @@ pub struct Location {
 #[derive(Clone, Copy, Debug)]
 pub enum Piece {
     Input(SectionId),
-    Common(SymbolId),
     LocalImport(SymbolId),
     Synthetic(ChunkId),
 }
@@ -262,12 +260,12 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
                 .or_insert_with(|| OutputSection::new(name_without_suffix(sec.name)));
             let flags = match out.name.as_slice() {
                 b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
-                _ => sec.flags(),
+                _ => sec.flags,
             };
             // RUNTIME_FUNCTION records must be consecutive even if
             // an input requests stronger alignment.
             let align = if out.name == b".pdata" { 4 } else { sec.align };
-            out.push(Piece::Input(id), sec.size(), align, flags);
+            out.push(Piece::Input(id), sec.size, align, flags);
             groups
         })
         .flatten_iter()
@@ -336,15 +334,8 @@ impl Layout {
             layout.tls_alignment = tls.members.iter().map(|m| m.align).max().unwrap_or(1);
         }
         for (id, sym) in ctx.symbols.iter() {
-            match sym.origin {
-                Origin::Common(size) => {
-                    let align = size.min(32).next_power_of_two();
-                    layout.section(b".bss").push(Piece::Common(id), size, align, BSS);
-                }
-                Origin::LocalImport(_) if sym.referenced.load(Relaxed) => {
-                    layout.section(b".rdata").push(Piece::LocalImport(id), 8, 8, RDATA);
-                }
-                _ => (),
+            if matches!(sym.origin, Origin::LocalImport(_)) && sym.referenced.load(Relaxed) {
+                layout.section(b".rdata").push(Piece::LocalImport(id), 8, 8, RDATA);
             }
         }
         layout
@@ -470,7 +461,7 @@ impl Layout {
                     };
                     match m.piece {
                         Piece::Input(id) => ctx.section(id).set_addr(addr),
-                        Piece::Common(id) | Piece::LocalImport(id) => part.symbols.push((id, addr)),
+                        Piece::LocalImport(id) => part.symbols.push((id, addr)),
                         Piece::Synthetic(id) => part.chunks.push((id, loc())),
                     }
                     if m.pdata {

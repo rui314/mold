@@ -75,14 +75,14 @@ fn module(id: FileId, file: &InputFile) -> Option<(Module<'static>, Vec<SectionI
         } else if matches!(sec.name, b".debug$T" | b".debug$P") {
             module.types = Some(sec.data);
         } else if sec.is_output()
-            && sec.size() != 0
+            && sec.size != 0
             && let Some(addr) = sec.addr()
         {
             module.contributions.push(Contribution {
                 section: addr.section,
                 offset: addr.offset,
-                size: sec.size(),
-                characteristics: sec.flags(),
+                size: sec.size,
+                characteristics: sec.flags,
             });
         }
     }
@@ -120,7 +120,7 @@ pub fn prepare_pdb<E: Target>(
             let function = match sym.origin {
                 Origin::Import(_, thunk) => thunk,
                 Origin::Section(id, _) => {
-                    ctx.section(id).flags() & crate::coff::IMAGE_SCN_CNT_CODE != 0
+                    ctx.section(id).flags & crate::coff::IMAGE_SCN_CNT_CODE != 0
                 }
                 _ => false,
             };

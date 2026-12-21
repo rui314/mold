@@ -43,7 +43,7 @@ use crate::symbol::{Origin, SymbolId};
 /// Only section type and permissions are significant. The surviving
 /// section gets the largest alignment required by any member.
 fn flags(sec: &InputSection) -> u32 {
-    sec.flags()
+    sec.flags
         & (IMAGE_SCN_CNT_CODE
             | IMAGE_SCN_CNT_INITIALIZED_DATA
             | IMAGE_SCN_CNT_UNINITIALIZED_DATA
@@ -639,6 +639,8 @@ mod tests {
             (b".text", &[5]),
             (b".text", &[6]),
             (b".text$A", &[0]),
+            (b".data", &[]),
+            (b".data", &[]),
         ]));
         let mut define = |i, origin| {
             let id = ctx.symbols.intern(format!("sym{i}").as_bytes());
@@ -648,13 +650,13 @@ mod tests {
         };
         define(2, Origin::Section(first(0), 0));
         define(3, Origin::Section(first(0), 4));
-        let common = define(4, Origin::Common(8));
-        define(5, Origin::Common(8));
-        define(6, Origin::Alias(common));
+        let var = define(4, Origin::Section(first(8), 0));
+        define(5, Origin::Section(first(9), 0));
+        define(6, Origin::Alias(var));
         fold_identical_sections(&mut ctx);
         assert_eq!(ctx.section(first(2)).replacement, Some(first(1)));
         assert_eq!(ctx.section(first(6)).replacement, Some(first(4)));
-        for i in [0, 1, 3, 4, 5, 7] {
+        for i in [0, 1, 3, 4, 5, 7, 8, 9] {
             assert!(ctx.section(first(i)).is_output());
         }
     }

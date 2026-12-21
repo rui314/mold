@@ -10,7 +10,7 @@ use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
-use crate::symbol::{Global, Kind, Origin, SymbolId};
+use crate::symbol::{Definition, Global, Kind, Origin, SymbolId, SymbolTable};
 
 /// Section indices in the linker start at zero. Only the COFF records
 /// and the final PE section numbers start at one.
@@ -31,7 +31,9 @@ const NO_SECTION: u32 = u32::MAX;
 
 pub struct InputSection {
     pub name: &'static [u8],
-    pub hdr: &'static SectionHeader,
+    // Uninitialized data has a size but no bytes in the object.
+    pub size: u32,
+    pub flags: u32,
     pub align: u32,
     pub data: &'static [u8],
     pub relocs: &'static [Reloc],
@@ -54,6 +56,26 @@ pub struct InputSection {
 }
 
 impl InputSection {
+    fn new(name: &'static [u8], size: u32, align: u32, flags: u32) -> Self {
+        Self {
+            name,
+            size,
+            align,
+            flags,
+            data: &[],
+            relocs: &[],
+            leader: None,
+            associative: false,
+            first_child: NO_SECTION,
+            next_sibling: NO_SECTION,
+            live: AtomicBool::new(false),
+            replacement: None,
+            output_section: AtomicU16::new(0),
+            offset: AtomicU32::new(0),
+            rva: AtomicU32::new(0),
+        }
+    }
+
     pub fn addr(&self) -> Option<Address> {
         let section = self.output_section.load(Relaxed);
         (section != 0).then(|| Address {
@@ -71,20 +93,12 @@ impl InputSection {
         self.output_section.store(addr.section, Relaxed);
     }
 
-    pub fn flags(&self) -> u32 {
-        self.hdr.characteristics.get()
-    }
-
-    pub fn size(&self) -> u32 {
-        self.hdr.size.get()
-    }
-
     pub fn is_live(&self) -> bool {
         self.live.load(Relaxed)
     }
 
     pub fn is_comdat(&self) -> bool {
-        self.flags() & IMAGE_SCN_LNK_COMDAT != 0
+        self.flags & IMAGE_SCN_LNK_COMDAT != 0
     }
 
     pub fn global_leader(&self) -> Option<SymbolId> {
@@ -96,7 +110,7 @@ impl InputSection {
         // the PDB writer doesn't consume. For example, clang can supply
         // a .debug$H hash for every type in .debug$T. Copying the hashes
         // into the image can add megabytes to a single DLL.
-        self.flags() & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
+        self.flags & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
             || self.name == b".debug"
             || self.name.starts_with(b".debug$")
             || matches!(
@@ -336,7 +350,7 @@ impl InputFile {
         })?;
         let count = choices.iter().filter(|&&c| c == Choice::Keep).count();
         let mut map = SectionMap::new(choices.len(), count);
-        self.sections.reserve_exact(count);
+        self.sections.reserve_exact(count + self.num_common_symbols as usize);
         for (i, choice) in choices.into_iter().enumerate() {
             if choice == Choice::Discard {
                 continue;
@@ -359,9 +373,6 @@ impl InputFile {
                 }
             }
             self.sections.push(InputSection {
-                name,
-                hdr,
-                align: hdr.alignment(),
                 data,
                 relocs,
                 leader: match groups[i] {
@@ -369,13 +380,12 @@ impl InputFile {
                     _ => None,
                 },
                 associative: matches!(groups[i], Comdat::Associative(_)),
-                first_child: NO_SECTION,
-                next_sibling: NO_SECTION,
-                live: AtomicBool::new(false),
-                replacement: None,
-                output_section: AtomicU16::new(0),
-                offset: AtomicU32::new(0),
-                rva: AtomicU32::new(0),
+                ..InputSection::new(
+                    name,
+                    hdr.size.get(),
+                    hdr.alignment(),
+                    hdr.characteristics.get(),
+                )
             });
         }
 
@@ -391,6 +401,29 @@ impl InputFile {
         }
         self.section_map = map;
         Ok(())
+    }
+
+    /// Allocate each prevailing common symbol in the object that
+    /// defines it. Like other .bss contributions these follow file and
+    /// symbol table order, independent of symbol interning.
+    pub fn convert_common_symbols(&mut self, id: FileId, symbols: &mut SymbolTable) {
+        if self.num_common_symbols == 0 {
+            return;
+        }
+        let flags = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
+        for (i, g) in self.globals.iter().enumerate() {
+            let Kind::Common(size) = g.kind else { continue };
+            let sym = &mut symbols[g.id];
+            if sym.origin != Origin::Common
+                || sym.owner != Some(Definition { file: id, index: i as u32 })
+            {
+                continue;
+            }
+            // COFF supplies only a size. Use natural alignment up to 32 bytes.
+            let align = size.min(32).next_power_of_two();
+            sym.origin = Origin::Section(SectionId::new(id, self.sections.len()), 0);
+            self.sections.push(InputSection::new(b".bss", size, align, flags));
+        }
     }
 
     pub fn add_child(&mut self, parent: u32, child: u32) {
@@ -431,7 +464,6 @@ impl InputFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::symbol::SymbolTable;
 
     #[test]
     fn associative_sections_follow_their_leaders() {

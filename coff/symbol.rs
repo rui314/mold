@@ -127,7 +127,7 @@ pub enum Origin {
     Undefined,
     Section(SectionId, u32),
     Absolute(u32),
-    Common(u32),
+    Common,
     Import(FileId, bool),
     Bitcode,
     Alias(SymbolId),
