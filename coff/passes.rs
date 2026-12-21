@@ -9,7 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use mold_common::bytes::display;
 use mold_common::{error, fatal, notice};
 use rayon::prelude::*;
@@ -326,15 +326,20 @@ fn add_directives(args: &mut Args, d: Directives) {
 
 fn process_directives<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timers.start("parse_directives");
+    // Deduplicate /EXPORT within contiguous groups of files. This keeps
+    // the first occurrence in input order without synchronizing workers.
     let directives: Vec<_> = ctx
         .files
-        .par_iter_mut()
-        .filter_map(|f| {
-            if !f.alive || f.directives.is_empty() {
-                return None;
-            }
-            let data = std::mem::take(&mut f.directives);
-            Some(cmdline::parse_directives(data, &f.input.to_string()))
+        .par_chunks_mut(256)
+        .flat_map_iter(|files| {
+            let mut seen = HashSet::new();
+            files.iter_mut().filter_map(move |f| {
+                if !f.alive || f.directives.is_empty() {
+                    return None;
+                }
+                let data = std::mem::take(&mut f.directives);
+                Some(cmdline::parse_directives(data, &f.input.to_string(), &mut seen))
+            })
         })
         .collect();
     for d in directives {

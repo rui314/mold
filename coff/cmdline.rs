@@ -8,6 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
+use hashbrown::HashSet;
 use mold_common::bytes::{display, os_str, split_once};
 use mold_common::{error, fatal, out, warn};
 
@@ -420,23 +421,33 @@ impl Directives {
     }
 }
 
-fn directive(data: &[u8], d: &mut Directives) -> Result<()> {
+fn directive(data: &[u8], d: &mut Directives, exports: &mut HashSet<String>) -> Result<()> {
     let Some((&(b'/' | b'-'), option)) = data.split_first() else {
         return Err("expected a linker option".into());
     };
     let raw = std::str::from_utf8(option).map_err(|_| "invalid UTF-8 in directive")?;
     let (key, value) = raw.split_once(':').map_or((raw, None), |(k, v)| (k, Some(v)));
-    if !d.parse(&key.to_ascii_lowercase(), value)? {
+
+    // dllexport on an inline function can emit the same directive in
+    // thousands of objects. Compare the entire argument since aliases
+    // with the same public name can refer to different symbols.
+    if key.eq_ignore_ascii_case("export") {
+        let arg = required(value)?;
+        if !exports.contains(arg) {
+            d.parse("export", Some(arg))?;
+            exports.insert(arg.to_owned());
+        }
+    } else if !d.parse(&key.to_ascii_lowercase(), value)? {
         return Err("unsupported option in .drectve".into());
     }
     Ok(())
 }
 
-pub fn parse_directives(data: &[u8], filename: &str) -> Directives {
+pub fn parse_directives(data: &[u8], filename: &str, exports: &mut HashSet<String>) -> Directives {
     let mut d = Directives::default();
     let bytes = response::decode(data).unwrap_or_else(|err| fatal!("{filename}: .drectve: {err}"));
     for token in response::words(&bytes) {
-        if let Err(err) = directive(&token, &mut d) {
+        if let Err(err) = directive(&token, &mut d, exports) {
             error!("{filename}: {}: {err}", display(&token));
         }
     }
@@ -1082,7 +1093,7 @@ mod tests {
             /EXPORT:Alias=KERNEL32.Sleep,@7,NONAME /export:Value,DATA,PRIVATE
             /merge:.CRT=.rdata /section:.custom,er
             /manifestdependency:"type='win32' name='myAssembly'""#;
-        let d = parse_directives(data, "input.obj");
+        let d = parse_directives(data, "input.obj", &mut HashSet::new());
         assert_eq!(d.default_libs, ["My CRT.lib"]);
         assert_eq!(d.excluded_libs, ["other"]);
         assert_eq!(d.alternate_names, [("weak".into(), "Strong".into())]);
@@ -1099,6 +1110,21 @@ mod tests {
             [(".custom".into(), IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ)]
         );
         assert_eq!(d.manifest_dependencies, ["type='win32' name='myAssembly'"]);
+    }
+
+    #[test]
+    fn repeated_export_directives() {
+        let a = br#"/EXPORT:"api=one" /export:api=one /include:keep"#;
+        let b = b"-Export:api=one /export:api=two /export:api=one,DATA /include:keep";
+        let mut seen = HashSet::new();
+        let first = parse_directives(a, "a.obj", &mut seen);
+        let second = parse_directives(b, "b.obj", &mut seen);
+        assert_eq!(first.exports.len(), 1);
+        assert_eq!(first.exports[0].target, "one");
+        assert_eq!(second.exports.len(), 2);
+        assert_eq!(second.exports[0].target, "two");
+        assert!(second.exports[1].data);
+        assert_eq!(second.includes, ["keep"]);
     }
 
     #[test]
@@ -1125,8 +1151,9 @@ mod tests {
         }
         assert!(options(&["a.obj", "/fixed", "/dynamicbase"]).is_err());
         let mut d = Directives::default();
-        assert!(directive(b"/out:unwanted.exe", &mut d).is_err());
-        assert!(directive(b"@file.rsp", &mut d).is_err());
+        let mut seen = HashSet::new();
+        assert!(directive(b"/out:unwanted.exe", &mut d, &mut seen).is_err());
+        assert!(directive(b"@file.rsp", &mut d, &mut seen).is_err());
     }
 
     #[test]
