@@ -11,17 +11,8 @@ use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::context::Context;
-use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
 use crate::symbol::{Origin, SymbolId};
-
-fn input_files<E: Target>(ctx: &Context<E>) -> impl ParallelIterator<Item = (FileId, &InputFile)> {
-    ctx.files
-        .par_iter()
-        .enumerate()
-        .filter(|(_, file)| file.alive && !file.sections.is_empty())
-        .map(|(i, file)| (FileId(i as u32), file))
-}
 
 #[inline]
 fn mark_section(sec: &InputSection) -> bool {
@@ -66,7 +57,7 @@ fn visit_symbol<E: Target>(
 
 fn collect_root_set<E: Target>(ctx: &Context<E>, missing: &AtomicBool) -> Vec<SectionId> {
     let roots = ctx.roots.par_iter().filter_map(|&id| visit_symbol(ctx, id, missing));
-    let sections = input_files(ctx).flat_map_iter(|(id, file)| {
+    let sections = ctx.par_objects().flat_map_iter(|(id, file)| {
         file.sections.iter().enumerate().filter_map(move |(j, sec)| {
             // Keep the CRT's initializer lists intact. A registration
             // can have no normal references.
@@ -165,7 +156,7 @@ fn trace<E: Target>(ctx: &Context<E>) -> bool {
         ctx.roots.par_iter().for_each(|&id| {
             visit_symbol(ctx, id, &missing);
         });
-        input_files(ctx).for_each(|(id, file)| {
+        ctx.par_objects().for_each(|(id, file)| {
             file.sections.par_iter().enumerate().for_each(|(j, sec)| {
                 sec.live.store(true, Relaxed);
                 scan_relocations(ctx, SectionId::new(id, j), &missing, |_| {});
@@ -183,7 +174,8 @@ fn trace<E: Target>(ctx: &Context<E>) -> bool {
 fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<(SymbolId, SectionId, u32)> {
     let mut seen = hashbrown::HashSet::new();
     let mut out = Vec::new();
-    for (i, file) in ctx.files.iter().enumerate().filter(|(_, file)| file.alive) {
+    for &file_id in &ctx.object_ids {
+        let file = &ctx.files[file_id.index()];
         for (j, sec) in file.sections.iter().enumerate().filter(|(_, s)| s.is_output()) {
             for rel in sec.relocs {
                 if rel.ty.get() == 0 {
@@ -195,7 +187,7 @@ fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<(SymbolId, SectionId
                 }
                 let id = ctx.canonical(target);
                 if ctx.symbols[id].origin == Origin::Undefined && seen.insert(id) {
-                    out.push((id, SectionId::new(FileId(i as u32), j), rel.offset.get()));
+                    out.push((id, SectionId::new(file_id, j), rel.offset.get()));
                 }
             }
         }
@@ -223,7 +215,10 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
     ctx.local_imports.par_sort_unstable_by_key(|&(id, _)| ctx.symbols[id].name);
 
     if ctx.args.verbose {
-        let n = ctx.files.iter().flat_map(|f| &f.sections).filter(|s| s.is_output()).count();
+        let n: usize = ctx
+            .par_objects()
+            .map(|(_, f)| f.sections.iter().filter(|s| s.is_output()).count())
+            .sum();
         notice!("mold: {n} live input sections");
     }
 }
@@ -235,7 +230,7 @@ mod tests {
     use super::*;
     use crate::arch::X86_64;
     use crate::coff::*;
-    use crate::input_files::Input;
+    use crate::input_files::{FileId, Input, InputFile};
 
     // Each COMDAT has one relocation to the supplied global symbol.
     fn object(target: SymbolId, names: &[&'static [u8]]) -> InputFile {
@@ -273,9 +268,9 @@ mod tests {
             let target = ctx.symbols.intern(b"missing");
             let alias = ctx.symbols.intern(b"alias");
             ctx.symbols[alias].origin = Origin::Alias(target);
-            ctx.files.push(object(target, &[b".text"]));
-            ctx.files.push(object(alias, &[b".text"]));
-            ctx.files.push(object(target, &[b".CRT$XCU"]));
+            ctx.push_object(object(target, &[b".text"]));
+            ctx.push_object(object(alias, &[b".text"]));
+            ctx.push_object(object(target, &[b".CRT$XCU"]));
             let start = ctx.symbols.intern(b"start");
             ctx.symbols[start].origin = Origin::Section(SectionId::new(FileId(1), 0), 0);
             ctx.roots.push(start);
@@ -296,13 +291,13 @@ mod tests {
         ctx.symbols[target].origin = Origin::Section(SectionId::new(FileId(1), 0), 0);
         ctx.roots.push(import);
         let missing = ctx.symbols.intern(b"missing");
-        ctx.files.push(object(missing, &[b".text"]));
+        ctx.push_object(object(missing, &[b".text"]));
         let mut f = object(import, &[b".text", b".pdata", b".debug$S", b".xdata"]);
         f.add_child(0, 2);
         f.add_child(0, 1);
         f.symbols.push(missing);
         f.sections[2].relocs = leak([Reloc { symbol: U32::new(1), ..f.sections[2].relocs[0] }]);
-        ctx.files.push(f);
+        ctx.push_object(f);
         assert!(!trace(&ctx));
         assert!(!ctx.files[0].sections[0].is_live());
         let sections = &ctx.files[1].sections;

@@ -12,7 +12,6 @@ use crate::chunks::headers::header_size;
 use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;
-use crate::input_files::FileId;
 use crate::input_sections::SectionId;
 
 pub const CODE: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
@@ -242,12 +241,8 @@ fn assign_offsets(members: &mut [Member]) -> u32 {
 // can serve many small files in a single Rayon job.
 fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
     let mut parts: Vec<_> = ctx
-        .files
-        .par_iter()
-        .enumerate()
-        .filter(|(_, file)| file.alive)
-        .flat_map_iter(|(i, file)| {
-            let id = FileId(i as u32);
+        .par_objects()
+        .flat_map_iter(|(id, file)| {
             file.sections.iter().enumerate().map(move |(j, sec)| (SectionId::new(id, j), sec))
         })
         .filter(|(_, sec)| sec.is_output())
@@ -413,7 +408,7 @@ impl Layout {
         }
         // ICF points every loser directly at its representative, whose
         // address is now known.
-        ctx.files.par_iter().flat_map(|f| &f.sections).for_each(|sec| {
+        ctx.par_objects().flat_map(|(_, f)| &f.sections).for_each(|sec| {
             if let Some(id) = sec.replacement
                 && let Some(addr) = ctx.section(id).addr()
             {
@@ -511,7 +506,7 @@ mod tests {
     #[test]
     fn bin_order_and_addresses() {
         use crate::arch::X86_64;
-        use crate::input_files::{Input, InputFile};
+        use crate::input_files::{FileId, Input, InputFile};
 
         // Equal names must stay in input order, even within a file or
         // across a worker boundary. Place .pdata in the same section.
@@ -550,7 +545,7 @@ mod tests {
                     sec.replacement = Some(SectionId::new(FileId(0), j));
                 }
             }
-            ctx.files.push(file);
+            ctx.push_object(file);
         }
 
         let mut layout = Layout::new(&ctx);

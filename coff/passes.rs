@@ -316,10 +316,15 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     // During selection the IDs above refer to the original object file.
     // The final symbol resolution pass will assign new IDs after compaction.
     let _t = ctx.timer("parse_input_sections");
-    ctx.files.par_iter_mut().zip(groups).enumerate().with_max_len(64).for_each(
-        |(i, (file, groups))| {
-            if !file.alive {
-                return;
+    ctx.object_ids = ctx
+        .files
+        .par_iter_mut()
+        .zip(groups)
+        .enumerate()
+        .with_max_len(64)
+        .filter_map(|(i, (file, groups))| {
+            if !file.alive || file.object().is_none() {
+                return None;
             }
             let id = FileId(i as u32);
             let winner = |index, key| {
@@ -328,8 +333,9 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
             };
             file.init_sections(&ctx.args, &groups, winner)
                 .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
-        },
-    );
+            Some(id)
+        })
+        .collect();
 }
 
 fn add_directives(args: &mut Args, d: Directives) {
@@ -714,10 +720,8 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
 
 pub fn convert_common_symbols<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("convert_common_symbols");
-    for (i, file) in ctx.files.iter_mut().enumerate() {
-        if file.alive {
-            file.convert_common_symbols(FileId(i as u32), &mut ctx.symbols);
-        }
+    for &id in &ctx.object_ids {
+        ctx.files[id.index()].convert_common_symbols(id, &mut ctx.symbols);
     }
 }
 

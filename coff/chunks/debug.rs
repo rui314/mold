@@ -127,13 +127,8 @@ pub fn prepare_pdb<E: Target>(
             Some(Public { name: sym.name, section: addr.section, offset: addr.offset, function })
         })
         .collect();
-    let (modules, symbols): (Vec<_>, Vec<_>) = ctx
-        .files
-        .par_iter()
-        .enumerate()
-        .filter(|(_, f)| f.alive && f.object().is_some())
-        .filter_map(|(i, file)| module(FileId(i as u32), file))
-        .unzip();
+    let (modules, symbols): (Vec<_>, Vec<_>) =
+        ctx.par_objects().filter_map(|(id, file)| module(id, file)).unzip();
 
     // The module number is its index among live objects. It differs from
     // a FileId because dead files, import records and empty objects

@@ -133,11 +133,10 @@ fn mark_significant<E: Target>(ctx: &Context<E>, mark: impl Fn(SectionId) + Sync
     for id in ctx.roots.iter().copied().chain(imports) {
         visit(ctx.symbols[ctx.canonical(id)].origin);
     }
-    ctx.files.par_iter().enumerate().for_each(|(i, file)| {
+    ctx.par_objects().for_each(|(id, file)| {
         if file.sections.is_empty() {
             return;
         }
-        let id = FileId(i as u32);
         if let Some(sec) = file.sections.iter().find(|s| s.name == b".llvm_addrsig") {
             let mut data = sec.data;
             while !data.is_empty() {
@@ -273,12 +272,10 @@ impl Graph {
         // An object without .llvm_addrsig can protect data in another
         // object. Finish marking before reusing this table for classes.
         mark_significant(ctx, |id| self.classes[self.index(id) as usize].store(1, Relaxed));
-        ctx.files
-            .par_iter()
-            .enumerate()
-            .flat_map_iter(|(i, file)| {
+        ctx.par_objects()
+            .flat_map_iter(|(id, file)| {
                 file.sections.iter().enumerate().filter_map(move |(j, sec)| {
-                    let id = SectionId::new(FileId(i as u32), j);
+                    let id = SectionId::new(id, j);
                     let class = &self.classes[self.index(id) as usize];
                     if !is_eligible(ctx, sec, class.load(Relaxed) != 0) {
                         class.store(encode(id), Relaxed);
@@ -592,7 +589,7 @@ mod tests {
             for s in &mut f.sections[1..] {
                 s.associative = true;
             }
-            ctx.files.push(f);
+            ctx.push_object(f);
         }
         ctx.files[1].sections[0].align = 64;
         ctx.files[1].sections[3].data = &[1; 12];
@@ -616,7 +613,7 @@ mod tests {
         let edges: Vec<_> = (0..12).map(|i| [(i + 1) % 12]).collect();
         let parts: Vec<_> = edges.iter().map(|e| (b".text".as_slice(), e.as_slice())).collect();
         for _ in 0..3 {
-            ctx.files.push(object(&parts));
+            ctx.push_object(object(&parts));
         }
         ctx.files[0].sections[11].data = &[1; 12];
         ctx.files[1].sections[11].data = &[1; 12];
@@ -632,7 +629,7 @@ mod tests {
     #[test]
     fn relocation_targets() {
         let mut ctx = Context::<X86_64>::new(Default::default());
-        ctx.files.push(object(&[
+        ctx.push_object(object(&[
             (b".data", &[]),
             (b".text", &[0]),
             (b".text", &[2]),
@@ -680,8 +677,8 @@ mod tests {
             (b".llvm_addrsig", &[]),
         ]);
         f.sections[10].data = &[2];
-        ctx.files.push(f);
-        ctx.files.push(object(&[(b".rdata", &[])]));
+        ctx.push_object(f);
+        ctx.push_object(object(&[(b".rdata", &[])]));
         let exported = ctx.symbols.intern(b"exported");
         ctx.symbols[exported].origin = Origin::Section(first(3), 0);
         ctx.roots.push(exported);
@@ -698,7 +695,7 @@ mod tests {
     #[test]
     fn hash_collisions() {
         let mut ctx = Context::<X86_64>::new(Default::default());
-        ctx.files.push(object(&[
+        ctx.push_object(object(&[
             (b".text", &[2]),
             (b".text", &[3]),
             (b".text", &[]),

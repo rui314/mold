@@ -74,7 +74,7 @@ impl GuardTables {
             // Even without the linker flag, MSVC marks the image as
             // instrumented if any linked object was compiled with /guard:cf.
             let instrumented =
-                ctx.files.iter().any(|f| f.alive && !f.replaced && f.features & FEAT_GUARD_CF != 0);
+                ctx.object_ids.iter().any(|id| ctx.files[id.index()].features & FEAT_GUARD_CF != 0);
             let flags = if instrumented { CF_INSTRUMENTED } else { 0 };
             return Self { flags, ..Default::default() };
         }
@@ -91,12 +91,9 @@ impl GuardTables {
         // When reducing two vectors, append the smaller one to the larger.
         // We sort each table below, so the order of these merges is free.
         let mut entries = ctx
-            .files
-            .par_iter()
-            .enumerate()
-            .filter(|(_, file)| file.alive && !file.replaced && !file.sections.is_empty())
-            .fold(Tables::default, |mut tables, (i, _)| {
-                collect_file(ctx, FileId(i as u32), &mut tables);
+            .par_objects()
+            .fold(Tables::default, |mut tables, (id, _)| {
+                collect_file(ctx, id, &mut tables);
                 tables
             })
             .reduce(Tables::default, |mut a, b| {
@@ -464,7 +461,7 @@ mod tests {
             ..Default::default()
         });
         let input = Input { name: b"g.obj", archive: None, data: leak_bytes(data) };
-        ctx.files.push(InputFile::parse::<X86_64>(input, false).unwrap());
+        ctx.push_object(InputFile::parse::<X86_64>(input, false).unwrap());
         let header = ImportHeader {
             sig2: U16::new(0xffff),
             machine: U16::new(X86_64::MACHINE),

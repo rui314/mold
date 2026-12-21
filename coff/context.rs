@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use mold_common::bytes::display;
 use mold_common::fatal;
 use mold_common::perf::Timers;
+use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
 use crate::cmdline::Args;
@@ -29,6 +30,9 @@ pub struct SyntheticSymbols {
 pub struct Context<E: Target> {
     pub args: Args,
     pub files: Vec<InputFile>,
+    /// Selected regular objects in input order after archive extraction
+    /// and LTO. Keep the original IDs so symbol references stay valid.
+    pub object_ids: Vec<FileId>,
     pub symbols: SymbolTable,
     pub syms: SyntheticSymbols,
     pub roots: Vec<SymbolId>,
@@ -72,6 +76,7 @@ impl<E: Target> Context<E> {
             timers: if args.perf { Timers::new() } else { Timers::disabled() },
             args,
             files: vec![],
+            object_ids: vec![],
             symbols,
             syms,
             roots: vec![],
@@ -93,6 +98,16 @@ impl<E: Target> Context<E> {
     // whether to keep its code.
     pub fn resolution_roots(&self) -> impl Iterator<Item = SymbolId> + '_ {
         self.roots.iter().copied().chain(self.delay_helper)
+    }
+
+    #[cfg(test)]
+    pub fn push_object(&mut self, file: InputFile) {
+        self.object_ids.push(FileId(self.files.len() as u32));
+        self.files.push(file);
+    }
+
+    pub fn par_objects(&self) -> impl IndexedParallelIterator<Item = (FileId, &InputFile)> {
+        self.object_ids.par_iter().map(|&id| (id, &self.files[id.index()]))
     }
 
     #[inline]
