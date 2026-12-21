@@ -14,7 +14,6 @@
 //! .reloc last so adding it cannot move any other section.
 
 use std::io::{BufWriter, Write};
-use std::sync::atomic::Ordering::Relaxed;
 
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul32, write_ul32, write_ul64};
@@ -63,7 +62,6 @@ pub struct Image {
     layout: Layout,
     imports: Imports,
     delay: DelayImports,
-    delayed: Vec<bool>,
     exports: Exports,
     guard: GuardTables,
     resources: Resources,
@@ -73,50 +71,8 @@ pub struct Image {
 impl Image {
     fn new<E: Target>(ctx: &mut Context<E>) -> Self {
         let _t = ctx.timer("create_chunks");
-        // A short import member can define both f and __imp_f. Section GC
-        // can eliminate references to either name independently. Only a
-        // reference to f itself needs a code thunk in addition to the slot.
-        let mut regular = vec![];
-        let mut table_symbols = vec![];
-        let mut delays = vec![];
-        let mut delayed = vec![false; ctx.files.len()];
-        for (i, file) in ctx.files.iter().enumerate().filter(|(_, f)| f.alive) {
-            if !file.is_import_member() {
-                continue;
-            }
-            let mut used = false;
-            let mut thunk = false;
-            for g in &file.globals {
-                let sym = &ctx.symbols[g.id];
-                if let Origin::Import(id, code) = sym.origin
-                    && id.index() == i
-                    && (!ctx.args.gc || sym.referenced.load(Relaxed))
-                {
-                    used = true;
-                    thunk |= code;
-                }
-            }
-            if !used {
-                continue;
-            }
-            match file.kind {
-                FileKind::ImportTable(_, symbol) => table_symbols.push((i as u32, symbol)),
-                FileKind::Import(imp) if file.is_delayed(&ctx.args) => {
-                    delayed[i] = true;
-                    delays.push((i as u32, imp, thunk));
-                }
-                FileKind::Import(imp) => regular.push((i as u32, imp, thunk)),
-                _ => unreachable!(),
-            }
-        }
-        let mut imports = Imports::new(&regular, &table_symbols);
-        let mut delay = DelayImports::new(&delays, ctx.args.delay_unload);
-        if ctx.args.guard_cf {
-            imports.align_thunks();
-            delay.align_thunks();
-        }
-
-        let guard = GuardTables::collect(ctx);
+        let (imports, delay) = Imports::collect(ctx);
+        let guard = GuardTables::collect(ctx, &delay);
         ctx.symbols.release_input_symbols(&mut ctx.files);
         let args = &ctx.args;
         let exports = exports(args);
@@ -147,7 +103,7 @@ impl Image {
         layout.add_chunk(C::Guard, b".rdata", guard.size(), 4, RDATA);
         layout.add_chunk(C::Debug, b".rdata", debug::size(args), 4, RDATA);
         layout.add_chunk(C::Resources, b".rsrc", resources.size(), 8, RDATA);
-        Self { layout, imports, delay, delayed, exports, guard, resources, relocs: Vec::new() }
+        Self { layout, imports, delay, exports, guard, resources, relocs: Vec::new() }
     }
 
     fn delay_rvas<E: Target>(&self, ctx: &Context<E>) -> DelayRvas {
@@ -173,24 +129,21 @@ impl Image {
                 Origin::Absolute(v) => Some(Address::absolute(v)),
                 // The image base is relocatable, but outside the sections.
                 Origin::ImageBase => Some(Address { rva: 0, offset: 0, section: u16::MAX }),
-                Origin::Import(id, thunk) => {
-                    if ctx.args.gc && !sym.referenced.load(Relaxed) {
-                        return;
-                    }
-                    if self.delayed[id.index()] {
-                        let addr =
-                            base(if thunk { ChunkId::DelayThunks } else { ChunkId::DelayIat });
-                        Some(addr.plus(self.delay.address::<E>(id.0, thunk)))
-                    } else {
-                        let addr = base(if thunk { ChunkId::Thunks } else { ChunkId::Imports });
-                        Some(addr.plus(self.imports.address::<E>(id.0, thunk)))
-                    }
-                }
-                Origin::LocalImport(_) | Origin::Common(_) => sym.addr,
+                Origin::Import(..) | Origin::LocalImport(_) | Origin::Common(_) => sym.addr,
                 _ => None,
             }
         });
-        self.guard.finalize(ctx, base(ChunkId::Guard), &self.delay, base(ChunkId::DelayThunks).rva);
+        self.imports.assign_addresses::<E>(
+            &mut ctx.symbols,
+            base(ChunkId::Imports),
+            base(ChunkId::Thunks),
+        );
+        self.delay.assign_addresses::<E>(
+            &mut ctx.symbols,
+            base(ChunkId::DelayIat),
+            base(ChunkId::DelayThunks),
+        );
+        self.guard.finalize(ctx, base(ChunkId::Guard), base(ChunkId::DelayThunks).rva);
         self.relocs = reloc::collect(ctx, &self.layout, &self.delay);
         self.layout.add_relocs(
             &ctx.args,

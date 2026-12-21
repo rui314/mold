@@ -55,7 +55,7 @@ const EHCONT: usize = 3;
 enum Entry {
     Section(SectionId, u32),
     Import(SymbolId),
-    DelayThunk(FileId),
+    DelayThunk(u32),
 }
 
 type Tables = [Vec<Entry>; 4];
@@ -69,7 +69,7 @@ pub struct GuardTables {
 }
 
 impl GuardTables {
-    pub fn collect<E: Target>(ctx: &mut Context<E>) -> Self {
+    pub fn collect<E: Target>(ctx: &mut Context<E>, delay: &DelayImports) -> Self {
         if !ctx.args.guard_cf {
             // Even without the linker flag, MSVC marks the image as
             // instrumented if any linked object was compiled with /guard:cf.
@@ -117,24 +117,21 @@ impl GuardTables {
             }
         }
 
-        // An address taken via a delay IAT can point to the resolver
-        // thunk until the first call to the imported function.
-        if !ctx.args.delay_loads.is_empty() {
-            let [fids, iat, ..] = &mut entries;
-            for &entry in iat.iter() {
-                if let Entry::Import(id) = entry
-                    && let Origin::Import(file, false) = ctx.symbols[id].origin
-                    && ctx.files[file.index()].is_delayed(&ctx.args)
-                {
-                    fids.push(Entry::DelayThunk(file));
-                }
-            }
-        }
-
         entries.par_iter_mut().for_each(|v| {
             v.par_sort_unstable();
             v.dedup();
         });
+
+        // Each address-taken delay import initially points to its own
+        // resolver thunk. The IAT entries already contain symbol IDs.
+        let [fids, iat, ..] = &mut entries;
+        if !iat.is_empty() {
+            for (id, offset) in delay.loaders() {
+                if iat.binary_search(&Entry::Import(id)).is_ok() {
+                    fids.push(Entry::DelayThunk(offset));
+                }
+            }
+        }
         // The CFG bitmap can distinguish a 16-byte aligned entry point
         // from an arbitrary address within the same 16-byte block. Align
         // code contributions now, before the layout pass packs them.
@@ -159,7 +156,6 @@ impl GuardTables {
         &mut self,
         ctx: &mut Context<E>,
         base: Address,
-        delay: &DelayImports,
         delay_text_rva: u32,
     ) {
         if ctx.args.guard_cf && ctx.symbol_addr(ctx.syms.load_config).is_none() {
@@ -174,7 +170,7 @@ impl GuardTables {
                         ctx.section(sec).addr().map(|a| a.plus(offset).rva)
                     }
                     Entry::Import(id) => ctx.symbol_addr(id).map(|a| a.rva),
-                    Entry::DelayThunk(file) => delay.loader(file.0).map(|off| delay_text_rva + off),
+                    Entry::DelayThunk(offset) => Some(delay_text_rva + offset),
                 },
             ));
 
@@ -513,11 +509,12 @@ mod tests {
     fn guard_tables() {
         let mut ctx = fixture();
         let FileKind::Import(imp) = ctx.files[1].kind else { unreachable!() };
-        let delay = DelayImports::new(&[(1, imp, false)], false);
-        let mut tables = GuardTables::collect(&mut ctx);
+        let f = crate::chunks::imports::Import::test(&mut ctx.symbols, imp, false);
+        let delay = DelayImports::new(&[f], false);
+        let mut tables = GuardTables::collect(&mut ctx, &delay);
         assert_eq!(ctx.files[0].sections[1].align, 16);
         assert_eq!(tables.size(), 24);
-        tables.finalize(&mut ctx, RDATA, &delay, 0x1010);
+        tables.finalize(&mut ctx, RDATA, 0x1010);
         let mut bytes = [0; 24];
         tables.write(&mut bytes);
         // Two live functions and a delay resolver, an IAT slot, a longjmp
@@ -532,15 +529,38 @@ mod tests {
     }
 
     #[test]
+    fn exported_alias() {
+        let mut ctx = fixture();
+        ctx.args.delay_loads.clear();
+        let thunk = ctx.symbols.lookup(b"f").unwrap();
+        ctx.symbols[thunk].origin = Origin::Import(FileId(1), true);
+        ctx.symbols[thunk].addr = Some(TEXT.plus(16));
+        let alias = ctx.symbols.intern(b"alias");
+        ctx.symbols[alias].origin = Origin::Alias(thunk);
+
+        // Two names for the same exported import thunk add one call target.
+        for id in [alias, thunk] {
+            ctx.args
+                .directives
+                .exports
+                .push(crate::cmdline::Export { symbol: Some(id), ..Default::default() });
+        }
+        let mut tables = GuardTables::collect(&mut ctx, &DelayImports::default());
+        assert_eq!(tables.size(), 24);
+        tables.finalize(&mut ctx, RDATA, 0);
+        assert_eq!(tables.rvas[FIDS], [0x1000, 0x1010, 0x1020]);
+    }
+
+    #[test]
     fn discarded_metadata() {
         let mut ctx = fixture();
         *ctx.files[0].sections[3].live.get_mut() = false;
         ctx.args.guard_ehcont = false;
         ctx.args.guard_longjmp = false;
         ctx.args.delay_loads.clear();
-        let mut tables = GuardTables::collect(&mut ctx);
+        let mut tables = GuardTables::collect(&mut ctx, &DelayImports::default());
         assert_eq!(tables.size(), 4);
-        tables.finalize(&mut ctx, RDATA, &DelayImports::default(), 0);
+        tables.finalize(&mut ctx, RDATA, 0);
         assert_eq!(ctx.lookup_addr(b"__guard_fids_count"), Some(Address::absolute(0)));
         assert_eq!(ctx.lookup_addr(b"__guard_iat_table"), Some(RDATA));
         assert_eq!(ctx.lookup_addr(b"__guard_flags"), Some(Address::absolute(0x500)));
@@ -550,9 +570,9 @@ mod tests {
     fn instrumented_input() {
         let mut ctx = fixture();
         ctx.args.guard_cf = false;
-        let mut tables = GuardTables::collect(&mut ctx);
+        let mut tables = GuardTables::collect(&mut ctx, &DelayImports::default());
         assert_eq!(tables.size(), 0);
-        tables.finalize(&mut ctx, RDATA, &DelayImports::default(), 0);
+        tables.finalize(&mut ctx, RDATA, 0);
         assert_eq!(ctx.lookup_addr(b"__guard_flags"), Some(Address::absolute(0x100)));
         assert_eq!(ctx.lookup_addr(b"__guard_fids_table"), Some(Address::absolute(0)));
     }
@@ -570,10 +590,10 @@ mod tests {
         file.sections[0].relocs =
             Box::leak(Box::new([reloc(0), reloc(0), reloc(1), reloc(3), reloc(4), reloc(5)]));
         file.sections[1].replacement = Some(SectionId::new(FileId(0), 0));
-        let mut tables = GuardTables::collect(&mut ctx);
+        let mut tables = GuardTables::collect(&mut ctx, &DelayImports::default());
         // Only live function symbols. The second function folded into the first.
         assert_eq!(tables.size(), 4);
-        tables.finalize(&mut ctx, RDATA, &DelayImports::default(), 0);
+        tables.finalize(&mut ctx, RDATA, 0);
         let mut bytes = [0; 4];
         tables.write(&mut bytes);
         assert_eq!(read_ul32(&bytes), 0x1020);

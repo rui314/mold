@@ -21,10 +21,11 @@
 use mold_common::endian::{write_il32, write_ul32, write_ul64};
 use mold_common::fatal;
 
-use crate::arch::Target;
-use crate::coff::{IMAGE_FILE_MACHINE_AMD64, ImportObject};
+use crate::arch::{Address, Target};
+use crate::coff::IMAGE_FILE_MACHINE_AMD64;
+use crate::symbol::{SymbolId, SymbolTable};
 
-use super::imports::{Dll, Tables, checked_size};
+use super::imports::{Dll, Import, Tables, checked_size};
 
 const DESCRIPTOR_SIZE: u32 = 32;
 
@@ -51,7 +52,7 @@ pub struct DelayImports {
 }
 
 impl DelayImports {
-    pub fn new(files: &[(u32, ImportObject<'static>, bool)], unload: bool) -> Self {
+    pub(super) fn new(files: &[Import], unload: bool) -> Self {
         if files.is_empty() {
             return Self::default();
         }
@@ -108,14 +109,14 @@ impl DelayImports {
         checked_size((u64::from(self.stub()) + STUB.len() as u64).next_multiple_of(16))
     }
 
-    pub fn align_thunks(&mut self) {
+    pub(super) fn align_thunks(&mut self) {
         self.tables.align_thunks = true;
     }
 
-    /// Offset of the initial call target of a delay IAT slot. CFG needs
-    /// this address when the slot is listed in .giats$y.
-    pub fn loader(&self, file: u32) -> Option<u32> {
-        self.tables.slot(file).map(|slot| 2 * slot)
+    /// Before the first call each IAT slot points to a resolver thunk.
+    /// CFG needs these targets for address-taken imports in .giats$y.
+    pub fn loaders(&self) -> impl Iterator<Item = (SymbolId, u32)> + '_ {
+        self.tables.slots().filter_map(|(slot, import)| import.iat.map(|id| (id, 2 * slot)))
     }
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
@@ -125,9 +126,15 @@ impl DelayImports {
         checked_size(u64::from(self.call_thunks()) + u64::from(self.tables.thunk_size::<E>()))
     }
 
-    pub fn address<E: Target>(&self, file: u32, thunk: bool) -> u32 {
-        let offset = self.tables.address::<E>(file, thunk);
-        if thunk { self.call_thunks() + offset } else { offset }
+    pub fn assign_addresses<E: Target>(
+        &self,
+        symbols: &mut SymbolTable,
+        data: Address,
+        text: Address,
+    ) {
+        if self.size != 0 {
+            self.tables.assign_addresses::<E>(symbols, data, text.plus(self.call_thunks()));
+        }
     }
 
     /// Both copies of the IAT contain absolute pointers to our code.
@@ -296,7 +303,7 @@ const UNWIND: &[u8] = &[1, 7, 2, 0, 7, 1, 21, 0];
 mod tests {
     use super::*;
     use crate::arch::X86_64;
-    use crate::coff::{IMPORT_CODE, IMPORT_NAME};
+    use crate::coff::{IMPORT_CODE, IMPORT_NAME, ImportObject};
     use mold_common::bytes::cstr_at;
     use mold_common::endian::{read_il32, read_ul32, read_ul64};
 
@@ -322,12 +329,12 @@ mod tests {
 
     #[test]
     fn load_thunks() {
-        let files = [
-            (2, import(b"foo.dll", b"g"), true),
-            (3, import(b"bar.dll", b"h"), false),
-            (1, import(b"foo.dll", b"f"), false),
-        ];
-        let d = DelayImports::new(&files, true);
+        let mut table = SymbolTable::new();
+        let f = Import::test(&mut table, import(b"foo.dll", b"f"), false);
+        let g = Import::test(&mut table, import(b"foo.dll", b"g"), true);
+        let h = Import::test(&mut table, import(b"bar.dll", b"h"), false);
+        let d = DelayImports::new(&[g, h, f], true);
+        d.assign_addresses::<X86_64>(&mut table, Address::default(), Address::default());
         let mut ro = vec![0xff; d.size() as usize];
         let mut data = vec![0xff; d.data_size() as usize];
         let mut text = vec![0xff; d.thunk_size::<X86_64>() as usize];
@@ -371,19 +378,22 @@ mod tests {
             (RVAS.text + off + 4).wrapping_add_signed(disp)
         };
         let stub = read_ul32(&pdata) - RVAS.text;
-        for (file, slot, desc, tail) in [(1, 0, 0, 32), (2, 8, 0, 32), (3, 24, 32, 64)] {
-            assert_eq!(d.address::<X86_64>(file, false), slot);
+        let mut loaders = d.loaders();
+        for (import, slot, desc, tail) in [(f, 0, 0, 32), (g, 8, 0, 32), (h, 24, 32, 64)] {
+            let id = import.iat.unwrap();
+            assert_eq!(table[id].addr.unwrap().offset, slot);
             let addr = read_ul64(&data[slot as usize..]);
             let leaf = (addr - RVAS.image_base) as u32 - RVAS.text;
-            assert_eq!(d.loader(file), Some(leaf));
+            assert_eq!(loaders.next(), Some((id, leaf)));
             assert_eq!(target(leaf + 3), RVAS.data + slot);
             assert_eq!(target(leaf + 8), RVAS.text + tail);
             assert_eq!(target(tail + 3), RVAS.ro + desc);
             assert_eq!(target(tail + 8), RVAS.text + stub);
         }
-        assert_eq!(d.loader(0), None);
+        assert_eq!(loaders.next(), None);
         assert_eq!(target(stub + 70), RVAS.helper);
-        assert_eq!(target(d.address::<X86_64>(2, true) + 2), RVAS.data + 8);
+        let g_id = table.lookup(b"g").unwrap();
+        assert_eq!(target(table[g_id].addr.unwrap().offset + 2), RVAS.data + 8);
         assert_eq!(read_ul32(&pdata[4..]), RVAS.text + stub + STUB.len() as u32);
         let unwind = (read_ul32(&pdata[8..]) - RVAS.ro) as usize;
         assert_eq!(&ro[unwind..unwind + 8], UNWIND);
@@ -391,7 +401,8 @@ mod tests {
 
     #[test]
     fn no_unload_table() {
-        let d = DelayImports::new(&[(1, import(b"foo.dll", b"f"), false)], false);
+        let f = Import::test(&mut SymbolTable::new(), import(b"foo.dll", b"f"), false);
+        let d = DelayImports::new(&[f], false);
         let mut ro = vec![0xff; d.size() as usize];
         d.write(&mut ro, RVAS);
         assert_eq!(read_ul32(&ro[24..]), 0);
