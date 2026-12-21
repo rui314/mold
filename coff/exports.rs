@@ -40,7 +40,7 @@ impl Exports {
         let mut order: Vec<_> = exports.iter().collect();
         order.par_sort_by_key(|e| &e.name);
         order.dedup_by_key(|e| &e.name);
-        let entries: Vec<_> = order.into_par_iter().with_min_len(256).cloned().collect();
+        let entries: Vec<_> = order.into_par_iter().cloned().collect();
 
         // Reserve explicit ordinals before assigning any automatic ones.
         let count =

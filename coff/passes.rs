@@ -369,19 +369,15 @@ fn add_directives(args: &mut Args, d: Directives) {
 
 fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
     let _t = ctx.timer("parse_directives");
-    // Deduplicate /EXPORT within contiguous groups of files. This keeps
-    // the first occurrence in input order without synchronizing workers.
+    // Drop repeated /EXPORT directives within each job. The first
+    // occurrence in input order survives regardless of job boundaries.
     let directives: Vec<_> = ctx.files[first..]
-        .par_chunks_mut(256)
-        .flat_map_iter(|files| {
-            let mut seen = HashSet::new();
-            files.iter_mut().filter_map(move |f| {
-                if !f.alive || f.directives.is_empty() {
-                    return None;
-                }
-                let data = std::mem::take(&mut f.directives);
-                Some(cmdline::parse_directives(data, &f.input.to_string(), &mut seen))
-            })
+        .par_iter_mut()
+        .with_min_len(256)
+        .filter(|f| f.alive && !f.directives.is_empty())
+        .map_init(HashSet::new, |seen, f| {
+            let data = std::mem::take(&mut f.directives);
+            cmdline::parse_directives(data, &f.input.to_string(), seen)
         })
         .collect();
     for d in directives {
@@ -473,7 +469,7 @@ impl Resolution {
         // Look them up in parallel, then insert only the missing names.
         let first = self.exports.len();
         let added = &args.exports[first..];
-        self.exports.par_extend(added.par_iter().with_min_len(256).map(|e| {
+        self.exports.par_extend(added.par_iter().map(|e| {
             if e.forward_to.is_some() { None } else { ctx.symbols.lookup(e.target.as_bytes()) }
         }));
         for (e, id) in added.iter().zip(&mut self.exports[first..]) {
