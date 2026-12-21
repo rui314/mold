@@ -76,3 +76,20 @@ printf 'l_.str.1\nlc2\n' > $t/order6
 $CC --ld-path=$mold -o $t/exe6 $t/s.o -Wl,-order_file,$t/order6
 otool -X -v -s __TEXT __cstring $t/exe6 | head -1 | grep -q 'second$'
 [ "$(otool -X -s __TEXT __const $t/exe6 | head -1 | awk '{ print $2 + 0 }')" = 2 ]
+
+# A parallel sort must keep all unlisted subsections in input order.
+python3 - <<'PY' | $CC -o $t/items.o -c -xassembler -
+print('.subsections_via_symbols')
+print('.section __DATA,__items')
+for i in range(12000):
+    print(f'_item{i}: .long {i}')
+PY
+printf '_item11999\n_item6000\n' > $t/order7
+$CC --ld-path=$mold -dynamiclib -o $t/items.dylib $t/items.o -Wl,-order_file,$t/order7
+python3 - "$t/items.dylib" <<'PY'
+import macho, struct, sys
+
+m = macho.MachO(sys.argv[1])
+items = struct.unpack('<12000I', m.contents(m.section('__items')))
+assert items == (11999, 6000, *range(6000), *range(6001, 11999))
+PY

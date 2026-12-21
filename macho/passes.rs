@@ -3648,7 +3648,7 @@ pub fn sort_section_members<E: Target>(ctx: &mut Context<E>) {
     // input order behind them. A stable sort by rank does both.
     if let Some(ranks) = order_file_ranks(ctx) {
         for osec in &mut ctx.output_sections {
-            osec.members.sort_by_key(|&id| ranks[id as usize]);
+            osec.members.par_sort_by_key(|&id| ranks[id as usize]);
         }
     }
 
@@ -3675,7 +3675,7 @@ pub fn sort_section_members<E: Target>(ctx: &mut Context<E>) {
     }
     if any {
         for osec in &mut ctx.output_sections {
-            osec.members.sort_by_key(|&id| cold[id as usize]);
+            osec.members.par_sort_by_key(|&id| cold[id as usize]);
         }
     }
 }
@@ -3713,7 +3713,8 @@ fn order_file_ranks<E: Target>(ctx: &Context<E>) -> Option<Vec<u64>> {
     // Several symbols can name the same subsection, and one line
     // can match local symbols in several objects. The earliest line
     // wins, but every matching line counts for -order_file_statistics.
-    let ranks: Vec<_> = (0..ctx.isecs.len()).map(|_| AtomicU64::new(u64::MAX)).collect();
+    let ranks: Vec<_> =
+        (0..ctx.isecs.len()).into_par_iter().map(|_| AtomicU64::new(u64::MAX)).collect();
     let found = ctx
         .args
         .order_file_statistics
