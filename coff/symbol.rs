@@ -73,7 +73,11 @@ pub enum Kind {
     Absolute(u32),
     Import(bool),
     Bitcode,
-    ComdatBitcode,
+    /// With the Microsoft ABI a vftable can be either the COMDAT
+    /// itself or an alias into a larger COMDAT containing RTTI.
+    ComdatBitcode {
+        alias: bool,
+    },
     WeakBitcode,
 }
 
@@ -85,7 +89,7 @@ impl Kind {
     /// Several bitcode files may supply a copy. A regular definition
     /// overrides a weak one but conflicts with a COMDAT.
     pub fn is_coalescible_bitcode(self) -> bool {
-        matches!(self, Self::WeakBitcode | Self::ComdatBitcode)
+        matches!(self, Self::WeakBitcode | Self::ComdatBitcode { .. })
     }
 }
 

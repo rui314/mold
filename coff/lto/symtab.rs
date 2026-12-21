@@ -88,6 +88,7 @@ pub(super) fn read(data: &'static [u8]) -> Option<(&'static [u8], Module)> {
     const UNDEFINED: u32 = 1 << 3;
     const WEAK: u32 = 1 << 4;
     const COMMON: u32 = 1 << 5;
+    const INDIRECT: u32 = 1 << 6;
     const GLOBAL: u32 = 1 << 10;
     const FORMAT_SPECIFIC: u32 = 1 << 11;
     let mut symbols = Vec::with_capacity(count);
@@ -114,7 +115,7 @@ pub(super) fn read(data: &'static [u8]) -> Option<(&'static [u8], Module)> {
             Kind::Common(size)
         } else if read_ul32(&rec[16..]) != u32::MAX {
             // A COMDAT can have either strong or weak IR linkage.
-            Kind::ComdatBitcode
+            Kind::ComdatBitcode { alias: flags & INDIRECT != 0 }
         } else if flags & WEAK != 0 {
             Kind::WeakBitcode
         } else {
@@ -194,9 +195,10 @@ mod tests {
             let first_symbol = 20 + 76;
             data[first_symbol + 16..first_symbol + 20].fill(0);
             data[first_symbol + 40..first_symbol + 44].fill(0);
+            data[first_symbol + 20] |= 1 << 6; // FB_indirect
             let (_, module) = read(data.leak()).unwrap();
-            assert_eq!(module.symbols[0].kind, Kind::ComdatBitcode);
-            assert_eq!(module.symbols[1].kind, Kind::ComdatBitcode);
+            assert_eq!(module.symbols[0].kind, Kind::ComdatBitcode { alias: true });
+            assert_eq!(module.symbols[1].kind, Kind::ComdatBitcode { alias: false });
         }
     }
 

@@ -107,10 +107,22 @@ impl Lto {
             if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (g.kind, other)
                 && matches!(
                     k,
-                    Kind::Bitcode | Kind::ComdatBitcode | Kind::Defined(..) | Kind::Absolute(_)
+                    Kind::Bitcode
+                        | Kind::ComdatBitcode { .. }
+                        | Kind::Defined(..)
+                        | Kind::Absolute(_)
                 )
             {
                 sym.report_duplicate(&ctx.files[j], &ctx.files[i]);
+            }
+            // /GR puts RTTI before the vftable and makes its symbol
+            // an alias, whereas /GR- defines the table directly. If
+            // ThinLTO internalizes the alias, another module can still
+            // reference it, forcing a second compilation of every input.
+            if let (Kind::ComdatBitcode { alias: a }, Kind::ComdatBitcode { alias: b }) =
+                (g.kind, other)
+            {
+                return (a != b).then_some(g.id);
             }
             (g.kind.is_coalescible_bitcode() && !other.is_coalescible_bitcode()).then_some(g.id)
         };
