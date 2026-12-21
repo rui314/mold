@@ -256,7 +256,12 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
             // extract the member defining the alias as well.
             let target = ctx.try_canonical(other)?;
             match ctx.symbols[target].origin {
-                Origin::Section(..) | Origin::Common | Origin::Bitcode => Some((id, other)),
+                // An alias of an imported function needs a pointer to
+                // its thunk when no import record defines __imp_f.
+                Origin::Section(..)
+                | Origin::Common
+                | Origin::Bitcode
+                | Origin::Import(_, true) => Some((id, other)),
                 _ => None,
             }
         })
