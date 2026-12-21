@@ -194,7 +194,7 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) -> u64 {
     }
     mold_common::error::checkpoint();
     let t = ctx.timer("r-write");
-    output_file::write(&ctx.args.output, &buf);
+    output_file::OutputFile::open(&ctx.args.output, 0o644, buf.len()).write(&buf);
     drop(t);
     buf.len() as u64
 }

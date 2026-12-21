@@ -300,16 +300,9 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     crate::mapfile::print_map(&ctx);
     crate::mapfile::write_sdk_imports(&ctx);
 
-    // Write the output. The file is created up front, executable, and
-    // each range of the buffer is queued to `out` the moment it is
-    // final, so the file is written from background threads while the
-    // rest is produced: everything between the header and the symbol
-    // table after the copy and its fix-ups, the symbol and string
-    // tables after copy_symtab, the header after the UUID, the
-    // signature last. finish() waits for the last one.
     let t_copy = ctx.timer("copy");
     let mut buf = vec![0; output_file::buffer_len(&ctx.args.output, ctx.output_size)];
-    let out = output_file::OutputFile::open(&ctx.args.output, 0o777, buf.as_ptr(), buf.len());
+    let out = output_file::OutputFile::open(&ctx.args.output, 0o777, buf.len());
 
     // Copy input sections to the output file and apply relocations.
     copy_chunks(&ctx, &mut buf);
@@ -333,33 +326,25 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     }
     timed!("apply_optimization_hints", E::apply_optimization_hints(&ctx, &mut buf));
 
-    let hdr_end = ctx.mach_header.hdr.size as usize;
+    timed!("copy_symtab", chunks::symtab::copy_symtab(&ctx, &mut buf));
+    chunks::write_mach_header(&ctx, &mut buf);
+
     let sig_start = if ctx.chunks.contains(&ChunkId::CodeSignature) {
         ctx.code_signature.hdr.fileoff as usize
     } else {
         buf.len()
     };
-    let symtab_start = (ctx.symtab.hdr.fileoff as usize).min(ctx.strtab.hdr.fileoff as usize);
-
-    // Nothing below writes between the header and the symbol table.
-    out.queue(hdr_end, symtab_start - hdr_end);
-    timed!("copy_symtab", chunks::symtab::copy_symtab(&ctx, &mut buf));
-    out.queue(symtab_start, sig_start - symtab_start);
-    chunks::write_mach_header(&ctx, &mut buf);
-
     let hashes = passes::write_build_id(&ctx, &mut buf, sig_start);
-    out.queue(0, hdr_end);
 
     if ctx.args.adhoc_codesign {
         timed!("write_code_signature", chunks::code_signature::write(&ctx, &mut buf, &hashes));
     }
-    out.queue(sig_start, buf.len() - sig_start);
     mold_common::error::checkpoint();
     // The traces name the output by its UUID; one that can't be written
     // fails the link, which leaves no output.
     crate::mapfile::write_trace_files(&ctx);
     mold_common::error::checkpoint();
-    timed!("close_file", out.close());
+    timed!("write_file", out.write(&buf));
     drop(t_copy);
     drop(t_all);
     finish(&ctx);
