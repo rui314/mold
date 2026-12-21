@@ -1,0 +1,246 @@
+//! File lookup and staging. An archive member is an independent parse
+//! job. Its place on the command line and its position in the archive
+//! determine its priority even if the jobs finish out of order.
+
+use std::path::{Path, PathBuf};
+
+use hashbrown::HashSet;
+use mold_common::archive_file;
+use mold_common::bytes::display;
+use mold_common::fatal;
+use mold_common::mapped_file::MappedFile;
+use mold_common::mem::leak_bytes;
+use rayon::prelude::*;
+
+use crate::arch::Target;
+use crate::cmdline::Args;
+use crate::coff::{FileType, get_file_type};
+use crate::context::Context;
+use crate::input_files::{FileKind, Input, InputFile};
+use crate::lto;
+use crate::symbol::{Kind, Origin};
+
+fn library_name(path: &Path) -> PathBuf {
+    if path.extension().is_none() { path.with_extension("lib") } else { path.to_owned() }
+}
+
+fn find_file(args: &Args, path: &Path) -> PathBuf {
+    if path.is_file() {
+        return path.to_owned();
+    }
+    for dir in &args.libpaths {
+        let candidate = dir.join(path);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    // A Windows SDK mounted on a case-sensitive file system may spell
+    // a library name differently from the /defaultlib that names it.
+    #[cfg(not(windows))]
+    if let Some(name) = path.file_name() {
+        for dir in std::iter::once(Path::new(".")).chain(args.libpaths.iter().map(PathBuf::as_path))
+        {
+            if let Some(parent) = dir.join(path).parent()
+                && let Ok(entries) = std::fs::read_dir(parent)
+                && let Some(entry) =
+                    entries.flatten().find(|e| e.file_name().eq_ignore_ascii_case(name))
+            {
+                return entry.path();
+            }
+        }
+    }
+    fatal!("cannot open {}", path.display());
+}
+
+fn open(args: &Args, path: &Path, default: bool) -> &'static MappedFile {
+    let file = if default || path.extension().is_none() && !path.is_file() {
+        find_file(args, &library_name(path))
+    } else {
+        find_file(args, path)
+    };
+    MappedFile::must_open(file)
+}
+
+/// Keep library lookup separate from the parallel parsing pass. The
+/// order in which we visit default libraries affects symbol resolution.
+#[derive(Default)]
+pub struct Reader {
+    seen: HashSet<PathBuf>,
+    requested: HashSet<String>,
+    default_index: usize,
+}
+
+impl Reader {
+    pub fn read_inputs<E: Target>(&mut self, ctx: &mut Context<E>) {
+        let paths = std::mem::take(&mut ctx.args.inputs);
+        self.read(ctx, paths, false);
+    }
+
+    pub fn read_defaults<E: Target>(&mut self, ctx: &mut Context<E>) -> bool {
+        let dirs = &ctx.args.directives;
+        if dirs.no_default_libs || dirs.default_libs.len() == self.default_index {
+            return false;
+        }
+        let mut paths = vec![];
+        for name in &dirs.default_libs[self.default_index..] {
+            let path = library_name(Path::new(name));
+            let key = path.to_string_lossy().to_ascii_lowercase();
+            if !self.requested.insert(key)
+                || dirs.excluded_libs.iter().any(|s| {
+                    let excluded = library_name(Path::new(s));
+                    excluded.as_os_str().eq_ignore_ascii_case(&path)
+                        || excluded.file_name().is_some_and(|e| {
+                            path.file_name().is_some_and(|p| p.eq_ignore_ascii_case(e))
+                        })
+                })
+            {
+                continue;
+            }
+            paths.push(path);
+        }
+        self.default_index = dirs.default_libs.len();
+        let len = ctx.files.len();
+        self.read(ctx, paths, true);
+        ctx.files.len() != len
+    }
+
+    fn read<E: Target>(&mut self, ctx: &mut Context<E>, paths: Vec<PathBuf>, default: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        let _t = ctx.timers.start("read_input_files");
+        let mut opened: Vec<_> = paths.par_iter().map(|p| open(&ctx.args, p, default)).collect();
+        opened.retain(|mf| {
+            if !matches!(get_file_type(mf.data()), FileType::Archive | FileType::ThinArchive) {
+                return true;
+            }
+            let path = mold_common::path::clean_path(&mf.name);
+            #[cfg(windows)]
+            let path = {
+                let mut p = path;
+                p.as_mut_os_str().make_ascii_lowercase();
+                p
+            };
+            self.seen.insert(path)
+        });
+
+        let batches: Vec<_> = opened
+            .par_iter()
+            .map(|&mf| {
+                let name = mf.name.as_os_str().as_encoded_bytes();
+                let data = mf.data();
+                let whole = ctx.args.whole_archive
+                    || ctx.args.whole_archive_files.iter().any(|p| {
+                        p.as_os_str().eq_ignore_ascii_case(mf.name.as_os_str())
+                            || p.file_name().is_some_and(|f| {
+                                mf.name.file_name().is_some_and(|n| f.eq_ignore_ascii_case(n))
+                            })
+                    });
+                match get_file_type(data) {
+                    FileType::Archive => archive_file::members(&mf.name, data)
+                        .filter(|member| {
+                            !matches!(
+                                member.name,
+                                b"lib.rmeta" | b"lib.rmeta-link" | b"/<ECSYMBOLS>/"
+                            )
+                        })
+                        .map(|member| {
+                            (
+                                Input { name: member.name, archive: Some(name), data: member.data },
+                                whole,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                    FileType::ThinArchive => archive_file::read_archive_members(Path::new(""), mf)
+                        .map(|child| {
+                            (
+                                Input {
+                                    name: child.name.as_os_str().as_encoded_bytes(),
+                                    archive: Some(name),
+                                    data: child.data(),
+                                },
+                                whole,
+                            )
+                        })
+                        .collect(),
+                    _ => vec![(Input { name, archive: None, data }, true)],
+                }
+            })
+            .collect();
+
+        let first = ctx.files.len();
+        // Flat-map the small lists serially so an indexed parallel
+        // iterator can write the files directly in their final order.
+        let jobs: Vec<_> = batches.into_iter().flatten().collect();
+        let batch: Vec<_> = jobs
+            .into_par_iter()
+            .map(|(input, whole)| {
+                InputFile::parse::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
+            })
+            .collect();
+        ctx.files.extend(batch);
+        let _t = ctx.timers.start("gather_symbols");
+        ctx.symbols.gather(&mut ctx.files, first);
+    }
+}
+
+/// Optimize only selected bitcode. References from native code and
+/// command-line roots must remain externally visible to the linker.
+pub fn compile_bitcode<E: Target>(ctx: &mut Context<E>) -> bool {
+    let modules: Vec<_> = ctx
+        .files
+        .iter()
+        .filter(|file| file.alive && matches!(file.kind, FileKind::Bitcode))
+        .map(|f| (f.input.to_string(), f.input.data))
+        .collect();
+    if modules.is_empty() {
+        return false;
+    }
+    let _t = ctx.timers.start("lto");
+    let inputs: Vec<_> = modules.iter().map(|(name, data)| (name.as_str(), *data)).collect();
+    let mut preserve = HashSet::new();
+    for &id in &ctx.roots {
+        preserve.insert(ctx.symbols[ctx.canonical(id)].name);
+    }
+    for file in &ctx.files {
+        if !file.alive {
+            continue;
+        }
+        for g in &file.globals {
+            if let Some(name) = g.name.strip_prefix(b"__imp_") {
+                preserve.insert(name);
+            }
+            if !matches!(file.kind, FileKind::Bitcode)
+                && matches!(g.kind, Kind::Undefined | Kind::Weak(..) | Kind::Common(_))
+            {
+                let sym = &ctx.symbols[ctx.canonical(g.id)];
+                if matches!(sym.origin, Origin::Bitcode | Origin::Common(_)) {
+                    preserve.insert(sym.name);
+                }
+            }
+        }
+    }
+    let mut preserve: Vec<_> = preserve.into_iter().collect();
+    preserve.sort_unstable();
+    let objs = lto::compile(&inputs, &preserve, &ctx.args).unwrap_or_else(|e| fatal!("{e}"));
+    for file in &mut ctx.files {
+        if file.alive && matches!(file.kind, FileKind::Bitcode) {
+            file.alive = false;
+            file.replaced = true;
+        }
+    }
+    let first = ctx.files.len();
+    for (i, obj) in objs.into_iter().enumerate() {
+        let name = leak_bytes(format!("lto.{i}.obj").into_bytes());
+        let input = Input { name, archive: None, data: leak_bytes(obj) };
+        if !matches!(get_file_type(input.data), FileType::Object) {
+            fatal!("{}: LTO did not produce a COFF object", display(name));
+        }
+        let file =
+            InputFile::parse::<E>(input, true).unwrap_or_else(|err| fatal!("{input}: {err}"));
+        ctx.files.push(file);
+    }
+    ctx.symbols.gather(&mut ctx.files, first);
+    true
+}

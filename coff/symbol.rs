@@ -1,0 +1,262 @@
+//! The global symbol table. While parsing, each file records definitions
+//! and references in input order. Gather partitions these names by hash.
+//! One worker then owns each partition, including all definitions of the
+//! same symbol, both for interning and for choosing a prevailing definition.
+
+use std::ops::{Index, IndexMut};
+
+use hashbrown::HashTable;
+use mold_common::mem::leak_bytes;
+use rayon::prelude::*;
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::arch::Address;
+use crate::input_files::{FileId, InputFile};
+use crate::input_sections::SectionId;
+
+const SHARDS: usize = 256;
+
+/// The low bits identify the shard. The other bits index its symbols.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
+pub struct SymbolId(u32);
+
+impl SymbolId {
+    pub const LOCAL: Self = Self(u32::MAX);
+    pub const AUX: Self = Self(u32::MAX - 1);
+
+    fn new(shard: usize, index: usize) -> Self {
+        assert!(index < u32::MAX as usize / SHARDS);
+        Self((index * SHARDS + shard) as u32)
+    }
+
+    fn shard(self) -> usize {
+        self.0 as usize % SHARDS
+    }
+
+    fn index(self) -> usize {
+        self.0 as usize / SHARDS
+    }
+
+    pub fn is_global(self) -> bool {
+        self.0 < Self::AUX.0
+    }
+}
+
+/// What a particular file says about a name, before symbol resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Undefined,
+    /// COFF weak external, with the index of the fallback and the search type.
+    Weak(u32, u32),
+    Optional,
+    Defined(u32, u32),
+    Common(u32),
+    Absolute(u32),
+    Import(bool),
+    Bitcode,
+    WeakBitcode,
+}
+
+impl Kind {
+    pub fn is_definition(self) -> bool {
+        !matches!(self, Self::Undefined | Self::Weak(..) | Self::Optional)
+    }
+}
+
+pub struct Global {
+    pub name: &'static [u8],
+    pub raw: u32,
+    pub id: SymbolId,
+    pub kind: Kind,
+}
+
+impl Global {
+    pub fn new(name: &'static [u8], raw: u32, kind: Kind) -> Self {
+        Self { name, raw, id: SymbolId::AUX, kind }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Definition {
+    pub file: FileId,
+    pub index: u32,
+}
+
+impl Definition {
+    pub fn kind(self, files: &[InputFile]) -> Kind {
+        files[self.file.index()].globals[self.index as usize].kind
+    }
+}
+
+/// What a global name resolves to. A weak external may point to another
+/// global or to a local symbol in the file that supplied the fallback.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    Undefined,
+    Section(SectionId, u32),
+    Absolute(u32),
+    Common(u32),
+    Import(FileId, bool),
+    Bitcode,
+    Alias(SymbolId),
+    LocalImport(SymbolId),
+    ImageBase,
+}
+
+pub struct Symbol {
+    pub name: &'static [u8],
+    pub owner: Option<Definition>,
+    pub origin: Origin,
+    pub addr: Option<Address>,
+}
+
+#[derive(Default)]
+struct Shard {
+    table: HashTable<SymbolId>,
+    symbols: Vec<Symbol>,
+    definitions: Vec<(SymbolId, Definition)>,
+}
+
+impl Shard {
+    fn intern(&mut self, hash: u64, name: &'static [u8]) -> SymbolId {
+        let entry = self.table.entry(
+            hash,
+            |id| self.symbols[id.index()].name == name,
+            |id| xxh3_64(self.symbols[id.index()].name),
+        );
+        *entry
+            .or_insert_with(|| {
+                let id = SymbolId::new(hash as usize % SHARDS, self.symbols.len());
+                self.symbols.push(Symbol {
+                    name,
+                    owner: None,
+                    origin: Origin::Undefined,
+                    addr: None,
+                });
+                id
+            })
+            .get()
+    }
+}
+
+pub struct SymbolTable {
+    shards: Vec<Shard>,
+}
+
+struct Slot<'a> {
+    hash: u64,
+    global: &'a mut Global,
+    def: Definition,
+}
+
+impl SymbolTable {
+    pub fn new() -> Self {
+        Self { shards: (0..SHARDS).map(|_| Shard::default()).collect() }
+    }
+
+    pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
+        let hash = xxh3_64(name);
+        let shard = &self.shards[hash as usize % SHARDS];
+        shard.table.find(hash, |id| shard.symbols[id.index()].name == name).copied()
+    }
+
+    pub fn intern(&mut self, name: &[u8]) -> SymbolId {
+        if let Some(id) = self.lookup(name) {
+            return id;
+        }
+        let hash = xxh3_64(name);
+        self.shards[hash as usize % SHARDS].intern(hash, leak_bytes(name.to_vec()))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (SymbolId, &Symbol)> {
+        self.shards.iter().enumerate().flat_map(|(s, shard)| {
+            shard.symbols.iter().enumerate().map(move |(i, sym)| (SymbolId::new(s, i), sym))
+        })
+    }
+
+    /// Add a batch of files without changing any previously assigned id.
+    /// Transposition moves only Vec headers. No lock or atomic
+    /// operation is needed per symbol.
+    pub fn gather(&mut self, files: &mut [InputFile], first: usize) {
+        let files = &mut files[first..];
+        if files.is_empty() {
+            return;
+        }
+        let chunk = files.len().div_ceil(rayon::current_num_threads() * 4).max(1);
+        let batches: Vec<_> = files
+            .par_chunks_mut(chunk)
+            .enumerate()
+            .map(|(n, chunk_files)| {
+                let mut bins: Vec<Vec<Slot>> = (0..SHARDS).map(|_| Vec::new()).collect();
+                for (i, file) in chunk_files.iter_mut().enumerate() {
+                    let file_id = FileId((first + n * chunk + i) as u32);
+                    for (j, global) in file.globals.iter_mut().enumerate() {
+                        let hash = xxh3_64(global.name);
+                        let def = Definition { file: file_id, index: j as u32 };
+                        bins[hash as usize % SHARDS].push(Slot { hash, global, def });
+                    }
+                }
+                bins
+            })
+            .collect();
+
+        let mut bins: Vec<_> = (0..SHARDS).map(|_| Vec::with_capacity(batches.len())).collect();
+        for batch in batches {
+            for (dest, src) in bins.iter_mut().zip(batch) {
+                dest.push(src);
+            }
+        }
+        self.shards.par_iter_mut().zip(bins).for_each(|(shard, bins)| {
+            for slot in bins.into_iter().flatten() {
+                let sym = slot.global;
+                sym.id = shard.intern(slot.hash, sym.name);
+                if sym.kind.is_definition() || matches!(sym.kind, Kind::Weak(..)) {
+                    shard.definitions.push((sym.id, slot.def));
+                }
+            }
+        });
+        files.par_iter_mut().filter(|f| !f.symbols.is_empty()).for_each(|file| {
+            for sym in &file.globals {
+                file.symbols[sym.raw as usize] = sym.id;
+            }
+        });
+    }
+
+    /// Ranking is local to a name. In particular there is no dependence on
+    /// which worker happened to finish parsing a file first.
+    pub fn resolve(&mut self, select: impl Fn(&mut Symbol, Definition) + Sync) {
+        self.shards.par_iter_mut().for_each(|shard| {
+            for sym in &mut shard.symbols {
+                sym.owner = None;
+                sym.origin = Origin::Undefined;
+            }
+            for &(id, def) in &shard.definitions {
+                select(&mut shard.symbols[id.index()], def);
+            }
+        });
+    }
+
+    pub fn update(&mut self, f: impl Fn(&mut Symbol) + Sync) {
+        self.shards.par_iter_mut().for_each(|shard| {
+            for sym in &mut shard.symbols {
+                f(sym);
+            }
+        });
+    }
+}
+
+impl Index<SymbolId> for SymbolTable {
+    type Output = Symbol;
+
+    #[inline]
+    fn index(&self, id: SymbolId) -> &Symbol {
+        &self.shards[id.shard()].symbols[id.index()]
+    }
+}
+
+impl IndexMut<SymbolId> for SymbolTable {
+    #[inline]
+    fn index_mut(&mut self, id: SymbolId) -> &mut Symbol {
+        &mut self.shards[id.shard()].symbols[id.index()]
+    }
+}

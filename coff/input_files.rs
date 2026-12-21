@@ -1,0 +1,195 @@
+//! Input files. Reading a symbol table and extracting a member are
+//! distinct steps. We can read all the symbol tables in parallel, even
+//! for a link in which very few archive members are ultimately used.
+
+use std::fmt;
+
+use mold_common::bytes::display;
+use mold_common::mem::leak_bytes;
+
+use crate::arch::Target;
+use crate::coff::*;
+use crate::input_sections::InputSection;
+use crate::lto;
+use crate::symbol::{Global, Kind, SymbolId};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct FileId(pub u32);
+
+impl FileId {
+    #[inline]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Input {
+    pub name: &'static [u8],
+    pub archive: Option<&'static [u8]>,
+    pub data: &'static [u8],
+}
+
+impl fmt::Display for Input {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(archive) = self.archive {
+            write!(f, "{}({})", display(archive), display(self.name))
+        } else {
+            write!(f, "{}", display(self.name))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum FileKind {
+    Object(CoffObject<'static>),
+    Import(ImportObject<'static>),
+    Bitcode,
+    Resource,
+    ResourceObject(CoffObject<'static>),
+}
+
+pub struct InputFile {
+    pub input: Input,
+    pub kind: FileKind,
+    pub alive: bool,
+    pub features: u32,
+    /// LTO replaces a group of bitcode files with native objects.
+    pub replaced: bool,
+    pub directives: &'static [u8],
+    pub globals: Vec<Global>,
+    /// Indexed by the original COFF symbol number, including aux slots.
+    /// Local symbols stay in the input file.
+    pub symbols: Vec<SymbolId>,
+    pub sections: Vec<InputSection>,
+}
+
+impl InputFile {
+    pub fn parse<E: Target>(input: Input, whole_archive: bool) -> Result<Self, String> {
+        let mut file = Self {
+            input,
+            kind: FileKind::Resource,
+            alive: input.archive.is_none() || whole_archive,
+            replaced: false,
+            features: 0,
+            directives: &[],
+            globals: vec![],
+            symbols: vec![],
+            sections: vec![],
+        };
+
+        match get_file_type(input.data) {
+            FileType::Object => {
+                let obj = CoffObject::parse(input.data)?;
+                check_machine::<E>(obj.machine)?;
+                if obj.sections.iter().any(|s| &s.name == b".rsrc$01")
+                    && obj
+                        .sections
+                        .iter()
+                        .all(|s| s.name.starts_with(b".rsrc$") || s.name.starts_with(b".debug"))
+                {
+                    file.kind = FileKind::ResourceObject(obj);
+                    return Ok(file);
+                }
+
+                file.kind = FileKind::Object(obj);
+                for hdr in obj.sections {
+                    if &hdr.name == b".drectve" {
+                        file.directives = obj.section_data(hdr)?;
+                    }
+                }
+                file.read_symbols(obj)?;
+            }
+            FileType::Import => {
+                let imp = ImportObject::parse(input.data)?;
+                check_machine::<E>(imp.machine)?;
+                file.kind = FileKind::Import(imp);
+                let name = leak_bytes([b"__imp_".as_slice(), imp.name].concat());
+                file.globals.push(Global::new(name, 0, Kind::Import(false)));
+                if matches!(imp.ty, IMPORT_CODE | IMPORT_CONST) {
+                    file.globals.push(Global::new(
+                        imp.name,
+                        1,
+                        Kind::Import(imp.ty == IMPORT_CODE),
+                    ));
+                }
+            }
+            FileType::Bitcode => {
+                let module = lto::parse(&input.to_string(), input.data)?;
+                file.kind = FileKind::Bitcode;
+                file.directives = module.directives;
+                for (i, sym) in module.symbols.into_iter().enumerate() {
+                    let kind = match sym.kind {
+                        lto::Kind::Defined => Kind::Bitcode,
+                        lto::Kind::Weak => Kind::WeakBitcode,
+                        lto::Kind::Common(size) => Kind::Common(size),
+                        lto::Kind::Undefined => Kind::Undefined,
+                        lto::Kind::WeakUndefined => Kind::Optional,
+                    };
+                    file.globals.push(Global::new(sym.name, i as u32, kind));
+                }
+            }
+            FileType::Resource => (),
+            _ => return Err("unknown file type (expected a COFF object or archive)".into()),
+        }
+        Ok(file)
+    }
+
+    fn read_symbols(&mut self, obj: CoffObject<'static>) -> Result<(), String> {
+        self.symbols = vec![SymbolId::AUX; obj.symbols.len()];
+        for (i, sym) in obj.symbols.iter() {
+            let section = sym.section_number();
+            if section > 0 && section as usize > obj.sections.len() {
+                return Err(format!("invalid section number {section} for symbol {i}"));
+            }
+            self.symbols[i] = SymbolId::LOCAL;
+            if section == IMAGE_SYM_ABSOLUTE {
+                match sym.name()? {
+                    b"@feat.00" => {
+                        self.features = sym.value();
+                        continue;
+                    }
+                    b"@comp.id" => continue,
+                    _ => (),
+                }
+            }
+            let kind = match sym.storage_class() {
+                IMAGE_SYM_CLASS_EXTERNAL => match section {
+                    IMAGE_SYM_UNDEFINED if sym.value() == 0 => Kind::Undefined,
+                    IMAGE_SYM_UNDEFINED => Kind::Common(sym.value()),
+                    IMAGE_SYM_ABSOLUTE => Kind::Absolute(sym.value()),
+                    n if n > 0 => Kind::Defined(n as u32 - 1, sym.value()),
+                    _ => {
+                        return Err(format!(
+                            "invalid section number {section} for external symbol {i}"
+                        ));
+                    }
+                },
+                IMAGE_SYM_CLASS_WEAK_EXTERNAL => {
+                    let aux = sym
+                        .weak_external()
+                        .ok_or_else(|| format!("missing weak external record for symbol {i}"))?;
+                    if aux.tag_index as usize >= obj.symbols.len() {
+                        return Err(format!("invalid weak external target for symbol {i}"));
+                    }
+                    Kind::Weak(aux.tag_index, aux.characteristics)
+                }
+                _ => continue,
+            };
+            self.globals.push(Global::new(sym.name()?, i as u32, kind));
+        }
+        Ok(())
+    }
+
+    pub fn object(&self) -> Option<CoffObject<'static>> {
+        if let FileKind::Object(obj) = self.kind { Some(obj) } else { None }
+    }
+}
+
+fn check_machine<E: Target>(machine: u16) -> Result<(), String> {
+    // OLDNAMES.lib and the CRT contain machine-independent alias objects.
+    if machine == E::MACHINE || machine == IMAGE_FILE_MACHINE_UNKNOWN {
+        return Ok(());
+    }
+    Err(format!("incompatible machine type {machine:#x}, expected {:#x}", E::MACHINE))
+}
