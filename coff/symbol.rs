@@ -17,6 +17,12 @@ use crate::input_sections::SectionId;
 
 const SHARDS: usize = 256;
 
+// All hashes in a shard have the same low bits. Fold in higher bits for
+// hashbrown's bucket index while retaining the top bits for its lookup tag.
+fn table_hash(hash: u64) -> u64 {
+    hash ^ (hash >> SHARDS.trailing_zeros())
+}
+
 /// The low bits identify the shard. The other bits index its symbols.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct SymbolId(u32);
@@ -122,9 +128,9 @@ struct Shard {
 impl Shard {
     fn intern(&mut self, hash: u64, name: &'static [u8]) -> SymbolId {
         let entry = self.table.entry(
-            hash,
+            table_hash(hash),
             |id| self.symbols[id.index()].name == name,
-            |id| xxh3_64(self.symbols[id.index()].name),
+            |id| table_hash(xxh3_64(self.symbols[id.index()].name)),
         );
         *entry
             .or_insert_with(|| {
@@ -160,7 +166,7 @@ impl SymbolTable {
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
         let hash = xxh3_64(name);
         let shard = &self.shards[hash as usize % SHARDS];
-        shard.table.find(hash, |id| shard.symbols[id.index()].name == name).copied()
+        shard.table.find(table_hash(hash), |id| shard.symbols[id.index()].name == name).copied()
     }
 
     pub fn intern(&mut self, name: &[u8]) -> SymbolId {
@@ -261,5 +267,33 @@ impl IndexMut<SymbolId> for SymbolTable {
     #[inline]
     fn index_mut(&mut self, id: SymbolId) -> &mut Symbol {
         &mut self.shards[id.shard()].symbols[id.index()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shard_hash_distributes_buckets_and_lookup_tags() {
+        // Within a shard, every name would probe the same first bucket
+        // in a table of this size if we used the original hash verbatim.
+        for shard in 0..SHARDS as u64 {
+            let mut buckets = [false; SHARDS];
+            for i in 0..SHARDS as u64 {
+                let hash = table_hash(i * SHARDS as u64 + shard);
+                buckets[hash as usize % SHARDS] = true;
+            }
+            assert!(buckets.into_iter().all(|used| used));
+
+            // hashbrown uses the top seven bits of a usize as a tag.
+            let shift = usize::BITS - 7;
+            let mut tags = [false; 128];
+            for i in 0..128 {
+                let hash = table_hash((i << shift) | shard);
+                tags[(hash as usize) >> shift] = true;
+            }
+            assert!(tags.into_iter().all(|used| used));
+        }
     }
 }
