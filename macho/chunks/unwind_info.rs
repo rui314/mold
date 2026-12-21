@@ -157,7 +157,9 @@ fn func_addr<E: Target>(ctx: &Context<E>, rec: &UnwindRecord) -> u64 {
 /// functions and those of the code with no unwind information (see
 /// bare_code_records).
 fn table_records<E: Target>(ctx: &Context<E>) -> Vec<UnwindRecord> {
-    let mut records: Vec<UnwindRecord> = ctx
+    // Concatenate the runs once, in parallel. Keep bare records after
+    // the input records for the stable sort below.
+    let parts = ctx
         .unwind_records
         .par_iter()
         .filter(|rec| {
@@ -165,8 +167,10 @@ fn table_records<E: Target>(ctx: &Context<E>) -> Vec<UnwindRecord> {
             isec.is_emitted()
         })
         .cloned()
-        .collect();
-    records.extend(bare_code_records(ctx));
+        .chain(bare_code_records(ctx))
+        .collect_vec_list();
+    let mut records = Vec::new();
+    crate::input_files::append_in_parallel(&mut records, parts.into_iter());
 
     // A DWARF-mode record's encoding holds its FDE's offset in
     // __eh_frame in the low 24 bits, or 0 if they can't hold it, as in
@@ -414,12 +418,14 @@ pub fn covers_other_segments<E: Target>(ctx: &Context<E>) -> bool {
 ///
 /// Each subsection is looked at on its own, with its records (its range
 /// of ctx.unwind_records), as sold reads a subsection's unwind records.
-fn bare_code_records<E: Target>(ctx: &Context<E>) -> Vec<UnwindRecord> {
+fn bare_code_records<E: Target>(
+    ctx: &Context<E>,
+) -> impl ParallelIterator<Item = UnwindRecord> + '_ {
     ctx.isecs
         .par_iter()
         .enumerate()
-        .filter(|&(_, isec)| is_code_subsec(ctx, isec))
-        .flat_map_iter(|(i, isec)| {
+        .filter(move |&(_, isec)| is_code_subsec(ctx, isec))
+        .flat_map_iter(move |(i, isec)| {
             let start = isec.unwind_offset as usize;
             let recs = &ctx.unwind_records[start..start + isec.nunwind as usize];
             let unsplit =
@@ -432,7 +438,6 @@ fn bare_code_records<E: Target>(ctx: &Context<E>) -> Vec<UnwindRecord> {
                 .filter(move |&off| !recs.iter().any(|rec| rec.input_offset == off))
                 .map(move |off| bare_record(i as u32, off))
         })
-        .collect()
 }
 
 /// The record of a piece of code with no unwind information.
