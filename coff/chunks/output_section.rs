@@ -327,7 +327,7 @@ impl Location {
 
 impl Layout {
     pub fn new<E: Target>(ctx: &Context<E>) -> Self {
-        let _t = ctx.timers.start("bin_sections");
+        let _t = ctx.timer("bin_sections");
         let mut layout = Self {
             sections: bin_sections(ctx),
             locations: [Location::default(); ChunkId::Reloc as usize + 1],
@@ -410,7 +410,7 @@ impl Layout {
     }
 
     pub fn assign_addresses<E: Target>(&mut self, ctx: &mut Context<E>) {
-        let _t = ctx.timers.start("assign_addresses");
+        let _t = ctx.timer("assign_addresses");
         self.merge_sections(&ctx.args);
         self.sections.sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
         self.sections.par_iter_mut().for_each(|s| s.compute_size(&ctx.args));

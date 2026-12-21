@@ -194,7 +194,7 @@ impl Lto {
             return false;
         }
 
-        let _t = ctx.timers.start("lto");
+        let _t = ctx.timer("lto");
         // Only libLTO needs names. Keep its input order deterministic.
         let mut names: Vec<_> = self.preserve.iter().map(|&id| ctx.symbols[id].name).collect();
         names.par_sort_unstable();

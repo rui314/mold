@@ -253,7 +253,7 @@ impl Graph {
     }
 
     fn gather_sections<E: Target>(&self, ctx: &Context<E>) -> Vec<Vertex> {
-        let _t = ctx.timers.start("gather_sections");
+        let _t = ctx.timer("gather_sections");
 
         // An object without .llvm_addrsig can protect data in another
         // object. Finish marking before reusing this table for classes.
@@ -281,7 +281,7 @@ impl Graph {
     }
 
     fn gather_edges<E: Target>(&mut self, ctx: &Context<E>, vertices: &mut [Vertex]) {
-        let _t = ctx.timers.start("gather_edges");
+        let _t = ctx.timer("gather_edges");
 
         let mut len = 0u32;
         for v in vertices.iter_mut() {
@@ -368,7 +368,7 @@ impl Graph {
     }
 
     fn partition<E: Target>(&self, ctx: &Context<E>, vertices: &mut [Vertex]) {
-        let _t = ctx.timers.start("propagate");
+        let _t = ctx.timer("propagate");
 
         // Most .pdata records look identical until we account for the
         // function and the targets of that function's relocations.
@@ -445,7 +445,7 @@ fn split(
 }
 
 pub fn fold_identical_sections<E: Target>(ctx: &mut Context<E>) {
-    let _t = ctx.timers.start("icf");
+    let _t = ctx.timer("icf");
     let mut graph = Graph::new(ctx);
     let mut vertices = graph.gather_sections(ctx);
     if vertices.len() < 2 {

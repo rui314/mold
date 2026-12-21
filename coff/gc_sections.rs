@@ -198,7 +198,7 @@ fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<(SymbolId, SectionId
 }
 
 pub fn gc_sections<E: Target>(ctx: &Context<E>) {
-    let _t = ctx.timers.start("gc_sections");
+    let _t = ctx.timer("gc_sections");
     if trace(ctx) {
         for (id, sec, offset) in undefined_references(ctx) {
             error!(

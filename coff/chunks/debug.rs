@@ -103,7 +103,7 @@ pub fn prepare_pdb<E: Target>(
     image: &mut [u8],
 ) -> Option<pdb::Output> {
     let path = ctx.args.pdb.as_deref()?;
-    let _t = ctx.timers.start("prepare_pdb");
+    let _t = ctx.timer("prepare_pdb");
     let mut section_headers =
         Vec::with_capacity(layout.sections.len() * size_of::<SectionHeader>());
     for section in &layout.sections {
@@ -163,7 +163,7 @@ pub fn prepare_pdb<E: Target>(
 
     // Hash both files with zero GUIDs, then fill the same GUID into the
     // PDB info stream and the PE CodeView record before the PE checksum.
-    let _t = ctx.timers.start("pdb_guid");
+    let _t = ctx.timer("pdb_guid");
     let offset = layout.location(ChunkId::Debug).file_offset
         + directory_size(&ctx.args)
         + 4 * u32::from(ctx.args.cet_compat)

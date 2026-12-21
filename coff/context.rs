@@ -42,6 +42,11 @@ impl<E: Target> Context<E> {
         }
     }
 
+    /// Starts a /time timer for a pass.
+    pub fn timer(&self, name: &str) -> mold_common::perf::Timer {
+        self.timers.start(name)
+    }
+
     // Import thunks are synthesized after GC. Make their helper available
     // during archive extraction and LTO, then let the live imports decide
     // whether to keep its code.

@@ -137,7 +137,7 @@ impl Reader {
         if paths.is_empty() {
             return;
         }
-        let _t = ctx.timers.start("read_input_files");
+        let _t = ctx.timer("read_input_files");
         // Classifying a mapped file can fault in the first page. Do it
         // in the worker that opened the file, along with canonicalizing
         // archive paths. Only duplicate suppression needs input order.
@@ -221,7 +221,7 @@ pub fn parse_inputs<E: Target>(
     ctx.files.par_extend(jobs.map(|(input, whole)| {
         InputFile::parse::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
     }));
-    let _t = ctx.timers.start("gather_symbols");
+    let _t = ctx.timer("gather_symbols");
     ctx.symbols.gather(&mut ctx.files, first);
 }
 

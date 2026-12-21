@@ -14,7 +14,7 @@ pub fn collect<E: Target>(ctx: &Context<E>, layout: &Layout, delay: &DelayImport
     if ctx.args.fixed {
         return Vec::new();
     }
-    let _t = ctx.timers.start("base_relocations");
+    let _t = ctx.timer("base_relocations");
     let mut relocs: Vec<_> = layout
         .sections
         .par_iter()

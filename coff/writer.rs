@@ -59,7 +59,7 @@ fn write_import_library(args: &Args, exports: &Exports) {
 
 /// Synthetic sections and their output locations. All members are owned
 /// by this link. References from input files use symbol and section IDs.
-struct Image {
+pub struct Image {
     layout: Layout,
     imports: Imports,
     delay: DelayImports,
@@ -72,7 +72,7 @@ struct Image {
 
 impl Image {
     fn new<E: Target>(ctx: &mut Context<E>) -> Self {
-        let _t = ctx.timers.start("create_chunks");
+        let _t = ctx.timer("create_chunks");
         // A short import member can define both f and __imp_f. Section GC
         // can eliminate references to either name independently. Only a
         // reference to f itself needs a code thunk in addition to the slot.
@@ -162,7 +162,7 @@ impl Image {
 
     fn assign_addresses<E: Target>(&mut self, ctx: &mut Context<E>) {
         self.layout.assign_addresses(ctx);
-        let _t = ctx.timers.start("symbol_addresses");
+        let _t = ctx.timer("symbol_addresses");
         let base = |id| self.layout.location(id).addr;
         let files = &ctx.files;
         ctx.symbols.update(|sym| {
@@ -237,7 +237,7 @@ impl Image {
     }
 
     fn write_sections<E: Target>(&self, ctx: &Context<E>, image: &mut [u8]) {
-        let _t = ctx.timers.start("copy_chunks");
+        let _t = ctx.timer("copy_chunks");
         let ranges: Vec<_> = self
             .layout
             .sections
@@ -431,12 +431,19 @@ fn write_map<E: Target>(ctx: &Context<E>, layout: &Layout) -> std::io::Result<()
     out.flush()
 }
 
-pub fn write<E: Target>(ctx: &mut Context<E>) {
+pub fn layout<E: Target>(ctx: &mut Context<E>) -> Image {
     let mut image = Image::new(ctx);
     image.assign_addresses(ctx);
-    error::checkpoint();
+    image
+}
+
+pub fn write<E: Target>(ctx: &Context<E>, image: &Image) {
+    let t_open = ctx.timer("open_file");
     let mut file =
         OutputFile::open(&ctx.args.output, u64::from(image.layout.file_size), 0o777, false, true);
+    drop(t_open);
+
+    let t_copy = ctx.timer("copy");
     let bytes = file.buf();
     image.write_sections(ctx, bytes);
     image.write_headers(ctx, bytes);
@@ -445,10 +452,15 @@ pub fn write<E: Target>(ctx: &mut Context<E>) {
     if ctx.args.checksum {
         headers::write_checksum(bytes);
     }
+    drop(t_copy);
+
+    let t_close = ctx.timer("close_file");
     file.close();
+    drop(t_close);
+
     write_import_library(&ctx.args, &image.exports);
     if let Some(pdb) = pdb {
-        let _t = ctx.timers.start("write_pdb");
+        let _t = ctx.timer("write_pdb");
         pdb.write();
     }
     write_map(ctx, &image.layout).unwrap_or_else(|e| fatal!("cannot write map file: {e}"));

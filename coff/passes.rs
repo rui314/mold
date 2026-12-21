@@ -162,7 +162,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
         Scope::Changed(mask) => ("update_definitions", Some(mask)),
         _ => ("resolve_symbols_pass", None),
     };
-    let _t = ctx.timers.start(name);
+    let _t = ctx.timer(name);
     let files = &ctx.files;
     ctx.symbols.resolve(changed, |sym, def| {
         let file = &files[def.file.index()];
@@ -260,7 +260,7 @@ fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Defi
 }
 
 fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
-    let _t = ctx.timers.start("eliminate_comdats");
+    let _t = ctx.timer("eliminate_comdats");
     let files = &ctx.files;
     // The first few thousand files can supply nearly all sections in
     // the link when a long sequence of small import members follows.
@@ -301,7 +301,7 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
 
     // During selection the IDs above refer to the original object file.
     // The final symbol resolution pass will assign new IDs after compaction.
-    let _t = ctx.timers.start("parse_input_sections");
+    let _t = ctx.timer("parse_input_sections");
     ctx.files.par_iter_mut().zip(groups).enumerate().with_max_len(64).for_each(
         |(i, (file, groups))| {
             if !file.alive {
@@ -340,7 +340,7 @@ fn add_directives(args: &mut Args, d: Directives) {
 }
 
 fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
-    let _t = ctx.timers.start("parse_directives");
+    let _t = ctx.timer("parse_directives");
     // Deduplicate /EXPORT within contiguous groups of files. This keeps
     // the first occurrence in input order without synchronizing workers.
     let directives: Vec<_> = ctx.files[first..]
@@ -401,7 +401,7 @@ struct ExportRoots {
 }
 
 fn find_roots<E: Target>(ctx: &mut Context<E>, exports: &mut ExportRoots) {
-    let _t = ctx.timers.start("find_roots");
+    let _t = ctx.timer("find_roots");
     ctx.roots.clear();
     if !ctx.args.no_entry {
         let entry = ctx.args.entry.as_ref().map_or_else(|| entry_name(ctx), |s| s.as_bytes());
@@ -501,7 +501,7 @@ fn mark_live_objects<E: Target>(
     changed: Option<&[bool]>,
     refs: &mut Vec<SymbolId>,
 ) -> Option<Vec<bool>> {
-    let _t = ctx.timers.start("mark_live_objects");
+    let _t = ctx.timer("mark_live_objects");
 
     // New definitions and directives can change the target of an
     // earlier reference. Save its original ID and follow it again on
@@ -596,11 +596,9 @@ fn resolve_archives<E: Target>(
     }
 }
 
-pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
-    let mut reader = Reader::default();
+pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     let mut exports = ExportRoots::default();
-    reader.read_inputs(ctx);
-    let _t = ctx.timers.start("resolve_symbols");
+    let _t = ctx.timer("resolve_symbols");
 
     // Code generation changes both definitions and references. Repeat
     // archive extraction with the new objects in place of the bitcode.
