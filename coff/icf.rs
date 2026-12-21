@@ -349,7 +349,7 @@ impl Graph {
         let begin = n;
         for child in file.children(sec) {
             let s = &file.sections[child as usize];
-            if s.is_output() && !s.name.starts_with(b".debug") {
+            if s.is_output() {
                 edges[n] = offset + child;
                 n += 1;
             }

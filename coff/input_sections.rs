@@ -110,9 +110,13 @@ impl InputSection {
         // the PDB writer doesn't consume. For example, clang can supply
         // a .debug$H hash for every type in .debug$T. Copying the hashes
         // into the image can add megabytes to a single DLL.
+        //
+        // We don't emit DWARF. Its relocations into the program must
+        // not keep otherwise unreachable code alive.
         self.flags & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
             || self.name == b".debug"
             || self.name.starts_with(b".debug$")
+            || self.name.starts_with(b".debug_")
             || matches!(
                 self.name,
                 b".drectve"
