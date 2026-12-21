@@ -5,6 +5,7 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use hashbrown::HashSet;
 use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 
@@ -487,23 +488,50 @@ pub(super) fn compile(
             Ok(((path, ir), is_thin))
         })
         .collect::<Result<_, _>>()?;
+
+    // An inline variable or function can be defined by both Full LTO
+    // and ThinLTO without any undefined reference to it. In a mixed
+    // link, find the definitions to keep external in both groups so
+    // COMDAT selection can leave one copy in the program.
+    let mut full_weak = HashSet::new();
+    if classified.iter().any(|(_, thin)| *thin) {
+        for (file, (_, thin)) in inputs.iter().zip(&classified) {
+            if *thin {
+                continue;
+            }
+            let weak = file.globals.iter().filter(|g| g.kind == GlobalKind::WeakBitcode);
+            full_weak.extend(weak.map(|g| g.id));
+        }
+    }
+
     let mut full_inputs = Vec::new();
     let mut thin_inputs = Vec::new();
+    let mut full_roots = Vec::new();
     let mut thin_roots = preserve.to_vec();
     let mut cross = Vec::new();
     for (file, (input, is_thin)) in inputs.iter().zip(classified) {
         // Full and ThinLTO must keep definitions visible to each other.
         // ThinLTO also needs references across its own modules, or it can
         // internalize a callee that it decided not to import or inline.
-        let refs = file.globals.iter().filter_map(|g| match g.kind {
-            GlobalKind::Undefined | GlobalKind::Optional | GlobalKind::Common(_) => Some(g.name),
-            _ => None,
-        });
+        for g in &file.globals {
+            match g.kind {
+                GlobalKind::Undefined | GlobalKind::Optional | GlobalKind::Common(_) => {
+                    if is_thin {
+                        cross.push(g.name);
+                    } else {
+                        thin_roots.push(g.name);
+                    }
+                }
+                GlobalKind::WeakBitcode if is_thin && full_weak.remove(&g.id) => {
+                    full_roots.push(g.name);
+                    thin_roots.push(g.name);
+                }
+                _ => (),
+            }
+        }
         if is_thin {
-            cross.extend(refs);
             thin_inputs.push(input);
         } else {
-            thin_roots.extend(refs);
             full_inputs.push(input);
         }
     }
@@ -512,9 +540,9 @@ pub(super) fn compile(
     }
     let mut objects = Vec::new();
     if !full_inputs.is_empty() {
-        let mut roots = preserve.to_vec();
-        roots.extend_from_slice(&cross);
-        objects.push(full(&cg, &full_inputs, &roots)?);
+        full_roots.extend_from_slice(preserve);
+        full_roots.extend_from_slice(&cross);
+        objects.push(full(&cg, &full_inputs, &full_roots)?);
     }
     if !thin_inputs.is_empty() {
         objects.extend(thin(p, &thin_inputs, &thin_roots, &cross, args)?);
