@@ -230,6 +230,22 @@ impl Reader {
     // Return true if we have new inputs or a missing definition to restore.
     fn update_lto_roots<E: Target>(&mut self, ctx: &Context<E>, inputs: &[&InputFile]) -> bool {
         let mut changed = inputs.iter().any(|f| f.alive);
+
+        // A strong definition in native code or a different LTO batch
+        // can override a weak definition. If LLVM internalizes the weak
+        // symbol it may inline the wrong implementation into callers.
+        for file in inputs {
+            for g in &file.globals {
+                if matches!(g.kind, Kind::WeakBitcode)
+                    && let Some(def) = ctx.symbols[g.id].owner
+                    && !self.lto_objects.contains(&def.file.index())
+                    && !matches!(def.kind(&ctx.files), Kind::WeakBitcode)
+                {
+                    changed |= self.lto_preserve.insert(g.name);
+                }
+            }
+        }
+
         let mut keep = |id, generated: bool| {
             let id = match ctx.symbols[id].origin {
                 Origin::LocalImport(target) => ctx.canonical(target),
