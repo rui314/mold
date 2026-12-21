@@ -145,7 +145,7 @@ impl InputSection {
     }
 
     pub fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
-        let rva = self.addr().map_or(0, |a| a.rva);
+        let base = self.addr().unwrap_or_default();
         for rel in self.relocs {
             let ty = rel.ty.get();
             if ty == 0 {
@@ -159,12 +159,11 @@ impl InputSection {
             let target = match ctx.address(file, rel.symbol.get()) {
                 Some(a) => a,
                 // A shared CodeView record may refer to a discarded section.
-                // Segment zero denotes an address outside the linked image.
-                None if self.name == b".debug$S" => Address::default(),
+                // Leave its segment zero so the PDB writer drops the record.
+                None if self.name == b".debug$S" => continue,
                 None => fail("relocation to a discarded section"),
             };
-            E::relocate(dest, ty, target, rva.wrapping_add(offset), ctx.image_base)
-                .unwrap_or_else(|msg| fail(msg));
+            E::relocate(ctx, dest, ty, target, base.plus(offset)).unwrap_or_else(|msg| fail(msg));
         }
     }
 

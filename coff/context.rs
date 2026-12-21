@@ -41,6 +41,7 @@ pub struct Context<E: Target> {
     pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
     pub image_base: u64,
+    pub num_sections: u16,
     pub timers: Timers,
     target: PhantomData<E>,
 }
@@ -84,6 +85,7 @@ impl<E: Target> Context<E> {
             delay_helper: None,
             entry: None,
             image_base,
+            num_sections: 0,
             target: PhantomData,
         }
     }

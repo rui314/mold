@@ -157,6 +157,9 @@ impl Image {
                 .try_into()
                 .unwrap_or_else(|_| fatal!("base relocation table too large")),
         );
+        // SECTION relocations to absolute symbols use the segment
+        // immediately after the last output section, including .reloc.
+        ctx.num_sections = self.layout.sections.len() as u16;
     }
 
     fn write_piece<E: Target>(&self, ctx: &Context<E>, piece: Piece, buf: &mut [u8]) {

@@ -4,6 +4,7 @@ use mold_common::endian::*;
 
 use crate::arch::{Address, Target};
 use crate::coff::*;
+use crate::context::Context;
 
 #[derive(Clone, Copy)]
 pub struct X86_64;
@@ -29,11 +30,11 @@ impl Target for X86_64 {
 
     #[inline]
     fn relocate(
+        ctx: &Context<Self>,
         buf: &mut [u8],
         ty: u16,
         target: Address,
-        place: u32,
-        image_base: u64,
+        place: Address,
     ) -> Result<(), &'static str> {
         let size = match ty {
             IMAGE_REL_AMD64_ABSOLUTE => return Ok(()),
@@ -48,6 +49,7 @@ impl Target for X86_64 {
         }
         // Absolute symbols already hold a VA. Subtract the image base
         // for ADDR32NB and for comparison with the instruction's RVA.
+        let image_base = ctx.image_base;
         let base = if target.section == 0 { 0 } else { image_base };
         let va = base.wrapping_add(u64::from(target.rva));
         let rva = va.wrapping_sub(image_base) as i64;
@@ -61,12 +63,26 @@ impl Target for X86_64 {
             IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5 => {
                 // The displacement is relative to the end of the instruction.
                 // Up to five bytes of immediate operands may follow it.
-                let end = i64::from(place) + 4 + i64::from(ty - IMAGE_REL_AMD64_REL32);
+                let end = i64::from(place.rva) + 4 + i64::from(ty - IMAGE_REL_AMD64_REL32);
                 let v = rva.wrapping_sub(end).wrapping_add(i64::from(read_il32(buf)));
                 write_il32(buf, i32::try_from(v).map_err(|_| "REL32 relocation out of range")?);
             }
             IMAGE_REL_AMD64_SECTION => {
-                write_ul16(buf, target.section.wrapping_add(read_ul16(buf)));
+                // The DBI section map ends with a synthetic segment for
+                // absolute symbols, immediately after the PE sections.
+                let index = if !target.has_section() {
+                    ctx.num_sections.checked_add(1).ok_or("absolute section index out of range")?
+                } else {
+                    target.section
+                };
+                write_ul16(buf, index.wrapping_add(read_ul16(buf)));
+            }
+            IMAGE_REL_AMD64_SECREL | IMAGE_REL_AMD64_SECREL7 if !target.has_section() => {
+                // CodeView uses SECTION and SECREL pairs for all symbols.
+                // Keep the addend for an absolute symbol.
+                if place.section != 0 {
+                    return Err("SECREL relocation cannot refer to an absolute symbol");
+                }
             }
             IMAGE_REL_AMD64_SECREL => write_ul32(buf, target.offset.wrapping_add(read_ul32(buf))),
             IMAGE_REL_AMD64_SECREL7 => {
@@ -88,12 +104,13 @@ mod tests {
 
     #[test]
     fn absolute_symbol() {
-        let place = 0x1000;
-        let base = 0x10000000;
+        let place = Address { rva: 0x1000, section: 1, offset: 0 };
+        let mut ctx = Context::<X86_64>::new(Default::default());
+        ctx.image_base = 0x10000000;
         let target = Address::absolute(0x12345678);
         let apply = |ty| {
             let mut buf = 4u64.to_le_bytes();
-            X86_64::relocate(&mut buf, ty, target, place, base).unwrap();
+            X86_64::relocate(&ctx, &mut buf, ty, target, place).unwrap();
             read_ul64(&buf)
         };
         assert_eq!(apply(IMAGE_REL_AMD64_ADDR64), 0x1234567c);
@@ -104,21 +121,40 @@ mod tests {
         }
         let mut buf = [0; 4];
         let rel = IMAGE_REL_AMD64_REL32;
-        X86_64::relocate(&mut buf, rel, Address::absolute(0), place, base).unwrap();
+        X86_64::relocate(&ctx, &mut buf, rel, Address::absolute(0), place).unwrap();
         assert_eq!(read_il32(&buf), -0x10001004);
-        assert!(X86_64::relocate(&mut buf, rel, target, place, 0x140000000).is_err());
+        ctx.image_base = 0x140000000;
+        assert!(X86_64::relocate(&ctx, &mut buf, rel, target, place).is_err());
+    }
+
+    #[test]
+    fn absolute_segment() {
+        let mut ctx = Context::<X86_64>::new(Default::default());
+        ctx.num_sections = 3;
+        let mut buf = 7u32.to_le_bytes();
+        let target = Address::absolute(0x1234);
+        let ty = IMAGE_REL_AMD64_SECREL;
+        let codeview = Address::default();
+        let text = Address { rva: 0x1000, section: 1, offset: 0 };
+        X86_64::relocate(&ctx, &mut buf, ty, target, codeview).unwrap();
+        assert_eq!(read_ul32(&buf), 7);
+        assert!(X86_64::relocate(&ctx, &mut buf, ty, target, text).is_err());
+        let mut buf = [0; 2];
+        X86_64::relocate(&ctx, &mut buf, IMAGE_REL_AMD64_SECTION, target, codeview).unwrap();
+        assert_eq!(read_ul16(&buf), 4);
     }
 
     #[test]
     fn relocations() {
         let target = Address { rva: 0x1123, section: 2, offset: 0x123 };
-        let base = 0x140000000;
+        let place = Address { rva: 0x2000, section: 1, offset: 0 };
+        let ctx = Context::<X86_64>::new(Default::default());
         let apply = |ty, value: u64| {
             let mut buf = value.to_le_bytes();
-            X86_64::relocate(&mut buf, ty, target, 0x2000, base).unwrap();
+            X86_64::relocate(&ctx, &mut buf, ty, target, place).unwrap();
             read_ul64(&buf)
         };
-        assert_eq!(apply(IMAGE_REL_AMD64_ADDR64, 4), base + 0x1127);
+        assert_eq!(apply(IMAGE_REL_AMD64_ADDR64, 4), ctx.image_base + 0x1127);
         assert_eq!(apply(IMAGE_REL_AMD64_ADDR32NB, 4), 0x1127);
         assert_eq!(apply(IMAGE_REL_AMD64_SECTION, 1), 3);
         assert_eq!(apply(IMAGE_REL_AMD64_SECREL, 3), 0x126);
@@ -127,7 +163,9 @@ mod tests {
             assert_eq!(val as i32, 0x1123 + 2 - 0x2004 - i32::from(i));
         }
         let mut buf = [0; 8];
-        assert!(X86_64::relocate(&mut buf, IMAGE_REL_AMD64_ADDR32, target, 0, base).is_err());
-        assert!(X86_64::relocate(&mut buf[..7], IMAGE_REL_AMD64_ADDR64, target, 0, base).is_err());
+        assert!(X86_64::relocate(&ctx, &mut buf, IMAGE_REL_AMD64_ADDR32, target, place).is_err());
+        assert!(
+            X86_64::relocate(&ctx, &mut buf[..7], IMAGE_REL_AMD64_ADDR64, target, place).is_err()
+        );
     }
 }

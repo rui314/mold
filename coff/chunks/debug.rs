@@ -114,7 +114,7 @@ pub fn prepare_pdb<E: Target>(
         .iter()
         .filter_map(|(_, sym)| {
             let addr = sym.addr?;
-            if addr.section == 0 || addr.section == u16::MAX {
+            if !addr.has_section() {
                 return None;
             }
             let function = match sym.origin {
