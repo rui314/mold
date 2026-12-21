@@ -326,7 +326,7 @@ pub(super) fn read(path: &str, data: &[u8]) -> Result<(&'static [u8], Module), S
                     continue; // LTO_SYMBOL_SCOPE_INTERNAL
                 }
                 let kind = match attr & 0x700 {
-                    0x100 if attr & 0x4000 != 0 => Kind::WeakBitcode, // LTO_SYMBOL_COMDAT
+                    0x100 | 0x300 if attr & 0x4000 != 0 => Kind::ComdatBitcode, // LTO_SYMBOL_COMDAT
                     0x100 => Kind::Bitcode,
                     // The legacy API only reports the alignment. After
                     // codegen, the COFF symbol supplies the exact size.
@@ -500,7 +500,7 @@ pub(super) fn compile(
             if *thin {
                 continue;
             }
-            let weak = file.globals.iter().filter(|g| g.kind == Kind::WeakBitcode);
+            let weak = file.globals.iter().filter(|g| g.kind.is_coalescible_bitcode());
             full_weak.extend(weak.map(|g| g.id));
         }
     }
@@ -523,7 +523,7 @@ pub(super) fn compile(
                         thin_roots.push(g.name);
                     }
                 }
-                Kind::WeakBitcode if is_thin && full_weak.remove(&g.id) => {
+                kind if is_thin && kind.is_coalescible_bitcode() && full_weak.remove(&g.id) => {
                     full_roots.push(g.name);
                     thin_roots.push(g.name);
                 }

@@ -217,10 +217,7 @@ impl Reader {
             .flat_map_iter(|(i, file)| {
                 let mut overrides = Vec::new();
                 for g in &file.globals {
-                    if !matches!(
-                        g.kind,
-                        Kind::Bitcode | Kind::WeakBitcode | Kind::Defined(..) | Kind::Absolute(_)
-                    ) {
+                    if !g.kind.is_definition() {
                         continue;
                     }
                     let sym = &ctx.symbols[g.id];
@@ -229,17 +226,24 @@ impl Reader {
                     if i == j || self.lto_objects.contains(&j) {
                         continue;
                     }
-                    match (g.kind, def.kind(&ctx.files)) {
-                        (Kind::Bitcode, Kind::Bitcode | Kind::Defined(..) | Kind::Absolute(_))
-                        | (Kind::Defined(..) | Kind::Absolute(_), Kind::Bitcode) => {
-                            sym.report_duplicate(&ctx.files[j], file);
-                        }
-                        // Preserve an overridden weak definition so LLVM cannot
-                        // internalize it and inline the wrong implementation.
-                        (Kind::WeakBitcode, kind) if kind != Kind::WeakBitcode => {
-                            overrides.push(g.name);
-                        }
-                        _ => (),
+                    // Two COMDATs may coalesce. An ordinary definition
+                    // in IR conflicts with either a COMDAT or another
+                    // regular definition, even if LLVM could merge them.
+                    let other = def.kind(&ctx.files);
+                    if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (g.kind, other)
+                        && matches!(
+                            k,
+                            Kind::Bitcode
+                                | Kind::ComdatBitcode
+                                | Kind::Defined(..)
+                                | Kind::Absolute(_)
+                        )
+                    {
+                        sym.report_duplicate(&ctx.files[j], file);
+                    } else if g.kind.is_coalescible_bitcode() && !other.is_coalescible_bitcode() {
+                        // Otherwise LLVM could internalize a definition
+                        // that a native object overrides.
+                        overrides.push(g.name);
                     }
                 }
                 overrides

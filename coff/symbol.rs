@@ -63,12 +63,19 @@ pub enum Kind {
     Absolute(u32),
     Import(bool),
     Bitcode,
+    ComdatBitcode,
     WeakBitcode,
 }
 
 impl Kind {
     pub fn is_definition(self) -> bool {
         !matches!(self, Self::Undefined | Self::Weak(..) | Self::Optional)
+    }
+
+    /// Several bitcode files may supply a copy. A regular definition
+    /// overrides a weak one but conflicts with a COMDAT.
+    pub fn is_coalescible_bitcode(self) -> bool {
+        matches!(self, Self::WeakBitcode | Self::ComdatBitcode)
     }
 }
 

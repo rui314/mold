@@ -112,9 +112,10 @@ pub(super) fn read(data: &'static [u8]) -> Option<(&'static [u8], Module)> {
                 u32::try_from(read_ul64(uncommon?)).ok()?
             };
             Kind::Common(size)
-        } else if flags & WEAK != 0 || read_ul32(&rec[16..]) != u32::MAX {
-            // A COMDAT member may have ordinary external linkage in IR.
-            // As with linkonce_odr, several inputs may supply a copy.
+        } else if read_ul32(&rec[16..]) != u32::MAX {
+            // A COMDAT can have either strong or weak IR linkage.
+            Kind::ComdatBitcode
+        } else if flags & WEAK != 0 {
             Kind::WeakBitcode
         } else {
             Kind::Bitcode
@@ -186,15 +187,16 @@ mod tests {
     }
 
     #[test]
-    fn external_comdat() {
-        // Giving the first external definition a COMDAT index permits
-        // another module to define it even without the weak flag.
+    fn bitcode_comdats() {
+        // Give both a regular and a weak definition a COMDAT index.
         for version in [3, 4] {
             let mut data = sample(version);
             let first_symbol = 20 + 76;
             data[first_symbol + 16..first_symbol + 20].fill(0);
+            data[first_symbol + 40..first_symbol + 44].fill(0);
             let (_, module) = read(data.leak()).unwrap();
-            assert_eq!(module.symbols[0].kind, Kind::WeakBitcode);
+            assert_eq!(module.symbols[0].kind, Kind::ComdatBitcode);
+            assert_eq!(module.symbols[1].kind, Kind::ComdatBitcode);
         }
     }
 

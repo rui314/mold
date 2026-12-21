@@ -37,11 +37,11 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
     match def.kind(files) {
         // The optimized object wins over its own bitcode input. An
         // internalized definition still beats an unselected member.
-        Kind::Bitcode | Kind::WeakBitcode if file.replaced => (1, 1),
+        Kind::Bitcode | Kind::ComdatBitcode | Kind::WeakBitcode if file.replaced => (1, 1),
         // The first library that supplies the name wins, even if its
         // definition is weak. A strong definition can still override
         // it when the defining object is selected for another reason.
-        Kind::WeakBitcode | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => {
+        Kind::ComdatBitcode | Kind::WeakBitcode | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => {
             (if lazy { 2 } else { 1 }, 0)
         }
         Kind::Common(size) => (if lazy { 4 } else { 3 }, !size),
@@ -56,7 +56,7 @@ fn origin(files: &[InputFile], def: Definition) -> Origin {
         Kind::Absolute(value) => Origin::Absolute(value),
         Kind::Common(size) => Origin::Common(size),
         Kind::Import(thunk) => Origin::Import(def.file, thunk),
-        Kind::Bitcode | Kind::WeakBitcode => Origin::Bitcode,
+        Kind::Bitcode | Kind::ComdatBitcode | Kind::WeakBitcode => Origin::Bitcode,
         Kind::Weak(index, _) => {
             let file = &files[def.file.index()];
             let id = file.symbols[index as usize];
