@@ -2,6 +2,7 @@
 //! objects. We use the Windows command line syntax even on a Unix host.
 
 mod def;
+pub(crate) mod repro;
 mod response;
 
 use std::ffi::{OsStr, OsString};
@@ -20,6 +21,7 @@ const HELP: &str = "Usage: mold-link [options] file...
   /?                           Show this help
   --version                    Show version information
   @FILE                        Read options and inputs from FILE
+  /repro                       Save the link inputs in <output>.repro.tar
   /machine:x64                 Target x86-64 Windows
   /out:FILE                    Write the image to FILE
   /lib                         Create a static library from object files
@@ -133,6 +135,7 @@ pub enum OutputKind {
 #[derive(Debug, Default)]
 pub struct Args {
     pub inputs: Vec<PathBuf>,
+    pub repro: Option<Vec<OsString>>,
     pub output: PathBuf,
     pub output_kind: OutputKind,
     pub libpaths: Vec<PathBuf>,
@@ -203,7 +206,7 @@ type Result<T> = std::result::Result<T, String>;
 
 /// A /LINKREPRO response file uses relative Windows paths such as
 /// ".\one.obj". Make such files usable on a Unix host, too.
-fn host_path(s: &[u8]) -> PathBuf {
+pub(crate) fn host_path(s: &[u8]) -> PathBuf {
     if cfg!(not(windows))
         && s.contains(&b'\\')
         && !s.starts_with(b"/")
@@ -486,12 +489,16 @@ pub fn parse_directives(
     Ok((d, errors))
 }
 
-fn show_help(show_options: bool) -> ! {
+fn version_string() -> String {
     let version = env!("CARGO_PKG_VERSION");
     match mold_common::GIT_HASH {
-        Some(hash) => out!("mold {version} ({hash}; compatible with link.exe)"),
-        None => out!("mold {version} (compatible with link.exe)"),
+        Some(hash) => format!("mold {version} ({hash}; compatible with link.exe)"),
+        None => format!("mold {version} (compatible with link.exe)"),
     }
+}
+
+fn show_help(show_options: bool) -> ! {
+    out!("{}", version_string());
     if show_options {
         out!("{HELP}");
     }
@@ -545,6 +552,8 @@ fn parse_uac(value: &str) -> Result<Option<(String, String)>> {
 #[derive(Default)]
 struct Overrides {
     lib: bool,
+    repro: bool,
+    repro_root: Option<PathBuf>,
     thin: bool,
     empty: bool,
     gc: Option<bool>,
@@ -640,6 +649,7 @@ impl Args {
         // Path arguments need not be UTF-8 on Unix.
         match key {
             "out" => self.output = path()?,
+            "repro-root" => opts.repro_root = Some(path()?),
             "libpath" => self.libpaths.push(path()?),
             "wholearchive" => {
                 if raw.is_none() {
@@ -708,6 +718,7 @@ impl Args {
             "heap" => self.heap = sizes(required(value)?)?,
             "timestamp" => self.timestamp = sized_number(required(value)?)?,
             "brepro" => self.timestamp = 0,
+            "repro" if value.is_none() => opts.repro = true,
             "fixed" => self.fixed = boolean(value)?,
             "dynamicbase" => opts.dynamic_base = Some(boolean(value)?),
             "highentropyva" => self.high_entropy_va = boolean(value)?,
@@ -953,13 +964,13 @@ fn parse(argv: &[OsString], use_env: bool) -> Result<Args> {
     let mut opts = Overrides::default();
     let mut positional = false;
     let (argv, use_env) = response::expand(argv, use_env);
-    for arg in argv {
+    for arg in &argv {
         if !positional {
             if arg == "--" {
                 positional = true;
                 continue;
             }
-            if let Some((name, value)) = option(&arg) {
+            if let Some((name, value)) = option(arg) {
                 args.parse_option(name, value, &mut opts)
                     .map_err(|err| format!("{}: {err}", arg.to_string_lossy()))?;
                 continue;
@@ -974,6 +985,12 @@ fn parse(argv: &[OsString], use_env: bool) -> Result<Args> {
             }
         }
     }
+    if opts.repro_root.is_none()
+        && (opts.repro || std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()))
+    {
+        args.repro = Some(argv);
+    }
+    repro::init(args.repro.is_some(), opts.repro_root.take());
     args.finish(opts)?;
     Ok(args)
 }

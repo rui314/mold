@@ -53,11 +53,14 @@ pub fn link<E: Target>(argv: Vec<OsString>) {
         OutputKind::ImportLibrary => {
             let _t = ctx.timer("write_import_library");
             let path = args.implib.as_ref().unwrap();
+            cmdline::repro::start(args, path, std::iter::empty());
             writer::exports(args)
                 .write_implib(path)
                 .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
         }
     }
+    // Type server PDBs are opened while writing the output PDB.
+    cmdline::repro::flush();
     error::checkpoint();
     mold_common::jobs::release_global_lock();
 

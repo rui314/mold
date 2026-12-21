@@ -14,7 +14,7 @@ use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::cmdline::Args;
+use crate::cmdline::{Args, repro};
 use crate::coff::*;
 use crate::input_sections::{InputSection, SectionMap};
 use crate::lto;
@@ -71,6 +71,7 @@ pub fn must_read(path: &Path) -> &'static [u8] {
 impl Input {
     pub fn open(path: &Path) -> io::Result<Self> {
         let data = read(path)?;
+        repro::record(path, data);
         let name = leak_bytes(path.as_os_str().as_encoded_bytes().to_vec());
         Ok(Self { name, archive: None, data })
     }
@@ -88,7 +89,14 @@ impl Input {
         members.into_par_iter().map(move |m| {
             let archive = Some(self.name);
             if thin {
-                let path = path.with_file_name(os_str(m.name));
+                let path = if repro::replaying() {
+                    let name = crate::cmdline::host_path(m.name);
+                    repro::rooted(&name).unwrap_or_else(|| {
+                        mold_common::path::clean_path(&path.with_file_name(&name))
+                    })
+                } else {
+                    path.with_file_name(os_str(m.name))
+                };
                 let file = Self::open(&path)
                     .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()));
                 Self { archive, ..file }

@@ -153,6 +153,12 @@ impl<'a> Server<'a> {
     }
 
     fn search(&mut self, name: &[u8], object: &[u8], output: &Path) -> Result<(), String> {
+        if let Some(path) = crate::cmdline::repro::type_server_path(&self.guid) {
+            if self.paths.is_empty() {
+                self.paths.push(path);
+            }
+            return Ok(());
+        }
         let filename = name.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap();
         let filename = filename.to_os_str().map_err(|_| "invalid type server file name")?;
         let path = name.to_os_str().map_err(|_| "invalid type server path")?;
@@ -174,6 +180,7 @@ impl<'a> Server<'a> {
     // only the info stream to select a file before interning any types.
     fn find(&self) -> Result<&'static [u8], String> {
         let mut error = None;
+        let mut last = None;
         for path in &self.paths {
             let data = match crate::input_files::read(path) {
                 Ok(data) => data,
@@ -183,6 +190,7 @@ impl<'a> Server<'a> {
                     continue;
                 }
             };
+            last = Some(data);
             let info = match read_stream(data, 1) {
                 Ok(info) => info,
                 Err(e) => {
@@ -191,9 +199,14 @@ impl<'a> Server<'a> {
                 }
             };
             if info.len() >= 28 && info[12..28] == self.guid && read_ul32(&info[8..]) >= self.age {
+                crate::cmdline::repro::record_type_server(&self.guid, data);
                 return Ok(data);
             }
             error = Some(format!("{} does not match the object file", path.display()));
+        }
+        // Preserve a mismatched or malformed PDB for a failing link.
+        if let Some(data) = last {
+            crate::cmdline::repro::record_type_server(&self.guid, data);
         }
         Err(error.unwrap_or_else(|| format!("{} not found", display(self.name))))
     }

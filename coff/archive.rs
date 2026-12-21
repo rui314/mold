@@ -23,7 +23,7 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     // members of an input library, even if their names coincide.
     let mut seen = HashSet::new();
     let mut members = Vec::new();
-    for file in files {
+    for &file in &files {
         if !seen.insert(file.name) {
             continue;
         }
@@ -44,6 +44,7 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     } else {
         args.output.clone()
     };
+    crate::cmdline::repro::start(args, &output, files.iter().copied());
 
     // MSVC stores members in reverse command-line order. When several
     // objects define the same symbol, the first one stored wins.

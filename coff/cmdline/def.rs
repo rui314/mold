@@ -7,8 +7,9 @@ use super::{Args, Export, Result, number, response, version};
 use crate::input_files::must_read;
 
 pub(super) fn read(path: &Path, args: &mut Args) -> Result<()> {
-    let bytes =
-        response::decode(must_read(path)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let data = must_read(path);
+    super::repro::record(path, data);
+    let bytes = response::decode(data).map_err(|e| format!("{}: {e}", path.display()))?;
     let text =
         std::str::from_utf8(&bytes).map_err(|_| format!("{}: invalid UTF-8", path.display()))?;
     parse(text, args).map_err(|e| format!("{}:{e}", path.display()))

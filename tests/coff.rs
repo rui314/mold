@@ -32,6 +32,7 @@ pub fn run(dir: &Path, mold: &Path) -> ExitCode {
             ("_CL_", None),
             ("LINK", None),
             ("_LINK_", None),
+            ("MOLD_REPRO", None),
         ],
     }];
     if options.list {

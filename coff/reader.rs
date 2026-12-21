@@ -5,12 +5,12 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use mold_common::fatal;
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::cmdline::Args;
+use crate::cmdline::{Args, repro};
 use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
 use crate::input_files::{Input, InputFile};
@@ -53,12 +53,19 @@ fn try_open(path: &Path) -> Option<Input> {
     }
 }
 
-fn find_file(args: &Args, path: &Path) -> Input {
-    if let Some(input) = try_open(path) {
+fn find_file(args: &Args, path: &Path, search_cwd: bool) -> Input {
+    if search_cwd && let Some(input) = try_open(path) {
         return input;
     }
+    // During replay, the original working directory is the first
+    // /libpath. An intermediate directory in "dir/../a.lib" may have
+    // been empty and therefore absent from the archive.
+    let join = |dir: &Path| {
+        let p = dir.join(path);
+        if search_cwd { p } else { mold_common::path::clean_path(&p) }
+    };
     for dir in &args.libpaths {
-        if let Some(input) = try_open(&dir.join(path)) {
+        if let Some(input) = try_open(&join(dir)) {
             return input;
         }
     }
@@ -67,9 +74,9 @@ fn find_file(args: &Args, path: &Path) -> Input {
     // a library name differently from the /defaultlib that names it.
     #[cfg(not(windows))]
     if let Some(name) = path.file_name() {
-        for dir in std::iter::once(Path::new(".")).chain(args.libpaths.iter().map(PathBuf::as_path))
-        {
-            if let Some(parent) = dir.join(path).parent()
+        let cwd = search_cwd.then_some(Path::new("."));
+        for dir in cwd.into_iter().chain(args.libpaths.iter().map(PathBuf::as_path)) {
+            if let Some(parent) = join(dir).parent()
                 && let Ok(entries) = std::fs::read_dir(parent)
                 && let Some(entry) =
                     entries.flatten().find(|e| e.file_name().eq_ignore_ascii_case(name))
@@ -86,16 +93,20 @@ pub(crate) fn open(args: &Args, path: &Path, default: bool) -> Input {
     // link.exe assumes .obj for a positional input and .lib for a
     // default library. Keep accepting literal extensionless Unix paths.
     if default {
-        return find_file(args, &library_name(path));
+        let path = library_name(path);
+        if let Some(path) = repro::rooted(&path) {
+            return find_file(args, &path, true);
+        }
+        return find_file(args, &path, !repro::replaying());
     }
     if path.extension().is_some() {
-        return find_file(args, path);
+        return find_file(args, path, true);
     }
     #[cfg(not(windows))]
     if let Some(input) = try_open(path) {
         return input;
     }
-    find_file(args, &path.with_extension("obj"))
+    find_file(args, &path.with_extension("obj"), true)
 }
 
 /// Keep library lookup separate from the parallel parsing pass. The
@@ -134,7 +145,7 @@ impl Reader {
     }
 
     fn read<E: Target>(&mut self, ctx: &mut Context<E>, paths: Vec<PathBuf>, default: bool) {
-        if paths.is_empty() {
+        if paths.is_empty() && (default || ctx.args.repro.is_none()) {
             return;
         }
         let _t = ctx.timer("read_input_files");
@@ -149,6 +160,17 @@ impl Reader {
                 (input, ty, input_key(input.path(), ty))
             })
             .collect();
+
+        if !default && ctx.args.repro.is_some() {
+            // The tar stores regular files. Preserve duplicate suppression
+            // even if a second name for an archive was a symbolic link.
+            let mut aliases = HashMap::new();
+            let files = opened.iter().map(|&(input, _, ref key)| match key {
+                Some(key) => *aliases.entry(key).or_insert(input),
+                None => input,
+            });
+            repro::start(&ctx.args, &ctx.args.output, files);
+        }
 
         // Each /wholearchive:file also occurs in the list of inputs. Find
         // all such archives before removing duplicates, so an ordinary
@@ -207,7 +229,15 @@ impl Reader {
             rayon::iter::Either::Right(members)
         });
 
-        parse_inputs(ctx, jobs);
+        // Save thin members and default libraries before parsing so
+        // even an error in an object can be reproduced.
+        if ctx.args.repro.is_some() {
+            let jobs: Vec<_> = jobs.collect();
+            repro::flush();
+            parse_inputs(ctx, jobs.into_par_iter());
+        } else {
+            parse_inputs(ctx, jobs);
+        }
     }
 }
 

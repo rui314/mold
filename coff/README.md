@@ -117,6 +117,34 @@ executable normally records the absolute path to the PDB. Use
 rewrite paths in the debug information itself. Keep compiler paths
 and the LLVM version fixed when comparing builds with LTO.
 
+## Saving a link for replay
+
+Add `/repro` to save the inputs, the expanded command line and the
+linker version in `<output>.repro.tar`. For example, to capture the
+link of hello.exe, run
+
+```powershell
+& $mold --coff /repro /out:hello.exe hello.obj
+```
+
+Copy the tar file to another machine and run the following commands
+from a shell on Linux. The same response file also works on Windows.
+
+```sh
+tar xf hello.exe.repro.tar
+cd hello.exe.repro
+mold --coff @response.txt
+```
+
+The archive includes libraries found through `LIB` and `/defaultlib`,
+the objects referenced by thin archives and compiler PDBs used by
+the link. It can contain private code and build paths. Review the
+contents before sharing it. The replay uses the archived search paths
+and writes outputs in the current directory. Paths embedded in a PDB
+or library can therefore change. LLVM bitcode still requires a matching
+LLVM library. Merging manifests with `/manifestinput` requires `mt.exe`
+on Windows or `llvm-mt` on Linux.
+
 ## Tests
 
 The native tests in [tests/coff](../tests/coff) compile, link and run
