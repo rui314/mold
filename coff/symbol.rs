@@ -20,10 +20,18 @@ use crate::input_sections::SectionId;
 
 const SHARDS: usize = 256;
 
-// All hashes in a shard have the same low bits. Fold in higher bits for
-// hashbrown's bucket index while retaining the top bits for its lookup tag.
-fn table_hash(hash: u64) -> u64 {
-    hash ^ (hash >> SHARDS.trailing_zeros())
+// A 32-bit hash fits in the padding in Global. Interning checks the
+// complete name on a match, including when two names have the same hash.
+fn name_hash(name: &[u8]) -> u32 {
+    xxh3_64(name) as u32
+}
+
+// All hashes in a shard have the same low bits. Mix in higher bits for
+// hashbrown's bucket index and put the original hash in the top half
+// for the lookup tag and HyperLogLog.
+fn table_hash(hash: u32) -> u64 {
+    let low = hash ^ (hash >> SHARDS.trailing_zeros());
+    (u64::from(hash) << 32) | u64::from(low)
 }
 
 /// The low bits identify the shard. The other bits index its symbols.
@@ -81,6 +89,8 @@ impl Kind {
 }
 
 pub struct Global {
+    // Hash the name while parsing it, when its bytes are still in cache.
+    hash: u32,
     pub name: &'static [u8],
     pub raw: u32,
     pub id: SymbolId,
@@ -89,7 +99,7 @@ pub struct Global {
 
 impl Global {
     pub fn new(name: &'static [u8], raw: u32, kind: Kind) -> Self {
-        Self { name, raw, id: SymbolId::AUX, kind }
+        Self { name, hash: name_hash(name), raw, id: SymbolId::AUX, kind }
     }
 }
 
@@ -139,40 +149,29 @@ impl Symbol {
     }
 }
 
+// Store the key with the ID so interning a repeated name doesn't
+// need to fetch a Symbol before it can compare the names.
+struct Entry {
+    hash: u32,
+    name: &'static [u8],
+    id: SymbolId,
+}
+
 #[derive(Default)]
 struct Shard {
-    table: HashTable<SymbolId>,
+    table: HashTable<Entry>,
     symbols: Vec<Symbol>,
     definitions: Vec<(SymbolId, Definition)>,
 }
 
 impl Shard {
-    // As in ELF, estimate the number of distinct names before inserting
-    // them to avoid rehashing long C++ names as the table grows. Skip
-    // the sketch for small batches to avoid scanning its 2048 registers.
-    fn reserve(&mut self, bins: &[Vec<Slot>]) {
-        let count: usize = bins.iter().map(Vec::len).sum();
-        if count < 2048 {
-            return;
-        }
-        let mut sketch = HyperLogLog::default();
-        for slot in bins.iter().flatten() {
-            // The sketch chooses its register by the low hash bits, which
-            // must vary within a shard just as the hash table buckets do.
-            sketch.insert(table_hash(slot.hash));
-        }
-        let estimate = count.min(sketch.cardinality() as usize);
-        self.table.reserve(estimate, |id| table_hash(xxh3_64(self.symbols[id.index()].name)));
-        self.symbols.reserve_exact(estimate);
-    }
-
-    fn intern(&mut self, hash: u64, name: &'static [u8]) -> SymbolId {
+    fn intern(&mut self, hash: u32, name: &'static [u8]) -> SymbolId {
         let entry = self.table.entry(
             table_hash(hash),
-            |id| self.symbols[id.index()].name == name,
-            |id| table_hash(xxh3_64(self.symbols[id.index()].name)),
+            |ent| ent.hash == hash && ent.name == name,
+            |ent| table_hash(ent.hash),
         );
-        *entry
+        entry
             .or_insert_with(|| {
                 let id = SymbolId::new(hash as usize % SHARDS, self.symbols.len());
                 self.symbols.push(Symbol {
@@ -182,9 +181,10 @@ impl Shard {
                     addr: None,
                     referenced: AtomicBool::new(false),
                 });
-                id
+                Entry { hash, name, id }
             })
             .get()
+            .id
     }
 }
 
@@ -193,7 +193,6 @@ pub struct SymbolTable {
 }
 
 struct Slot<'a> {
-    hash: u64,
     global: &'a mut Global,
     def: Definition,
 }
@@ -204,16 +203,19 @@ impl SymbolTable {
     }
 
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
-        let hash = xxh3_64(name);
+        let hash = name_hash(name);
         let shard = &self.shards[hash as usize % SHARDS];
-        shard.table.find(table_hash(hash), |id| shard.symbols[id.index()].name == name).copied()
+        shard
+            .table
+            .find(table_hash(hash), |ent| ent.hash == hash && ent.name == name)
+            .map(|ent| ent.id)
     }
 
     pub fn intern(&mut self, name: &[u8]) -> SymbolId {
         if let Some(id) = self.lookup(name) {
             return id;
         }
-        let hash = xxh3_64(name);
+        let hash = name_hash(name);
         self.shards[hash as usize % SHARDS].intern(hash, leak_bytes(name.to_vec()))
     }
 
@@ -258,33 +260,47 @@ impl SymbolTable {
             rest = tail;
         }
 
+        // Count distinct names while partitioning the globals. Merging
+        // one sketch per group avoids another pass over all the slots.
         let batches: Vec<_> = groups
             .into_par_iter()
             .map(|(offset, chunk_files)| {
+                let mut sketch = HyperLogLog::default();
                 let mut bins: Vec<Vec<Slot>> = (0..SHARDS).map(|_| Vec::new()).collect();
                 for (i, file) in chunk_files.iter_mut().enumerate() {
                     let file_id = FileId((offset + i) as u32);
                     for (j, global) in file.globals.iter_mut().enumerate() {
-                        let hash = xxh3_64(global.name);
+                        let hash = global.hash;
+                        sketch.insert(table_hash(hash));
                         let def = Definition { file: file_id, index: j as u32 };
-                        bins[hash as usize % SHARDS].push(Slot { hash, global, def });
+                        bins[hash as usize % SHARDS].push(Slot { global, def });
                     }
                 }
-                bins
+                (bins, sketch)
             })
             .collect();
 
+        let mut sketch = HyperLogLog::default();
         let mut bins: Vec<_> = (0..SHARDS).map(|_| Vec::with_capacity(batches.len())).collect();
-        for batch in batches {
+        for (batch, part) in batches {
+            sketch = sketch.merged(&part);
             for (dest, src) in bins.iter_mut().zip(batch) {
                 dest.push(src);
             }
         }
+
+        // The hash spreads distinct names evenly across the shards.
+        // The estimate only affects capacity, even for skewed inputs.
+        let estimate = sketch.cardinality() as usize / SHARDS;
         self.shards.par_iter_mut().zip(bins).for_each(|(shard, bins)| {
-            shard.reserve(&bins);
+            let count: usize = bins.iter().map(Vec::len).sum();
+            let reserve = count.min(estimate);
+            shard.table.reserve(reserve, |ent| table_hash(ent.hash));
+            shard.symbols.reserve_exact(reserve);
+
             for slot in bins.into_iter().flatten() {
                 let sym = slot.global;
-                sym.id = shard.intern(slot.hash, sym.name);
+                sym.id = shard.intern(sym.hash, sym.name);
                 if sym.kind.is_definition() || matches!(sym.kind, Kind::Weak(..)) {
                     shard.definitions.push((sym.id, slot.def));
                 }
@@ -419,13 +435,24 @@ mod tests {
     }
 
     #[test]
+    fn a_hash_match_still_checks_the_name() {
+        let mut shard = Shard::default();
+        let hash = name_hash(b"first");
+        let first = shard.intern(hash, b"first");
+        let second = shard.intern(hash, b"other");
+        assert_ne!(first, second);
+        assert_eq!(shard.intern(hash, b"first"), first);
+        assert_eq!(shard.intern(hash, b"other"), second);
+    }
+
+    #[test]
     fn shard_hash_distributes_buckets_and_lookup_tags() {
         // Within a shard, every name would probe the same first bucket
         // in a table of this size if we used the original hash verbatim.
-        for shard in 0..SHARDS as u64 {
+        for shard in 0..SHARDS as u32 {
             let mut buckets = [false; SHARDS];
-            for i in 0..SHARDS as u64 {
-                let hash = table_hash(i * SHARDS as u64 + shard);
+            for i in 0..SHARDS as u32 {
+                let hash = table_hash(i * SHARDS as u32 + shard);
                 buckets[hash as usize % SHARDS] = true;
             }
             assert!(buckets.into_iter().all(|used| used));
@@ -434,7 +461,7 @@ mod tests {
             let shift = usize::BITS - 7;
             let mut tags = [false; 128];
             for i in 0..128 {
-                let hash = table_hash((i << shift) | shard);
+                let hash = table_hash((i << (u32::BITS - 7)) | shard);
                 tags[(hash as usize) >> shift] = true;
             }
             assert!(tags.into_iter().all(|used| used));
