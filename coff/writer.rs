@@ -117,6 +117,7 @@ impl Image {
         }
 
         let guard = GuardTables::collect(ctx);
+        ctx.symbols.release_input_symbols(&mut ctx.files);
         let args = &ctx.args;
         let exports = exports(args);
         let mut resources = Resources::default();

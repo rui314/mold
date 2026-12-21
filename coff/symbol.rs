@@ -265,6 +265,20 @@ impl SymbolTable {
         });
     }
 
+    /// Once imports and control-flow guard targets have been collected,
+    /// the per-file globals and competing definitions are no longer needed.
+    /// The map file still uses owner.file, but not the index into globals.
+    /// Keep raw symbol IDs for relocation and debug information.
+    pub fn release_input_symbols(&mut self, files: &mut [InputFile]) {
+        self.shards.par_iter_mut().for_each(|shard| shard.definitions = Vec::new());
+        files.par_iter_mut().for_each(|file| {
+            file.globals = Vec::new();
+            if !file.alive {
+                file.symbols = Vec::new();
+            }
+        });
+    }
+
     pub fn update(&mut self, f: impl Fn(&mut Symbol) + Sync) {
         self.shards.par_iter_mut().for_each(|shard| {
             for sym in &mut shard.symbols {
