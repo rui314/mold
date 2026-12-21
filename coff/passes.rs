@@ -26,30 +26,27 @@ use crate::lto::Lto;
 use crate::reader::Reader;
 use crate::symbol::{Definition, Kind, Origin, Symbol, SymbolId};
 
-/// Lower is better. Files already selected have priority over lazy
-/// definitions, which in turn take precedence over tentative definitions.
-/// A weak external in a library may supply an alias (e.g. OLDNAMES.lib).
+/// Lower is better. The first library supplying the name wins, even
+/// for a COMMON or weak alias (e.g. OLDNAMES.lib). Compare strength
+/// and COMMON sizes only between definitions already in the link.
 fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
     let file = &files[def.file.index()];
     // Prefer every compatible definition. Keep the others as a last
     // resort so we can name the offending object if it is needed.
     if !file.is_compatible::<E>() {
-        return (7, 0);
+        return (6, 0);
     }
     let lazy = !file.alive && !file.replaced;
     match def.kind(files) {
         // The optimized object wins over its own bitcode input. An
         // internalized definition still beats an unselected member.
         Kind::Bitcode | Kind::ComdatBitcode { .. } | Kind::WeakBitcode if file.replaced => (1, 1),
-        // The first library that supplies the name wins, even if its
-        // definition is weak. A strong definition can still override
-        // it when the defining object is selected for another reason.
         Kind::ComdatBitcode { .. }
         | Kind::WeakBitcode
-        | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => (if lazy { 2 } else { 1 }, 0),
-        Kind::Common(size) => (if lazy { 4 } else { 3 }, !size),
-        Kind::Weak(..) => (if lazy { 6 } else { 5 }, 0),
-        _ => (if lazy { 2 } else { 0 }, 0),
+        | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => (if lazy { 3 } else { 1 }, 0),
+        Kind::Common(size) if !lazy => (2, !size),
+        Kind::Weak(..) => (if lazy { 5 } else { 4 }, 0),
+        _ => (if lazy { 3 } else { 0 }, 0),
     }
 }
 
