@@ -186,6 +186,12 @@ pub struct ImportObject<'a> {
     pub hint: u16,
 }
 
+/// The symbols defined by an import library use the DLL's basename
+/// without its last extension.
+pub fn dll_stem(name: &[u8]) -> &[u8] {
+    &name[..memchr::memrchr(b'.', name).unwrap_or(name.len())]
+}
+
 impl<'a> ImportObject<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, String> {
         let Some((header, strings)) = data.split_at_checked(size_of::<ImportHeader>()) else {

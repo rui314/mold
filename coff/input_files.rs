@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use mold_common::bytes::display;
+use mold_common::bytes::{display, split_once};
 use mold_common::mem::leak_bytes;
 
 use crate::arch::Target;
@@ -45,9 +45,19 @@ impl fmt::Display for Input {
 pub enum FileKind {
     Object(CoffObject<'static>),
     Import(ImportObject<'static>),
+    ImportTable(u16, ImportTableSymbol),
     Bitcode(&'static [u8]),
     Resource,
     ResourceObject(CoffObject<'static>),
+}
+
+/// The three ordinary COFF members that accompany the short imports in
+/// an import library. Their definitions name parts of the tables we build.
+#[derive(Clone, Copy)]
+pub enum ImportTableSymbol {
+    Descriptor(&'static [u8]), // DLL name
+    NullDescriptor,
+    NullThunk(&'static [u8]), // DLL name without the extension
 }
 
 pub struct InputFile {
@@ -97,6 +107,15 @@ impl InputFile {
                         }
                     }
                     file.read_symbols(obj)?;
+                    if let Some((name, symbol)) = file.import_table_symbol(obj) {
+                        // The descriptor's relocations refer to pieces of
+                        // .idata that short imports don't actually contain.
+                        // Resolve its name to our synthesized table instead.
+                        file.kind = FileKind::ImportTable(obj.machine, symbol);
+                        file.globals.clear();
+                        file.symbols.clear();
+                        file.globals.push(Global::new(name, 0, Kind::Import(false)));
+                    }
                 }
             }
             FileType::Import => {
@@ -147,33 +166,42 @@ impl InputFile {
         Ok(file)
     }
 
-    fn is_import_member(&self) -> bool {
-        let obj = match self.kind {
-            FileKind::Import(_) => return true,
-            FileKind::Object(obj) => obj,
-            _ => return false,
-        };
+    pub fn is_import_member(&self) -> bool {
+        matches!(self.kind, FileKind::Import(_) | FileKind::ImportTable(..))
+    }
 
+    fn import_table_symbol(
+        &self,
+        obj: CoffObject<'static>,
+    ) -> Option<(&'static [u8], ImportTableSymbol)> {
         // An import library has a descriptor and two terminators, each
         // defining a single external symbol in an .idata subsection.
         let mut defs = self.globals.iter().filter(|g| g.kind.is_definition());
-        let Some(g) = defs.next() else { return false };
-        let Kind::Defined(index, 0) = g.kind else { return false };
-        if defs.next().is_some() {
-            return false;
-        }
-        match &obj.sections[index as usize].name {
-            b".idata$2" => g.name.starts_with(b"__IMPORT_DESCRIPTOR_"),
-            b".idata$3" => g.name == b"__NULL_IMPORT_DESCRIPTOR",
-            b".idata$5" => g.name.starts_with(b"\x7f") && g.name.ends_with(b"_NULL_THUNK_DATA"),
-            _ => false,
-        }
+        let g = defs.next()?;
+        let Kind::Defined(index, 0) = g.kind else { return None };
+        let symbol = match &obj.sections[index as usize].name {
+            b".idata$2" if g.name.starts_with(b"__IMPORT_DESCRIPTOR_") => {
+                let hdr = obj.sections.iter().find(|s| &s.name == b".idata$6")?;
+                let (dll, _) = split_once(obj.section_data(hdr).ok()?, 0)?;
+                ImportTableSymbol::Descriptor(dll)
+            }
+            b".idata$3" if g.name == b"__NULL_IMPORT_DESCRIPTOR" => {
+                ImportTableSymbol::NullDescriptor
+            }
+            b".idata$5" => {
+                let stem = g.name.strip_prefix(b"\x7f")?.strip_suffix(b"_NULL_THUNK_DATA")?;
+                ImportTableSymbol::NullThunk(stem)
+            }
+            _ => return None,
+        };
+        defs.next().is_none().then_some((g.name, symbol))
     }
 
     fn machine(&self) -> u16 {
         match self.kind {
             FileKind::Object(obj) | FileKind::ResourceObject(obj) => obj.machine,
             FileKind::Import(imp) => imp.machine,
+            FileKind::ImportTable(machine, _) => machine,
             FileKind::Resource | FileKind::Bitcode(_) => IMAGE_FILE_MACHINE_UNKNOWN,
         }
     }

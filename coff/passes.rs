@@ -416,20 +416,22 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
     // For instance, an earlier import library may offer f, but an object
     // loaded for g in the same parallel walk can also define f. Committing
     // the import now would leave an unwanted DLL dependency under /opt:noref.
-    let extract_imports = !ctx.files.iter().zip(&live).any(|(file, marked)| {
-        !file.alive && !matches!(file.kind, FileKind::Import(_)) && marked.load(Relaxed)
-    });
+    let extract_imports = !ctx
+        .files
+        .iter()
+        .zip(&live)
+        .any(|(file, marked)| !file.alive && !file.is_import_member() && marked.load(Relaxed));
 
     let mut more = false;
     for (file, alive) in ctx.files.iter_mut().zip(live) {
         if !file.alive && alive.into_inner() {
-            if !extract_imports && matches!(file.kind, FileKind::Import(_)) {
+            if !extract_imports && file.is_import_member() {
                 continue;
             }
             file.check_machine::<E>().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
             file.alive = true;
             more = true;
-            if ctx.args.verbose && !matches!(file.kind, FileKind::Import(_)) {
+            if ctx.args.verbose && !file.is_import_member() {
                 notice!("Loaded {}", file.input);
             }
         }

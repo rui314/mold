@@ -77,10 +77,13 @@ impl Image {
         // can eliminate references to either name independently. Only a
         // reference to f itself needs a code thunk in addition to the slot.
         let mut regular = vec![];
+        let mut table_symbols = vec![];
         let mut delays = vec![];
         let mut delayed = vec![false; ctx.files.len()];
         for (i, file) in ctx.files.iter().enumerate().filter(|(_, f)| f.alive) {
-            let FileKind::Import(imp) = file.kind else { continue };
+            if !file.is_import_member() {
+                continue;
+            }
             let mut used = false;
             let mut thunk = false;
             for g in &file.globals {
@@ -96,15 +99,17 @@ impl Image {
             if !used {
                 continue;
             }
-            let record = (i as u32, imp, thunk);
-            if file.is_delayed(&ctx.args) {
-                delayed[i] = true;
-                delays.push(record);
-            } else {
-                regular.push(record);
+            match file.kind {
+                FileKind::ImportTable(_, symbol) => table_symbols.push((i as u32, symbol)),
+                FileKind::Import(imp) if file.is_delayed(&ctx.args) => {
+                    delayed[i] = true;
+                    delays.push((i as u32, imp, thunk));
+                }
+                FileKind::Import(imp) => regular.push((i as u32, imp, thunk)),
+                _ => unreachable!(),
             }
         }
-        let mut imports = Imports::new(&regular);
+        let mut imports = Imports::new(&regular, &table_symbols);
         let mut delay = DelayImports::new(&delays, ctx.args.delay_unload);
         if ctx.args.guard_cf {
             imports.align_thunks();

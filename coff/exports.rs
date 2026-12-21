@@ -245,7 +245,7 @@ impl Archive<'_> {
     // start of its import lookup table, DLL name, and import address table.
     // It also pulls in the other two objects to terminate these tables.
     fn add_descriptors(&mut self) {
-        let stem = &self.dll[..memchr::memrchr(b'.', self.dll).unwrap_or(self.dll.len())];
+        let stem = dll_stem(self.dll);
         let descriptor = [b"__IMPORT_DESCRIPTOR_".as_slice(), stem].concat();
         let null_descriptor = b"__NULL_IMPORT_DESCRIPTOR";
         let null_thunk = [b"\x7f".as_slice(), stem, b"_NULL_THUNK_DATA"].concat();

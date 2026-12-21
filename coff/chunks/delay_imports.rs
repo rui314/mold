@@ -56,7 +56,7 @@ impl DelayImports {
             return Self::default();
         }
 
-        let tables = Tables::new(files, DESCRIPTOR_SIZE, true);
+        let tables = Tables::new(files, &[], DESCRIPTOR_SIZE, true);
         // Append the unwind information and optional unload table to
         // the read-only import names and descriptors. On unload the
         // delay-load helper copies this original IAT over the live one,

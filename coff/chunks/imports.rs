@@ -19,7 +19,8 @@ use mold_common::fatal;
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::coff::{IMPORT_CODE, ImportObject};
+use crate::coff::{IMPORT_CODE, ImportObject, dll_stem};
+use crate::input_files::ImportTableSymbol;
 
 const DESCRIPTOR_SIZE: u32 = 20;
 const ORDINAL_FLAG: u64 = 1 << 63;
@@ -32,10 +33,14 @@ pub struct Imports {
 }
 
 impl Imports {
-    /// One entry per live import, identified by its input file index.
-    /// The bool tells us whether the code thunk is live.
-    pub fn new(files: &[(u32, ImportObject<'static>, bool)]) -> Self {
-        Self { tables: Tables::new(files, DESCRIPTOR_SIZE, false) }
+    /// Each live short import needs a slot and optionally a code thunk.
+    /// The other symbols refer to the descriptors or table terminators.
+    /// Both lists identify entries by their input file index.
+    pub fn new(
+        files: &[(u32, ImportObject<'static>, bool)],
+        symbols: &[(u32, ImportTableSymbol)],
+    ) -> Self {
+        Self { tables: Tables::new(files, symbols, DESCRIPTOR_SIZE, false) }
     }
 
     pub fn size(&self) -> u32 {
@@ -43,7 +48,7 @@ impl Imports {
     }
 
     pub fn directory(&self) -> (u32, u32) {
-        (0, self.tables.directory_size)
+        (0, if self.tables.dlls.is_empty() { 0 } else { self.tables.directory_size })
     }
 
     pub fn iat(&self) -> (u32, u32) {
@@ -55,7 +60,7 @@ impl Imports {
     }
 
     /// Return a byte offset from the start of the import tables for
-    /// __imp_foo or from the start of the code thunks for foo.
+    /// a slot or descriptor, or from the start of the thunks for code.
     pub fn address<E: Target>(&self, file: u32, thunk: bool) -> u32 {
         self.tables.address::<E>(file, thunk)
     }
@@ -113,8 +118,8 @@ impl Dll {
 }
 
 struct Location {
-    /// Byte offset shared by the lookup table and the IAT.
-    slot: u32,
+    /// Byte offset within the chunk that contains the IAT.
+    offset: u32,
     /// Index of the code thunk, if any. Its stride depends on /guard:cf.
     thunk: Option<u32>,
 }
@@ -157,10 +162,11 @@ pub(super) fn checked_size(size: u64) -> u32 {
 impl Tables {
     pub fn new(
         files: &[(u32, ImportObject<'static>, bool)],
+        symbols: &[(u32, ImportTableSymbol)],
         descriptor_size: u32,
         delay: bool,
     ) -> Self {
-        if files.is_empty() {
+        if files.is_empty() && symbols.is_empty() {
             return Self::default();
         }
 
@@ -169,6 +175,18 @@ impl Tables {
         // line, even if parallel input processing finished out of order.
         let mut indices = HashMap::new();
         let mut dlls = Vec::new();
+        let mut add = |name: &'static [u8], import| {
+            // Preserve the spelling of the first member. Windows compares
+            // DLL names case-insensitively.
+            let idx = *indices.entry(name.to_ascii_lowercase()).or_insert_with(|| {
+                let idx = dlls.len();
+                dlls.push(Dll { name, imports: Vec::new(), name_offset: 0, first: 0 });
+                idx
+            });
+            if let Some(import) = import {
+                dlls[idx].imports.push(import);
+            }
+        };
         let mut sorted: Vec<_> = files.iter().collect();
         sorted.par_sort_unstable_by_key(|e| e.0);
         for &(file, obj, needs_thunk) in sorted {
@@ -179,40 +197,57 @@ impl Tables {
                     display(obj.name)
                 );
             }
-            // Windows compares DLL names case-insensitively. Preserve
-            // the spelling of the first member when writing the name.
-            let idx = *indices.entry(obj.dll.to_ascii_lowercase()).or_insert_with(|| {
-                let idx = dlls.len();
-                dlls.push(Dll { name: obj.dll, imports: Vec::new(), name_offset: 0, first: 0 });
-                idx
-            });
             let thunk = needs_thunk && obj.ty == IMPORT_CODE;
-            dlls[idx].imports.push(Import { file, name: obj.import_name, hint: obj.hint, thunk });
+            add(obj.dll, Some(Import { file, name: obj.import_name, hint: obj.hint, thunk }));
+        }
+        // A reference to the descriptor itself can keep a DLL's entry
+        // even when its lookup and address tables contain only a zero.
+        for &(_, symbol) in symbols {
+            if let ImportTableSymbol::Descriptor(name) = symbol {
+                add(name, None);
+            }
         }
 
         // Reserve a null descriptor after the last DLL and a null pointer
         // after each DLL's last lookup and address entry.
         let directory_size = checked_size(u64::from(descriptor_size) * (dlls.len() as u64 + 1));
         let lookup = checked_size(u64::from(directory_size).next_multiple_of(8));
-        let table_size = checked_size(8 * (files.len() as u64 + dlls.len() as u64));
-        let end = u64::from(lookup) + u64::from(table_size);
+        let lookup_size = checked_size(8 * (files.len() as u64 + dlls.len() as u64));
+        let end = u64::from(lookup) + u64::from(lookup_size);
         let iat = if delay { 0 } else { checked_size(end) };
-        let mut strings = if delay { end } else { end + u64::from(table_size) };
         let mut pos = 0;
-        let mut locations = HashMap::with_capacity(files.len());
-        let mut thunks = Vec::new();
-
         for dll in &mut dlls {
             dll.first = pos;
+            pos = dll.terminator() + 8;
+        }
+        debug_assert_eq!(pos, lookup_size);
+
+        let mut tables = Self {
+            dlls,
+            directory_size,
+            lookup,
+            iat,
+            table_size: lookup_size,
+            locations: HashMap::with_capacity(files.len() + symbols.len()),
+            ..Self::default()
+        };
+        if !symbols.is_empty() {
+            tables.assign_table_symbols(symbols, &indices);
+        }
+
+        let mut strings = if delay { end } else { end + u64::from(tables.table_size) };
+        checked_size(strings);
+        for dll in &mut tables.dlls {
+            let mut pos = dll.first;
             // Sort by the spelling exported by the DLL. A .lib can give
             // that export a different name in the importing object.
             dll.imports.par_sort_unstable_by_key(|s| (s.name, s.hint, s.file));
             for sym in &dll.imports {
                 let thunk = sym.thunk.then(|| {
-                    thunks.push(pos);
-                    (thunks.len() - 1) as u32
+                    tables.thunks.push(pos);
+                    (tables.thunks.len() - 1) as u32
                 });
-                locations.insert(sym.file, Location { slot: pos, thunk });
+                tables.locations.insert(sym.file, Location { offset: iat + pos, thunk });
                 pos += 8;
 
                 // Ordinals are stored directly in the lookup table.
@@ -222,27 +257,50 @@ impl Tables {
                     strings += (sym.name.len() as u64 + 3).next_multiple_of(2);
                 }
             }
-            pos += 8;
             dll.name_offset = checked_size(strings);
             strings += (dll.name.len() as u64 + 1).next_multiple_of(2);
         }
-        debug_assert_eq!(pos, table_size);
-        let size = checked_size(strings);
-        Self {
-            dlls,
-            directory_size,
-            lookup,
-            iat,
-            table_size,
-            size,
-            locations,
-            thunks,
-            align_thunks: false,
+        tables.size = checked_size(strings);
+        tables
+    }
+
+    // Clients can refer to any of the three symbols that an import
+    // library defines for the directory and the two terminators. Resolve
+    // them to the same entries that the loader will see. Delay imports
+    // have a separate directory and do not define these symbols.
+    fn assign_table_symbols(
+        &mut self,
+        symbols: &[(u32, ImportTableSymbol)],
+        indices: &HashMap<Vec<u8>, usize>,
+    ) {
+        let mut terminators = HashMap::new();
+        for dll in &self.dlls {
+            let stem = dll_stem(dll.name).to_ascii_lowercase();
+            terminators.entry(stem).or_insert(dll.terminator());
+        }
+        for &(file, symbol) in symbols {
+            let offset = match symbol {
+                ImportTableSymbol::Descriptor(name) => {
+                    indices[&name.to_ascii_lowercase()] as u32 * DESCRIPTOR_SIZE
+                }
+                ImportTableSymbol::NullDescriptor => self.directory_size - DESCRIPTOR_SIZE,
+                ImportTableSymbol::NullThunk(stem) => {
+                    // A reference to a terminator alone needs an IAT
+                    // slot but does not force a DLL descriptor.
+                    let slot = *terminators.entry(stem.to_ascii_lowercase()).or_insert_with(|| {
+                        let slot = self.table_size;
+                        self.table_size = checked_size(u64::from(slot) + 8);
+                        slot
+                    });
+                    checked_size(u64::from(self.iat) + u64::from(slot))
+                }
+            };
+            self.locations.insert(file, Location { offset, thunk: None });
         }
     }
 
     pub fn slot(&self, file: u32) -> Option<u32> {
-        self.locations.get(&file).map(|loc| loc.slot)
+        self.locations.get(&file).map(|loc| loc.offset)
     }
 
     fn stride<E: Target>(&self) -> u32 {
@@ -257,7 +315,7 @@ impl Tables {
 
     pub fn address<E: Target>(&self, file: u32, thunk: bool) -> u32 {
         let loc = &self.locations[&file];
-        if thunk { self.stride::<E>() * loc.thunk.unwrap() } else { self.iat + loc.slot }
+        if thunk { self.stride::<E>() * loc.thunk.unwrap() } else { loc.offset }
     }
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
@@ -329,7 +387,7 @@ mod tests {
 
     #[test]
     fn no_imports() {
-        let imports = Imports::new(&[]);
+        let imports = Imports::new(&[], &[]);
         assert_eq!(imports.size(), 0);
         assert_eq!(imports.directory(), (0, 0));
         assert_eq!(imports.iat(), (0, 0));
@@ -338,11 +396,30 @@ mod tests {
     }
 
     #[test]
+    fn standalone_terminators() {
+        // These two symbols can be pulled in without any DLLs. There
+        // are still 20 and 8 zero bytes at their respective addresses.
+        let symbols = [
+            (1, ImportTableSymbol::NullDescriptor),
+            (2, ImportTableSymbol::NullThunk(b"provider")),
+        ];
+        let imports = Imports::new(&[], &symbols);
+        let mut bytes = vec![0xff; imports.size() as usize];
+        imports.write(&mut bytes, 0x2000);
+        let desc = imports.address::<X86_64>(1, false) as usize;
+        let slot = imports.address::<X86_64>(2, false) as usize;
+        assert_eq!(imports.directory(), (0, 0));
+        assert_eq!(imports.iat(), (slot as u32, 8));
+        assert_eq!(&bytes[desc..desc + 20], &[0; 20]);
+        assert_eq!(&bytes[slot..slot + 8], &[0; 8]);
+    }
+
+    #[test]
     fn aligned_thunks() {
-        let mut imports = Imports::new(&[
-            (0, import(b"a.dll", b"f", 0), true),
-            (1, import(b"a.dll", b"g", 0), true),
-        ]);
+        let mut imports = Imports::new(
+            &[(0, import(b"a.dll", b"f", 0), true), (1, import(b"a.dll", b"g", 0), true)],
+            &[],
+        );
         imports.align_thunks();
         assert_eq!(imports.thunk_size::<X86_64>(), 32);
         assert_eq!(imports.address::<X86_64>(1, true), 16);
@@ -364,7 +441,7 @@ mod tests {
         let mut alias = import(b"Z.DLL", b"alias", 7);
         alias.import_name = b"target";
         let files = [(3, data, false), (4, ordinal, true), (1, alias, false)];
-        let imports = Imports::new(&files);
+        let imports = Imports::new(&files, &[]);
         let rva = 0x2000;
         let mut buf = vec![0xff; imports.size() as usize];
         imports.write(&mut buf, rva);
@@ -403,7 +480,7 @@ mod tests {
         assert_eq!(0x4006 + read_il32(&thunk[2..]), 0x2000 + 104);
 
         let mut other = vec![0; buf.len()];
-        Imports::new(&[files[2], files[0], files[1]]).write(&mut other, rva);
+        Imports::new(&[files[2], files[0], files[1]], &[]).write(&mut other, rva);
         assert_eq!(buf, other);
     }
 }

@@ -161,6 +161,8 @@ Input order breaks ties independently of the order in which workers finish.
 * Treat short import records as declarations of symbols supplied by a DLL.
   Defer their selection until the ordinary archive members are known.
   Synthesize the import directory, address tables and thunks directly.
+  If an object refers to a descriptor or table terminator by name, bind
+  the symbol to its address in the synthesized table.
 * Select COMDATs and their associated sections. Trace live relocations
   with worker-local stacks and fold identical sections by refining
   equivalence classes. Keep the compiler's unwind records with the
