@@ -252,6 +252,12 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
                 .or_insert_with(|| OutputSection::new(name_without_suffix(sec.name)));
             let flags = match out.name.as_slice() {
                 b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
+                // The TLS template is a single range ending at _tls_end.
+                // Moving zero-filled fields to the BSS tail could put them
+                // outside the template. Keep their bytes in the image.
+                b".tls" => {
+                    (sec.flags & !IMAGE_SCN_CNT_UNINITIALIZED_DATA) | IMAGE_SCN_CNT_INITIALIZED_DATA
+                }
                 _ => sec.flags,
             };
             // RUNTIME_FUNCTION records must be consecutive even if
