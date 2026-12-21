@@ -11,7 +11,7 @@ use crate::coff::{FileRecord, SectionHeader};
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::SectionId;
-use crate::pdb::{self, Contribution, Module, Pdb, Public};
+use crate::pdb::{self, Contribution, Module, Public};
 use crate::symbol::Origin;
 
 const ENTRY: u32 = 28;
@@ -47,37 +47,11 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
     if let Some(path) = &args.pdb_alt_path {
         add(buf, CODEVIEW, offset, 25 + path.len() as u32);
         buf[offset..offset + 4].copy_from_slice(b"RSDS");
-        // The GUID is filled in once the rest of the image has been written.
+        // Zero the field before hashing the image and PDB together.
+        buf[offset + 4..offset + 20].fill(0);
         write_ul32(&mut buf[offset + 20..], 1);
         write_cstr(&mut buf[offset + 24..], path.as_bytes());
     }
-}
-
-/// Use the contents of the image and the selected objects for the PDB
-/// signature. Changes to source lines alone may leave the code unchanged.
-pub fn set_guid<E: Target>(ctx: &Context<E>, layout: &Layout, image: &mut [u8]) -> [u8; 16] {
-    let _t = ctx.timers.start("pdb_guid");
-    let mut h = blake3::Hasher::new();
-    let hashes: Vec<_> = image.par_chunks(4 << 20).map(blake3::hash).collect();
-    for hash in hashes {
-        h.update(hash.as_bytes());
-    }
-    let objects: Vec<_> = ctx
-        .files
-        .par_iter()
-        .filter(|f| f.alive && f.object().is_some())
-        .map(|f| blake3::hash(f.input.data))
-        .collect();
-    for hash in objects {
-        h.update(hash.as_bytes());
-    }
-    let guid: [u8; 16] = h.finalize().as_bytes()[..16].try_into().unwrap();
-    let off = layout.location(ChunkId::Debug).file_offset
-        + directory_size(&ctx.args)
-        + 4 * u32::from(ctx.args.cet_compat)
-        + 4;
-    image[off as usize..][..16].copy_from_slice(&guid);
-    guid
 }
 
 // A PDB module represents an object file, including a member extracted
@@ -115,9 +89,13 @@ fn module(id: FileId, file: &InputFile) -> (Module<'static>, Vec<SectionId>) {
     (module, symbols)
 }
 
-pub fn write_pdb<E: Target>(ctx: &Context<E>, layout: &Layout, guid: [u8; 16]) {
-    let Some(path) = &ctx.args.pdb else { return };
-    let _t = ctx.timers.start("write_pdb");
+pub fn prepare_pdb<E: Target>(
+    ctx: &Context<E>,
+    layout: &Layout,
+    image: &mut [u8],
+) -> Option<pdb::Output> {
+    let path = ctx.args.pdb.as_deref()?;
+    let _t = ctx.timers.start("prepare_pdb");
     let mut section_headers =
         Vec::with_capacity(layout.sections.len() * size_of::<SectionHeader>());
     for section in &layout.sections {
@@ -161,8 +139,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, layout: &Layout, guid: [u8; 16]) {
             })
             .collect()
     };
-    let pdb = Pdb {
-        guid,
+    let input = pdb::Input {
         machine: E::MACHINE,
         page_size: ctx.args.pdb_page_size,
         source_path: ctx.args.pdb_source_path.as_deref(),
@@ -171,6 +148,17 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, layout: &Layout, guid: [u8; 16]) {
         publics,
         modules,
     };
-    pdb::write(path, pdb, read_symbols)
+    let mut output = pdb::build(path, input, read_symbols)
         .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
+
+    // Hash both files with zero GUIDs, then fill the same GUID into the
+    // PDB info stream and the PE CodeView record before the PE checksum.
+    let _t = ctx.timers.start("pdb_guid");
+    let offset = layout.location(ChunkId::Debug).file_offset
+        + directory_size(&ctx.args)
+        + 4 * u32::from(ctx.args.cet_compat)
+        + 4;
+    let guid = output.set_guid(image);
+    image[offset as usize..][..16].copy_from_slice(&guid);
+    Some(output)
 }

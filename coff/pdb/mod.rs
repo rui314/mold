@@ -61,9 +61,7 @@ const NAMES: u16 = 11;
 const LINK_INFO: u16 = 12;
 const MODULES: u16 = 13;
 
-pub struct Pdb<'a> {
-    /// Same byte order as the GUID in the PE CodeView (RSDS) record.
-    pub guid: [u8; 16],
+pub struct Input<'a> {
     pub machine: u16,
     pub page_size: Option<u32>,
     pub source_path: Option<&'a Path>,
@@ -203,9 +201,9 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
     }
 }
 
-fn streams(
+fn build_streams(
     path: &Path,
-    pdb: Pdb<'_>,
+    pdb: Input<'_>,
     read_symbols: impl Fn(usize) -> Vec<Vec<u8>> + Sync,
 ) -> Result<Vec<Vec<u8>>, String> {
     if !pdb.section_headers.len().is_multiple_of(size_of::<SectionHeader>()) {
@@ -261,7 +259,7 @@ fn streams(
     streams[DBI] = dbi?;
     streams[GLOBALS as usize] = gsi?;
     streams[SYMBOLS as usize] = records;
-    names::add_streams(&mut streams, pdb.guid, &mut data, pdb.natvis)?;
+    names::add_streams(&mut streams, &mut data, pdb.natvis)?;
 
     for (out, module) in
         streams[MODULES as usize..count].iter_mut().zip(data.into_iter().filter(dbi::has_stream))
@@ -271,18 +269,60 @@ fn streams(
     Ok(streams)
 }
 
-/// Write a complete PDB. For module i, read_symbols(i) returns its live
+/// The PE header needs the PDB's GUID before its checksum can be
+/// computed. Keep the streams in memory until the PE file is closed,
+/// as only one temporary OutputFile can be active at a time.
+pub struct Output {
+    path: PathBuf,
+    layout: msf::Layout,
+    streams: Vec<Vec<u8>>,
+}
+
+impl Output {
+    /// A debugger uses the GUID and age to decide whether it can reuse a
+    /// cached PDB. The image alone does not identify a PDB. Changing just
+    /// the line numbers, the compiler PDB or a NatVis file can leave the
+    /// code and data unchanged. Use the finished streams so we include
+    /// exactly the debug data we will write, even for external inputs.
+    pub fn set_guid(&mut self, image: &[u8]) -> [u8; 16] {
+        // The page size, stream lengths and contents determine the entire
+        // MSF file, including the directory and padding. Hash fixed-size
+        // chunks in parallel like the ELF build ID, combining them in file
+        // order so the result is independent of the number of threads.
+        let mut hash = blake3::Hasher::new();
+        hash.update(&(self.layout.page_size as u32).to_le_bytes());
+        hash.update(&(self.streams.len() as u32).to_le_bytes());
+        let mut chunks = Vec::new();
+        for data in std::iter::once(image).chain(self.streams.iter().map(Vec::as_slice)) {
+            hash.update(&(data.len() as u64).to_le_bytes());
+            chunks.extend(data.chunks(4 << 20));
+        }
+        let hashes: Vec<_> =
+            chunks.into_par_iter().map(|data| *blake3::hash(data).as_bytes()).collect();
+        hash.update(hashes.as_flattened());
+        let guid = hash.finalize().as_bytes()[..16].try_into().unwrap();
+        names::set_guid(&mut self.streams[INFO], &guid);
+        guid
+    }
+
+    pub fn write(self) {
+        msf::write(&self.path, self.streams, self.layout);
+    }
+}
+
+/// Build a complete PDB. For module i, read_symbols(i) returns its live
 /// .debug$S sections in object order with CodeView relocations applied.
 /// These copies can total many GiB on a large C++ link. Delaying each
 /// copy until its consumer runs bounds their lifetime to a single module.
-pub fn write(
+pub fn build(
     path: &Path,
-    pdb: Pdb<'_>,
+    input: Input<'_>,
     read_symbols: impl Fn(usize) -> Vec<Vec<u8>> + Sync,
-) -> Result<(), String> {
-    let page_size = pdb.page_size;
-    let streams = streams(path, pdb, read_symbols)?;
-    msf::write(path, streams, page_size)
+) -> Result<Output, String> {
+    let page_size = input.page_size;
+    let streams = build_streams(path, input, read_symbols)?;
+    let layout = msf::plan(&streams, page_size)?;
+    Ok(Output { path: path.to_owned(), layout, streams })
 }
 
 #[cfg(test)]
@@ -322,8 +362,7 @@ mod tests {
                 characteristics: 0x60000020,
             }],
         };
-        let pdb = Pdb {
-            guid: [42; 16],
+        let pdb = Input {
             machine: IMAGE_FILE_MACHINE_AMD64,
             page_size: None,
             source_path: Some(Path::new(r"C:\src")),
@@ -336,10 +375,13 @@ mod tests {
                 module(b"a.obj", 0, 16),
             ],
         };
-        let streams = streams(Path::new("test.pdb"), pdb, |_| vec![]).unwrap();
+        let mut output = build(Path::new("test.pdb"), pdb, |_| vec![]).unwrap();
+        let guid = output.set_guid(b"image");
+        let streams = output.streams;
         // Only the synthetic linker module has its own symbol stream.
         assert_eq!(streams.len(), MODULES as usize + 1);
-        assert_eq!(&streams[1][12..28], &[42; 16]);
+        assert_eq!(&streams[INFO][4..8], &guid[..4]);
+        assert_eq!(&streams[INFO][12..28], &guid);
         assert_eq!(streams[SECTIONS as usize], header.as_bytes());
         let dbi = &streams[3];
         let start = 64 + read_ul32(&dbi[24..]) as usize;

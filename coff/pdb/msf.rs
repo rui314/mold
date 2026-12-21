@@ -24,8 +24,8 @@ use super::WriteBytes;
 
 const MAGIC: &[u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
 
-struct Layout {
-    page_size: usize,
+pub(super) struct Layout {
+    pub page_size: usize,
     pages: usize,
 }
 
@@ -77,17 +77,16 @@ fn layout(lengths: &[usize], requested: Option<u32>) -> Result<Layout, String> {
     Err("PDB too large for the MSF directory".into())
 }
 
-pub(super) fn write(
-    path: &Path,
-    streams: Vec<Vec<u8>>,
-    requested: Option<u32>,
-) -> Result<(), String> {
+pub(super) fn plan(streams: &[Vec<u8>], requested: Option<u32>) -> Result<Layout, String> {
     let lengths: Vec<_> = streams.iter().map(Vec::len).collect();
-    let Layout { page_size, pages } = layout(&lengths, requested)?;
+    layout(&lengths, requested)
+}
+
+pub(super) fn write(path: &Path, streams: Vec<Vec<u8>>, layout: Layout) {
+    let Layout { page_size, pages } = layout;
     let mut output = OutputFile::open(path, (pages * page_size) as u64, 0o666, false, true);
     fill(output.buf(), streams, page_size);
     output.close();
-    Ok(())
 }
 
 // Append this stream's physical page numbers to the directory. The first

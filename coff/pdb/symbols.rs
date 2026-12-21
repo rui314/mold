@@ -596,7 +596,7 @@ mod tests {
 
         let mut streams = vec![Vec::new(); MODULES as usize];
         let mut modules = [data];
-        names::add_streams(&mut streams, [0; 16], &mut modules, &[]).unwrap();
+        names::add_streams(&mut streams, &mut modules, &[]).unwrap();
         let names = &streams[NAMES as usize][12..];
         let stream = &modules[0].stream;
         let lookup = |i| string(names, read_ul32(&stream[i..]) as usize).unwrap();

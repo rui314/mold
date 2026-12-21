@@ -493,12 +493,15 @@ pub fn write<E: Target>(ctx: &mut Context<E>) {
     image.write_sections(ctx, bytes);
     image.write_headers(ctx, bytes);
     error::checkpoint();
-    let guid = if ctx.args.debug { debug::set_guid(ctx, &image.layout, bytes) } else { [0; 16] };
+    let pdb = debug::prepare_pdb(ctx, &image.layout, bytes);
     if ctx.args.checksum {
         headers::write_checksum(bytes);
     }
     file.close();
     write_import_library(&ctx.args, &image.exports);
-    debug::write_pdb(ctx, &image.layout, guid);
+    if let Some(pdb) = pdb {
+        let _t = ctx.timers.start("write_pdb");
+        pdb.write();
+    }
     write_map(ctx, &image.layout).unwrap_or_else(|e| fatal!("cannot write map file: {e}"));
 }

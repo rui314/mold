@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use hashbrown::{HashMap, HashSet};
-use mold_common::endian::{read_ul32, write_ul32};
+use mold_common::endian::write_ul32;
 use mold_common::warn;
 
 use super::symbols::ModuleData;
@@ -39,12 +39,12 @@ fn table(out: &mut Vec<u8>, entries: &[(u16, u32, Vec<u8>)]) {
     }
 }
 
-fn info(guid: [u8; 16], named: &[(Vec<u8>, u32)]) -> Vec<u8> {
+fn info(named: &[(Vec<u8>, u32)]) -> Vec<u8> {
     let mut out = Vec::new();
     out.u32(20000404); // VC70
-    out.u32(read_ul32(&guid)); // signature
+    out.u32(0); // signature
     out.u32(1); // age
-    out.extend_from_slice(&guid);
+    out.extend_from_slice(&[0; 16]); // GUID
 
     let mut names = Vec::new();
     let mut entries = Vec::new();
@@ -59,6 +59,15 @@ fn info(guid: [u8; 16], named: &[(Vec<u8>, u32)]) -> Vec<u8> {
     out.u32(0); // niMac
     out.u32(20140508); // VC140: the IPI stream is present
     out
+}
+
+// Both fields are initially zero so the hash can include the info stream.
+// The signature is the first four bytes of the GUID on disk.
+pub(super) fn set_guid(info: &mut [u8], guid: &[u8; 16]) {
+    debug_assert_eq!(info[4..8], [0; 4]);
+    debug_assert_eq!(info[12..28], [0; 16]);
+    info[4..8].copy_from_slice(&guid[..4]);
+    info[12..28].copy_from_slice(guid);
 }
 
 // /names and the DBI edit-and-continue names use the same layout. String
@@ -167,7 +176,6 @@ fn add_sources<'a>(
 
 pub(super) fn add_streams(
     streams: &mut Vec<Vec<u8>>,
-    guid: [u8; 16],
     modules: &mut [ModuleData],
     natvis: &[PathBuf],
 ) -> Result<(), String> {
@@ -189,13 +197,14 @@ pub(super) fn add_streams(
         module.fix_strings(&mut names);
     }
     streams[NAMES as usize] = names.finish();
-    streams[INFO] = info(guid, &named);
+    streams[INFO] = info(&named);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mold_common::endian::read_ul32;
 
     #[test]
     fn name_hash() {
