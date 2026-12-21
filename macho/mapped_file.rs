@@ -74,6 +74,13 @@ fn read_contents(file: &File, metadata: &Metadata, path: &Path) -> &'static [u8]
     // linker, inputs are expected to stay unchanged during the link.
     let map = unsafe { memmap2::MmapOptions::new().len(len).map(file) }
         .unwrap_or_else(|e| fatal!("{}: mmap failed: {}", path.display(), strerror(&e)));
+
+    // We read the symbol table and section contents in separate passes.
+    // Limiting read-ahead on macOS saved about 2 GiB of disk reads
+    // when linking a debug build of Chromium.
+    #[cfg(target_os = "macos")]
+    let _ = map.advise(memmap2::Advice::Random);
+
     leak(map)
 }
 
