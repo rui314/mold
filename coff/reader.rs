@@ -71,8 +71,12 @@ fn find_file(args: &Args, path: &Path) -> PathBuf {
 }
 
 fn open(args: &Args, path: &Path, default: bool) -> &'static MappedFile {
-    let file = if default || path.extension().is_none() && !path.is_file() {
+    // link.exe assumes .obj for a positional input and .lib for a
+    // default library. Keep accepting literal extensionless Unix paths.
+    let file = if default {
         find_file(args, &library_name(path))
+    } else if path.extension().is_none() && (cfg!(windows) || !path.is_file()) {
+        find_file(args, &path.with_extension("obj"))
     } else {
         find_file(args, path)
     };
@@ -289,6 +293,25 @@ mod tests {
         assert_eq!(library_key(Path::new("foo")), library_key(Path::new("FOO.lib")));
         assert_ne!(library_key(Path::new("a/foo")), library_key(Path::new("b/FOO.LIB")));
         assert_ne!(library_key(Path::new("a/foo.lib")), library_key(Path::new("FOO")));
+    }
+
+    #[test]
+    fn default_extensions() {
+        let root = std::env::temp_dir().join(format!("mold-coff-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let args = Args { libpaths: vec![root.clone()], ..Args::default() };
+        let name = Path::new("mold-reader-ext");
+        let input = root.join(name);
+        let obj = input.with_extension("obj");
+        let lib = input.with_extension("lib");
+        std::fs::write(&obj, b"object").unwrap();
+        std::fs::write(&lib, b"library").unwrap();
+        assert_eq!(open(&args, name, false).name, obj);
+        assert_eq!(open(&args, name, true).name, lib);
+
+        std::fs::write(&input, b"extensionless").unwrap();
+        assert_eq!(open(&args, &input, false).name, if cfg!(windows) { obj } else { input });
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

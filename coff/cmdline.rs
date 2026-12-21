@@ -589,7 +589,12 @@ impl Args {
                 if raw.is_none() {
                     self.whole_archive = true;
                 } else {
-                    let p = path()?;
+                    // "foo /wholearchive:foo" names both foo.obj and
+                    // foo.lib. Distinguish them before combining inputs.
+                    let mut p = path()?;
+                    if p.extension().is_none() && (cfg!(windows) || !p.is_file()) {
+                        p.set_extension("lib");
+                    }
                     self.whole_archive_files.push(p.clone());
                     self.inputs.push(p);
                 }
@@ -921,6 +926,13 @@ mod tests {
         assert_eq!(a.pdb.as_deref(), Some(Path::new(r"C:\Temp Dir\mold.pdb")));
         assert_eq!(a.pdb_alt_path.as_deref(), Some("mold.pdb"));
         assert_eq!(a.natvis, [Path::new("libcore.natvis")]);
+    }
+
+    #[test]
+    fn whole_archive_default_extension() {
+        let a = options(&["input", "/wholearchive:input", "/wholearchive:other.a"]).unwrap();
+        assert_eq!(a.inputs, [Path::new("input"), Path::new("input.lib"), Path::new("other.a")]);
+        assert_eq!(a.whole_archive_files, [Path::new("input.lib"), Path::new("other.a")]);
     }
 
     #[test]
