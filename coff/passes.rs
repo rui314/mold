@@ -165,6 +165,15 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
         _ => ("resolve_symbols_pass", None),
     };
     let _t = ctx.timer(name);
+    // A new definition always overrides a synthetic symbol, and an
+    // /alternatename retains its original target ID. Only local imports
+    // can lose their fallback when a directive changes another symbol.
+    if changed.is_some() {
+        for &(id, _) in &ctx.local_imports {
+            ctx.symbols[id].origin = Origin::Undefined;
+        }
+    }
+
     let files = &ctx.files;
     ctx.symbols.resolve(changed, |_, sym, def| {
         let file = &files[def.file.index()];
@@ -264,11 +273,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
     for &(id, target) in &local {
         ctx.symbols[id].origin = Origin::LocalImport(target);
     }
-    // A later archive member can still define __imp_f itself.
-    // Keep just the pairs from the final round for layout.
-    if scope == Scope::Live {
-        ctx.local_imports = local;
-    }
+    ctx.local_imports = local;
 }
 
 fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Definition) {

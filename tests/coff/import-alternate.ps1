@@ -23,3 +23,14 @@ foreach ($opt in '/opt:ref', '/opt:noref') {
 }
 
 Test-LinkError 'cyclic alias' call.obj f.obj $alias /alternatename:__imp_g=__imp_f
+
+# The local slot for f hides the alias until a selected archive
+# member makes the real __imp_g definition available.
+@'
+#pragma comment(lib, "pointer.lib")
+int trigger(void) { return 0; }
+'@ | New-TestObject trigger.c /Zl /GS-
+Invoke-Mold /lib /out:trigger.lib trigger.obj
+Invoke-Mold /lib /out:pointer.lib pointer.obj
+New-TestExe call.obj f.obj g.obj trigger.lib /include:trigger $alias
+Test-ExitCode 8

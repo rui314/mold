@@ -440,10 +440,8 @@ impl SymbolTable {
         select: impl Fn(SymbolId, &mut Symbol, Definition) + Sync,
     ) {
         self.shards.par_iter_mut().for_each(|shard| {
-            for sym in &mut shard.symbols {
-                // A new directive can change the fallback for an
-                // undefined name even when there is no new definition.
-                if changed.is_none() || sym.owner.is_none() {
+            if changed.is_none() {
+                for sym in &mut shard.symbols {
                     sym.owner = None;
                     sym.origin = Origin::Undefined;
                 }
