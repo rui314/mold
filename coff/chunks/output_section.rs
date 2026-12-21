@@ -159,7 +159,10 @@ impl OutputSection {
             self.members.sort_by_key(|m| m.uninitialized);
         }
         let mut flags = self.hdr.characteristics.get();
-        if flags & (IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_CNT_CODE) != 0 {
+        // Count a mixed section only once in the optional header.
+        if flags & IMAGE_SCN_CNT_CODE != 0 {
+            flags &= !(IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_CNT_UNINITIALIZED_DATA);
+        } else if flags & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
             flags &= !IMAGE_SCN_CNT_UNINITIALIZED_DATA;
         }
         for (name, attrs) in &args.directives.section_flags {
@@ -354,14 +357,6 @@ impl Layout {
     fn merge_sections(&mut self, args: &Args) {
         let mut groups = std::mem::take(&mut self.sections);
 
-        // The compiler uses SECREL for TLS accesses. It measures from
-        // the output section's start, but the loader copies only the
-        // template starting at _tls_start. Keep those two bases equal
-        // even after /merge, preserving the order of all .tls$ inputs.
-        if let Some(i) = groups.iter().position(|g| g.name == b".tls") {
-            groups[..=i].rotate_right(1);
-        }
-
         let mut indices = HashMap::new();
         for group in &mut groups {
             let name = output_name(args, &group.name);
@@ -370,13 +365,22 @@ impl Layout {
                 self.sections.len() - 1
             });
             let out = &mut self.sections[index];
-            let flags = out.hdr.characteristics.get() | group.hdr.characteristics.get();
-            out.hdr.characteristics.set(flags);
-            if out.members.is_empty() {
-                out.members = std::mem::take(&mut group.members);
-            } else {
-                out.members.append(&mut group.members);
+            // /merge keeps the permissions of the destination. A writable
+            // TLS template merged into .rdata must not make the CRT's
+            // callback pointers writable. Collect the content bits from
+            // every source so that we can still move BSS to the end.
+            let old = out.hdr.characteristics.get();
+            let new = group.hdr.characteristics.get();
+            let attrs = if out.members.is_empty() || group.name == name { new } else { old };
+            out.hdr.characteristics.set((attrs & ATTRS) | ((old | new) & CONTENTS));
+
+            // TLS accesses use SECREL from the output section's start.
+            // The loader copies the template from _tls_start, so prepend
+            // .tls even when other groups have already joined this section.
+            if out.members.is_empty() || group.name == b".tls" {
+                std::mem::swap(&mut out.members, &mut group.members);
             }
+            out.members.append(&mut group.members);
         }
     }
 

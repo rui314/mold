@@ -8,7 +8,12 @@
 volatile int ordinary = 4;
 __declspec(thread) __declspec(align(64)) volatile int value = 17;
 __declspec(thread) DWORD notification;
-thread_local DWORD owner = GetCurrentThreadId();
+volatile LONG initialized;
+DWORD init() {
+  InterlockedIncrement(&initialized);
+  return GetCurrentThreadId();
+}
+thread_local DWORD owner = init();
 
 void NTAPI callback(PVOID, DWORD reason, PVOID) { notification = reason; }
 
@@ -30,6 +35,10 @@ DWORD WINAPI worker(void *) {
 }
 
 int main() {
+  // The CRT runs dynamic TLS initializers before main only when their
+  // callback pointer is in a read-only section. Check before touching
+  // owner as the compiler also emits an on-demand initialization guard.
+  if (!initialized) return 4;
   if (!check(DLL_PROCESS_ATTACH)) return 2;
   value = 20;
   HANDLE t = CreateThread(nullptr, 0, worker, nullptr, 0, nullptr);
@@ -41,7 +50,7 @@ int main() {
 }
 '@ | New-TestObject main.cpp /MD /EHsc /O2 /Gy /Gw
 
-foreach ($section in '.data', '.rdata') {
+foreach ($section in '.data', '.rdata', '.text') {
     Invoke-Mold /out:test.exe main.obj kernel32.lib "/merge:.tls=$section" "/merge:.pdata=$section"
     Test-ExitCode 42
 }
