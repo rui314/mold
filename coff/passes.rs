@@ -209,7 +209,9 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
     if ctx.symbols[ctx.syms.enclave_config].owner.is_none() {
         ctx.symbols[ctx.syms.enclave_config].origin = Origin::Absolute(0);
     }
-    ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
+    if ctx.symbols[ctx.syms.image_base].owner.is_none() {
+        ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
+    }
 
     for &(from, to) in &state.alternates {
         if ctx.symbols[from].origin == Origin::Undefined {
