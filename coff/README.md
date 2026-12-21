@@ -36,6 +36,31 @@ Copy-Item $mold $link
 cargo rustc -- -C "linker=$link" -C linker-flavor=msvc
 ```
 
+## MSBuild and CMake
+
+MSBuild uses separate commands for linking and creating static libraries.
+Copy the same executable to `mold-link.exe` and `mold-lib.exe` in a
+directory of your choice. The latter name selects `/lib` automatically.
+You can then override both commands for one build of a Visual Studio
+project.
+
+```powershell
+$tools = Split-Path $mold
+Copy-Item $mold "$tools\mold-link.exe"
+Copy-Item $mold "$tools\mold-lib.exe"
+msbuild.exe app.vcxproj /p:Platform=x64 /p:Configuration=Release `
+    "/p:LinkToolPath=$tools" /p:LinkToolExe=mold-link.exe `
+    "/p:LibToolPath=$tools" /p:LibToolExe=mold-lib.exe
+```
+
+For CMake with Ninja, select the tools when configuring the build tree.
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo `
+    "-DCMAKE_LINKER=$tools\mold-link.exe" "-DCMAKE_AR=$tools\mold-lib.exe"
+cmake --build build
+```
+
 ## Libraries
 
 Use `/dll` to build a DLL. mold writes its import library alongside the

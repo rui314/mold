@@ -106,14 +106,20 @@ pub(super) fn expand(argv: &[OsString], use_env: bool) -> (Vec<OsString>, bool) 
     for arg in argv {
         expand_one(arg.as_encoded_bytes(), 0, &mut args);
     }
-    // In particular, /lldignoreenv may itself come from a response file.
-    if !use_env
-        || args.iter().take_while(|s| *s != "--").any(|s| {
-            let arg = s.as_encoded_bytes();
-            arg.eq_ignore_ascii_case(b"/lldignoreenv") || arg.eq_ignore_ascii_case(b"-lldignoreenv")
-        })
-    {
-        return (args, false);
+    // Both /lib and /lldignoreenv may come from a response file.
+    // The librarian still searches LIB but does not inherit linker
+    // options such as /out from LINK or _LINK_.
+    let mut librarian = false;
+    for arg in args.iter().take_while(|s| *s != "--") {
+        if let Some((name, None)) = super::option(arg) {
+            if name.eq_ignore_ascii_case(b"lldignoreenv") {
+                return (args, false);
+            }
+            librarian |= name.eq_ignore_ascii_case(b"lib");
+        }
+    }
+    if !use_env || librarian {
+        return (args, use_env);
     }
     if let Some(value) = std::env::var_os("LINK") {
         let mut before = Vec::new();
