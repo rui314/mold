@@ -57,26 +57,20 @@ impl Input {
         Path::new(os_str(self.name))
     }
 
-    /// A regular archive already contains the bytes of each member.
-    /// Thin archives name external objects relative to the archive.
-    /// Open them in parallel, preserving their order for symbol resolution.
-    pub fn members(&self) -> impl Iterator<Item = Self> {
-        let archive = Some(self.name);
+    /// The header of a thin archive member has the file name but not
+    /// the contents. Open it in the worker that will parse the object.
+    pub fn members(self) -> impl IndexedParallelIterator<Item = Self> {
+        let thin = self.data.starts_with(b"!<thin>\n");
         let path = self.path();
-        let entries = archive_file::members(path, self.data);
-        if !self.data.starts_with(b"!<thin>\n") {
-            return rayon::iter::Either::Left(entries.map(move |m| Self {
-                name: m.name,
-                archive,
-                data: m.data,
-            }));
-        }
-        let names: Vec<_> = entries.map(|m| m.name).collect();
-        let inputs: Vec<_> = names
-            .into_par_iter()
-            .map(|name| Self { archive, ..Self::open(path.with_file_name(os_str(name))) })
-            .collect();
-        rayon::iter::Either::Right(inputs.into_iter())
+        let members: Vec<_> = archive_file::members(path, self.data).collect();
+        members.into_par_iter().map(move |m| {
+            let archive = Some(self.name);
+            if thin {
+                Self { archive, ..Self::open(path.with_file_name(os_str(m.name))) }
+            } else {
+                Self { name: m.name, archive, data: m.data }
+            }
+        })
     }
 }
 

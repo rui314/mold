@@ -32,7 +32,7 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
                 return Err(format!("{file}: cannot reference embedded objects in a thin archive"));
             }
             FileType::Archive | FileType::ThinArchive => {
-                members.extend(file.members());
+                members.par_extend(file.members());
             }
             _ => members.push(file),
         }

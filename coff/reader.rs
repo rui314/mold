@@ -36,9 +36,8 @@ fn library_key(path: &Path) -> OsString {
 /// For /wholearchive, aliases of the same library must also agree on
 /// whether to extract its members. Resolve symlinks for these libraries
 /// without reopening every object file to canonicalize its path.
-fn input_key(file: Input) -> Option<PathBuf> {
-    let path = file.path();
-    let key = match get_file_type(file.data) {
+fn input_key(path: &Path, ty: FileType) -> Option<PathBuf> {
+    let key = match ty {
         FileType::Object | FileType::Bitcode => std::path::absolute(path),
         FileType::Archive | FileType::ThinArchive => path.canonicalize(),
         _ => return None,
@@ -140,7 +139,8 @@ impl Reader {
             .par_iter()
             .map(|p| {
                 let input = open(&ctx.args, p, default);
-                (input, input_key(input))
+                let ty = get_file_type(input.data);
+                (input, ty, input_key(input.path(), ty))
             })
             .collect();
 
@@ -149,7 +149,7 @@ impl Reader {
         // occurrence earlier on the command line gets the flag as well.
         let mut whole_archives = HashSet::new();
         if !default && !ctx.args.whole_archive_files.is_empty() {
-            for (path, (_, key)) in paths.iter().zip(&opened) {
+            for (path, (_, _, key)) in paths.iter().zip(&opened) {
                 if let Some(key) = key
                     && ctx.args.whole_archive_files.contains(path)
                 {
@@ -159,55 +159,50 @@ impl Reader {
         }
 
         let mut inputs = Vec::with_capacity(opened.len());
-        for (mf, key) in opened {
-            let Some(key) = key else {
-                inputs.push((mf, true));
-                continue;
-            };
+        for (input, ty, key) in opened {
+            let archive = matches!(ty, FileType::Archive | FileType::ThinArchive);
             // An explicit path such as "sdk/foo.lib" satisfies a later
             // /defaultlib:foo even if sdk isn't on the library search path.
-            if !default && mf.path().extension().is_some_and(|s| s.eq_ignore_ascii_case("lib")) {
-                self.requested.insert(mf.path().file_name().unwrap().to_ascii_lowercase());
+            if archive
+                && !default
+                && input.path().extension().is_some_and(|s| s.eq_ignore_ascii_case("lib"))
+            {
+                self.requested.insert(input.path().file_name().unwrap().to_ascii_lowercase());
             }
-            let whole = ctx.args.whole_archive || whole_archives.contains(&key);
-            if self.seen.insert(key) {
-                inputs.push((mf, whole));
+            let whole =
+                ctx.args.whole_archive || key.as_ref().is_some_and(|k| whole_archives.contains(k));
+            if key.is_none_or(|k| self.seen.insert(k)) {
+                inputs.push((input, archive, whole));
             }
         }
 
-        let batches: Vec<_> = inputs
-            .par_iter()
-            .map(|&(mf, whole)| {
-                if !matches!(get_file_type(mf.data), FileType::Archive | FileType::ThinArchive) {
-                    return vec![(mf, true)];
-                }
-                mf.members()
-                    .filter(|member| {
-                        !matches!(member.name, b"lib.rmeta" | b"lib.rmeta-link" | b"/<ECSYMBOLS>/")
-                    })
-                    // An archive can also contain data for other tools.
-                    // Without a symbol table it cannot be extracted by a
-                    // reference. Check every /wholearchive input as usual.
-                    .filter(|member| {
-                        whole
-                            || !matches!(
-                                get_file_type(member.data),
-                                FileType::Unknown | FileType::Archive | FileType::ThinArchive
-                            )
-                    })
-                    .map(|member| (member, whole))
-                    .collect()
-            })
-            .collect();
+        // Expand archives in place in the command line. A worker can
+        // open and parse a thin member while the others are still reading
+        // archive headers. flat_map preserves both input and member order.
+        let jobs = inputs.into_par_iter().flat_map(|(input, archive, whole)| {
+            if !archive {
+                return rayon::iter::Either::Left(rayon::iter::once((input, true)));
+            }
+            let members = input
+                .members()
+                .filter(|member| {
+                    !matches!(member.name, b"lib.rmeta" | b"lib.rmeta-link" | b"/<ECSYMBOLS>/")
+                })
+                // A member for another tool cannot satisfy a reference.
+                // Check every /wholearchive input as usual.
+                .filter(move |member| {
+                    whole
+                        || !matches!(
+                            get_file_type(member.data),
+                            FileType::Unknown | FileType::Archive | FileType::ThinArchive
+                        )
+                })
+                .map(move |member| (member, whole));
+            rayon::iter::Either::Right(members)
+        });
 
         let first = ctx.files.len();
-        // Parse members independently, preserving archive order even
-        // when workers finish out of order.
-        let jobs: Vec<_> = batches.into_iter().flatten().collect();
-        // A contiguous run of ordinary objects often precedes many
-        // small import library members. Limit the number of files per
-        // task so that other workers can help parse those objects.
-        ctx.files.par_extend(jobs.into_par_iter().with_max_len(64).map(|(input, whole)| {
+        ctx.files.par_extend(jobs.map(|(input, whole)| {
             InputFile::parse::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
         }));
         let _t = ctx.timers.start("gather_symbols");
