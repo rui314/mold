@@ -54,7 +54,7 @@ const EHCONT: usize = 3;
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Entry {
     Section(SectionId, u32),
-    Import(SymbolId),
+    Import(SymbolId), // Canonical symbol, resolved in global().
     DelayThunk(u32),
 }
 
@@ -155,23 +155,27 @@ impl GuardTables {
         base: Address,
         delay_text_rva: u32,
     ) {
-        for (rvas, entries) in self.rvas.iter_mut().zip(&self.entries) {
-            rvas.clear();
-            rvas.par_extend(entries.par_iter().with_min_len(1024).filter_map(
-                |&entry| match entry {
+        // Layout is final. Release each table of symbolic targets as
+        // soon as it has been converted to RVAs.
+        self.rvas = std::mem::take(&mut self.entries).map(|entries| {
+            let mut rvas: Vec<_> = entries
+                .into_par_iter()
+                .filter_map(|entry| match entry {
                     Entry::Section(sec, offset) => {
                         ctx.section(sec).addr().map(|a| a.plus(offset).rva)
                     }
-                    Entry::Import(id) => ctx.symbol_addr(id).map(|a| a.rva),
+                    Entry::Import(id) => ctx.symbols[id].addr.map(|a| a.rva),
                     Entry::DelayThunk(offset) => Some(delay_text_rva + offset),
-                },
-            ));
+                })
+                .collect();
 
             // Aliases and zero-sized sections can still coincide at the
             // same RVA. Do not include duplicates in the count.
             rvas.par_sort_unstable();
             rvas.dedup();
-        }
+            rvas
+        });
+
         // The CRT refers to a nonempty table by VA. Assigning it a real
         // section here makes the relocation pass emit a base relocation
         // for that pointer. Counts, flags and null pointers are absolute.
