@@ -31,13 +31,22 @@ fn library_key(path: &Path) -> OsString {
     library_name(path).as_os_str().to_ascii_lowercase()
 }
 
-/// /wholearchive, on the other hand, applies to a particular input file.
-/// Use its resolved path even if it first appeared under another spelling.
-fn archive_key(path: &Path) -> PathBuf {
-    let key = path.canonicalize().unwrap_or_else(|_| mold_common::path::clean_path(path));
+/// link.exe ignores repeated object files. Use the path found by the
+/// library search, so e.g. "foo" and "./foo.obj" denote the same input.
+/// For /wholearchive, aliases of the same library must also agree on
+/// whether to extract its members. Resolve symlinks for these libraries
+/// without reopening every object file to canonicalize its path.
+fn input_key(file: Input) -> Option<PathBuf> {
+    let path = file.path();
+    let key = match get_file_type(file.data) {
+        FileType::Object | FileType::Bitcode => std::path::absolute(path),
+        FileType::Archive | FileType::ThinArchive => path.canonicalize(),
+        _ => return None,
+    }
+    .unwrap_or_else(|_| mold_common::path::clean_path(path));
     #[cfg(windows)]
     let key = PathBuf::from(key.as_os_str().to_ascii_lowercase());
-    key
+    Some(key)
 }
 
 fn find_file(args: &Args, path: &Path) -> PathBuf {
@@ -131,11 +140,7 @@ impl Reader {
             .par_iter()
             .map(|p| {
                 let input = open(&ctx.args, p, default);
-                let key = match get_file_type(input.data) {
-                    FileType::Archive | FileType::ThinArchive => Some(archive_key(input.path())),
-                    _ => None,
-                };
-                (input, key)
+                (input, input_key(input))
             })
             .collect();
 
