@@ -1,22 +1,22 @@
 //! A high-performance PE/COFF linker.
 
 pub mod arch;
-pub mod chunks;
-pub mod cmdline;
+pub(crate) mod chunks;
+pub(crate) mod cmdline;
 pub mod coff;
 mod coff_consts;
-pub mod context;
+pub(crate) mod context;
 pub mod driver;
-pub mod exports;
-pub mod gc_sections;
-pub mod icf;
-pub mod input_files;
-pub mod input_sections;
-pub mod lto;
-pub mod passes;
-pub mod pdb;
-pub mod reader;
-pub mod resources;
-pub mod symbol;
-pub mod writer;
+pub(crate) mod exports;
+pub(crate) mod gc_sections;
+pub(crate) mod icf;
+pub(crate) mod input_files;
+pub(crate) mod input_sections;
+pub(crate) mod lto;
+pub(crate) mod passes;
+pub(crate) mod pdb;
+pub(crate) mod reader;
+pub(crate) mod resources;
+pub(crate) mod symbol;
+pub(crate) mod writer;
 mod x86_64;

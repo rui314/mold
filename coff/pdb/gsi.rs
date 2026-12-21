@@ -218,7 +218,7 @@ mod tests {
         syms.push(Public { name: &long, section: 2, offset: 3, function: false });
         let (_, records) = publics(syms).unwrap();
         let (first, last) = records.split_at(20 * 1024);
-        for (i, record) in first.chunks_exact(20).enumerate() {
+        for (i, record) in first.as_chunks::<20>().0.iter().enumerate() {
             assert_eq!(read_ul32(&record[8..]), i as u32);
             assert_eq!(&record[14..], b"test\0\0");
         }
