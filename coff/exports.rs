@@ -35,7 +35,7 @@ impl Exports {
         // The loader binary-searches the name table. Keep the sort stable
         // so an explicit /export or .def entry wins over a later .drectve
         // for the same name (e.g. one from __declspec(dllexport)).
-        let mut entries = exports.to_vec();
+        let mut entries: Vec<_> = exports.par_iter().with_min_len(256).cloned().collect();
         entries.par_sort_by(|a, b| a.name.cmp(&b.name));
         entries.dedup_by(|a, b| a.name == b.name);
 
@@ -187,13 +187,13 @@ impl Exports {
                 continue;
             }
 
-            // EXPORTAS adds a third string to the short import: the symbol
-            // to look up in the DLL instead of the one seen by the caller.
+            // EXPORTAS adds the name to look up in the DLL as a third
+            // string when it differs from the one seen by the caller.
             let name = e.import_symbol.as_deref().unwrap_or(&e.name).as_bytes();
-            let alias = if name_type == IMPORT_NAME_EXPORTAS {
-                [e.name.as_bytes(), b"\0"].concat()
+            let (alias, nul) = if name_type == IMPORT_NAME_EXPORTAS {
+                (e.name.as_bytes(), b"\0".as_slice())
             } else {
-                Vec::new()
+                (&[][..], &[][..])
             };
             let ty = if e.constant {
                 IMPORT_CONST
@@ -205,15 +205,15 @@ impl Exports {
             let header = ImportHeader {
                 sig2: U16::new(0xffff),
                 machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
-                size: U32::new((name.len() + self.dll.len() + 2 + alias.len()) as u32),
+                size: U32::new((name.len() + self.dll.len() + 2 + alias.len() + nul.len()) as u32),
                 hint: U16::new(hint),
                 type_info: U16::new(name_type << 2 | ty),
                 ..Default::default()
             };
-            let imp = [b"__imp_".as_slice(), name].concat();
-            lib.add(imp, &[header.as_bytes(), name, b"\0", &self.dll, b"\0", &alias]);
+            lib.add(&[header.as_bytes(), name, b"\0", &self.dll, b"\0", alias, nul]);
+            lib.symbol(b"__imp_", name);
             if ty != IMPORT_DATA {
-                lib.symbols.push((name.to_vec(), lib.offsets.len() - 1));
+                lib.symbol(b"", name);
             }
         }
         lib
@@ -222,22 +222,32 @@ impl Exports {
 
 // The import library is a COFF archive. Each member has the DLL's name,
 // so one entry in the long-name table suffices for the entire archive.
+#[derive(Default)]
 struct Archive<'a> {
     dll: &'a [u8],
     name: Vec<u8>,
     data: Vec<u8>,
     offsets: Vec<usize>,
-    symbols: Vec<(Vec<u8>, usize)>,
+    // Pack the names of all symbols into the first index's string table.
+    // sym_members[i] is the member defining the i-th symbol there.
+    sym_members: Vec<usize>,
+    strings: Vec<u8>,
 }
 
 impl<'a> Archive<'a> {
     fn new(dll: &'a [u8]) -> Self {
         let name = if dll.len() >= 16 { b"/0".to_vec() } else { [dll, b"/"].concat() };
-        Self { dll, name, data: Vec::new(), offsets: Vec::new(), symbols: Vec::new() }
+        Self { dll, name, ..Default::default() }
     }
 
-    fn add(&mut self, symbol: Vec<u8>, parts: &[&[u8]]) {
-        self.symbols.push((symbol, self.offsets.len()));
+    fn symbol(&mut self, prefix: &[u8], name: &[u8]) {
+        self.sym_members.push(self.offsets.len() - 1);
+        self.strings.extend_from_slice(prefix);
+        self.strings.extend_from_slice(name);
+        self.strings.push(0);
+    }
+
+    fn add(&mut self, parts: &[&[u8]]) {
         self.offsets.push(self.data.len());
         member_header(&mut self.data, &self.name, parts.iter().map(|s| s.len()).sum());
         for part in parts {
@@ -280,13 +290,15 @@ impl<'a> Archive<'a> {
                 (&null_thunk, 0, IMAGE_SYM_CLASS_EXTERNAL),
             ],
         );
-        self.add(descriptor, &[&object]);
+        self.add(&[&object]);
+        self.symbol(b"", &descriptor);
 
         let object = descriptor_object(
             &[(*b".idata$3", IMAGE_SCN_ALIGN_4BYTES, &[0; 20], &[])],
             &[(null_descriptor, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
-        self.add(null_descriptor.to_vec(), &[&object]);
+        self.add(&[&object]);
+        self.symbol(b"", null_descriptor);
 
         let object = descriptor_object(
             &[
@@ -295,16 +307,17 @@ impl<'a> Archive<'a> {
             ],
             &[(&null_thunk, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
-        self.add(null_thunk, &[&object]);
+        self.add(&[&object]);
+        self.symbol(b"", &null_thunk);
     }
 
     // The first linker member lists archive offsets and symbol names in
     // member order, in big endian. The second uses little-endian indices
     // into an offset array, in lexicographic order for binary search.
-    fn finish(mut self) -> Result<(Vec<u8>, Vec<u8>), String> {
-        let n = self.symbols.len();
+    fn finish(self) -> Result<(Vec<u8>, Vec<u8>), String> {
+        let n = self.sym_members.len();
         let m = self.offsets.len();
-        let strings: usize = self.symbols.iter().map(|(name, _)| name.len() + 1).sum();
+        let strings = self.strings.len();
         let first = (4 + n * 4 + strings).next_multiple_of(2);
         let second = (8 + m * 4 + n * 2 + strings).next_multiple_of(2);
         // At the PE export limit, 16-bit indices can overflow. Retain
@@ -327,23 +340,34 @@ impl<'a> Archive<'a> {
         buf.extend_from_slice(b"!<arch>\n");
         member_header(&mut buf, b"/", first);
         buf.extend_from_slice(&(n as u32).to_be_bytes());
-        for &(_, i) in &self.symbols {
+        for &i in &self.sym_members {
             buf.extend_from_slice(&offset(i).to_be_bytes());
         }
-        write_names(&mut buf, &self.symbols);
+        buf.extend_from_slice(&self.strings);
+        if !buf.len().is_multiple_of(2) {
+            buf.push(0);
+        }
 
         if two_indices {
-            self.symbols.par_sort_unstable();
+            let mut symbols: Vec<_> =
+                self.strings.split(|&c| c == 0).zip(self.sym_members).collect();
+            symbols.par_sort_unstable();
             member_header(&mut buf, b"/", second);
             buf.extend_from_slice(&(m as u32).to_le_bytes());
             for i in 0..m {
                 buf.extend_from_slice(&offset(i).to_le_bytes());
             }
             buf.extend_from_slice(&(n as u32).to_le_bytes());
-            for &(_, i) in &self.symbols {
+            for &(_, i) in &symbols {
                 buf.extend_from_slice(&((i + 1) as u16).to_le_bytes());
             }
-            write_names(&mut buf, &self.symbols);
+            for (name, _) in symbols {
+                buf.extend_from_slice(name);
+                buf.push(0);
+            }
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
         }
         if self.dll.len() >= 16 {
             member_header(&mut buf, b"//", self.dll.len() + terminator.len());
@@ -358,21 +382,17 @@ impl<'a> Archive<'a> {
     }
 }
 
-fn write_names(buf: &mut Vec<u8>, symbols: &[(Vec<u8>, usize)]) {
-    for (name, _) in symbols {
-        buf.extend_from_slice(name);
-        buf.push(0);
-    }
-    if !buf.len().is_multiple_of(2) {
-        buf.push(0);
-    }
-}
-
 fn member_header(buf: &mut Vec<u8>, name: &[u8], size: usize) {
-    buf.extend_from_slice(name);
-    buf.resize(buf.len() + 16 - name.len(), b' ');
-    // Deterministic archive metadata. These numbers are left-aligned ASCII.
-    writeln!(buf, "{:<12}{:<6}{:<6}{:<8}{size:<10}`", 0, 0, 0, 0).unwrap();
+    let start = buf.len();
+    buf.resize(start + 60, b' ');
+    let header = &mut buf[start..];
+    header[..name.len()].copy_from_slice(name);
+    // Date, UID, GID, and mode are left-aligned ASCII zeroes.
+    for i in [16, 28, 34, 40] {
+        header[i] = b'0';
+    }
+    write!(&mut header[48..58], "{size}").unwrap();
+    header[58..].copy_from_slice(b"`\n");
 }
 
 // Section name, alignment bits, contents and relocations.
@@ -516,7 +536,7 @@ mod tests {
 
     fn member(buf: &[u8], offset: usize) -> &[u8] {
         let hdr = &buf[offset..offset + 60];
-        assert_eq!(&hdr[58..], b"\x60\n");
+        assert_eq!(&hdr[58..], b"`\n");
         let len: usize = std::str::from_utf8(&hdr[48..58]).unwrap().trim().parse().unwrap();
         &buf[offset + 60..offset + 60 + len]
     }
