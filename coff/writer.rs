@@ -227,7 +227,7 @@ impl Image {
             C::DelayPdata => self.delay.write_pdata::<E>(buf, self.delay_rvas(ctx)),
             C::Exports => self
                 .exports
-                .write(buf, rva, |name| ctx.lookup_addr(name).map(|a| a.rva))
+                .write(buf, rva, |e| ctx.symbol_addr(e.symbol?).map(|a| a.rva))
                 .unwrap_or_else(|e| fatal!("{e}")),
             C::Guard => self.guard.write(buf),
             C::Debug => debug::write(&ctx.args, loc, buf),

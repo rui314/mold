@@ -13,6 +13,7 @@ use mold_common::bytes::{display, os_str, split_once};
 use mold_common::{error, fatal, out, warn};
 
 use crate::coff::*;
+use crate::symbol::SymbolId;
 
 const HELP: &str = "Usage: mold-link [options] file...
 
@@ -73,6 +74,9 @@ const HELP: &str = "Usage: mold-link [options] file...
 pub struct Export {
     pub name: String,
     pub target: String,
+    /// Filled during symbol resolution. Forwarders and standalone
+    /// import libraries have no target in the current image.
+    pub symbol: Option<SymbolId>,
     /// The name to put in the import library for an EXPORTAS alias.
     pub import_symbol: Option<String>,
     pub ordinal: Option<u16>,

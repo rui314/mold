@@ -157,7 +157,11 @@ enum Scope<'a> {
     Live,
 }
 
-fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
+fn select_definitions<E: Target>(
+    ctx: &mut Context<E>,
+    scope: Scope<'_>,
+    dirs: &mut DirectiveSymbols,
+) {
     let (name, changed) = match scope {
         Scope::Changed(mask) => ("update_definitions", Some(mask)),
         _ => ("resolve_symbols_pass", None),
@@ -206,11 +210,9 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     }
     ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
 
-    for (from, to) in &ctx.args.directives.alternate_names {
-        let Some(id) = ctx.symbols.lookup(from.as_bytes()) else { continue };
-        if ctx.symbols[id].origin == Origin::Undefined {
-            let other = ctx.symbols.intern(to.as_bytes());
-            ctx.symbols[id].origin = Origin::Alias(other);
+    for &(from, to) in &dirs.alternates {
+        if ctx.symbols[from].origin == Origin::Undefined {
+            ctx.symbols[from].origin = Origin::Alias(to);
         }
     }
 
@@ -388,16 +390,46 @@ fn entry_name<E: Target>(ctx: &Context<E>) -> &'static [u8] {
     }
 }
 
-/// The set of exports only grows as archive members contribute .drectve
-/// sections. Symbol IDs stay valid across rounds of archive extraction,
-/// even when a stronger definition takes over a name.
+/// Archive extraction and LTO can add directives or change the
+/// prevailing definitions. Intern only the newly added names. An ID
+/// always refers to the current definition of the same name.
 #[derive(Default)]
-struct ExportRoots {
-    count: usize,
-    ids: Vec<SymbolId>,
+struct DirectiveSymbols {
+    includes: Vec<SymbolId>,
+    alternates: Vec<(SymbolId, SymbolId)>,
+    exports: Vec<Option<SymbolId>>,
 }
 
-fn find_roots<E: Target>(ctx: &mut Context<E>, exports: &mut ExportRoots) {
+impl DirectiveSymbols {
+    fn update<E: Target>(&mut self, ctx: &mut Context<E>) {
+        let args = &mut ctx.args.directives;
+        for name in args.includes.drain(..) {
+            self.includes.push(ctx.symbols.intern(name.as_bytes()));
+        }
+        // An alias can appear only in /entry or /include. Intern both
+        // ends before choosing definitions so chains work in either order.
+        for (from, to) in args.alternate_names.drain(..) {
+            let from = ctx.symbols.intern(from.as_bytes());
+            let to = ctx.symbols.intern(to.as_bytes());
+            self.alternates.push((from, to));
+        }
+
+        // A large C++ DLL can have hundreds of thousands of exports.
+        // Look them up in parallel, then insert only the missing names.
+        let first = self.exports.len();
+        let added = &args.exports[first..];
+        self.exports.par_extend(added.par_iter().with_min_len(256).map(|e| {
+            if e.forward_to.is_some() { None } else { ctx.symbols.lookup(e.target.as_bytes()) }
+        }));
+        for (e, id) in added.iter().zip(&mut self.exports[first..]) {
+            if id.is_none() && e.forward_to.is_none() {
+                *id = Some(ctx.symbols.intern(e.target.as_bytes()));
+            }
+        }
+    }
+}
+
+fn find_roots<E: Target>(ctx: &mut Context<E>, dirs: &DirectiveSymbols) {
     let _t = ctx.timer("find_roots");
     ctx.roots.clear();
     if !ctx.args.no_entry {
@@ -406,26 +438,8 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, exports: &mut ExportRoots) {
         ctx.entry = Some(id);
         ctx.roots.push(id);
     }
-    for name in &ctx.args.directives.includes {
-        ctx.roots.push(ctx.symbols.intern(name.as_bytes()));
-    }
-
-    // A large C++ DLL can have hundreds of thousands of /export options.
-    // Look up new names in parallel. Only a name that does not yet occur
-    // in any object or archive needs to be inserted into the table.
-    let added = &ctx.args.directives.exports[exports.count..];
-    let ids: Vec<_> = added
-        .par_iter()
-        .with_min_len(256)
-        .map(|e| ctx.symbols.lookup(e.target.as_bytes()))
-        .collect();
-    for (export, id) in added.iter().zip(ids) {
-        if export.forward_to.is_none() {
-            exports.ids.push(id.unwrap_or_else(|| ctx.symbols.intern(export.target.as_bytes())));
-        }
-    }
-    exports.count += added.len();
-    ctx.roots.extend_from_slice(&exports.ids);
+    ctx.roots.extend_from_slice(&dirs.includes);
+    ctx.roots.extend(dirs.exports.iter().flatten().copied());
 
     for id in [ctx.syms.tls_used, ctx.syms.load_config] {
         if let Some(def) = ctx.symbols[id].owner
@@ -558,7 +572,7 @@ fn mark_live_objects<E: Target>(
 fn resolve_archives<E: Target>(
     ctx: &mut Context<E>,
     reader: &mut Reader,
-    exports: &mut ExportRoots,
+    dirs: &mut DirectiveSymbols,
 ) {
     let mut selected: Option<Vec<bool>> = None;
     let mut refs = Vec::new();
@@ -574,17 +588,18 @@ fn resolve_archives<E: Target>(
                 break;
             }
         }
+        dirs.update(ctx);
         if let Some(changed) = &mut selected {
             // Loading a member can only improve the rank of its
             // definitions. Only newly selected members and newly added
             // default libraries can supply better definitions.
             changed.resize(ctx.files.len(), true);
-            select_definitions(ctx, Scope::Changed(changed));
+            select_definitions(ctx, Scope::Changed(changed), dirs);
         } else {
             // First pass or after LTO, which can retire old definitions.
-            select_definitions(ctx, Scope::All);
+            select_definitions(ctx, Scope::All, dirs);
         }
-        find_roots(ctx, exports);
+        find_roots(ctx, dirs);
         selected = mark_live_objects(ctx, selected.as_deref(), &mut refs);
         if selected.is_none() {
             return;
@@ -593,14 +608,14 @@ fn resolve_archives<E: Target>(
 }
 
 pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
-    let mut exports = ExportRoots::default();
+    let mut dirs = DirectiveSymbols::default();
     let _t = ctx.timer("resolve_symbols");
 
     // Code generation changes both definitions and references. Repeat
     // archive extraction with the new objects in place of the bitcode.
     let mut lto = Lto::default();
     loop {
-        resolve_archives(ctx, &mut reader, &mut exports);
+        resolve_archives(ctx, &mut reader, &mut dirs);
         if !lto.run(ctx) {
             break;
         }
@@ -617,8 +632,11 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         }
     }
     eliminate_comdats(ctx);
-    select_definitions(ctx, Scope::Live);
-    find_roots(ctx, &mut exports);
+    select_definitions(ctx, Scope::Live, &mut dirs);
+    find_roots(ctx, &dirs);
+    for (e, id) in ctx.args.directives.exports.iter_mut().zip(dirs.exports) {
+        e.symbol = id;
+    }
     for id in ctx.resolution_roots() {
         if ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined {
             error!("undefined symbol: {}", display(ctx.symbols[id].name));

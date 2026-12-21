@@ -115,7 +115,7 @@ impl Exports {
         &self,
         buf: &mut [u8],
         rva: u32,
-        symbol_rva: impl Fn(&[u8]) -> Option<u32>,
+        symbol_rva: impl Fn(&Export) -> Option<u32>,
     ) -> Result<(), String> {
         if self.entries.is_empty() {
             return Ok(());
@@ -152,7 +152,7 @@ impl Exports {
                 strings += write_cstr(&mut buf[strings..], dest.as_bytes());
                 addr
             } else {
-                symbol_rva(e.target.as_bytes()).ok_or_else(|| {
+                symbol_rva(e).ok_or_else(|| {
                     format!("undefined symbol: {} (exported as {})", e.target, e.name)
                 })?
             };
@@ -397,7 +397,7 @@ mod tests {
         let mut buf = vec![0xcc; exports.size() as usize];
         let rva = 0x5000;
         exports
-            .write(&mut buf, rva, |name| match name {
+            .write(&mut buf, rva, |e| match e.target.as_bytes() {
                 b"real" => Some(0x1010),
                 b"hidden" => Some(0x1020),
                 b"private" => Some(0x1030),

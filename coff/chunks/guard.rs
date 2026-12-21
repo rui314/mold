@@ -110,13 +110,7 @@ impl GuardTables {
             });
 
         // The loader and other modules can call the entry point and exports.
-        let exports = ctx
-            .args
-            .directives
-            .exports
-            .iter()
-            .filter(|e| e.forward_to.is_none())
-            .filter_map(|e| ctx.symbols.lookup(e.target.as_bytes()));
+        let exports = ctx.args.directives.exports.iter().filter_map(|e| e.symbol);
         for id in ctx.entry.into_iter().chain(exports) {
             if let Some(entry) = global(ctx, id, FIDS, true) {
                 entries[FIDS].push(entry);

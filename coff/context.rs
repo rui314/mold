@@ -148,6 +148,7 @@ impl<E: Target> Context<E> {
         self.symbols[self.canonical(id)].addr
     }
 
+    #[cfg(test)]
     pub fn lookup_addr(&self, name: &[u8]) -> Option<Address> {
         self.symbols.lookup(name).and_then(|id| self.symbol_addr(id))
     }
