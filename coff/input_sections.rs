@@ -4,10 +4,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use mold_common::bytes::display;
+use mold_common::fatal;
 
-use crate::arch::Address;
+use crate::arch::{Address, Target};
 use crate::cmdline::Args;
 use crate::coff::*;
+use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
 use crate::symbol::{Global, Kind, Origin, SymbolId};
 
@@ -103,6 +105,53 @@ impl InputSection {
 
     pub fn is_output(&self) -> bool {
         !self.is_metadata() && self.is_live() && self.replacement.is_none()
+    }
+
+    // The PE writer owns a disjoint part of the output buffer for this
+    // section. Apply relocations immediately after copying its contents.
+    pub fn write_to<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
+        if !self.data.is_empty() {
+            buf.copy_from_slice(self.data);
+        }
+        self.apply_relocations(ctx, file, buf);
+    }
+
+    pub fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
+        let rva = self.addr().map_or(0, |a| a.rva);
+        for rel in self.relocs {
+            let ty = rel.ty.get();
+            if ty == 0 {
+                continue;
+            }
+            let fail = |msg| -> ! { self.bad_relocation(&ctx.files[file.index()], rel, msg) };
+            let offset = rel.offset.get();
+            let Some(dest) = buf.get_mut(offset as usize..) else {
+                fail("relocation offset out of bounds");
+            };
+            let target = match ctx.address(file, rel.symbol.get()) {
+                Some(a) => a,
+                // A shared CodeView record may refer to a discarded section.
+                // Segment zero denotes an address outside the linked image.
+                None if self.name == b".debug$S" => Address::default(),
+                None => fail("relocation to a discarded section"),
+            };
+            E::relocate(dest, ty, target, rva.wrapping_add(offset), ctx.image_base)
+                .unwrap_or_else(|msg| fail(msg));
+        }
+    }
+
+    #[cold]
+    fn bad_relocation(&self, file: &InputFile, rel: &Reloc, msg: &str) -> ! {
+        let sym = file.object().unwrap().symbols.get(rel.symbol.get() as usize).unwrap();
+        let name = sym.name().unwrap_or(b"<unknown>");
+        fatal!(
+            "{}: ({}+{:#x}): {msg} against {} (type {:#x})",
+            file.input,
+            display(self.name),
+            rel.offset.get(),
+            display(name),
+            rel.ty.get()
+        );
     }
 }
 

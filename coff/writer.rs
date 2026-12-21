@@ -35,7 +35,6 @@ use crate::coff::*;
 use crate::context::Context;
 use crate::exports::Exports;
 use crate::input_files::FileKind;
-use crate::input_sections::SectionId;
 use crate::resources::Resources;
 use crate::symbol::Origin;
 
@@ -205,14 +204,7 @@ impl Image {
     fn write_piece<E: Target>(&self, ctx: &Context<E>, piece: Piece, buf: &mut [u8]) {
         use ChunkId as C;
         let id = match piece {
-            Piece::Input(id) => {
-                let sec = ctx.section(id);
-                if !sec.data.is_empty() {
-                    buf.copy_from_slice(sec.data);
-                }
-                relocate(ctx, id, buf, false);
-                return;
-            }
+            Piece::Input(id) => return ctx.section(id).write_to(ctx, id.file, buf),
             Piece::Common(_) => return,
             Piece::LocalImport(id) => {
                 let Origin::LocalImport(target) = ctx.symbols[id].origin else { unreachable!() };
@@ -388,45 +380,6 @@ fn at_address<'a>(
         }
     }
     fatal!("invalid location of {name}");
-}
-
-#[cold]
-fn bad_relocation<E: Target>(ctx: &Context<E>, id: SectionId, rel: &Reloc, msg: &str) -> ! {
-    let file = &ctx.files[id.file.index()];
-    let sym = file.object().unwrap().symbols.get(rel.symbol.get() as usize).unwrap();
-    let name = sym.name().unwrap_or(b"<unknown>");
-    fatal!(
-        "{}: ({}+{:#x}): {msg} against {} (type {:#x})",
-        file.input,
-        display(ctx.section(id).name),
-        rel.offset.get(),
-        display(name),
-        rel.ty.get()
-    );
-}
-
-pub(crate) fn relocate<E: Target>(ctx: &Context<E>, id: SectionId, buf: &mut [u8], debug: bool) {
-    let sec = ctx.section(id);
-    let rva = sec.addr().map_or(0, |a| a.rva);
-    for rel in sec.relocs {
-        let ty = rel.ty.get();
-        if ty == 0 {
-            continue;
-        }
-        let offset = rel.offset.get();
-        let Some(dest) = buf.get_mut(offset as usize..) else {
-            bad_relocation(ctx, id, rel, "relocation offset out of bounds");
-        };
-        let addr = match ctx.address(id.file, rel.symbol.get()) {
-            Some(a) => a,
-            // CodeView may refer to a discarded definition. Segment zero
-            // marks a record that has no location in the linked image.
-            None if debug => Address::default(),
-            None => bad_relocation(ctx, id, rel, "relocation to a discarded section"),
-        };
-        E::relocate(dest, ty, addr, rva.wrapping_add(offset), ctx.image_base)
-            .unwrap_or_else(|err| bad_relocation(ctx, id, rel, err));
-    }
 }
 
 fn write_map<E: Target>(ctx: &Context<E>, layout: &Layout) -> std::io::Result<()> {

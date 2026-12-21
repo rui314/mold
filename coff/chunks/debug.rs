@@ -142,8 +142,9 @@ pub fn prepare_pdb<E: Target>(
         symbols[i]
             .iter()
             .map(|&id| {
-                let mut data = ctx.section(id).data.to_vec();
-                crate::writer::relocate(ctx, id, &mut data, true);
+                let sec = ctx.section(id);
+                let mut data = sec.data.to_vec();
+                sec.apply_relocations(ctx, id.file, &mut data);
                 data
             })
             .collect()
