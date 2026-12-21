@@ -97,7 +97,11 @@ clang-cl.exe /nologo /c /MD /O2 /clang:-flto=thin hello.c
 mold recognizes LLVM bitcode in ordinary inputs and archive members.
 LLVM optimizes selected modules and returns native objects to mold. mold
 performs symbol resolution, layout and relocation and writes the final
-image. Microsoft's proprietary `/GL` intermediate representation is
+image. A call introduced by LLVM can pull in a new archive member.
+If that member needs a function LLVM internalized, mold asks LLVM to
+emit the function and repeats archive extraction.
+
+Microsoft's proprietary `/GL` intermediate representation is
 outside the scope of this linker.
 
 ## Reproducible links
@@ -154,26 +158,40 @@ link maps for symbols from LLVM-generated objects.
 Like the ELF linker, the COFF driver runs a sequence of parallel passes.
 Input order breaks ties independently of the order in which workers finish.
 
-* Read object and archive member symbol tables in parallel. Group names
-  by hash so that a single worker can intern all occurrences of a name
-  and select its definition without a per-symbol lock.
+* Read the symbol tables of objects and archive members in parallel.
+  Partition names by hash. Each partition owns all occurrences of its
+  names and writes their IDs directly into the slots used by relocations.
+  The same partition selects definitions without per-symbol locks.
 * Start from explicit inputs, the entry point, exports and `/include`
-  symbols. Follow references to archive members. Only selected members
-  can contribute directives such as `/defaultlib`. Repeat when a new
-  library or an LTO result makes more definitions available.
+  symbols. Search archives in input order. A larger COMMON in a later
+  library cannot pull in its member by size alone. Compare sizes only
+  among selected definitions and allocate the winner in its defining
+  file as an ordinary input section.
+* Process linker directives only in selected files. A new `/defaultlib`
+  can supply a definition for a name with an `/alternatename` fallback.
+  Follow direct references before extracting members for fallbacks.
+  A weak external can supply a fallback private to the referencing
+  object. Only a `SEARCH_ALIAS` record defines an alias for other files.
 * Treat short import records as declarations of symbols supplied by a DLL.
   Defer their selection until the ordinary archive members are known.
   Synthesize the import directory, address tables and thunks directly.
   If an object refers to a descriptor or table terminator by name, bind
   the symbol to its address in the synthesized table.
-* Select COMDATs and their associated sections. Trace live relocations
-  with worker-local stacks and fold identical sections by refining
-  equivalence classes. Keep the compiler's unwind records with the
-  code they describe.
+* Select COMDATs and their associated sections. MSVC emits different
+  copies of a virtual function table with and without RTTI. Prefer the
+  `LARGEST` copy with RTTI over an `ANY` copy. Compare sizes only between
+  `LARGEST` copies.
+* Trace live relocations with worker-local stacks and fold identical
+  sections by refining equivalence classes. Keep the compiler's unwind
+  records with the code they describe.
 * Order section contributions by name, including the suffix after `$`.
   Assign file offsets and virtual addresses, then apply relocations and
   write the PE image. Build PDB streams from the selected objects and
   use the same identifier in the PDB and the image's CodeView record.
+
+When merging into an existing section with `/merge:FROM=TO`, mold keeps
+the permissions of the destination. Use `/section:TO,ER` if you move code
+into a read-only section that also needs execute permission.
 
 `/threads:N` controls parallelism. `/time` reports the cost of each
 pass and `/verbose` shows which archive members were selected.
