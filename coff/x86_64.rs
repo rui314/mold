@@ -1,0 +1,107 @@
+//! AMD64 COFF relocations and import thunks.
+
+use mold_common::endian::*;
+
+use crate::arch::{Address, Target};
+use crate::coff::*;
+
+#[derive(Clone, Copy)]
+pub struct X86_64;
+
+impl Target for X86_64 {
+    const MACHINE: u16 = IMAGE_FILE_MACHINE_AMD64;
+    const IMPORT_THUNK_SIZE: u32 = 6;
+    const PADDING: u8 = 0xcc;
+
+    fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
+        // jmp *disp32(%rip)
+        buf[..2].copy_from_slice(&[0xff, 0x25]);
+        write_ul32(&mut buf[2..], iat_rva.wrapping_sub(thunk_rva + 6));
+    }
+
+    fn base_reloc(ty: u16) -> Option<u16> {
+        match ty {
+            IMAGE_REL_AMD64_ADDR64 => Some(IMAGE_REL_BASED_DIR64),
+            IMAGE_REL_AMD64_ADDR32 => Some(IMAGE_REL_BASED_HIGHLOW),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn relocate(
+        buf: &mut [u8],
+        ty: u16,
+        target: Address,
+        place: u32,
+        image_base: u64,
+    ) -> Result<(), &'static str> {
+        let size = match ty {
+            IMAGE_REL_AMD64_ABSOLUTE => return Ok(()),
+            IMAGE_REL_AMD64_ADDR64 => 8,
+            IMAGE_REL_AMD64_SECTION => 2,
+            IMAGE_REL_AMD64_SECREL7 => 1,
+            IMAGE_REL_AMD64_ADDR32..=IMAGE_REL_AMD64_REL32_5 | IMAGE_REL_AMD64_SECREL => 4,
+            _ => return Err("unsupported AMD64 relocation"),
+        };
+        if buf.len() < size {
+            return Err("relocation extends past end of section");
+        }
+        let base = if target.section == 0 { 0 } else { image_base };
+        let va = base.wrapping_add(u64::from(target.rva));
+        match ty {
+            IMAGE_REL_AMD64_ADDR64 => write_ul64(buf, va.wrapping_add(read_ul64(buf))),
+            IMAGE_REL_AMD64_ADDR32 => {
+                let v = i128::from(va) + i128::from(read_il32(buf));
+                write_ul32(buf, u32::try_from(v).map_err(|_| "ADDR32 relocation out of range")?);
+            }
+            IMAGE_REL_AMD64_ADDR32NB => write_ul32(buf, target.rva.wrapping_add(read_ul32(buf))),
+            IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5 => {
+                // The displacement is relative to the end of the instruction.
+                // Up to five bytes of immediate operands may follow it.
+                let end = i64::from(place) + 4 + i64::from(ty - IMAGE_REL_AMD64_REL32);
+                let v = i64::from(target.rva) - end + i64::from(read_il32(buf));
+                write_il32(buf, i32::try_from(v).map_err(|_| "REL32 relocation out of range")?);
+            }
+            IMAGE_REL_AMD64_SECTION => {
+                write_ul16(buf, target.section.wrapping_add(read_ul16(buf)));
+            }
+            IMAGE_REL_AMD64_SECREL => write_ul32(buf, target.offset.wrapping_add(read_ul32(buf))),
+            IMAGE_REL_AMD64_SECREL7 => {
+                let v = target.offset.wrapping_add(u32::from(buf[0] & 127));
+                if v >= 128 {
+                    return Err("SECREL7 relocation out of range");
+                }
+                buf[0] = buf[0] & 128 | v as u8;
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relocations() {
+        let target = Address { rva: 0x1123, section: 2, offset: 0x123 };
+        let base = 0x140000000;
+        let apply = |ty, value: u64| {
+            let mut buf = value.to_le_bytes();
+            X86_64::relocate(&mut buf, ty, target, 0x2000, base).unwrap();
+            read_ul64(&buf)
+        };
+        assert_eq!(apply(IMAGE_REL_AMD64_ADDR64, 4), base + 0x1127);
+        assert_eq!(apply(IMAGE_REL_AMD64_ADDR32NB, 4), 0x1127);
+        assert_eq!(apply(IMAGE_REL_AMD64_SECTION, 1), 3);
+        assert_eq!(apply(IMAGE_REL_AMD64_SECREL, 3), 0x126);
+        for i in 0..=5 {
+            let val = apply(IMAGE_REL_AMD64_REL32 + i, 2);
+            assert_eq!(val as i32, 0x1123 + 2 - 0x2004 - i32::from(i));
+        }
+        let mut buf = [0; 8];
+        assert!(X86_64::relocate(&mut buf, IMAGE_REL_AMD64_ADDR32, target, 0, base).is_err());
+        assert!(X86_64::relocate(&mut buf[..7], IMAGE_REL_AMD64_ADDR64, target, 0, base).is_err());
+    }
+}
