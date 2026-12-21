@@ -126,10 +126,12 @@ fn mark_significant<E: Target>(ctx: &Context<E>, mark: impl Fn(SectionId) + Sync
         }
     };
 
-    // The roots include exports, whose addresses may be used in
-    // another image.
-    for &root in &ctx.roots {
-        visit(ctx.symbols[ctx.canonical(root)].origin);
+    // Exports may be used in another image. The linker takes the
+    // address of a local import's target even if no input object
+    // mentions that symbol in its .llvm_addrsig table.
+    let imports = ctx.local_imports.iter().map(|&(_, target)| target);
+    for id in ctx.roots.iter().copied().chain(imports) {
+        visit(ctx.symbols[ctx.canonical(id)].origin);
     }
     ctx.files.par_iter().enumerate().for_each(|(i, file)| {
         if file.sections.is_empty() {
@@ -177,9 +179,9 @@ fn decode(key: u64) -> SectionId {
 }
 
 // An in-section symbol contributes an offset here and an edge to the
-// graph. Other symbols must match by identity, e.g. the two common
-// symbols in a pair of relocations may have the same size but distinct
-// addresses. The addends are part of the section contents.
+// graph. Compare absolute symbols by value. For symbols whose values
+// are not yet known (e.g. guard tables), compare identities instead.
+// The addends are part of the section contents.
 #[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Referent {
     Section(u32),

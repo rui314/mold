@@ -132,6 +132,7 @@ pub enum Origin {
     Bitcode,
     Alias(SymbolId),
     LocalImport(SymbolId),
+    Guard,
     ImageBase,
 }
 

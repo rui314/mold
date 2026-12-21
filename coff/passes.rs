@@ -197,12 +197,17 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
         sym.origin = origin(files, def);
     });
 
-    // These names have values even when there are no guard tables.
+    // Guard table addresses, counts and flags aren't known until after
+    // layout. Giving them all the same value here would cause ICF to
+    // consider relocations against different symbols identical.
     let tables = ctx.syms.guard.into_iter().flatten();
-    for id in tables.chain([ctx.syms.guard_flags, ctx.syms.enclave_config]) {
+    for id in tables.chain([ctx.syms.guard_flags]) {
         if ctx.symbols[id].owner.is_none() {
-            ctx.symbols[id].origin = Origin::Absolute(0);
+            ctx.symbols[id].origin = Origin::Guard;
         }
+    }
+    if ctx.symbols[ctx.syms.enclave_config].owner.is_none() {
+        ctx.symbols[ctx.syms.enclave_config].origin = Origin::Absolute(0);
     }
     ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
 
