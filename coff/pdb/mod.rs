@@ -282,7 +282,7 @@ pub fn write(
 ) -> Result<(), String> {
     let page_size = pdb.page_size;
     let streams = streams(path, pdb, read_symbols)?;
-    msf::write(path, &streams, page_size)
+    msf::write(path, streams, page_size)
 }
 
 #[cfg(test)]
