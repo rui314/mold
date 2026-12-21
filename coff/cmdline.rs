@@ -64,6 +64,7 @@ const HELP: &str = "Usage: mold-link [options] file...
   /mllvm:OPTION                Forward an option to LLVM
   /threads:N                   Use N worker threads
   /verbose                     Print additional messages
+  /stats                       Print input and output statistics
   /time                        Print the time spent in each pass";
 
 /// One export from a /export option or the EXPORTS list of a .def file.
@@ -187,6 +188,7 @@ pub struct Args {
     pub thin_lto_cache: Option<PathBuf>,
     pub thread_count: usize,
     pub verbose: bool,
+    pub stats: bool,
     pub perf: bool,
 }
 
@@ -728,6 +730,7 @@ impl Args {
             }
             "no-threads" => self.thread_count = 1,
             "verbose" => self.verbose = true,
+            "stats" if value.is_none() => self.stats = true,
             "time" | "perf" => self.perf = true,
             "wx" => opts.fatal_warnings = boolean(value)?,
             "color-diagnostics" => error::set_color(match value.unwrap_or("always") {

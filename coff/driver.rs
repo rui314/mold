@@ -53,6 +53,9 @@ pub fn link<E: Target>(argv: Vec<OsString>) {
     if ctx.args.icf {
         icf::fold_identical_sections(&mut ctx);
     }
+    if ctx.args.stats {
+        passes::show_stats(&ctx);
+    }
     writer::write(&mut ctx);
     error::checkpoint();
 

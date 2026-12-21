@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use hashbrown::{HashMap, HashSet};
 use mold_common::bytes::display;
+use mold_common::perf::Counter;
 use mold_common::{error, fatal, notice};
 use rayon::prelude::*;
 
@@ -572,4 +573,45 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
         );
     }
     error::checkpoint();
+}
+
+/// Count the work done by each pass before the writer releases the
+/// per-file symbol tables. In particular, the final image can be much
+/// smaller than the set of COMDATs that competed for inclusion.
+pub fn show_stats<E: Target>(ctx: &Context<E>) {
+    let mut input_bytes = 0;
+    let mut input_sections = 0;
+    let mut symbol_records = 0;
+    let mut globals = 0;
+    let mut selected_files = 0;
+    let mut selected_sections = 0;
+    let mut live_sections = 0;
+    let mut relocations = 0;
+    for file in &ctx.files {
+        input_bytes += file.input.data.len() as i64;
+        globals += file.globals.len() as i64;
+        if let Some(obj) = file.object() {
+            input_sections += obj.sections.len() as i64;
+            symbol_records += obj.symbols.len() as i64;
+        }
+        if file.alive {
+            selected_files += 1;
+            selected_sections += file.sections.len() as i64;
+            for sec in file.sections.iter().filter(|s| s.is_output()) {
+                live_sections += 1;
+                relocations += sec.relocs.len() as i64;
+            }
+        }
+    }
+    Counter::print([
+        ("total_input_bytes", input_bytes),
+        ("input_files", ctx.files.len() as i64),
+        ("selected_files", selected_files),
+        ("symbol_records", symbol_records),
+        ("global_symbols", globals),
+        ("input_sections", input_sections),
+        ("selected_sections", selected_sections),
+        ("live_sections", live_sections),
+        ("relocations", relocations),
+    ]);
 }
