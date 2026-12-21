@@ -186,7 +186,7 @@ pub struct Args {
     pub lto_jobs: usize,
     pub mllvm: Vec<String>,
     pub thin_lto_cache: Option<PathBuf>,
-    pub thread_count: usize,
+    pub thread_count: Option<usize>,
     pub verbose: bool,
     pub stats: bool,
     pub perf: bool,
@@ -595,7 +595,6 @@ impl Args {
             allow_isolation: true,
             manifest_uac: Some(("asInvoker".into(), "false".into())),
             lto_opt_level: 2,
-            thread_count: std::thread::available_parallelism().map_or(1, |n| n.get()).min(32),
             ..Self::default()
         }
     }
@@ -723,12 +722,13 @@ impl Args {
                 opts.warnings.push("ignoring unsupported /lldltocachepolicy".into())
             }
             "threads" | "thread-count" => {
-                self.thread_count = sized_number(required(value)?)?;
-                if self.thread_count == 0 {
+                let n = sized_number(required(value)?)?;
+                if n == 0 {
                     return Err("thread count must be positive".into());
                 }
+                self.thread_count = Some(n);
             }
-            "no-threads" => self.thread_count = 1,
+            "no-threads" => self.thread_count = Some(1),
             "verbose" => self.verbose = true,
             "stats" if value.is_none() => self.stats = true,
             "time" | "perf" => self.perf = true,
@@ -1079,7 +1079,7 @@ mod tests {
         assert_eq!(a.heap, (65536, 4096));
         assert_eq!(a.version, (12, 3));
         assert_eq!(a.image_base, Some(0x180000000));
-        assert_eq!(a.thread_count, 1);
+        assert_eq!(a.thread_count, Some(1));
         assert_eq!(a.lto_opt_level, 3);
         assert_eq!(a.lto_jobs, 5);
         assert_eq!(a.mllvm, ["-first", "-second"]);
