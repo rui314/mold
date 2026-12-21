@@ -19,7 +19,7 @@ use mold_common::bytes::display;
 use mold_common::endian::{read_ul32, write_ul32, write_ul64};
 use mold_common::output_file::{OutputFile, split_ranges};
 use mold_common::parallel::for_each_range_mut;
-use mold_common::{error, fatal};
+use mold_common::{error, fatal, warn};
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
@@ -291,14 +291,28 @@ impl Image {
             }
             dirs[IMAGE_DIRECTORY_ENTRY_TLS] = (addr.rva, 40);
         }
-        if let Some(addr) = ctx.symbol_addr(ctx.syms.load_config) {
-            let data = at_address(layout, image, addr, 4, "_load_config_used");
+        let config = &ctx.symbols[ctx.canonical(ctx.syms.load_config)];
+        if let Some(addr) = config.addr {
+            // The CRT supplies the whole directory in one contribution.
+            // Neither adjacent sections nor file alignment padding belong
+            // to it, even if both are in the same output section.
+            let Origin::Section(id, off) = config.origin else {
+                fatal!("invalid location of _load_config_used");
+            };
+            let sec = ctx.section(id);
+            let available = sec.data.len().saturating_sub(off as usize);
+            if available < 4 {
+                fatal!("_load_config_used is missing its size field");
+            }
+            let data = at_address(layout, image, addr, available, "_load_config_used");
             let len = read_ul32(data);
-            if len as usize > data.len() {
+            if len as usize > available {
                 fatal!("invalid _load_config_used size: {len}");
             }
-            GuardTables::check_load_config(ctx, &data[..len as usize]);
+            GuardTables::check_load_config(ctx, sec.align, off, &data[..len as usize]);
             dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (addr.rva, len);
+        } else if ctx.args.guard_cf {
+            warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
         }
         let entry = ctx.entry.map_or(0, |id| {
             ctx.symbol_addr(id)

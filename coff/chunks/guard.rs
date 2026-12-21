@@ -158,10 +158,6 @@ impl GuardTables {
         base: Address,
         delay_text_rva: u32,
     ) {
-        if ctx.args.guard_cf && ctx.symbol_addr(ctx.syms.load_config).is_none() {
-            warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
-        }
-
         for (rvas, entries) in self.rvas.iter_mut().zip(&self.entries) {
             rvas.clear();
             rvas.par_extend(entries.par_iter().with_min_len(1024).filter_map(
@@ -210,26 +206,19 @@ impl GuardTables {
 
     /// The CRT provides the load configuration, including the relocations
     /// against our symbols. Check the relocated fields read by the loader.
-    pub fn check_load_config<E: Target>(ctx: &Context<E>, data: &[u8]) {
+    pub fn check_load_config<E: Target>(ctx: &Context<E>, align: u32, off: u32, data: &[u8]) {
         if !ctx.args.guard_cf {
             return;
         }
-        let id = ctx.canonical(ctx.syms.load_config);
-        if let Origin::Section(sec, off) = ctx.symbols[id].origin {
-            let align = ctx.section(sec).align;
-            if align < 8 {
-                warn!(
-                    "'_load_config_used' requires 8-byte alignment (section alignment is {align})"
-                );
-            } else if !off.is_multiple_of(8) {
-                warn!("'_load_config_used' section offset {off:#x} is not aligned to 8 bytes");
-            }
+        if align < 8 {
+            warn!("'_load_config_used' requires 8-byte alignment (section alignment is {align})");
+        } else if !off.is_multiple_of(8) {
+            warn!("'_load_config_used' section offset {off:#x} is not aligned to 8 bytes");
         }
-        // The load configuration has grown over time. Its first DWORD
-        // gives the size understood by this version of the CRT. Check
-        // each group of fields only if present or requested by the user.
-        let size = data.get(..4).map_or(0, read_ul32) as usize;
-        let size = size.min(data.len());
+
+        // The directory has grown over time. Check each group of fields
+        // only if present or requested by the user.
+        let size = data.len();
         if size < 148 {
             warn!("'_load_config_used' structure too small to include GuardFlags");
             return;
