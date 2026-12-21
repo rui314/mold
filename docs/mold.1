@@ -293,6 +293,11 @@ Synonym for \fB\-\-build\-id=sha256\fR\.
 \fB\-\-no\-build\-id\fR
 Synonym for \fB\-\-build\-id=none\fR\.
 .TP
+\fB\-\-compact\-debug\fR
+Reduce the size of DWARF 4 and 5 debug information at the cost of extra link time\. mold uses shorter encodings and removes debug records for discarded code\. It shares identical macro definitions and coalesces adjacent ranges in DWARF 4 range lists\. For DWARF 5, mold also shares a string offset table across compilation units and folds duplicate addresses and identical location and range lists\. With \fB\-\-separate\-debug\-file\fR, mold performs compaction when writing the separate file\. The result is standard DWARF and can be compressed with \fB\-\-compress\-debug\-sections\fR\. This option treats address zero as a marker for discarded code\. Use it only if your program has no code at address zero\.
+.IP
+Compaction supports DWARF32 and DWARF64 compilation units smaller than 4 GiB\. Each unit retains its DWARF version and offset width\. mold can leave some or all of the debug information unchanged if it encounters unsupported input or if compaction would increase its size\. If mold skips an object file, references from that file to debug information moved in other object files can become invalid\.
+.TP
 \fB\-\-compress\-debug\-sections\fR=[ \fBzlib\fR | \fBzlib\-gabi\fR | \fBzlib:\fR\fIN\fR | \fBzstd\fR | \fBzstd:\fR\fIN\fR | \fBnone\fR ]
 Compress DWARF debug info (\fB\.debug_*\fR sections) using the zlib or zstd compression algorithm\. \fBzlib\-gabi\fR is an alias for \fBzlib\fR\. \fBzlib:\fR\fIN\fR selects the zlib compression level, where \fIN\fR is between 0 and 9 (0 means no compression), and \fBzstd:\fR\fIN\fR selects the zstd compression level, where \fIN\fR is between 1 and 22\. Higher levels achieve better compression ratios but are slower\. \fBzlib\fR is equivalent to \fBzlib:1\fR and \fBzstd\fR is equivalent to \fBzstd:3\fR\.
 .TP
