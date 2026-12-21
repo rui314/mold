@@ -13,9 +13,21 @@
 mod plugin;
 mod symtab;
 
-use mold_common::endian::read_ul32;
+use std::ops::Range;
 
-use crate::symbol::Global;
+use hashbrown::HashSet;
+use mold_common::bytes::display;
+use mold_common::endian::read_ul32;
+use mold_common::mem::leak_bytes;
+use mold_common::{error, fatal};
+use rayon::prelude::*;
+
+use crate::arch::Target;
+use crate::coff::{FileType, get_file_type};
+use crate::context::Context;
+use crate::input_files::Input;
+use crate::reader;
+use crate::symbol::{Global, Kind, Origin, SymbolId};
 
 pub struct Module {
     pub symbols: Vec<Global>,
@@ -68,18 +80,146 @@ pub fn parse_lazy(path: &str, data: &'static [u8]) -> Result<(&'static [u8], Mod
     plugin::read(path, data)
 }
 
-/// Full LTO merges all its inputs into a single object. ThinLTO produces
-/// one object per module. `preserve` names the symbols that must still be
-/// visible to the rest of the link.
-pub fn compile(
-    inputs: &[&crate::input_files::InputFile],
-    preserve: &[&[u8]],
-    args: &crate::cmdline::Args,
-) -> Result<Vec<Vec<u8>>, String> {
-    if inputs.is_empty() {
-        return Err("LTO: no input modules".into());
+/// State retained across compilations. File and symbol IDs stay valid
+/// when later rounds add more archives or replace the generated objects.
+#[derive(Default)]
+pub struct Lto {
+    outputs: Range<usize>,
+    preserve: HashSet<SymbolId>,
+}
+
+impl Lto {
+    // Before LLVM can discard a definition, diagnose duplicates and
+    // identify weak definitions overridden by regular objects. The
+    // ordinary COMDAT pass will check native-only duplicates later.
+    fn check_definitions<E: Target>(&self, ctx: &Context<E>) -> Vec<SymbolId> {
+        let check = |i: usize, g: &Global| {
+            if !g.kind.is_definition() {
+                return None;
+            }
+            let sym = &ctx.symbols[g.id];
+            let def = sym.owner?;
+            let j = def.file.index();
+            if i == j || self.outputs.contains(&j) {
+                return None;
+            }
+            let other = def.kind(&ctx.files);
+            if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (g.kind, other)
+                && matches!(
+                    k,
+                    Kind::Bitcode | Kind::ComdatBitcode | Kind::Defined(..) | Kind::Absolute(_)
+                )
+            {
+                sym.report_duplicate(&ctx.files[j], &ctx.files[i]);
+            }
+            (g.kind.is_coalescible_bitcode() && !other.is_coalescible_bitcode()).then_some(g.id)
+        };
+
+        let overrides = ctx
+            .files
+            .par_iter()
+            .enumerate()
+            .filter(|(i, f)| {
+                (f.alive || f.replaced && f.is_lto_input()) && !self.outputs.contains(i)
+            })
+            .flat_map_iter(|(i, f)| f.globals.iter().filter_map(move |g| check(i, g)))
+            .collect();
+        error::checkpoint();
+        overrides
     }
-    plugin::compile(inputs, preserve, args)
+
+    // Collect definitions visible outside the IR. A reference from one
+    // generated object to another is internal to this compilation. A
+    // reference to a definition *missing* from the output needs a retry.
+    fn update_roots<E: Target>(&mut self, ctx: &Context<E>) -> bool {
+        let mut changed = false;
+        for id in self.check_definitions(ctx) {
+            changed |= self.preserve.insert(id);
+        }
+
+        let outputs = &self.outputs;
+        let keep = |id: SymbolId, generated: bool| {
+            let id = match ctx.symbols[id].origin {
+                Origin::LocalImport(target) => ctx.canonical(target),
+                _ => id,
+            };
+            let sym = &ctx.symbols[id];
+            let i = sym.owner?.file.index();
+            let missing = ctx.files[i].replaced;
+            (missing
+                || matches!(sym.origin, Origin::Bitcode | Origin::Common(_))
+                || !generated && outputs.contains(&i))
+            .then_some((id, missing))
+        };
+        let references: Vec<_> = ctx
+            .files
+            .par_iter()
+            .enumerate()
+            .filter(|(_, f)| f.alive)
+            .flat_map_iter(|(i, f)| {
+                let generated = outputs.contains(&i);
+                f.globals.iter().filter_map(move |g| {
+                    if g.kind.is_definition() && !matches!(g.kind, Kind::Common(_)) {
+                        return None;
+                    }
+                    // LLVM sees the IR reference, but not a fallback
+                    // from /alternatename or a local dllimport pointer.
+                    let id = ctx.canonical(g.id);
+                    if f.is_lto_input() && id == g.id && !g.name.starts_with(b"__imp_") {
+                        return None;
+                    }
+                    keep(id, generated)
+                })
+            })
+            .collect();
+        let roots = ctx.resolution_roots().filter_map(|id| keep(ctx.canonical(id), false));
+        for (id, missing) in roots.chain(references) {
+            changed |= self.preserve.insert(id) && missing;
+        }
+        changed
+    }
+
+    /// Code generation can introduce a call to a runtime function (e.g.
+    /// memset), selecting another library member. If that member needs a
+    /// definition LLVM internalized, compile again with the extra reference.
+    /// Each retry adds a new input or a new symbol to preserve.
+    pub fn run<E: Target>(&mut self, ctx: &mut Context<E>) -> bool {
+        let inputs: Vec<_> =
+            ctx.files.iter().filter(|f| (f.alive || f.replaced) && f.is_lto_input()).collect();
+        if inputs.is_empty() {
+            return false;
+        }
+        let changed = self.update_roots(ctx);
+        if !changed && !inputs.iter().any(|f| f.alive) {
+            return false;
+        }
+
+        let _t = ctx.timers.start("lto");
+        // Only libLTO needs names. Keep its input order deterministic.
+        let mut names: Vec<_> = self.preserve.iter().map(|&id| ctx.symbols[id].name).collect();
+        names.par_sort_unstable();
+        let objs = plugin::compile(&inputs, &names, &ctx.args).unwrap_or_else(|e| fatal!("{e}"));
+
+        // Keep the original IR definitions available for late references.
+        // Superseded native outputs no longer participate in resolution.
+        for (i, file) in ctx.files.iter_mut().enumerate() {
+            if file.alive && (file.is_lto_input() || self.outputs.contains(&i)) {
+                file.alive = false;
+                file.replaced = true;
+            }
+        }
+        let first = ctx.files.len();
+        let jobs = objs.into_par_iter().enumerate().map(|(i, obj)| {
+            let name = leak_bytes(format!("lto.{i}.obj").into_bytes());
+            if !matches!(get_file_type(&obj), FileType::Object) {
+                fatal!("{}: LTO did not produce a COFF object", display(name));
+            }
+            (Input { name, archive: None, data: leak_bytes(obj) }, true)
+        });
+        reader::parse_inputs(ctx, jobs);
+        self.outputs = first..ctx.files.len();
+        true
+    }
 }
 
 #[cfg(test)]

@@ -3,22 +3,17 @@
 //! determine its priority even if the jobs finish out of order.
 
 use std::ffi::OsString;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use hashbrown::HashSet;
-use mold_common::bytes::display;
 use mold_common::fatal;
-use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::cmdline::Args;
 use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
-use crate::input_files::{FileKind, Input, InputFile};
-use crate::lto;
-use crate::symbol::{Kind, Origin};
+use crate::input_files::{Input, InputFile};
 
 fn library_name(path: &Path) -> PathBuf {
     if path.extension().is_none() { path.with_extension("lib") } else { path.to_owned() }
@@ -110,8 +105,6 @@ pub struct Reader {
     seen: HashSet<PathBuf>,
     requested: HashSet<OsString>,
     default_index: usize,
-    lto_objects: Range<usize>,
-    lto_preserve: HashSet<&'static [u8]>,
 }
 
 impl Reader {
@@ -214,170 +207,22 @@ impl Reader {
             rayon::iter::Either::Right(members)
         });
 
-        let first = ctx.files.len();
-        ctx.files.par_extend(jobs.map(|(input, whole)| {
-            InputFile::parse::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
-        }));
-        let _t = ctx.timers.start("gather_symbols");
-        ctx.symbols.gather(&mut ctx.files, first);
+        parse_inputs(ctx, jobs);
     }
+}
 
-    // Check both input orders before LLVM can internalize a strong
-    // definition or choose a prevailing copy. Leave native-only
-    // duplicates to the usual check after COMDAT selection.
-    fn check_lto_definitions<E: Target>(&mut self, ctx: &Context<E>) -> bool {
-        let overrides: Vec<_> = ctx
-            .files
-            .par_iter()
-            .enumerate()
-            .filter(|(i, file)| {
-                let selected =
-                    file.alive || file.replaced && matches!(file.kind, FileKind::Bitcode(_));
-                selected && !self.lto_objects.contains(i)
-            })
-            .flat_map_iter(|(i, file)| {
-                let mut overrides = Vec::new();
-                for g in &file.globals {
-                    if !g.kind.is_definition() {
-                        continue;
-                    }
-                    let sym = &ctx.symbols[g.id];
-                    let Some(def) = sym.owner else { continue };
-                    let j = def.file.index();
-                    if i == j || self.lto_objects.contains(&j) {
-                        continue;
-                    }
-                    // Two COMDATs may coalesce. An ordinary definition
-                    // in IR conflicts with either a COMDAT or another
-                    // regular definition, even if LLVM could merge them.
-                    let other = def.kind(&ctx.files);
-                    if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (g.kind, other)
-                        && matches!(
-                            k,
-                            Kind::Bitcode
-                                | Kind::ComdatBitcode
-                                | Kind::Defined(..)
-                                | Kind::Absolute(_)
-                        )
-                    {
-                        sym.report_duplicate(&ctx.files[j], file);
-                    } else if g.kind.is_coalescible_bitcode() && !other.is_coalescible_bitcode() {
-                        // Otherwise LLVM could internalize a definition
-                        // that a native object overrides.
-                        overrides.push(g.name);
-                    }
-                }
-                overrides
-            })
-            .collect();
-        mold_common::error::checkpoint();
-        let count = self.lto_preserve.len();
-        self.lto_preserve.extend(overrides);
-        self.lto_preserve.len() != count
-    }
-
-    // Collect definitions LLVM must leave visible outside the bitcode.
-    // This set grows as code generation exposes more archive dependencies.
-    // Return true if we have new inputs or a missing definition to restore.
-    fn update_lto_roots<E: Target>(&mut self, ctx: &Context<E>, inputs: &[&InputFile]) -> bool {
-        let mut changed = self.check_lto_definitions(ctx);
-        changed |= inputs.iter().any(|f| f.alive);
-
-        let mut keep = |id, generated: bool| {
-            let id = match ctx.symbols[id].origin {
-                Origin::LocalImport(target) => ctx.canonical(target),
-                _ => id,
-            };
-            let sym = &ctx.symbols[id];
-            let Some(def) = sym.owner else { return };
-            let i = def.file.index();
-            if ctx.files[i].replaced {
-                // LLVM omitted the definition in the last batch. Retry
-                // only once for each new name required from that batch.
-                changed |= self.lto_preserve.insert(sym.name);
-            } else if matches!(sym.origin, Origin::Bitcode | Origin::Common(_))
-                || !generated && self.lto_objects.contains(&i)
-            {
-                // Keep references from a native file to LTO output.
-                // References within the output itself are LLVM's job.
-                self.lto_preserve.insert(sym.name);
-            }
-        };
-        for id in ctx.resolution_roots() {
-            keep(ctx.canonical(id), false);
-        }
-        for (i, file) in ctx.files.iter().enumerate() {
-            if !file.alive {
-                continue;
-            }
-            let generated = self.lto_objects.contains(&i);
-            for g in &file.globals {
-                if g.kind.is_definition() && !matches!(g.kind, Kind::Common(_)) {
-                    continue;
-                }
-                // LLVM sees the original reference, but neither the
-                // /alternatename fallback nor the pointer used by a
-                // dllimport declaration is explicit in the IR.
-                let id = ctx.canonical(g.id);
-                if !matches!(file.kind, FileKind::Bitcode(_))
-                    || id != g.id
-                    || g.name.starts_with(b"__imp_")
-                {
-                    keep(id, generated);
-                }
-            }
-        }
-
-        changed
-    }
-
-    /// Code generation can introduce a call to a runtime function (e.g.
-    /// memset), selecting another library member. If that member needs a
-    /// definition LLVM internalized, recompile with the extra reference.
-    /// This keeps references from unused archive members out of the normal
-    /// link. Each retry adds either a new input or a new preserved symbol.
-    pub fn compile_bitcode<E: Target>(&mut self, ctx: &mut Context<E>) -> bool {
-        let inputs: Vec<_> = ctx
-            .files
-            .iter()
-            .filter(|file| {
-                (file.alive || file.replaced) && matches!(file.kind, FileKind::Bitcode(_))
-            })
-            .collect();
-        if inputs.is_empty() || !self.update_lto_roots(ctx, &inputs) {
-            return false;
-        }
-
-        let _t = ctx.timers.start("lto");
-        let mut preserve: Vec<_> = self.lto_preserve.iter().copied().collect();
-        preserve.sort_unstable();
-        let objs = lto::compile(&inputs, &preserve, &ctx.args).unwrap_or_else(|e| fatal!("{e}"));
-
-        // Retire the entire previous batch together. File and symbol
-        // indices already used in the link must remain stable.
-        for (i, file) in ctx.files.iter_mut().enumerate() {
-            if file.alive
-                && (matches!(file.kind, FileKind::Bitcode(_)) || self.lto_objects.contains(&i))
-            {
-                file.alive = false;
-                file.replaced = true;
-            }
-        }
-        let first = ctx.files.len();
-        self.lto_objects = first..first + objs.len();
-        for (i, obj) in objs.into_iter().enumerate() {
-            let name = leak_bytes(format!("lto.{i}.obj").into_bytes());
-            let input = Input { name, archive: None, data: leak_bytes(obj) };
-            if !matches!(get_file_type(input.data), FileType::Object) {
-                fatal!("{}: LTO did not produce a COFF object", display(name));
-            }
-            let file =
-                InputFile::parse::<E>(input, true).unwrap_or_else(|err| fatal!("{input}: {err}"));
-            ctx.files.push(file);
-        }
-        ctx.symbols.gather(&mut ctx.files, first);
-        true
-    }
+/// Use the same symbol table for ordinary inputs, libraries loaded
+/// by directives and the object files returned by the LTO backend.
+pub fn parse_inputs<E: Target>(
+    ctx: &mut Context<E>,
+    jobs: impl ParallelIterator<Item = (Input, bool)>,
+) {
+    let first = ctx.files.len();
+    ctx.files.par_extend(jobs.map(|(input, whole)| {
+        InputFile::parse::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
+    }));
+    let _t = ctx.timers.start("gather_symbols");
+    ctx.symbols.gather(&mut ctx.files, first);
 }
 
 #[cfg(test)]

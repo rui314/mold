@@ -20,8 +20,9 @@ use crate::arch::Target;
 use crate::cmdline::{self, Args, Directives};
 use crate::coff::*;
 use crate::context::Context;
-use crate::input_files::{FileId, FileKind, InputFile};
+use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{Comdat, SectionId};
+use crate::lto::Lto;
 use crate::reader::Reader;
 use crate::symbol::{Definition, Kind, Origin, Symbol, SymbolId};
 
@@ -170,7 +171,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
         }
         // During extraction a late reference to a bitcode definition
         // can require another round of LTO. Ignore superseded outputs.
-        if file.replaced && !matches!(file.kind, FileKind::Bitcode(_)) {
+        if file.replaced && !file.is_lto_input() {
             return;
         }
         if scope == Scope::Live
@@ -556,11 +557,13 @@ fn mark_live_objects<E: Target>(
     selected
 }
 
-pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
-    let mut reader = Reader::default();
-    let mut exports = ExportRoots::default();
-    reader.read_inputs(ctx);
-    let _t = ctx.timers.start("resolve_symbols");
+/// Loading a default library or extracting a member may add directives.
+/// Keep following them until all archive references are resolved.
+fn resolve_archives<E: Target>(
+    ctx: &mut Context<E>,
+    reader: &mut Reader,
+    exports: &mut ExportRoots,
+) {
     let mut selected: Option<Vec<bool>> = None;
     let mut refs = Vec::new();
     loop {
@@ -585,16 +588,28 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
             // First pass or after LTO, which can retire old definitions.
             select_definitions(ctx, Scope::All);
         }
-        find_roots(ctx, &mut exports);
+        find_roots(ctx, exports);
         selected = mark_live_objects(ctx, selected.as_deref(), &mut refs);
-        if selected.is_some() {
-            continue;
+        if selected.is_none() {
+            return;
         }
-        if !reader.compile_bitcode(ctx) {
+    }
+}
+
+pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
+    let mut reader = Reader::default();
+    let mut exports = ExportRoots::default();
+    reader.read_inputs(ctx);
+    let _t = ctx.timers.start("resolve_symbols");
+
+    // Code generation changes both definitions and references. Repeat
+    // archive extraction with the new objects in place of the bitcode.
+    let mut lto = Lto::default();
+    loop {
+        resolve_archives(ctx, &mut reader, &mut exports);
+        if !lto.run(ctx) {
             break;
         }
-        // LTO retires old objects, including their references.
-        refs.clear();
     }
 
     {

@@ -209,6 +209,10 @@ impl InputFile {
         Ok(file)
     }
 
+    pub fn is_lto_input(&self) -> bool {
+        matches!(self.kind, FileKind::Bitcode(_))
+    }
+
     pub fn is_import_member(&self) -> bool {
         matches!(self.kind, FileKind::Import(_) | FileKind::ImportTable(..))
     }
