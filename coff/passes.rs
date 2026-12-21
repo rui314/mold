@@ -230,7 +230,13 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
         .filter_map(|(id, target)| {
             let id = *id;
             let sym = &ctx.symbols[id];
-            if sym.origin != Origin::Undefined {
+            // For /alternatename:__imp_f=__imp_g an actual definition of
+            // __imp_g wins. Otherwise prefer a local pointer to f, even
+            // if g is also defined locally. Check all aliases before
+            // installing any local pointers so the order cannot matter.
+            if sym.owner.is_some()
+                || ctx.symbols[ctx.try_canonical(id)?].origin != Origin::Undefined
+            {
                 return None;
             }
             // A later default library can supply a missing F. Its ID
