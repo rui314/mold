@@ -1,0 +1,506 @@
+//! Turn an object's relocated CodeView .debug$S sections into a PDB module
+//! stream. Each object has its own type and string indices. We can fix the
+//! types now. Collect the string references to fix once the parallel pass
+//! over modules finishes and we can assign offsets in /names in input order.
+
+use std::path::Path;
+
+use mold_common::bytes::display;
+use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
+
+use super::types::{TypeMap, numeric_size};
+use super::{Module, WriteBytes, absolute_path};
+
+const C13: u32 = 4;
+const SYMBOLS: u32 = 0xf1;
+const LINES: u32 = 0xf2;
+const STRING_TABLE: u32 = 0xf3;
+const FILE_CHECKSUMS: u32 = 0xf4;
+const INLINEE_LINES: u32 = 0xf6;
+
+const S_END: u16 = 0x0006;
+const S_THUNK32: u16 = 0x1102;
+const S_BLOCK32: u16 = 0x1103;
+const S_LABEL32: u16 = 0x1105;
+const S_REGISTER: u16 = 0x1106;
+const S_CONSTANT: u16 = 0x1107;
+const S_UDT: u16 = 0x1108;
+const S_BPREL32: u16 = 0x110b;
+const S_LDATA32: u16 = 0x110c;
+const S_GDATA32: u16 = 0x110d;
+const S_LPROC32: u16 = 0x110f;
+const S_GPROC32: u16 = 0x1110;
+const S_REGREL32: u16 = 0x1111;
+const S_LTHREAD32: u16 = 0x1112;
+const S_GTHREAD32: u16 = 0x1113;
+const S_PROCREF: u16 = 0x1125;
+const S_LPROCREF: u16 = 0x1127;
+const S_SEPCODE: u16 = 0x1132;
+const S_CALLSITEINFO: u16 = 0x1139;
+const S_LOCAL: u16 = 0x113e;
+const S_LPROC32_ID: u16 = 0x1146;
+const S_GPROC32_ID: u16 = 0x1147;
+const S_BUILDINFO: u16 = 0x114c;
+const S_INLINESITE: u16 = 0x114d;
+const S_INLINESITE_END: u16 = 0x114e;
+const S_PROC_ID_END: u16 = 0x114f;
+const S_FILESTATIC: u16 = 0x1153;
+const S_CALLEES: u16 = 0x115a;
+const S_CALLERS: u16 = 0x115b;
+const S_INLINESITE2: u16 = 0x115d;
+const S_HEAPALLOCSITE: u16 = 0x115e;
+const S_INLINEES: u16 = 0x1168;
+const S_REGREL32_INDIR: u16 = 0x1171;
+
+#[derive(Default)]
+pub(super) struct ModuleData {
+    pub stream: Vec<u8>,
+    pub sym_bytes: u32,
+    pub c13_bytes: u32,
+    pub global_records: Vec<u8>,
+    globals: Vec<Global>,
+    /// (offset of a u32 in stream, bytes to intern in /names).
+    pub string_fixups: Vec<(u32, Vec<u8>)>,
+    num_files: usize,
+}
+
+// A GSI entry needs a lookup key and a symbol. Store both together. The
+// name is part of the CodeView record and fits in its 16-bit length.
+struct Global {
+    offset: u32,
+    name_offset: u16,
+    name_len: u16,
+}
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+fn string(table: &[u8], offset: usize) -> Result<&[u8]> {
+    let bytes = table.get(offset..).ok_or("string index out of bounds")?;
+    let end = memchr::memchr(0, bytes).ok_or("unterminated string")?;
+    Ok(&bytes[..end])
+}
+
+fn offset(n: usize) -> Result<u32> {
+    u32::try_from(n).map_err(|_| "module stream too large")
+}
+
+// Record offsets below include the CodeView length and kind, four bytes in
+// all. Object records need not be aligned. A PDB includes padding in the
+// length of each symbol, so all references must use the new offsets.
+fn append_symbol(buf: &mut Vec<u8>, data: &[u8]) -> Result<()> {
+    let len = u16::try_from(data.len().next_multiple_of(4) - 2)
+        .map_err(|_| "symbol too long after alignment")?;
+    buf.u16(len);
+    buf.extend_from_slice(&data[2..]);
+    buf.align4();
+    Ok(())
+}
+
+fn proc_ref(buf: &mut Vec<u8>, kind: u16, module: u16, sym_offset: u32, name: &[u8]) {
+    let len = (14 + name.len() + 1).next_multiple_of(4);
+    buf.u16((len - 2) as u16);
+    buf.u16(if kind == S_GPROC32 { S_PROCREF } else { S_LPROCREF });
+    buf.u32(0);
+    buf.u32(sym_offset);
+    buf.u16(module);
+    buf.cstring(name);
+    buf.align4();
+}
+
+// A procedure in the object may refer to a function ID. In a PDB a
+// procedure refers to the type that the ID record names. Inline sites
+// and the various call lists keep their ID references in the IPI stream.
+fn remap(kind: u16, buf: &mut [u8], types: &TypeMap) -> Result<u16> {
+    let (pos, is_id) = match kind {
+        S_GPROC32_ID | S_LPROC32_ID => {
+            let kind = if kind == S_GPROC32_ID { S_GPROC32 } else { S_LPROC32 };
+            write_ul16(&mut buf[2..], kind);
+            let field = buf.get_mut(28..32).ok_or("short procedure")?;
+            write_ul32(field, types.function_type(read_ul32(field)));
+            return Ok(kind);
+        }
+        S_PROC_ID_END => {
+            write_ul16(&mut buf[2..], S_END);
+            return Ok(S_END);
+        }
+        S_LPROC32 | S_GPROC32 => (28, false),
+        S_REGISTER | S_UDT | S_CONSTANT | S_LDATA32 | S_GDATA32 | S_LTHREAD32 | S_GTHREAD32
+        | S_LOCAL | S_FILESTATIC => (4, false),
+        S_BPREL32 | S_REGREL32 | S_REGREL32_INDIR => (8, false),
+        S_CALLSITEINFO | S_HEAPALLOCSITE => (12, false),
+        S_BUILDINFO => (4, true),
+        S_INLINESITE | S_INLINESITE2 => (12, true),
+        S_CALLEES | S_CALLERS | S_INLINEES => {
+            let count = read_ul32(buf.get(4..8).ok_or("short function list")?) as usize;
+            let (ids, _) = buf[8..].as_chunks_mut::<4>();
+            for field in ids.get_mut(..count).ok_or("short function list")? {
+                *field = types.id(u32::from_le_bytes(*field)).to_le_bytes();
+            }
+            return Ok(kind);
+        }
+        _ => return Ok(kind),
+    };
+    let field = buf.get_mut(pos..pos + 4).ok_or("short symbol record")?;
+    let index = read_ul32(field);
+    write_ul32(field, if is_id { types.id(index) } else { types.ty(index) });
+    Ok(kind)
+}
+
+// A discarded contribution has a null segment. Its non-COMDAT debug
+// records may still be present in a shared .debug$S, e.g. for static data.
+fn discarded(kind: u16, data: &[u8]) -> Result<bool> {
+    let pos = match kind {
+        S_LPROC32 | S_GPROC32 | S_LPROC32_ID | S_GPROC32_ID => 36,
+        S_LDATA32 | S_GDATA32 | S_LTHREAD32 | S_GTHREAD32 => 12,
+        S_BLOCK32 | S_THUNK32 => 20,
+        S_SEPCODE => 28,
+        S_LABEL32 | S_CALLSITEINFO | S_HEAPALLOCSITE => 8,
+        _ => return Ok(false),
+    };
+    let segment = read_ul16(data.get(pos..pos + 2).ok_or("missing symbol address")?);
+    Ok(matches!(segment, 0 | 0xffff))
+}
+
+impl ModuleData {
+    pub fn globals(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> {
+        self.globals.iter().map(|g| {
+            let data = &self.global_records[g.offset as usize..];
+            let name = g.name_offset as usize;
+            let end = 2 + read_ul16(data) as usize;
+            (&data[name..name + g.name_len as usize], &data[..end])
+        })
+    }
+
+    pub fn files(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        // The checksum subsection comes last, so its filename references
+        // occupy the tail of the string fixups in DBI file order.
+        let first = self.string_fixups.len() - self.num_files;
+        self.string_fixups[first..].iter().map(|(_, name)| name.as_slice())
+    }
+
+    fn symbols(
+        &mut self,
+        mut data: &[u8],
+        module: u16,
+        types: &TypeMap,
+        strings: &[u8],
+        scopes: &mut Vec<usize>,
+    ) -> Result<()> {
+        while !data.is_empty() {
+            if data.len() < 4 {
+                return Err("short symbol header");
+            }
+            let size = read_ul16(data) as usize + 2;
+            if size < 4 || size > data.len() {
+                return Err("invalid symbol length");
+            }
+            let (sym, rest) = data.split_at(size);
+            data = rest;
+            let kind = read_ul16(&sym[2..]);
+            let start = self.stream.len();
+
+            // A zero on the stack marks a scope in discarded code. Drop
+            // everything through its matching end, including nested scopes.
+            let opening = matches!(
+                kind,
+                S_LPROC32
+                    | S_GPROC32
+                    | S_LPROC32_ID
+                    | S_GPROC32_ID
+                    | S_BLOCK32
+                    | S_THUNK32
+                    | S_SEPCODE
+                    | S_INLINESITE
+                    | S_INLINESITE2
+            );
+            if matches!(kind, S_END | S_PROC_ID_END | S_INLINESITE_END) {
+                let open = scopes.pop().ok_or("unmatched end of scope")?;
+                if open == 0 {
+                    continue;
+                }
+                write_ul32(&mut self.stream[open + 8..], offset(start)?);
+            } else if scopes.last() == Some(&0) || discarded(kind, sym)? {
+                if opening {
+                    scopes.push(0);
+                }
+                continue;
+            }
+
+            append_symbol(&mut self.stream, sym)?;
+            let buf = &mut self.stream[start..start + size];
+            let kind = remap(kind, buf, types)?;
+            if opening {
+                if buf.len() < 12 {
+                    return Err("short scope record");
+                }
+                write_ul32(&mut buf[4..], offset(scopes.last().copied().unwrap_or(0))?);
+                scopes.push(start);
+            }
+
+            // The global index stores actual data and type records. For a
+            // procedure it holds just a reference into this module stream.
+            let name_pos = match kind {
+                S_GPROC32 | S_LPROC32 => {
+                    let name = string(sym, 39)?;
+                    self.globals.push(Global {
+                        offset: offset(self.global_records.len())?,
+                        name_offset: 14,
+                        name_len: name.len() as u16,
+                    });
+                    proc_ref(&mut self.global_records, kind, module, offset(start)?, name);
+                    continue;
+                }
+                S_FILESTATIC => {
+                    let index = read_ul32(sym.get(8..12).ok_or("short file static")?);
+                    let name = string(strings, index as usize)?;
+                    self.string_fixups.push((offset(start + 8)?, name.to_vec()));
+                    continue;
+                }
+                S_GDATA32 | S_GTHREAD32 | S_PROCREF | S_LPROCREF => 14,
+                S_LDATA32 | S_LTHREAD32 if scopes.is_empty() => 14,
+                S_UDT if scopes.is_empty() => 8,
+                S_CONSTANT if scopes.is_empty() => {
+                    8 + numeric_size(&sym[8..]).ok_or("invalid constant")?
+                }
+                _ => continue,
+            };
+            let name = string(sym, name_pos)?;
+            self.globals.push(Global {
+                offset: offset(self.global_records.len())?,
+                name_offset: name_pos as u16,
+                name_len: name.len() as u16,
+            });
+            self.global_records.extend_from_slice(&self.stream[start..]);
+            if !matches!(kind, S_LDATA32 | S_LTHREAD32) {
+                self.stream.truncate(start);
+            }
+        }
+        if !scopes.is_empty() {
+            return Err("unterminated symbol scope");
+        }
+        Ok(())
+    }
+
+    // The line and inlinee records refer to file checksums by offset.
+    // Preserve the layout of the table and only replace its string indices.
+    fn checksums(
+        &mut self,
+        mut data: &[u8],
+        strings: &[u8],
+        source_path: Option<&Path>,
+    ) -> Result<()> {
+        self.stream.u32(FILE_CHECKSUMS);
+        self.stream.u32(offset(data.len())?);
+        while !data.is_empty() {
+            if data.len() < 6 {
+                return Err("short checksum header");
+            }
+            let name = string(strings, read_ul32(data) as usize)?;
+            self.string_fixups.push((offset(self.stream.len())?, absolute_path(name, source_path)));
+            self.num_files += 1;
+            let size = (6 + data[4] as usize).next_multiple_of(4);
+            let (entry, rest) = data.split_at_checked(size).ok_or("short checksum")?;
+            self.stream.extend_from_slice(entry);
+            data = rest;
+        }
+        Ok(())
+    }
+
+    fn lines(&mut self, data: &[u8]) -> Result<()> {
+        if data.len() < 12 {
+            return Err("short lines header");
+        }
+        if matches!(read_ul16(&data[4..]), 0 | 0xffff) {
+            return Ok(());
+        }
+        self.stream.u32(LINES);
+        self.stream.u32(offset(data.len())?);
+        self.stream.extend_from_slice(data);
+        self.stream.align4();
+        Ok(())
+    }
+
+    fn inlinees(&mut self, data: &[u8], types: &TypeMap) -> Result<()> {
+        let signature = read_ul32(data.get(..4).ok_or("short inlinee header")?);
+        self.stream.u32(INLINEE_LINES);
+        self.stream.u32(offset(data.len())?);
+        let start = self.stream.len();
+        self.stream.extend_from_slice(data);
+        let mut records = &mut self.stream[start + 4..];
+        while !records.is_empty() {
+            let (rec, rest) = records.split_at_mut_checked(12).ok_or("short inlinee record")?;
+            write_ul32(rec, types.id(read_ul32(rec)));
+            records = rest;
+            if signature == 1 {
+                let count = read_ul32(records.get(..4).ok_or("short file list")?) as usize;
+                if count > (records.len() - 4) / 4 {
+                    return Err("short file list");
+                }
+                records = &mut records[4 + count * 4..];
+            }
+        }
+        Ok(())
+    }
+}
+
+fn build(
+    module: &Module<'_>,
+    module_index: u16,
+    types: &TypeMap,
+    source_path: Option<&Path>,
+) -> Result<ModuleData> {
+    // An object's .debug$S sections share a string table and a checksum
+    // table. Either may occur after the COMDAT sections that need them.
+    let mut sections = Vec::new();
+    let mut strings = &[][..];
+    let mut checksums = None;
+    for section in &module.symbols {
+        if section.is_empty() {
+            continue;
+        }
+        let (magic, mut data) = section.split_at_checked(4).ok_or("short CodeView signature")?;
+        if read_ul32(magic) != C13 {
+            continue;
+        }
+        while !data.is_empty() {
+            let (header, rest) = data.split_at_checked(8).ok_or("short subsection header")?;
+            let kind = read_ul32(header);
+            let size = read_ul32(&header[4..]) as usize;
+            let body = rest.get(..size).ok_or("subsection extends past end of section")?;
+            data = rest.get(size.next_multiple_of(4)..).unwrap_or_default();
+            match kind {
+                STRING_TABLE => strings = body,
+                FILE_CHECKSUMS => checksums = Some(body),
+                SYMBOLS | LINES | INLINEE_LINES => sections.push((kind, body)),
+                _ => (),
+            }
+        }
+    }
+
+    let mut result = ModuleData::default();
+    result.stream.u32(C13);
+    let mut scopes = Vec::new();
+    for &(kind, data) in &sections {
+        if kind == SYMBOLS {
+            result.symbols(data, module_index, types, strings, &mut scopes)?;
+        }
+    }
+    result.sym_bytes = offset(result.stream.len())?;
+    for &(kind, data) in &sections {
+        match kind {
+            LINES => result.lines(data)?,
+            INLINEE_LINES => result.inlinees(data, types)?,
+            _ => (),
+        }
+    }
+    if let Some(data) = checksums {
+        result.checksums(data, strings, source_path)?;
+    }
+    result.c13_bytes = offset(result.stream.len())? - result.sym_bytes;
+    result.stream.u32(0); // Length of the global references substream.
+    Ok(result)
+}
+
+pub(super) fn merge(
+    module: &Module<'_>,
+    module_index: u16,
+    types: &TypeMap,
+    source_path: Option<&Path>,
+) -> std::result::Result<ModuleData, String> {
+    build(module, module_index, types, source_path)
+        .map_err(|e| format!("{}: malformed .debug$S: {e}", display(module.name)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn section(kind: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.u32(C13);
+        buf.u32(kind);
+        buf.u32(bytes.len() as u32);
+        buf.extend_from_slice(bytes);
+        buf.align4();
+        buf
+    }
+
+    fn module(symbols: Vec<Vec<u8>>) -> Module<'static> {
+        Module { name: b"test.obj", archive: None, symbols, types: None, contributions: Vec::new() }
+    }
+
+    #[test]
+    fn scope_offsets_include_the_signature_and_record_padding() {
+        let mut syms = Vec::new();
+        syms.u16(39);
+        syms.u16(S_GPROC32_ID);
+        syms.resize(36, 0);
+        syms.u16(1); // segment
+        syms.push(0); // flags
+        syms.cstring(b"f");
+        syms.u16(14);
+        syms.u16(S_INLINESITE);
+        syms.extend_from_slice(&[0; 12]);
+        syms.u16(2);
+        syms.u16(S_INLINESITE_END);
+        syms.u16(2);
+        syms.u16(S_PROC_ID_END);
+
+        let live = section(SYMBOLS, &syms);
+        write_ul16(&mut syms[36..], 0);
+        let input = module(vec![section(SYMBOLS, &syms), live]);
+        let data = merge(&input, 3, &TypeMap::default(), None).unwrap();
+        assert_eq!(data.sym_bytes, 72);
+        assert_eq!(read_ul16(&data.stream[4..]), 42);
+        assert_eq!(read_ul16(&data.stream[6..]), S_GPROC32);
+        assert_eq!(read_ul32(&data.stream[12..]), 68);
+        assert_eq!(read_ul32(&data.stream[52..]), 4);
+        assert_eq!(read_ul32(&data.stream[56..]), 64);
+        assert_eq!(read_ul16(&data.stream[70..]), S_END);
+        assert_eq!(data.globals().len(), 1);
+        let (name, record) = data.globals().next().unwrap();
+        assert_eq!(name, b"f");
+        assert_eq!(read_ul16(&record[2..]), S_PROCREF);
+        assert_eq!(read_ul32(&record[8..]), 4);
+        assert_eq!(read_ul16(&record[12..]), 3);
+    }
+
+    #[test]
+    fn line_records_use_offsets_within_the_module_checksum_table() {
+        let mut lines = Vec::new();
+        lines.u32(0x134);
+        lines.u16(2);
+        lines.u16(0);
+        lines.u32(0x20);
+        lines.u32(8); // second checksum
+        lines.u32(1); // one line
+        lines.u32(20);
+        lines.u32(0);
+        lines.u32(123);
+        let input = module(vec![
+            section(LINES, &lines),
+            section(FILE_CHECKSUMS, &[1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]),
+            section(STRING_TABLE, b"\0/x.rs\0/y.rs\0"),
+        ]);
+        let data = merge(&input, 1, &TypeMap::default(), None).unwrap();
+        assert_eq!(data.sym_bytes, 4);
+        assert_eq!(data.c13_bytes, 64);
+        assert_eq!(&data.stream[12..44], lines);
+        assert_eq!(data.files().collect::<Vec<_>>(), [b"/x.rs", b"/y.rs"]);
+        assert_eq!(data.string_fixups, [(52, b"/x.rs".to_vec()), (60, b"/y.rs".to_vec())]);
+    }
+
+    #[test]
+    fn reject_truncated_records_and_invalid_string_indices() {
+        let types = TypeMap::default();
+        for section in [
+            section(SYMBOLS, &[9, 0, 0, 0]),
+            section(SYMBOLS, &[2, 0, 6, 0]),
+            section(FILE_CHECKSUMS, &[1, 0, 0, 0, 0, 0, 0, 0]),
+            section(INLINEE_LINES, &[0; 5]),
+            section(LINES, &[0; 11]),
+        ] {
+            assert!(merge(&module(vec![section]), 1, &types, None).is_err());
+        }
+    }
+}

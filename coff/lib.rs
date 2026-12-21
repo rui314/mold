@@ -6,5 +6,6 @@ pub mod cmdline;
 pub mod coff;
 mod coff_consts;
 pub mod exports;
+pub mod pdb;
 pub mod resources;
 mod x86_64;
