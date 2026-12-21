@@ -321,8 +321,9 @@ fn collect_file<E: Target>(ctx: &Context<E>, file_id: FileId, entries: &mut Tabl
     }
 }
 
-// The compiler can name a label with no function type in a guard
-// section. Only check the symbol type when inferring targets from
+// An explicit guard record can name a label with no function type.
+// Even the input section need not be executable, as /merge or /section
+// can change its permissions. Only use these hints to infer targets from
 // ordinary relocations, the entry point and exports.
 fn target<E: Target>(
     ctx: &Context<E>,
@@ -340,7 +341,7 @@ fn target<E: Target>(
     if infer && !is_function(ctx, file, raw) {
         return None;
     }
-    section(ctx, sec, off, table)
+    section(ctx, sec, off, infer)
 }
 
 fn global<E: Target>(ctx: &Context<E>, id: SymbolId, table: usize, infer: bool) -> Option<Entry> {
@@ -357,7 +358,7 @@ fn global<E: Target>(ctx: &Context<E>, id: SymbolId, table: usize, infer: bool) 
                     return None;
                 }
             }
-            section(ctx, sec, off, table)
+            section(ctx, sec, off, infer)
         }
         Origin::Import(_, true) if table == FIDS => Some(Entry::Import(id)),
         Origin::Import(_, false) | Origin::LocalImport(_) if table == IAT => {
@@ -376,10 +377,10 @@ fn is_function<E: Target>(ctx: &Context<E>, file: FileId, raw: u32) -> bool {
         .is_some_and(|sym| sym.ty() & 0x30 == 0x20)
 }
 
-fn section<E: Target>(ctx: &Context<E>, id: SectionId, off: u32, table: usize) -> Option<Entry> {
+fn section<E: Target>(ctx: &Context<E>, id: SectionId, off: u32, infer: bool) -> Option<Entry> {
     let id = ctx.section(id).replacement.unwrap_or(id);
     let sec = ctx.section(id);
-    if !sec.is_output() || (table != IAT && sec.flags & IMAGE_SCN_MEM_EXECUTE == 0) {
+    if !sec.is_output() || (infer && sec.flags & IMAGE_SCN_MEM_EXECUTE == 0) {
         return None;
     }
     Some(Entry::Section(id, off))
@@ -555,6 +556,15 @@ mod tests {
         assert_eq!(tables.size(), 24);
         tables.finalize(&mut ctx, RDATA, 0);
         assert_eq!(tables.rvas[FIDS], [0x1000, 0x1010, 0x1020]);
+    }
+
+    #[test]
+    fn explicit_guard_target() {
+        // /section can grant execute permission after table collection.
+        let mut ctx = fixture();
+        ctx.files[0].sections[0].flags &= !IMAGE_SCN_MEM_EXECUTE;
+        assert!(target(&ctx, FileId(0), 0, FIDS, true).is_none());
+        assert!(target(&ctx, FileId(0), 0, FIDS, false).is_some());
     }
 
     #[test]
