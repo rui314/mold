@@ -36,7 +36,7 @@ jobs:
         ! grep -q '^unavailable:' "$RUNNER_TEMP/test-inventory.txt"
     # All workspace crates were built above. Avoid linking empty test binaries
     # for the target crates and command.
-    - run: cargo test --locked -p mold-common -p mold-elf -p mold-tests -p mold --lib --test integration
+    - run: cargo test --locked -p mold-common -p mold-elf -p mold-coff -p mold-tests -p mold --lib --test integration
     - name: archive test results
       uses: actions/upload-artifact@v7
       if: failure()
@@ -154,8 +154,21 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
-    - run: cargo build --locked -p mold --no-default-features --features x86_64,macho-x86_64
-    - run: cargo test --locked -p mold-common -p mold-elf -p mold-macho -p mold-tests --lib
+    - run: cargo build --locked -p mold --no-default-features --features x86_64,macho-x86_64,coff-x86_64
+    - run: cargo test --locked -p mold-common -p mold-elf -p mold-macho -p mold-coff -p mold-tests --lib
+    - name: test COFF with MSVC
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+        $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
+        cargo test --locked -p mold --no-default-features --features x86_64,macho-x86_64,coff-x86_64 --test integration -- --timeout 180
+    - name: archive COFF test results
+      uses: actions/upload-artifact@v7
+      if: failure()
+      with:
+        name: test-results-windows
+        path: target/debug/**/mold-test/out/test
 
   build-msys:
     runs-on: windows-latest
@@ -171,9 +184,9 @@ jobs:
         install: git
         pacboy: rust:p cc:p dlfcn:p
     - shell: msys2 {0}
-      run: cargo build --locked -p mold --no-default-features --features x86_64,macho-x86_64
+      run: cargo build --locked -p mold --no-default-features --features x86_64,macho-x86_64,coff-x86_64
     - shell: msys2 {0}
-      run: cargo test --locked -p mold-common -p mold-elf -p mold-macho -p mold-tests --lib
+      run: cargo test --locked -p mold-common -p mold-elf -p mold-macho -p mold-coff -p mold-tests --lib
 
   build-freebsd:
     runs-on: ubuntu-latest
