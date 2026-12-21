@@ -261,6 +261,14 @@ pub struct CoffObject<'a> {
 
 impl<'a> CoffObject<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, String> {
+        let obj = Self::parse_headers(data)?;
+        obj.symbols.check_aux_records()?;
+        Ok(obj)
+    }
+
+    // The linker and librarian already walk the symbol table. Let them
+    // check auxiliary records during that pass instead of scanning twice.
+    pub(crate) fn parse_headers(data: &'a [u8]) -> Result<Self, String> {
         let big = data.starts_with(ANON_OBJECT);
         let (machine, timestamp, off, nsec, symoff, nsyms) = if big {
             if data.get(12..28) == Some(CL_GL) {
@@ -445,17 +453,11 @@ impl<'a> CoffSymbols<'a> {
             return Err("unterminated COFF string table".into());
         }
 
-        // The last byte of each symbol is the number of auxiliary records
-        // that follow it. Check the chain once for all subsequent passes.
-        let mut pos = 0;
-        while pos < bytes.len() {
-            let slots = 1 + bytes[pos + stride - 1] as usize;
-            let Some(end) = pos.checked_add(slots * stride).filter(|&v| v <= bytes.len()) else {
-                return Err(format!("truncated auxiliary record for COFF symbol {}", pos / stride));
-            };
-            pos = end;
-        }
         Ok(Self { bytes, strings, stride })
+    }
+
+    pub(crate) fn check_aux_records(&self) -> Result<(), String> {
+        self.iter().try_for_each(|(i, sym)| sym.check_aux(i))
     }
 
     /// The number of entries including auxiliary symbols, for arrays
@@ -468,7 +470,8 @@ impl<'a> CoffSymbols<'a> {
         self.bytes.is_empty()
     }
 
-    /// Looks up a primary symbol by its raw COFF index.
+    /// Look up a symbol by its raw index. The caller must already know
+    /// that the index denotes a primary symbol, not an auxiliary record.
     pub fn get(&self, index: usize) -> Option<CoffSymbol<'a>> {
         let bytes = self.bytes.get(index.checked_mul(self.stride)?..)?;
         if bytes.is_empty() {
@@ -532,6 +535,14 @@ impl<'a> CoffSymbol<'a> {
 
     pub fn num_aux(&self) -> u8 {
         self.bytes[self.stride - 1]
+    }
+
+    #[inline]
+    pub(crate) fn check_aux(&self, index: usize) -> Result<(), String> {
+        if (1 + self.num_aux() as usize) * self.stride > self.bytes.len() {
+            return Err(format!("truncated auxiliary record for COFF symbol {index}"));
+        }
+        Ok(())
     }
 
     /// The auxiliary records occupy whole symbol slots, including the
@@ -712,7 +723,13 @@ mod tests {
         assert_eq!(def.section_number(), IMAGE_SYM_ABSOLUTE);
         assert_eq!(def.value(), 123);
         assert!(syms.get(usize::MAX).is_none());
-        assert!(CoffSymbols::parse(&bytes, 1, 1, false).is_err());
+        let hdr = FileHeader {
+            symbol_offset: U32::new(size_of::<FileHeader>() as u32),
+            num_symbols: U32::new(1),
+            ..Default::default()
+        };
+        let truncated = [hdr.as_bytes(), weak.as_bytes(), &[0; 4]].concat();
+        assert!(CoffObject::parse(&truncated).unwrap_err().contains("truncated auxiliary"));
     }
 
     #[test]

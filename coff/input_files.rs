@@ -163,13 +163,16 @@ impl InputFile {
 
         match get_file_type(input.data) {
             FileType::Object => {
-                let obj = CoffObject::parse(input.data)?;
-                if obj.sections.iter().any(|s| &s.name == b".rsrc$01")
-                    && obj
-                        .sections
-                        .iter()
-                        .all(|s| s.name.starts_with(b".rsrc$") || s.name.starts_with(b".debug"))
+                let obj = CoffObject::parse_headers(input.data)?;
+                // Ordinary objects usually start with .text. Rule them
+                // out before searching all sections for a resource tree.
+                if obj
+                    .sections
+                    .iter()
+                    .all(|s| s.name.starts_with(b".rsrc$") || s.name.starts_with(b".debug"))
+                    && obj.sections.iter().any(|s| &s.name == b".rsrc$01")
                 {
+                    obj.symbols.check_aux_records()?;
                     file.kind = FileKind::ResourceObject(obj);
                 } else {
                     file.kind = FileKind::Object(obj);
@@ -295,6 +298,7 @@ impl InputFile {
     fn read_symbols(&mut self, obj: CoffObject<'static>) -> Result<(), String> {
         self.symbols = vec![SymbolId::AUX; obj.symbols.len()];
         for (i, sym) in obj.symbols.iter() {
+            sym.check_aux(i)?;
             let section = sym.section_number();
             if section > 0 && section as usize > obj.sections.len() {
                 return Err(format!("invalid section number {section} for symbol {i}"));

@@ -130,8 +130,9 @@ fn symbols(file: &Input) -> Result<Vec<&'static [u8]>, String> {
     let mut names = Vec::new();
     let machine = match get_file_type(data) {
         FileType::Object => {
-            let obj = CoffObject::parse(data)?;
-            for (_, sym) in obj.symbols.iter() {
+            let obj = CoffObject::parse_headers(data)?;
+            for (i, sym) in obj.symbols.iter() {
+                sym.check_aux(i)?;
                 // A common symbol has no section but its value is the
                 // allocation size. Weak aliases also define a name.
                 if sym.storage_class() == IMAGE_SYM_CLASS_EXTERNAL {
