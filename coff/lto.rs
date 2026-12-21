@@ -26,10 +26,10 @@ use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
 use crate::input_files::Input;
 use crate::reader;
-use crate::symbol::{Global, Kind, Origin, SymbolId};
+use crate::symbol::{Kind, Origin, ParsedSymbol, SymbolId};
 
 pub struct Module {
-    pub symbols: Vec<Global>,
+    pub symbols: Vec<ParsedSymbol>,
     pub directives: &'static [u8],
 }
 
@@ -91,8 +91,14 @@ impl Lto {
     // Decide whether a competing definition must remain visible to the
     // native linker. Diagnose conflicting definitions here before LLVM
     // can discard one of them. The COMDAT pass checks native duplicates.
-    fn must_preserve<E: Target>(&self, ctx: &Context<E>, i: usize, g: &Global) -> bool {
-        let sym = &ctx.symbols[g.id];
+    fn must_preserve<E: Target>(
+        &self,
+        ctx: &Context<E>,
+        i: usize,
+        id: SymbolId,
+        kind: Kind,
+    ) -> bool {
+        let sym = &ctx.symbols[id];
         let Some(def) = sym.owner else { return false };
         let j = def.file.index();
         let winner = &ctx.files[j];
@@ -100,7 +106,7 @@ impl Lto {
             return false;
         }
         let other = def.kind(&ctx.files);
-        if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (g.kind, other)
+        if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (kind, other)
             && matches!(
                 k,
                 Kind::Bitcode | Kind::ComdatBitcode { .. } | Kind::Defined(..) | Kind::Absolute(_)
@@ -112,7 +118,7 @@ impl Lto {
         // Keep preempted IR definitions visible to the native linker.
         // In particular a tentative definition may lose to an initializer
         // in another object. Otherwise LLVM can fold loads to zero.
-        match (g.kind, other) {
+        match (kind, other) {
             (Kind::Common(_), Kind::Common(_)) => !winner.is_lto_input(),
             (Kind::Common(_), _) => true,
             // /GR puts RTTI before the vftable and makes its symbol
@@ -148,17 +154,17 @@ impl Lto {
             .flat_map_iter(|(i, f)| {
                 let generated = self.outputs.contains(&i);
                 let ir = f.is_lto_input();
-                f.globals.iter().filter_map(move |g| {
-                    if g.kind.is_definition() {
+                f.global_symbols().filter_map(move |(global, kind)| {
+                    if kind.is_definition() {
                         if generated {
                             return None;
                         }
                         // A regular object's tentative definition may refer
                         // to an IR definition of the same name.
-                        if !ir && matches!(g.kind, Kind::Common(_)) {
-                            return keep(g.id, false);
+                        if !ir && matches!(kind, Kind::Common(_)) {
+                            return keep(global, false);
                         }
-                        return self.must_preserve(ctx, i, g).then_some((g.id, true));
+                        return self.must_preserve(ctx, i, global, kind).then_some((global, true));
                     }
                     if f.replaced {
                         return None;
@@ -166,8 +172,8 @@ impl Lto {
                     // LLVM sees the IR reference, but not a fallback
                     // from /alternatename or a local dllimport pointer.
                     // Let GC diagnose a cycle if a live relocation reaches it.
-                    let id = ctx.try_canonical(g.id)?;
-                    if ir && id == g.id && !g.name.starts_with(b"__imp_") {
+                    let id = ctx.try_canonical(global)?;
+                    if ir && id == global && !ctx.symbols[global].name.starts_with(b"__imp_") {
                         return None;
                     }
                     keep(id, generated)
@@ -205,8 +211,8 @@ impl Lto {
         }
 
         let _t = ctx.timer("lto");
-        let objs =
-            plugin::compile(&inputs, &self.preserve, &ctx.args).unwrap_or_else(|e| fatal!("{e}"));
+        let objs = plugin::compile(&inputs, &self.preserve, &ctx.args, &ctx.symbols)
+            .unwrap_or_else(|e| fatal!("{e}"));
 
         // Keep the original IR definitions available for late references.
         // Superseded native outputs no longer participate in resolution.
@@ -234,7 +240,7 @@ impl Lto {
         outputs.par_iter_mut().filter(|f| f.num_common_symbols != 0).for_each(|file| {
             for g in &mut file.globals {
                 if let Kind::Common(size) = &mut g.kind
-                    && let Some(def) = ctx.symbols[g.id].owner
+                    && let Some(def) = ctx.symbols[file.symbols[g.raw as usize]].owner
                     && let Kind::Common(prev) = def.kind(inputs)
                 {
                     *size = (*size).max(prev);

@@ -49,7 +49,7 @@ impl Imports {
         for file in ctx.files.iter().filter(|f| f.alive) {
             match file.kind {
                 FileKind::ImportTable(_, symbol) => {
-                    let id = file.globals[0].id;
+                    let id = file.symbols[0];
                     if live(id) {
                         table_symbols.push((id, symbol));
                     }
@@ -57,8 +57,8 @@ impl Imports {
                 FileKind::Import(obj) => {
                     // Resolution has already rejected duplicate definitions.
                     // Every selected short import supplies its own IAT slot.
-                    let iat = file.globals[0].id;
-                    let direct = file.globals.get(1).map(|g| g.id).filter(|&id| live(id));
+                    let iat = file.symbols[0];
+                    let direct = file.symbols.get(1).copied().filter(|&id| live(id));
                     if !live(iat) && direct.is_none() {
                         continue;
                     }

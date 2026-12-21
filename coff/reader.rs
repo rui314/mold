@@ -218,11 +218,16 @@ pub fn parse_inputs<E: Target>(
     jobs: impl ParallelIterator<Item = (Input, bool)>,
 ) {
     let first = ctx.files.len();
-    ctx.files.par_extend(jobs.map(|(input, whole)| {
-        InputFile::parse::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
+    // Keep temporary names separate from the file metadata that
+    // survives registration. Rayon extends both vectors in input order.
+    let mut batch = (std::mem::take(&mut ctx.files), Vec::new());
+    batch.par_extend(jobs.map(|(input, whole)| {
+        InputFile::parse_symbols::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
     }));
+    let (files, names) = batch;
+    ctx.files = files;
     let _t = ctx.timer("gather_symbols");
-    ctx.symbols.gather(&mut ctx.files, first);
+    ctx.symbols.gather(&mut ctx.files, first, names);
 }
 
 #[cfg(test)]

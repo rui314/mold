@@ -5,7 +5,7 @@
 use mold_common::endian::{read_ul16, read_ul32, read_ul64};
 
 use super::Module;
-use crate::symbol::{Global, Kind};
+use crate::symbol::{Kind, ParsedSymbol};
 
 /// LLVM emits the same abbreviation for both tables. In the first 24 bits
 /// it defines a record (literal 1, blob), then uses that abbreviation.
@@ -121,7 +121,7 @@ pub(super) fn read(data: &'static [u8]) -> Option<(&'static [u8], Module)> {
         } else {
             Kind::Bitcode
         };
-        symbols.push(Global::new(string(rec, strtab)?, symbols.len() as u32, kind));
+        symbols.push(ParsedSymbol::new(string(rec, strtab)?, symbols.len() as u32, kind));
     }
     Some((triple, Module { symbols, directives }))
 }

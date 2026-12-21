@@ -428,7 +428,7 @@ impl InputFile {
         let flags = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
         for (i, g) in self.globals.iter().enumerate() {
             let Kind::Common(size) = g.kind else { continue };
-            let sym = &mut symbols[g.id];
+            let sym = &mut symbols[self.symbols[g.raw as usize]];
             if sym.origin != Origin::Common
                 || sym.owner != Some(Definition { file: id, index: i as u32 })
             {
@@ -511,7 +511,7 @@ mod tests {
             Comdat::Associative(1),
             Comdat::None,
         ];
-        let globals = [Global::new(b"hashes", 0, Kind::Defined(5, 0))];
+        let globals = [Global { raw: 0, kind: Kind::Defined(5, 0) }];
         use Choice::*;
         let choices = select_sections(&groups, &globals, |_, _| true, |_| true).unwrap();
         assert_eq!(choices, [Keep, Keep, DebugLeaf, DebugLeaf, Keep, Keep]);

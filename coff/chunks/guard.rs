@@ -396,7 +396,7 @@ mod tests {
     use crate::arch::X86_64;
     use crate::cmdline::Args;
     use crate::coff::*;
-    use crate::input_files::{FileKind, Input, InputFile};
+    use crate::input_files::{FileKind, Input};
     use mold_common::mem::leak_bytes;
 
     const TEXT: Address = Address { section: 1, rva: 0x1000, offset: 0 };
@@ -466,7 +466,8 @@ mod tests {
             ..Default::default()
         });
         let input = Input { name: b"g.obj", archive: None, data: leak_bytes(data) };
-        ctx.push_object(InputFile::parse::<X86_64>(input, false).unwrap());
+        crate::reader::parse_inputs::<X86_64>(&mut ctx, rayon::iter::once((input, false)));
+        ctx.object_ids.push(FileId(0));
         let header = ImportHeader {
             sig2: U16::new(0xffff),
             machine: U16::new(X86_64::MACHINE),
@@ -479,8 +480,7 @@ mod tests {
             archive: None,
             data: leak_bytes([header.as_bytes(), b"f\0lib.dll\0"].concat()),
         };
-        ctx.files.push(InputFile::parse::<X86_64>(input, false).unwrap());
-        ctx.symbols.gather(&mut ctx.files, 0);
+        crate::reader::parse_inputs::<X86_64>(&mut ctx, rayon::iter::once((input, false)));
         let id = ctx.symbols.lookup(b"__imp_f").unwrap();
         ctx.symbols[id].origin = Origin::Import(FileId(1), false);
         ctx.symbols[id].addr = Some(RDATA.plus(128));

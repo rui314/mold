@@ -166,7 +166,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>, state: 
     };
     let _t = ctx.timer(name);
     let files = &ctx.files;
-    ctx.symbols.resolve(changed, |sym, def| {
+    ctx.symbols.resolve(changed, |_, sym, def| {
         let file = &files[def.file.index()];
         if scope == Scope::Live && !file.alive {
             return;
@@ -309,15 +309,14 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     // Only COMDAT leaders compete here. If an ordinary definition
     // of the same name appeared first, using it to discard the COMDAT
     // would hide a duplicate symbol from the final resolution pass.
-    ctx.symbols.resolve(None, |sym, def| {
+    ctx.symbols.resolve(None, |id, sym, def| {
         let file = &files[def.file.index()];
         if !file.alive {
             return;
         }
-        let global = &file.globals[def.index as usize];
-        let Kind::Defined(index, value) = global.kind else { return };
+        let Kind::Defined(index, value) = def.kind(files) else { return };
         let Comdat::Leader(_, key) = groups[def.file.index()][index as usize] else { return };
-        if key != global.id {
+        if key != id {
             return;
         }
         let new = SectionId { file: def.file, index };
@@ -552,8 +551,8 @@ fn find_roots<E: Target>(
 }
 
 fn references(file: &InputFile) -> impl Iterator<Item = SymbolId> + '_ {
-    file.globals.iter().filter_map(|g| match g.kind {
-        Kind::Undefined | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY) => Some(g.id),
+    file.global_symbols().filter_map(|(id, kind)| match kind {
+        Kind::Undefined | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_LIBRARY) => Some(id),
         _ => None,
     })
 }

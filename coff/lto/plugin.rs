@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use super::Module;
 use crate::cmdline::Args;
 use crate::input_files::InputFile;
-use crate::symbol::{Global, Kind};
+use crate::symbol::{Kind, ParsedSymbol, SymbolTable};
 
 type Handle = *mut c_void;
 const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
@@ -340,7 +340,7 @@ pub(super) fn read(path: &str, data: &[u8]) -> Result<(&'static [u8], Module), S
                 };
                 let name = CStr::from_ptr((p.lto_module_get_symbol_name)(m, i));
                 let name = leak_bytes(name.to_bytes().to_vec());
-                symbols.push(Global::new(name, symbols.len() as u32, kind));
+                symbols.push(ParsedSymbol::new(name, symbols.len() as u32, kind));
             }
             let opts = (p.lto_module_get_linkeropts)(m);
             let directives: &[u8] = if opts.is_null() {
@@ -466,6 +466,7 @@ pub(super) fn compile(
     inputs: &[&InputFile],
     preserve: &[&[u8]],
     args: &Args,
+    symbols: &SymbolTable,
 ) -> Result<Vec<Vec<u8>>, String> {
     let cg = Generator::new(Some(args))?;
     let p = cg.plugin;
@@ -511,8 +512,8 @@ pub(super) fn compile(
     let mut full_weak = HashSet::new();
     for (file, (_, thin)) in inputs.iter().zip(&classified) {
         if !*thin {
-            let weak = file.globals.iter().filter(|g| g.kind.is_coalescible_bitcode());
-            full_weak.extend(weak.map(|g| g.id));
+            let weak = file.global_symbols().filter(|(_, kind)| kind.is_coalescible_bitcode());
+            full_weak.extend(weak.map(|(id, _)| id));
         }
     }
 
@@ -525,18 +526,18 @@ pub(super) fn compile(
         // Full and ThinLTO must keep definitions visible to each other.
         // ThinLTO also needs references across its own modules, or it can
         // internalize a callee that it decided not to import or inline.
-        for g in &file.globals {
-            match g.kind {
+        for (id, kind) in file.global_symbols() {
+            match kind {
                 Kind::Undefined | Kind::Optional | Kind::Common(_) => {
                     if is_thin {
-                        cross.push(g.name);
+                        cross.push(symbols[id].name);
                     } else {
-                        thin_roots.push(g.name);
+                        thin_roots.push(symbols[id].name);
                     }
                 }
-                kind if is_thin && kind.is_coalescible_bitcode() && full_weak.remove(&g.id) => {
-                    full_roots.push(g.name);
-                    thin_roots.push(g.name);
+                kind if is_thin && kind.is_coalescible_bitcode() && full_weak.remove(&id) => {
+                    full_roots.push(symbols[id].name);
+                    thin_roots.push(symbols[id].name);
                 }
                 _ => (),
             }

@@ -1,7 +1,7 @@
 //! The global symbol table. While parsing, each file records definitions
 //! and references in input order. Gather partitions these names by hash.
-//! One worker then owns each partition, including all definitions of the
-//! same symbol, both for interning and for choosing a prevailing definition.
+//! Each shard fills in the symbol IDs for its names across all files,
+//! then uses the same partition to choose the prevailing definitions.
 
 use std::ops::{Index, IndexMut};
 use std::sync::atomic::AtomicBool;
@@ -21,8 +21,7 @@ use crate::input_sections::SectionId;
 
 const SHARDS: usize = 256;
 
-// A 32-bit hash fits in the padding in Global. Interning checks the
-// complete name on a match, including when two names have the same hash.
+// A hash match always requires a full comparison of the symbol names.
 fn name_hash(name: &[u8]) -> u32 {
     xxh3_64(name) as u32
 }
@@ -93,19 +92,26 @@ impl Kind {
     }
 }
 
-pub struct Global {
+/// The names of an input are needed only until interning.
+pub struct ParsedSymbol {
     // Hash the name while parsing it, when its bytes are still in cache.
     hash: u32,
     pub name: &'static [u8],
     pub raw: u32,
-    pub id: SymbolId,
     pub kind: Kind,
 }
 
-impl Global {
+impl ParsedSymbol {
     pub fn new(name: &'static [u8], raw: u32, kind: Kind) -> Self {
-        Self { name, hash: name_hash(name), raw, id: SymbolId::AUX, kind }
+        Self { name, hash: name_hash(name), raw, kind }
     }
+}
+
+/// A file's view of one global. The ID lives in the file's symbol
+/// array, indexed by the same raw number used in relocations.
+pub struct Global {
+    pub raw: u32,
+    pub kind: Kind,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -269,8 +275,16 @@ pub struct SymbolTable {
 }
 
 struct Slot<'a> {
-    global: &'a mut Global,
-    def: Definition,
+    name: &'static [u8],
+    hash: u32,
+    target: &'a mut SymbolId,
+    binding: Binding,
+}
+
+enum Binding {
+    Undefined,
+    Definition(Definition),
+    WeakReference(Definition),
 }
 
 impl SymbolTable {
@@ -307,21 +321,22 @@ impl SymbolTable {
         self.shards.iter_mut().flat_map(|shard| shard.imports.drain(..))
     }
 
-    /// Add a batch of files without changing any previously assigned id.
-    /// Transposition moves only Vec headers. No lock or atomic
-    /// operation is needed per symbol.
-    pub fn gather(&mut self, files: &mut [InputFile], first: usize) {
+    /// Consume the parser's temporary names. Keep each symbol's kind
+    /// and raw index in its input file, and write the ID directly into
+    /// the table that relocations and weak external records use.
+    pub fn gather(
+        &mut self,
+        files: &mut [InputFile],
+        first: usize,
+        parsed: Vec<Vec<ParsedSymbol>>,
+    ) {
         let files = &mut files[first..];
         if files.is_empty() {
             return;
         }
-
-        // Each task groups globals by hash. Collect the batches in
-        // input order so that symbol IDs and competing definitions do
-        // not depend on which worker parsed each file. Avoid allocating
-        // a set of shard vectors for every few small files.
         let batches: Vec<_> = files
             .par_iter_mut()
+            .zip_eq(parsed)
             .enumerate()
             .with_min_len(64)
             .fold(
@@ -329,13 +344,31 @@ impl SymbolTable {
                     let bins: Vec<Vec<Slot>> = (0..SHARDS).map(|_| Vec::new()).collect();
                     (bins, HyperLogLog::default())
                 },
-                |(mut bins, mut sketch), (i, file)| {
+                |(mut bins, mut sketch), (i, (file, names))| {
                     let file_id = FileId((first + i) as u32);
-                    for (j, global) in file.globals.iter_mut().enumerate() {
-                        let hash = global.hash;
-                        sketch.insert(table_hash(hash));
+                    // Imports and bitcode have consecutive indices. Native
+                    // objects also have local and auxiliary records to skip.
+                    if file.symbols.is_empty() {
+                        file.symbols = vec![SymbolId::AUX; names.len()];
+                    }
+                    file.globals.reserve_exact(names.len());
+                    let mut ids = file.symbols.iter_mut();
+                    let mut next = 0;
+                    for (j, sym) in names.into_iter().enumerate() {
+                        let ParsedSymbol { name, raw, hash, kind } = sym;
+                        let target = ids.nth((raw - next) as usize).unwrap();
+                        next = raw + 1;
+                        file.globals.push(Global { raw, kind });
                         let def = Definition { file: file_id, index: j as u32 };
-                        bins[hash as usize % SHARDS].push(Slot { global, def });
+                        let binding = match kind {
+                            Kind::Undefined | Kind::Optional => Binding::Undefined,
+                            Kind::Weak(_, search) if search != IMAGE_WEAK_EXTERN_SEARCH_ALIAS => {
+                                Binding::WeakReference(def)
+                            }
+                            _ => Binding::Definition(def),
+                        };
+                        sketch.insert(table_hash(hash));
+                        bins[hash as usize % SHARDS].push(Slot { name, hash, target, binding });
                     }
                     (bins, sketch)
                 },
@@ -344,9 +377,9 @@ impl SymbolTable {
 
         let mut sketch = HyperLogLog::default();
         let mut bins: Vec<_> = (0..SHARDS).map(|_| Vec::with_capacity(batches.len())).collect();
-        for (batch, part) in batches {
+        for (bins2, part) in batches {
             sketch = sketch.merged(&part);
-            for (dest, src) in bins.iter_mut().zip(batch) {
+            for (dest, src) in bins.iter_mut().zip(bins2) {
                 dest.push(src);
             }
         }
@@ -361,21 +394,13 @@ impl SymbolTable {
             shard.symbols.reserve_exact(reserve);
 
             for slot in bins.into_iter().flatten() {
-                let sym = slot.global;
-                sym.id = shard.intern(sym.hash, sym.name, |s| s);
-                if sym.kind.is_definition()
-                    || matches!(sym.kind, Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS))
-                {
-                    shard.definitions.push((sym.id, slot.def));
-                } else if matches!(sym.kind, Kind::Weak(..)) {
-                    shard.weak_references.push(slot.def);
+                let id = shard.intern(slot.hash, slot.name, |s| s);
+                *slot.target = id;
+                match slot.binding {
+                    Binding::Definition(def) => shard.definitions.push((id, def)),
+                    Binding::WeakReference(def) => shard.weak_references.push(def),
+                    Binding::Undefined => (),
                 }
-            }
-        });
-
-        files.par_iter_mut().filter(|f| !f.symbols.is_empty()).for_each(|file| {
-            for sym in &file.globals {
-                file.symbols[sym.raw as usize] = sym.id;
             }
         });
     }
@@ -412,7 +437,7 @@ impl SymbolTable {
     pub fn resolve(
         &mut self,
         changed: Option<&[bool]>,
-        select: impl Fn(&mut Symbol, Definition) + Sync,
+        select: impl Fn(SymbolId, &mut Symbol, Definition) + Sync,
     ) {
         self.shards.par_iter_mut().for_each(|shard| {
             for sym in &mut shard.symbols {
@@ -425,7 +450,7 @@ impl SymbolTable {
             }
             for &(id, def) in &shard.definitions {
                 if changed.is_none_or(|files| files[def.file.index()]) {
-                    select(&mut shard.symbols[id.index()], def);
+                    select(id, &mut shard.symbols[id.index()], def);
                 }
             }
         });
@@ -439,7 +464,7 @@ impl SymbolTable {
         self.shards.par_iter_mut().for_each(|shard| shard.definitions = Vec::new());
         files.par_iter_mut().for_each(|file| {
             file.globals = Vec::new();
-            if !file.alive {
+            if !file.alive || file.object().is_none() {
                 file.symbols = Vec::new();
             }
         });
@@ -478,9 +503,11 @@ mod tests {
     fn gather_preserves_input_order() {
         use crate::arch::X86_64;
         use crate::coff::*;
+        use crate::context::Context;
         use crate::input_files::Input;
+        use crate::reader::parse_inputs;
 
-        fn object(name: [u8; 8], count: u32) -> InputFile {
+        fn object(name: [u8; 8], count: u32) -> (Input, bool) {
             let header = FileHeader {
                 machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
                 symbol_offset: U32::new(size_of::<FileHeader>() as u32),
@@ -499,25 +526,26 @@ mod tests {
             }
             data.extend_from_slice(&4u32.to_le_bytes());
             let input = Input { name: b"test.obj", archive: None, data: leak_bytes(data) };
-            InputFile::parse::<X86_64>(input, false).unwrap()
+            (input, false)
         }
 
         // Append a large object between two small ones. Its references
         // to a previously interned name must use the original symbol ID.
-        let mut files = vec![object(*b"existing", 1)];
-        let mut table = SymbolTable::new();
-        table.gather(&mut files, 0);
-        let old = table.lookup(b"existing").unwrap();
-        // Include enough small objects for several parallel folds.
-        files.extend((0..256).map(|_| object(*b"repeated", 1)));
-        files.push(object(*b"existing", 4096));
-        files.extend((0..256).map(|_| object(*b"repeated", 1)));
-        table.gather(&mut files, 1);
+        let mut ctx = Context::<X86_64>::new(Default::default());
+        parse_inputs(&mut ctx, rayon::iter::once(object(*b"existing", 1)));
+        let old = ctx.symbols.lookup(b"existing").unwrap();
+        let mut batch = Vec::new();
+        batch.extend((0..256).map(|_| object(*b"repeated", 1)));
+        batch.push(object(*b"existing", 4096));
+        batch.extend((0..256).map(|_| object(*b"repeated", 1)));
+        parse_inputs(&mut ctx, batch.into_par_iter());
+        let files = &ctx.files;
+        let table = &mut ctx.symbols;
         assert!(files[257].symbols.iter().all(|&id| id == old));
         let new = table.lookup(b"repeated").unwrap();
         assert_eq!(files[1].symbols, [new]);
         assert_eq!(files[513].symbols, [new]);
-        table.resolve(None, |s, def| {
+        table.resolve(None, |_, s, def| {
             assert!(s.owner.is_none_or(|prev| prev < def));
             s.owner = Some(def);
         });
@@ -530,20 +558,75 @@ mod tests {
         let x = table.intern(b"x");
         let y = table.intern(b"y");
         let cpp_y = table.intern(b"?y@@3HA");
-        names.find(&table, [x].into_iter());
+        names.find(table, [x].into_iter());
         assert!(names.get(b"x").is_empty());
         assert!(!names.names.contains_key(b"y".as_slice()));
         let first = files.len();
-        for i in first..first + 2 {
-            files.push(object(*b"?x@@3HA\0", 1));
-            table.gather(&mut files, i);
-            names.find(&table, [x].into_iter());
-            assert_eq!(names.get(b"x"), files[first].symbols);
+        for _ in 0..2 {
+            parse_inputs(&mut ctx, rayon::iter::once(object(*b"?x@@3HA\0", 1)));
+            names.find(&ctx.symbols, [x].into_iter());
+            assert_eq!(names.get(b"x"), ctx.files[first].symbols);
         }
         // A new request can refer to an existing symbol.
-        names.find(&table, [y].into_iter());
+        names.find(&ctx.symbols, [y].into_iter());
         assert_eq!(names.get(b"y"), &[cpp_y]);
-        assert_eq!(names.get(b"x"), files[first].symbols);
+        assert_eq!(names.get(b"x"), ctx.files[first].symbols);
+    }
+
+    #[test]
+    fn global_ids_skip_locals_and_auxiliaries() {
+        use crate::arch::X86_64;
+        use crate::coff::*;
+        use crate::context::Context;
+        use crate::input_files::Input;
+        use crate::reader::parse_inputs;
+
+        let header = FileHeader {
+            machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+            symbol_offset: U32::new(size_of::<FileHeader>() as u32),
+            num_symbols: U32::new(6),
+            ..Default::default()
+        };
+        let local = Symbol16 {
+            name: *b"internal",
+            storage_class: IMAGE_SYM_CLASS_STATIC,
+            num_aux: 1,
+            ..Default::default()
+        };
+        let weak = Symbol16 {
+            name: *b"weakname",
+            storage_class: IMAGE_SYM_CLASS_WEAK_EXTERNAL,
+            num_aux: 1,
+            ..Default::default()
+        };
+        let mut aux = [0; 18];
+        aux[0] = 4;
+        aux[4] = IMAGE_WEAK_EXTERN_SEARCH_ALIAS as u8;
+        let symbol = Symbol16 {
+            name: *b"fallback",
+            storage_class: IMAGE_SYM_CLASS_EXTERNAL,
+            ..Default::default()
+        };
+        let data = [
+            header.as_bytes(),
+            local.as_bytes(),
+            &[0; 18],
+            weak.as_bytes(),
+            &aux,
+            symbol.as_bytes(),
+            symbol.as_bytes(),
+            &[0; 4],
+        ]
+        .concat();
+        let input = Input { name: b"test.obj", archive: None, data: leak_bytes(data) };
+        let mut ctx = Context::<X86_64>::new(Default::default());
+        parse_inputs(&mut ctx, rayon::iter::once((input, false)));
+        let file = &ctx.files[0];
+        let a = ctx.symbols.lookup(b"weakname").unwrap();
+        let b = ctx.symbols.lookup(b"fallback").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(file.symbols, [SymbolId::LOCAL, SymbolId::AUX, a, SymbolId::AUX, b, b]);
+        assert_eq!(file.global_symbols().map(|(id, _)| id).collect::<Vec<_>>(), [a, b, b]);
     }
 
     #[test]

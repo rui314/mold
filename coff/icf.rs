@@ -160,8 +160,8 @@ fn mark_significant<E: Target>(ctx: &Context<E>, mark: impl Fn(SectionId) + Sync
             for index in 0..file.sections.len() {
                 mark(SectionId::new(id, index));
             }
-            for sym in &file.globals {
-                visit_global(sym.id);
+            for (id, _) in file.global_symbols() {
+                visit_global(id);
             }
         }
     });
