@@ -122,8 +122,8 @@ impl<E: Target> Context<E> {
         &mut self.files[id.file.index()].sections[id.index as usize]
     }
 
-    // An archive walk also visits the owners of aliases and follows
-    // locally resolved imports. Ordinary lookups stop at the import slot.
+    // Archive extraction follows synthetic aliases up to the first real
+    // owner. Ordinary lookups follow aliases but stop at an import slot.
     // Use Brent's cycle detection to allow long chains without allocating
     // storage or traversing any link twice in an acyclic chain.
     #[inline]

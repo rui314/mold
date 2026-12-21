@@ -588,8 +588,8 @@ const IMPORT: u8 = 1;
 const FALLBACK: u8 = 2;
 const DIRECT: u8 = 3;
 
-// Follow each name and its aliases. As in ELF, the first worker to
-// reach a member by a direct reference schedules its edges immediately.
+// As in ELF, the first worker to reach a member by a direct reference
+// schedules its edges immediately.
 // If we end up extracting a fallback, follow its edges in the next walk.
 fn visit_symbol<'s, E: Target>(
     ctx: &'s Context<E>,
@@ -597,48 +597,49 @@ fn visit_symbol<'s, E: Target>(
     marked: &'s [AtomicU8],
     cycle: &'s Mutex<Option<(usize, SymbolId)>>,
     id: SymbolId,
-    mut priority: u8,
+    priority: u8,
 ) -> Option<SymbolId> {
-    let target = ctx.follow_aliases(id, |sym| {
-        if let Some(def) = sym.owner {
-            let i = def.file.index();
-            let file = &ctx.files[i];
-            if !file.alive && !file.replaced {
-                // Concurrent direct references must win over fallbacks.
-                let mark = if file.is_import_member() { IMPORT } else { priority };
-                if marked[i].load(Relaxed) < mark
-                    && marked[i].fetch_max(mark, Relaxed) < mark
-                    && mark == DIRECT
-                {
-                    scope.spawn(move |scope| {
-                        let mut refs = references(file);
-                        if let Some(id) =
-                            refs.find_map(|id| visit_symbol(ctx, scope, marked, cycle, id, DIRECT))
-                        {
-                            // Report the first cycle in file order regardless
-                            // of which worker found its member first.
-                            let mut error = cycle.lock().unwrap();
-                            if error.is_none_or(|(j, _)| i < j) {
-                                *error = Some((i, id));
-                            }
-                        }
-                    });
-                }
-                if mark != DIRECT {
-                    return None;
+    // Follow only linker-supplied aliases. An alias in an object has a
+    // real owner. Its target is another symbol in that object, so let
+    // references() decide whether it should trigger an archive search.
+    // Following it here would bypass SEARCH_NOLIBRARY.
+    let Some(target) = ctx.follow_aliases(id, |sym| match sym.origin {
+        Origin::Alias(t) | Origin::LocalImport(t) if sym.owner.is_none() => Some(t),
+        _ => None,
+    }) else {
+        return Some(id);
+    };
+    let i = ctx.symbols[target].owner?.file.index();
+    let file = &ctx.files[i];
+    if file.alive || file.replaced {
+        return None;
+    }
+
+    // Concurrent direct references must win over fallbacks.
+    let mark = if file.is_import_member() {
+        IMPORT
+    } else if target != id {
+        FALLBACK
+    } else {
+        priority
+    };
+    if marked[i].load(Relaxed) < mark && marked[i].fetch_max(mark, Relaxed) < mark && mark == DIRECT
+    {
+        scope.spawn(move |scope| {
+            let mut refs = references(file);
+            if let Some(id) =
+                refs.find_map(|id| visit_symbol(ctx, scope, marked, cycle, id, DIRECT))
+            {
+                // Report the first cycle in file order regardless
+                // of which worker found its member first.
+                let mut error = cycle.lock().unwrap();
+                if error.is_none_or(|(j, _)| i < j) {
+                    *error = Some((i, id));
                 }
             }
-        } else {
-            // Weak aliases in objects (e.g. OLDNAMES.lib) do have
-            // owners. They participate in the ordinary archive search.
-            priority = FALLBACK;
-        }
-        match sym.origin {
-            Origin::Alias(target) | Origin::LocalImport(target) => Some(target),
-            _ => None,
-        }
-    });
-    target.is_none().then_some(id)
+        });
+    }
+    None
 }
 
 fn mark_live_objects<E: Target>(

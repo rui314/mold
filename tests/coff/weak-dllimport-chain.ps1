@@ -19,6 +19,8 @@ Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c weak.s -o weak.obj
     New-TestObject main.c /GS- /Zl
 'int w(void) { return 17; }' | New-TestObject def.c /GS- /Zl
 
+Invoke-Mold /lib /out:def.lib def.obj
+
 # Change w from SEARCH_ALIAS to SEARCH_NOLIBRARY or SEARCH_LIBRARY.
 $data = [IO.File]::ReadAllBytes('weak.obj')
 $pos = [BitConverter]::ToInt32($data, 8)
@@ -36,4 +38,9 @@ foreach ($search in 1, 2) {
     Test-ExitCode 42
     New-TestExe main.obj weak.obj def.obj '/opt:ref,icf'
     Test-ExitCode 17
+
+    # A reference to f must not turn w into an ordinary undefined
+    # symbol when searching def.lib. Its own search type still applies.
+    New-TestExe main.obj weak.obj def.lib '/opt:ref,icf'
+    if ($search -eq 1) { Test-ExitCode 42 } else { Test-ExitCode 17 }
 }
