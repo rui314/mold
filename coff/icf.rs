@@ -267,7 +267,7 @@ impl Graph {
                             class.store(encode(id), Relaxed);
                             return None;
                         }
-                        let end = u32::try_from(sec.relocs.len() + sec.children.len())
+                        let end = u32::try_from(sec.relocs.len() + file.children(sec).count())
                             .unwrap_or_else(|_| fatal!("{}: too many ICF edges", file.input));
                         Some(Vertex { key: 0, id, begin: 0, end })
                     },
@@ -316,7 +316,7 @@ impl Graph {
                 let file = &ctx.files[v.id.file.index()];
                 let offset = base[v.id.file.index()];
                 let begin = pos;
-                for &child in &sec.children {
+                for child in file.children(sec) {
                     let s = &file.sections[child as usize];
                     if s.is_output() && !s.name.starts_with(b".debug") {
                         out[pos] = offset + child;
@@ -545,20 +545,22 @@ mod tests {
     #[test]
     fn unwind_associations_and_alignment() {
         let mut ctx = Context::<X86_64>::new(Default::default());
-        for _ in 0..3 {
+        for i in 0..3 {
             let mut f = object(&[
                 (b".text", &[0]),
                 (b".pdata", &[0, 0, 2]),
                 (b".xdata", &[]),
                 (b".debug$S", &[]),
             ]);
-            f.sections[0].children = vec![1, 2, 3];
+            let children = if i == 1 { [3, 2, 1] } else { [1, 2, 3] };
+            for child in children {
+                f.add_child(0, child);
+            }
             for s in &mut f.sections[1..] {
                 s.associative = true;
             }
             ctx.files.push(f);
         }
-        ctx.files[1].sections[0].children.reverse();
         ctx.files[1].sections[0].align = 64;
         ctx.files[1].sections[3].data = &[1; 12];
         ctx.files[2].sections[2].data = &[2; 12];

@@ -254,8 +254,12 @@ fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Defi
 fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timers.start("eliminate_comdats");
     let files = &ctx.files;
+    // The first few thousand files can supply nearly all sections in
+    // the link when a long sequence of small import members follows.
+    // Bound job sizes so that workers can share those large objects.
     let groups: Vec<_> = files
         .par_iter()
+        .with_max_len(64)
         .map(|file| {
             if !file.alive {
                 return Vec::new();
@@ -290,17 +294,20 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     // During selection the IDs above refer to the original object file.
     // The final symbol resolution pass will assign new IDs after compaction.
     let _t = ctx.timers.start("parse_input_sections");
-    ctx.files.par_iter_mut().zip(groups).enumerate().for_each(|(i, (file, groups))| {
-        if !file.alive {
-            return;
-        }
-        let id = FileId(i as u32);
-        let winner = |index, key| {
-            let origin = ctx.symbols[key].origin;
-            matches!(origin, Origin::Section(s, _) if s == SectionId::new(id, index))
-        };
-        file.init_sections(&groups, winner).unwrap_or_else(|e| fatal!("{}: {e}", file.input));
-    });
+    ctx.files.par_iter_mut().zip(groups).enumerate().with_max_len(64).for_each(
+        |(i, (file, groups))| {
+            if !file.alive {
+                return;
+            }
+            let id = FileId(i as u32);
+            let winner = |index, key| {
+                let origin = ctx.symbols[key].origin;
+                matches!(origin, Origin::Section(s, _) if s == SectionId::new(id, index))
+            };
+            file.init_sections(&ctx.args, &groups, winner)
+                .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
+        },
+    );
 }
 
 fn add_directives(args: &mut Args, d: Directives) {

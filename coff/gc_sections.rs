@@ -30,7 +30,7 @@ fn mark<E: Target>(ctx: &Context<E>, id: SectionId, stack: &mut Vec<SectionId>) 
 
     // A leaf can be marked by any number of threads. For other sections
     // only the first thread to set the live bit will visit the section.
-    if sec.children.is_empty() && (sec.relocs.is_empty() || sec.is_metadata()) {
+    if !sec.has_children() && (sec.relocs.is_empty() || sec.is_metadata()) {
         sec.live.store(true, Relaxed);
     } else if !sec.live.swap(true, Relaxed) {
         stack.push(id);
@@ -79,7 +79,7 @@ fn scan<E: Target>(
     let sec = ctx.section(id);
     let obj = &ctx.files[id.file.index()];
     if ctx.args.gc {
-        for &child in &sec.children {
+        for child in obj.children(sec) {
             mark(ctx, SectionId { file: id.file, index: child }, stack);
         }
     }
@@ -285,7 +285,8 @@ mod tests {
         let missing = ctx.symbols.intern(b"missing");
         ctx.files.push(object(missing, &[b".text"]));
         let mut f = object(import, &[b".text", b".pdata", b".debug$S", b".xdata"]);
-        f.sections[0].children = vec![1, 2];
+        f.add_child(0, 2);
+        f.add_child(0, 1);
         f.symbols.push(missing);
         f.sections[2].relocs = leak([Reloc { symbol: U32::new(1), ..f.sections[2].relocs[0] }]);
         ctx.files.push(f);
