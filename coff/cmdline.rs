@@ -1,0 +1,1095 @@
+//! The link.exe command line and the linker options embedded in COFF
+//! objects. We use the Windows command line syntax even on a Unix host.
+
+mod def;
+mod response;
+
+use std::ffi::{OsStr, OsString};
+use std::io::IsTerminal;
+use std::path::{Path, PathBuf};
+
+use mold_common::bytes::{display, os_str, split_once};
+use mold_common::{error, fatal, out, warn};
+
+use crate::coff::*;
+
+const HELP: &str = "Usage: mold-link [options] file...
+
+  /?                           Show this help
+  --version                    Show version information
+  @FILE                        Read options and inputs from FILE
+  /machine:x64                 Target x86-64 Windows
+  /out:FILE                    Write the image to FILE
+  /entry:SYMBOL                Set the entry point
+  /subsystem:NAME[,VERSION]    Set the target subsystem and version
+  /dll                         Create a DLL
+  /noentry                     Create a DLL without an entry point
+  /export:NAME[=SYMBOL]        Export a symbol
+  /def:FILE                    Read a module-definition file (write only an
+                               import library if there are no other inputs)
+  /implib:FILE                 Write the import library to FILE
+  /noimplib                    Suppress import library generation
+  /delayload:DLL               Resolve imports from DLL on first use
+  /libpath:DIR                 Add a library search directory
+  /defaultlib:LIB              Add a default library
+  /nodefaultlib[:LIB]          Suppress one or all default libraries
+  /wholearchive[:LIB]          Include all members of one or all archives
+  /include:SYMBOL              Retain SYMBOL
+  /alternatename:FROM=TO       Use TO if FROM is undefined
+  /merge:FROM=TO               Merge one output section into another
+  /section:NAME,FLAGS          Set output section attributes
+  /base:ADDRESS                Set the image base address
+  /stack:RESERVE[,COMMIT]      Set the stack size
+  /heap:RESERVE[,COMMIT]       Set the heap size
+  /align:N                     Set section alignment
+  /filealign:N                 Set file alignment
+  /fixed[:no]                  Omit base relocations
+  /dynamicbase[:no]            Enable address space layout randomization
+  /nxcompat[:no]               Mark the image as compatible with DEP
+  /debug[:full|none]           Generate debug information
+  /pdb:FILE                    Set the PDB filename
+  /pdbaltpath:PATH             Set the PDB path recorded in the image
+  /pdbpagesize:N               Set PDB page size in bytes
+  /natvis:FILE                 Embed visualizers in the PDB
+  /map[:FILE]                  Write a link map
+  /manifest[:embed|no]         Write, embed or suppress a manifest
+  /opt:[no]ref                 Remove unreferenced sections
+  /opt:[no]icf                 Fold identical COMDATs
+  /opt:lldlto=N                Set LLVM optimization level (0-3)
+  /opt:lldltojobs=N            Set the number of LLVM jobs
+  /mllvm:OPTION                Forward an option to LLVM
+  /threads:N                   Use N worker threads
+  /verbose                     Print additional messages
+  /time                        Print the time spent in each pass";
+
+/// One export from a /export option or the EXPORTS list of a .def file.
+/// For a forwarder, forward_to holds the complete DLL.symbol or DLL.#ordinal.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Export {
+    pub name: String,
+    pub target: String,
+    /// The name to put in the import library for an EXPORTAS alias.
+    pub import_symbol: Option<String>,
+    pub ordinal: Option<u16>,
+    pub noname: bool,
+    pub data: bool,
+    pub private: bool,
+    pub constant: bool,
+    pub forward_to: Option<String>,
+}
+
+/// Options that can be supplied in an object's .drectve section. Parsing an
+/// archive member must not change global state until the member is live.
+#[derive(Clone, Debug, Default)]
+pub struct Directives {
+    pub default_libs: Vec<String>,
+    pub no_default_libs: bool,
+    pub excluded_libs: Vec<String>,
+    pub includes: Vec<String>,
+    pub alternate_names: Vec<(String, String)>,
+    pub fail_if_mismatch: Vec<(String, String)>,
+    pub exports: Vec<Export>,
+    pub merges: Vec<(String, String)>,
+    pub section_flags: Vec<(String, u32)>,
+    pub entry: Option<String>,
+    pub subsystem: Option<u16>,
+    pub subsystem_version: Option<(u16, u16)>,
+    pub stack: Option<(u64, u64)>,
+    pub checksum: bool,
+    pub manifest_dependencies: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Manifest {
+    #[default]
+    Default,
+    No,
+    SideBySide,
+    Embed(u16),
+}
+
+#[derive(Debug, Default)]
+pub struct Args {
+    pub inputs: Vec<PathBuf>,
+    pub output: PathBuf,
+    pub libpaths: Vec<PathBuf>,
+    pub directives: Directives,
+    pub whole_archive: bool,
+    pub whole_archive_files: Vec<PathBuf>,
+    pub delay_loads: Vec<String>,
+    pub delay_unload: bool,
+
+    pub entry: Option<String>,
+    pub subsystem: Option<u16>,
+    pub subsystem_version: Option<(u16, u16)>,
+    pub os_version: (u16, u16),
+    pub version: (u16, u16),
+    pub dll: bool,
+    pub no_entry: bool,
+    pub image_base: Option<u64>,
+    pub stack: (u64, u64),
+    pub heap: (u64, u64),
+    pub section_align: u32,
+    pub file_align: u32,
+    pub dynamic_base: bool,
+    pub nx_compat: bool,
+    pub high_entropy_va: bool,
+    pub large_address_aware: bool,
+    pub ts_aware: bool,
+    pub allow_bind: bool,
+    pub allow_isolation: bool,
+    pub app_container: bool,
+    pub integrity_check: bool,
+    pub cet_compat: bool,
+    pub guard_cf: bool,
+    pub fixed: bool,
+    pub timestamp: u32,
+    pub checksum: bool,
+
+    pub debug: bool,
+    pub pdb: Option<PathBuf>,
+    pub pdb_alt_path: Option<String>,
+    pub pdb_page_size: Option<u32>,
+    pub pdb_source_path: Option<PathBuf>,
+    pub natvis: Vec<PathBuf>,
+    pub map: Option<PathBuf>,
+    pub implib: Option<PathBuf>,
+    pub no_implib: bool,
+    pub import_only: bool,
+    pub def: Option<PathBuf>,
+    pub module_name: Option<String>,
+    pub manifest: Manifest,
+    pub manifest_file: Option<PathBuf>,
+    pub manifest_inputs: Vec<PathBuf>,
+    pub manifest_uac: Option<(String, String)>,
+
+    pub gc: bool,
+    pub icf: bool,
+    pub lto_opt_level: u8,
+    pub lto_jobs: usize,
+    pub mllvm: Vec<String>,
+    pub thin_lto_cache: Option<PathBuf>,
+    pub thread_count: usize,
+    pub verbose: bool,
+    pub perf: bool,
+}
+
+type Result<T> = std::result::Result<T, String>;
+
+/// A /LINKREPRO response file uses relative Windows paths such as
+/// ".\one.obj". Make such files usable on a Unix host, too.
+fn host_path(s: &[u8]) -> PathBuf {
+    if cfg!(not(windows))
+        && s.contains(&b'\\')
+        && !s.starts_with(b"/")
+        && !s.starts_with(b"\\")
+        && s.get(1) != Some(&b':')
+    {
+        let mut path = s.to_vec();
+        for c in &mut path {
+            if *c == b'\\' {
+                *c = b'/';
+            }
+        }
+        return PathBuf::from(os_str(&path));
+    }
+    PathBuf::from(os_str(s))
+}
+
+fn library(s: &str) -> String {
+    // The input is valid UTF-8 and only ASCII separators may change.
+    host_path(s.as_bytes()).into_os_string().into_string().unwrap()
+}
+
+fn number(s: &str) -> Result<u64> {
+    let n = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+    } else {
+        s.parse()
+    };
+    n.map_err(|_| format!("invalid number: {s}"))
+}
+
+fn sized_number<T: TryFrom<u64>>(s: &str) -> Result<T> {
+    T::try_from(number(s)?).map_err(|_| format!("number too large: {s}"))
+}
+
+fn version(s: &str) -> Result<(u16, u16)> {
+    let (major, minor) = s.split_once('.').unwrap_or((s, "0"));
+    let parse = |val: &str| val.parse().map_err(|_| format!("invalid version: {s}"));
+    Ok((parse(major)?, parse(minor)?))
+}
+
+fn sizes(s: &str) -> Result<(u64, u64)> {
+    let (reserve, commit) = s.split_once(',').unwrap_or((s, "4096"));
+    Ok((number(reserve)?, number(commit)?))
+}
+
+fn alignment(s: &str) -> Result<u32> {
+    let n: u32 = sized_number(s)?;
+    if !n.is_power_of_two() {
+        return Err(format!("alignment is not a power of two: {s}"));
+    }
+    Ok(n)
+}
+
+fn pair(s: &str) -> Result<(String, String)> {
+    match s.split_once('=') {
+        Some((lhs, rhs)) if !lhs.is_empty() && !rhs.is_empty() => Ok((lhs.into(), rhs.into())),
+        _ => Err(format!("expected NAME=VALUE, got {s}")),
+    }
+}
+
+fn section(s: &str) -> Result<(String, u32)> {
+    let Some((name, attrs)) = s.split_once(',').filter(|(n, a)| !n.is_empty() && !a.is_empty())
+    else {
+        return Err("expected NAME,FLAGS".into());
+    };
+    let mut flags = 0;
+    for c in attrs.bytes() {
+        flags |= match c.to_ascii_uppercase() {
+            b'D' => IMAGE_SCN_MEM_DISCARDABLE,
+            b'E' => IMAGE_SCN_MEM_EXECUTE,
+            b'K' => IMAGE_SCN_MEM_NOT_CACHED,
+            b'P' => IMAGE_SCN_MEM_NOT_PAGED,
+            b'R' => IMAGE_SCN_MEM_READ,
+            b'S' => IMAGE_SCN_MEM_SHARED,
+            b'W' => IMAGE_SCN_MEM_WRITE,
+            _ => return Err(format!("invalid section attributes: {attrs}")),
+        };
+    }
+    Ok((name.into(), flags))
+}
+
+impl Export {
+    fn new(name: &str, alias: Option<&str>) -> Result<Self> {
+        let target = alias.unwrap_or(name);
+        if name.is_empty() || target.is_empty() {
+            return Err("missing export name".into());
+        }
+        let forward_to = if alias.is_some() && target != name && target.contains('.') {
+            Some(target.to_owned())
+        } else {
+            None
+        };
+        Ok(Self { name: name.into(), target: target.into(), forward_to, ..Self::default() })
+    }
+
+    fn attribute(&mut self, s: &str) -> Result<()> {
+        if let Some(n) = s.strip_prefix('@') {
+            if self.ordinal.is_some() {
+                return Err("multiple ordinals for one export".into());
+            }
+            self.ordinal = Some(
+                n.parse::<u16>()
+                    .ok()
+                    .filter(|&n| n != 0)
+                    .ok_or_else(|| format!("invalid export ordinal: {s}"))?,
+            );
+        } else if s.eq_ignore_ascii_case("noname") {
+            self.noname = true;
+        } else if s.eq_ignore_ascii_case("data") {
+            self.data = true;
+        } else if s.eq_ignore_ascii_case("private") {
+            self.private = true;
+        } else if s.eq_ignore_ascii_case("constant") {
+            self.constant = true;
+        } else {
+            return Err(format!("unknown export attribute: {s}"));
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.noname && self.ordinal.is_none() {
+            return Err(format!("NONAME requires an ordinal for {}", self.name));
+        }
+        Ok(())
+    }
+
+    fn export_as(&mut self, name: &str) -> Result<()> {
+        if name.is_empty() {
+            return Err("empty EXPORTAS name".into());
+        }
+        self.import_symbol = Some(std::mem::replace(&mut self.name, name.into()));
+        Ok(())
+    }
+
+    fn parse(s: &str) -> Result<Self> {
+        let mut parts = s.split(',');
+        let names = parts.next().unwrap();
+        let mut export = match names.split_once('=') {
+            Some((name, target)) => Self::new(name, Some(target))?,
+            None => Self::new(names, None)?,
+        };
+        while let Some(attribute) = parts.next() {
+            if attribute.eq_ignore_ascii_case("exportas") {
+                export.export_as(parts.next().ok_or("missing EXPORTAS name")?)?;
+                if parts.next().is_some() {
+                    return Err("EXPORTAS must be the last attribute".into());
+                }
+                break;
+            }
+            export.attribute(attribute)?;
+        }
+        export.check()?;
+        Ok(export)
+    }
+}
+
+fn required(value: Option<&str>) -> Result<&str> {
+    value.filter(|v| !v.is_empty()).ok_or_else(|| "missing argument".into())
+}
+
+fn boolean(value: Option<&str>) -> Result<bool> {
+    match value {
+        None => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("no") => Ok(false),
+        Some(v) if v.eq_ignore_ascii_case("yes") => Ok(true),
+        Some(v) => Err(format!("expected YES or NO, got {v}")),
+    }
+}
+
+impl Directives {
+    fn parse_subsystem(&mut self, s: &str) -> Result<()> {
+        let (name, ver) = s.split_once(',').map_or((s, None), |(n, v)| (n, Some(v)));
+        self.subsystem = match name.to_ascii_lowercase().as_str() {
+            "default" => None,
+            "console" => Some(IMAGE_SUBSYSTEM_WINDOWS_CUI),
+            "windows" => Some(IMAGE_SUBSYSTEM_WINDOWS_GUI),
+            "native" => Some(IMAGE_SUBSYSTEM_NATIVE),
+            "posix" => Some(IMAGE_SUBSYSTEM_POSIX_CUI),
+            "efi_application" => Some(IMAGE_SUBSYSTEM_EFI_APPLICATION),
+            "efi_boot_service_driver" => Some(IMAGE_SUBSYSTEM_EFI_BOOT_SERVICE_DRIVER),
+            "efi_runtime_driver" => Some(IMAGE_SUBSYSTEM_EFI_RUNTIME_DRIVER),
+            "efi_rom" => Some(IMAGE_SUBSYSTEM_EFI_ROM),
+            "boot_application" => Some(IMAGE_SUBSYSTEM_WINDOWS_BOOT_APPLICATION),
+            _ => return Err(format!("unknown subsystem: {name}")),
+        };
+        self.subsystem_version = ver.map(version).transpose()?;
+        Ok(())
+    }
+
+    /// Return false for options that are not valid in .drectve. In
+    /// particular, an object cannot nominate an output file or read an
+    /// arbitrary response file.
+    fn parse(&mut self, key: &str, value: Option<&str>) -> Result<bool> {
+        match key {
+            "defaultlib" => self.default_libs.push(library(required(value)?)),
+            "nodefaultlib" if value.is_none() => self.no_default_libs = true,
+            "nodefaultlib" | "disallowlib" => self.excluded_libs.push(library(required(value)?)),
+            "include" => self.includes.push(required(value)?.into()),
+            "alternatename" => self.alternate_names.push(pair(required(value)?)?),
+            "failifmismatch" => self.fail_if_mismatch.push(pair(required(value)?)?),
+            "export" => self.exports.push(Export::parse(required(value)?)?),
+            "merge" => {
+                let (from, to) = pair(required(value)?)?;
+                for s in [&from, &to] {
+                    if matches!(s.as_str(), ".rsrc" | ".reloc") {
+                        return Err(format!("cannot merge {s} with any section"));
+                    }
+                }
+                self.merges.push((from, to));
+            }
+            "section" => self.section_flags.push(section(required(value)?)?),
+            "entry" => self.entry = Some(required(value)?.into()),
+            "subsystem" => self.parse_subsystem(required(value)?)?,
+            "stack" => self.stack = Some(sizes(required(value)?)?),
+            "release" if value.is_none() => self.checksum = true,
+            "manifestdependency" => self.manifest_dependencies.push(required(value)?.into()),
+            // Compiler hints and features meaningful only for other targets.
+            "editandcontinue" | "guardsym" | "throwingnew" | "inferasanlibs" => (),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+fn directive(data: &[u8], d: &mut Directives) -> Result<()> {
+    let Some((&(b'/' | b'-'), option)) = data.split_first() else {
+        return Err("expected a linker option".into());
+    };
+    let raw = std::str::from_utf8(option).map_err(|_| "invalid UTF-8 in directive")?;
+    let (key, value) = raw.split_once(':').map_or((raw, None), |(k, v)| (k, Some(v)));
+    if !d.parse(&key.to_ascii_lowercase(), value)? {
+        return Err("unsupported option in .drectve".into());
+    }
+    Ok(())
+}
+
+pub fn parse_directives(data: &[u8], filename: &str) -> Directives {
+    let mut d = Directives::default();
+    let bytes = response::decode(data).unwrap_or_else(|err| fatal!("{filename}: .drectve: {err}"));
+    for token in response::words(&bytes) {
+        if let Err(err) = directive(&token, &mut d) {
+            error!("{filename}: {}: {err}", display(&token));
+        }
+    }
+    d
+}
+
+fn show_help(show_options: bool) -> ! {
+    let version = env!("CARGO_PKG_VERSION");
+    match mold_common::GIT_HASH {
+        Some(hash) => out!("mold {version} ({hash}; compatible with link.exe)"),
+        None => out!("mold {version} (compatible with link.exe)"),
+    }
+    if show_options {
+        out!("{HELP}");
+    }
+    std::process::exit(0)
+}
+
+/// The switch name is case-insensitive. The value following the first colon,
+/// which often contains a drive letter and another colon, is case-sensitive.
+fn option(arg: &OsStr) -> Option<(&[u8], Option<&[u8]>)> {
+    let s = arg.as_encoded_bytes();
+    let (&prefix, rest) = s.split_first()?;
+    if !matches!(prefix, b'/' | b'-') || rest.is_empty() {
+        return None;
+    }
+    let (name, value) = if let Some(long) = s.strip_prefix(b"--") {
+        split_once(long, b'=').map_or((long, None), |(k, v)| (k, Some(v)))
+    } else {
+        split_once(rest, b':').map_or((rest, None), |(k, v)| (k, Some(v)))
+    };
+
+    // Permit absolute Unix input paths, even ones that do not exist yet.
+    if prefix == b'/' && (name.contains(&b'/') || name.contains(&b'\\') || name.contains(&b'.')) {
+        return None;
+    }
+    Some((name, value))
+}
+
+fn parse_uac(value: &str) -> Result<Option<(String, String)>> {
+    if value.eq_ignore_ascii_case("no") {
+        return Ok(None);
+    }
+    let mut level = "asInvoker".to_string();
+    let mut access = "false".to_string();
+    for word in value.split_ascii_whitespace() {
+        let (k, v) = pair(word)?;
+        let v = v.trim_matches(['\'', '"']);
+        match k.to_ascii_lowercase().as_str() {
+            "level" if matches!(v, "asInvoker" | "highestAvailable" | "requireAdministrator") => {
+                level = v.into()
+            }
+            "uiaccess" if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false") => {
+                access = v.to_ascii_lowercase()
+            }
+            _ => return Err(format!("invalid manifest UAC option: {word}")),
+        }
+    }
+    Ok(Some((level, access)))
+}
+
+/// Resolve these after all arguments have been processed, including /def.
+#[derive(Default)]
+struct Overrides {
+    gc: Option<bool>,
+    icf: Option<bool>,
+    dynamic_base: Option<bool>,
+    ts_aware: Option<bool>,
+    os_version: Option<(u16, u16)>,
+    default_manifest_id: bool,
+    profile: bool,
+    warnings: Vec<String>,
+    fatal_warnings: bool,
+}
+
+impl Overrides {
+    fn optimization(&mut self, args: &mut Args, options: &str) -> Result<()> {
+        for opt in options.to_ascii_lowercase().split(',') {
+            match opt {
+                "ref" => self.gc = Some(true),
+                "noref" => self.gc = Some(false),
+                "icf" => self.icf = Some(true),
+                "noicf" => self.icf = Some(false),
+                "lbr" | "nolbr" | "nolldtailmerge" => (),
+                "lldltojobs=all" => args.lto_jobs = 0,
+                _ if opt.starts_with("lldltojobs=") => {
+                    args.lto_jobs = sized_number(&opt[11..])?;
+                    if args.lto_jobs > i32::MAX as usize {
+                        return Err(format!("invalid LTO job count: {opt}"));
+                    }
+                }
+                _ if opt.starts_with("icf=") => {
+                    // mold iterates to convergence.
+                    let _ = number(&opt[4..])?;
+                    self.icf = Some(true);
+                }
+                _ if opt.starts_with("lldlto=") => {
+                    args.lto_opt_level = sized_number(&opt[7..])?;
+                    if args.lto_opt_level > 3 {
+                        return Err(format!("invalid LTO optimization level: {opt}"));
+                    }
+                }
+                _ => return Err(format!("unknown optimization: {opt}")),
+            }
+        }
+        Ok(())
+    }
+
+    fn manifest(&mut self, value: Option<&str>) -> Result<Manifest> {
+        self.default_manifest_id = false;
+        let Some(value) = value else {
+            return Ok(Manifest::SideBySide);
+        };
+        let lower = value.to_ascii_lowercase();
+        match lower.as_str() {
+            "no" => Ok(Manifest::No),
+            "embed" => {
+                self.default_manifest_id = true;
+                Ok(Manifest::Embed(1))
+            }
+            s => match s.strip_prefix("embed,id=") {
+                Some(id) => Ok(Manifest::Embed(sized_number(id)?)),
+                None => Err(format!("invalid manifest option: {value}")),
+            },
+        }
+    }
+}
+
+impl Args {
+    fn new() -> Self {
+        Self {
+            stack: (1024 * 1024, 4096),
+            heap: (1024 * 1024, 4096),
+            section_align: 4096,
+            file_align: 512,
+            high_entropy_va: true,
+            nx_compat: true,
+            large_address_aware: true,
+            allow_bind: true,
+            allow_isolation: true,
+            manifest_uac: Some(("asInvoker".into(), "false".into())),
+            lto_opt_level: 2,
+            thread_count: std::thread::available_parallelism().map_or(1, |n| n.get()).min(32),
+            ..Self::default()
+        }
+    }
+
+    fn parse_option(&mut self, key: &[u8], raw: Option<&[u8]>, opts: &mut Overrides) -> Result<()> {
+        let lower =
+            std::str::from_utf8(key).map_err(|_| "invalid option name")?.to_ascii_lowercase();
+        let key = lower.as_str();
+        let path = || -> Result<PathBuf> {
+            let v = raw.filter(|v| !v.is_empty()).ok_or("missing filename")?;
+            Ok(host_path(v))
+        };
+
+        // Path arguments need not be UTF-8 on Unix.
+        match key {
+            "out" => self.output = path()?,
+            "libpath" => self.libpaths.push(path()?),
+            "wholearchive" => {
+                if raw.is_none() {
+                    self.whole_archive = true;
+                } else {
+                    let p = path()?;
+                    self.whole_archive_files.push(p.clone());
+                    self.inputs.push(p);
+                }
+            }
+            "def" => self.def = Some(path()?),
+            "implib" => self.implib = Some(path()?),
+            "manifestfile" => self.manifest_file = Some(path()?),
+            "manifestinput" => self.manifest_inputs.push(path()?),
+            "pdb" => self.pdb = Some(path()?),
+            "pdbsourcepath" => self.pdb_source_path = Some(path()?),
+            "natvis" => self.natvis.push(path()?),
+            "lldltocache" => self.thin_lto_cache = Some(path()?),
+            "map" => self.map = Some(if raw.is_none() { PathBuf::new() } else { path()? }),
+            _ => {
+                let value = raw
+                    .map(std::str::from_utf8)
+                    .transpose()
+                    .map_err(|_| "invalid UTF-8 in option")?;
+                self.parse_switch(key, value, opts)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_switch(&mut self, key: &str, value: Option<&str>, opts: &mut Overrides) -> Result<()> {
+        if self.directives.parse(key, value)? {
+            return Ok(());
+        }
+        match key {
+            "?" | "??" | "help" => show_help(true),
+            "version" | "v" if value.is_none() => show_help(false),
+            "version" => self.version = version(required(value)?)?,
+            "osversion" => opts.os_version = Some(version(required(value)?)?),
+            "machine" => {
+                let machine = required(value)?;
+                if !matches!(machine.to_ascii_lowercase().as_str(), "x64" | "amd64") {
+                    return Err(format!("unsupported machine: {machine}"));
+                }
+            }
+            "dll" if value.is_none() => self.dll = true,
+            "lib" if value.is_none() => self.import_only = true,
+            "delayload" => self.delay_loads.push(required(value)?.into()),
+            "delay" => match required(value)?.to_ascii_lowercase().as_str() {
+                "unload" => self.delay_unload = true,
+                "nobind" => (),
+                s => return Err(format!("unknown delay-load option: {s}")),
+            },
+            "noentry" if value.is_none() => self.no_entry = true,
+            "noimplib" if value.is_none() => self.no_implib = true,
+            "align" => self.section_align = alignment(required(value)?)?,
+            "filealign" => self.file_align = alignment(required(value)?)?,
+            "base" => self.image_base = Some(sizes(required(value)?)?.0),
+            "heap" => self.heap = sizes(required(value)?)?,
+            "timestamp" => self.timestamp = sized_number(required(value)?)?,
+            "brepro" => self.timestamp = 0,
+            "fixed" => self.fixed = boolean(value)?,
+            "dynamicbase" => opts.dynamic_base = Some(boolean(value)?),
+            "highentropyva" => self.high_entropy_va = boolean(value)?,
+            "largeaddressaware" => self.large_address_aware = boolean(value)?,
+            "nxcompat" => self.nx_compat = boolean(value)?,
+            "tsaware" => opts.ts_aware = Some(boolean(value)?),
+            "allowbind" => self.allow_bind = boolean(value)?,
+            "allowisolation" => self.allow_isolation = boolean(value)?,
+            "appcontainer" => self.app_container = boolean(value)?,
+            "integritycheck" => self.integrity_check = boolean(value)?,
+            "cetcompat" => self.cet_compat = boolean(value)?,
+            "debug" => {
+                for kind in value.unwrap_or("full").to_ascii_lowercase().split(',') {
+                    match kind {
+                        "none" => self.debug = false,
+                        "full" | "ghash" | "noghash" => self.debug = true,
+                        "fastlink" => {
+                            opts.warnings.push("using /debug:full for /debug:fastlink".into());
+                            self.debug = true;
+                        }
+                        "nosymtab" | "nodwarf" => (),
+                        _ => return Err(format!("unsupported debug option: {kind}")),
+                    }
+                }
+            }
+            "pdbaltpath" => self.pdb_alt_path = Some(required(value)?.into()),
+            "pdbpagesize" => {
+                let size = sized_number(required(value)?)?;
+                if !matches!(size, 4096 | 8192 | 16384 | 32768) {
+                    return Err(format!("unsupported PDB page size: {size}"));
+                }
+                self.pdb_page_size = Some(size);
+            }
+            "debugtype" if required(value)?.eq_ignore_ascii_case("cv") => (),
+            "manifest" => self.manifest = opts.manifest(value)?,
+            "manifestuac" => self.manifest_uac = parse_uac(required(value)?)?,
+            "opt" => opts.optimization(self, required(value)?)?,
+            "profile" => opts.profile = true,
+            "mllvm" => self.mllvm.push(required(value)?.to_owned()),
+            "lldltocachepolicy" => {
+                opts.warnings.push("ignoring unsupported /lldltocachepolicy".into())
+            }
+            "threads" | "thread-count" => {
+                self.thread_count = sized_number(required(value)?)?;
+                if self.thread_count == 0 {
+                    return Err("thread count must be positive".into());
+                }
+            }
+            "no-threads" => self.thread_count = 1,
+            "verbose" => self.verbose = true,
+            "time" | "perf" => self.perf = true,
+            "wx" => opts.fatal_warnings = boolean(value)?,
+            "color-diagnostics" => error::set_color(match value.unwrap_or("always") {
+                "always" => true,
+                "auto" => std::io::stderr().is_terminal(),
+                "never" => false,
+                s => return Err(format!("invalid color mode: {s}")),
+            }),
+            "no-color-diagnostics" => error::set_color(false),
+            "call-graph-profile-sort" if required(value)?.eq_ignore_ascii_case("no") => (),
+            "prefetch-inputs" => (),
+            "lldignoreenv" | "nologo" | "link" | "noexp" | "ignoreidl" | "fastfail" => (),
+            // Always do a full link. LLVM bitcode is recognized by its magic.
+            "incremental" | "ilk" | "ltcg" | "ltcgout" => (),
+            // Accepted compiler compatibility flags.
+            "ignore" | "errorreport" | "safeseh" | "pdbcompress" | "novcfeature" | "tlbid"
+            | "tlbout" => (),
+            "guard" => {
+                for flag in required(value)?.to_ascii_lowercase().split(',') {
+                    match flag {
+                        "no" => self.guard_cf = false,
+                        "cf" => self.guard_cf = true,
+                        _ => return Err(format!("unsupported /guard option: {flag}")),
+                    }
+                }
+            }
+            key => return Err(format!("unsupported option /{key}")),
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, opts: Overrides) -> Result<()> {
+        error::set_fatal_warnings(opts.fatal_warnings);
+        for warning in opts.warnings {
+            warn!("{warning}");
+        }
+        if self.guard_cf {
+            warn!("/guard:cf is not yet supported");
+        }
+        self.entry = self.directives.entry.take();
+        self.subsystem = self.directives.subsystem.take();
+        self.subsystem_version = self.directives.subsystem_version.take();
+        self.os_version = opts.os_version.or(self.subsystem_version).unwrap_or((6, 0));
+        self.checksum = std::mem::take(&mut self.directives.checksum);
+        if let Some(stack) = self.directives.stack.take() {
+            self.stack = stack;
+        }
+        if let Some(path) = self.def.clone() {
+            def::read(&path, self)?;
+            if self.inputs.is_empty() {
+                return self.import_library(&path);
+            }
+        }
+        if self.import_only {
+            return Err("/lib supports only import libraries generated from /def".into());
+        }
+        if self.no_entry && !self.dll {
+            return Err("/noentry requires /dll".into());
+        }
+        if self.fixed && opts.dynamic_base == Some(true) {
+            return Err("/fixed is incompatible with /dynamicbase".into());
+        }
+        self.dynamic_base = opts.dynamic_base.unwrap_or(!self.fixed);
+        self.ts_aware = opts.ts_aware.unwrap_or(!self.dll);
+        self.gc = opts.gc.unwrap_or(!self.debug || opts.profile);
+        self.icf = opts.icf.unwrap_or(self.gc && !opts.profile);
+        if self.inputs.is_empty() {
+            return Err("no input files".into());
+        }
+        if self.output.as_os_str().is_empty() {
+            let Some(first) = self.inputs[0].file_name() else {
+                return Err("cannot infer output filename".into());
+            };
+            self.output = Path::new(first).with_extension(if self.dll { "dll" } else { "exe" });
+        }
+        if self.map.as_ref().is_some_and(|path| path.as_os_str().is_empty()) {
+            self.map = Some(self.output.with_extension("map"));
+        }
+        if opts.default_manifest_id && self.dll {
+            self.manifest = Manifest::Embed(2);
+        }
+        if !self.manifest_inputs.is_empty() && !matches!(self.manifest, Manifest::Embed(_)) {
+            return Err("/manifestinput requires /manifest:embed".into());
+        }
+        if self.debug {
+            let pdb = self.pdb.get_or_insert_with(|| self.output.with_extension("pdb"));
+            self.pdb_alt_path = Some(if let Some(alt) = &self.pdb_alt_path {
+                expand_pdb_path(alt, pdb, &self.output)
+            } else {
+                let abs =
+                    std::path::absolute(&*pdb).map_err(|e| format!("{}: {e}", pdb.display()))?;
+                mold_common::path::clean_path(&abs).to_string_lossy().into_owned()
+            });
+        } else {
+            self.pdb = None;
+            self.pdb_alt_path = None;
+        }
+        Ok(())
+    }
+
+    /// With a module-definition file alone, generate an import library
+    /// without requiring the exported symbols to be defined in this link.
+    fn import_library(&mut self, def: &Path) -> Result<()> {
+        self.import_only = true;
+        if self.no_implib {
+            return Err("/noimplib would suppress the only output".into());
+        }
+        if self.output.as_os_str().is_empty() {
+            let path = self.implib.as_deref().unwrap_or(def);
+            let name = path.file_name().ok_or("cannot infer DLL name")?;
+            self.output = Path::new(name).with_extension("dll");
+        }
+        if self.module_name.is_none() {
+            let name = self.output.file_name().ok_or("cannot infer DLL name")?;
+            self.module_name =
+                Some(Path::new(name).with_extension("dll").to_string_lossy().into_owned());
+        }
+        self.implib.get_or_insert_with(|| self.output.with_extension("lib"));
+        Ok(())
+    }
+}
+
+/// rustc passes /PDBALTPATH:%_PDB% to keep absolute build paths out of
+/// executables. Respect Windows separators even in cross links.
+fn expand_pdb_path(mut value: &str, pdb: &Path, output: &Path) -> String {
+    let base = pdb.to_string_lossy();
+    let basename = base.rsplit(['/', '\\']).next().unwrap();
+    let ext = output.extension().unwrap_or_default().to_string_lossy();
+    let mut out = String::new();
+    while let Some((left, tail)) = value.split_once('%')
+        && let Some((name, rest)) = tail.split_once('%')
+    {
+        out.push_str(left);
+        if name.eq_ignore_ascii_case("_PDB") {
+            out.push_str(basename);
+        } else if name.eq_ignore_ascii_case("_EXT") {
+            out.push_str(&ext);
+        } else {
+            out.push('%');
+            out.push_str(name);
+            out.push('%');
+        }
+        value = rest;
+    }
+    out.push_str(value);
+    out
+}
+
+fn parse(argv: &[OsString], use_env: bool) -> Result<Args> {
+    let mut args = Args::new();
+    let mut opts = Overrides::default();
+    let mut positional = false;
+    let (argv, use_env) = response::expand(argv, use_env);
+    for arg in argv {
+        if !positional {
+            if arg == "--" {
+                positional = true;
+                continue;
+            }
+            if let Some((name, value)) = option(&arg) {
+                args.parse_option(name, value, &mut opts)
+                    .map_err(|err| format!("{}: {err}", arg.to_string_lossy()))?;
+                continue;
+            }
+        }
+        args.inputs.push(host_path(arg.as_encoded_bytes()));
+    }
+    if use_env && let Some(lib) = std::env::var_os("LIB") {
+        for dir in lib.as_encoded_bytes().split(|&c| c == b';') {
+            if !dir.is_empty() {
+                args.libpaths.push(host_path(dir));
+            }
+        }
+    }
+    args.finish(opts)?;
+    Ok(args)
+}
+
+/// Parse the complete command line, including argv[0].
+pub fn parse_args(argv: &[OsString]) -> Args {
+    parse(&argv[1..], true).unwrap_or_else(|e| fatal!("{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(argv: &[&str]) -> Result<Args> {
+        let argv: Vec<_> = argv.iter().map(OsString::from).collect();
+        parse(&argv, false)
+    }
+
+    #[test]
+    fn rustc_command_line() {
+        let a = options(&[
+            "/NOLOGO",
+            r"C:\Temp Dir\symbols.o",
+            r".\libcore.rlib",
+            "/defaultlib:msvcrt",
+            "/NXCOMPAT",
+            r"/OUT:C:\Temp Dir\mold.exe",
+            "/OPT:REF,NOICF",
+            "/DEBUG",
+            "/PDBALTPATH:%_PDB%",
+            "/natvis:libcore.natvis",
+        ])
+        .unwrap();
+        assert_eq!(a.inputs.len(), 2);
+        assert_eq!(a.inputs[0], Path::new(r"C:\Temp Dir\symbols.o"));
+        assert_eq!(a.output, Path::new(r"C:\Temp Dir\mold.exe"));
+        assert_eq!(a.directives.default_libs, ["msvcrt"]);
+        assert!(a.debug && a.gc && a.nx_compat);
+        assert!(!a.icf);
+        assert_eq!(a.pdb.as_deref(), Some(Path::new(r"C:\Temp Dir\mold.pdb")));
+        assert_eq!(a.pdb_alt_path.as_deref(), Some("mold.pdb"));
+        assert_eq!(a.natvis, [Path::new("libcore.natvis")]);
+    }
+
+    #[test]
+    fn paths_and_option_values_keep_case() {
+        let a = options(&[
+            "/tmp/foo.dir/Main.obj",
+            "/Other.lib",
+            "-LIBPATH:With Spaces",
+            "/LiBpAtH:C:\\SDK\\Lib",
+            "-wholearchive:Mine.LIB",
+            "/SuBsYsTeM:CoNsOlE,6.01",
+            "-entry:MyEntry",
+            "-out:/Output.Dir/MyFile.exe",
+            "--",
+            "/threads:12",
+        ])
+        .unwrap();
+        assert_eq!(a.inputs[0], Path::new("/tmp/foo.dir/Main.obj"));
+        assert_eq!(a.inputs[1], Path::new("/Other.lib"));
+        assert_eq!(a.inputs[2], Path::new("Mine.LIB"));
+        assert_eq!(a.inputs[3].as_os_str(), OsStr::new("/threads:12"));
+        assert_eq!(a.whole_archive_files, [Path::new("Mine.LIB")]);
+        assert_eq!(a.libpaths, [Path::new("With Spaces"), Path::new(r"C:\SDK\Lib")]);
+        assert_eq!(a.entry.as_deref(), Some("MyEntry"));
+        assert_eq!(a.output, Path::new("/Output.Dir/MyFile.exe"));
+        assert_eq!(a.os_version, (6, 1));
+        assert_eq!(a.subsystem_version, Some((6, 1)));
+        assert_eq!(a.subsystem, Some(IMAGE_SUBSYSTEM_WINDOWS_CUI));
+    }
+
+    #[test]
+    fn debug_and_optimization_overrides() {
+        for (flags, expected) in [
+            (&[][..], (false, true, true)),
+            (&["/debug"], (true, false, false)),
+            (&["/debug", "/debug:none"], (false, true, true)),
+            (&["/opt:ref", "/debug"], (true, true, true)),
+            (&["/debug", "/opt:ICF=2"], (true, false, true)),
+            (&["/opt:ref", "/opt:noref"], (false, false, false)),
+            (&["/debug", "/opt:ref,noicf"], (true, true, false)),
+        ] {
+            let mut argv = vec!["input/Main.obj"];
+            argv.extend_from_slice(flags);
+            let a = options(&argv).unwrap();
+            assert_eq!(a.output, Path::new("Main.exe"));
+            assert_eq!((a.debug, a.gc, a.icf), expected, "{flags:?}");
+            assert_eq!(a.pdb.is_some(), a.debug);
+        }
+    }
+
+    #[test]
+    fn image_options() {
+        let a = options(&[
+            "/stack:0x200000,0x2000",
+            "/heap:65536",
+            "/version:12.3",
+            "/base:0x180000000",
+            "/manifest:embed",
+            "/manifestuac:level='requireAdministrator' uiAccess='true'",
+            "/nOeNtry",
+            "-dll",
+            "/fixed",
+            "/nxcompat:no",
+            "/threads:1",
+            "/opt:lldlto=3,lldltojobs=5",
+            "-mllvm:-first",
+            "/mllvm:-second",
+            "Entry.obj",
+        ])
+        .unwrap();
+        assert_eq!(a.stack, (0x200000, 0x2000));
+        assert_eq!(a.heap, (65536, 4096));
+        assert_eq!(a.version, (12, 3));
+        assert_eq!(a.image_base, Some(0x180000000));
+        assert_eq!(a.thread_count, 1);
+        assert_eq!(a.lto_opt_level, 3);
+        assert_eq!(a.lto_jobs, 5);
+        assert_eq!(a.mllvm, ["-first", "-second"]);
+        assert!(a.fixed && !a.dynamic_base && !a.nx_compat);
+        assert_eq!(a.output, Path::new("Entry.dll"));
+        assert_eq!(a.manifest, Manifest::Embed(2));
+        assert_eq!(a.manifest_uac, Some(("requireAdministrator".into(), "true".into())));
+    }
+
+    #[test]
+    fn embedded_directives() {
+        let data = br#" /DEFAULTLIB:"My CRT.lib" /DisallowLib:other
+            -alternatename:weak=Strong /INCLUDE:Force /failifmismatch:"RuntimeLibrary=MD"
+            /EXPORT:Alias=KERNEL32.Sleep,@7,NONAME /export:Value,DATA,PRIVATE
+            /merge:.CRT=.rdata /section:.custom,er
+            /manifestdependency:"type='win32' name='myAssembly'""#;
+        let d = parse_directives(data, "input.obj");
+        assert_eq!(d.default_libs, ["My CRT.lib"]);
+        assert_eq!(d.excluded_libs, ["other"]);
+        assert_eq!(d.alternate_names, [("weak".into(), "Strong".into())]);
+        assert_eq!(d.includes, ["Force"]);
+        assert_eq!(d.fail_if_mismatch, [("RuntimeLibrary".into(), "MD".into())]);
+        assert_eq!(d.exports[0].name, "Alias");
+        assert_eq!(d.exports[0].forward_to.as_deref(), Some("KERNEL32.Sleep"));
+        assert_eq!(d.exports[0].ordinal, Some(7));
+        assert!(d.exports[0].noname);
+        assert!(d.exports[1].data && d.exports[1].private);
+        assert_eq!(d.merges, [(".CRT".into(), ".rdata".into())]);
+        assert_eq!(
+            d.section_flags,
+            [(".custom".into(), IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ)]
+        );
+        assert_eq!(d.manifest_dependencies, ["type='win32' name='myAssembly'"]);
+    }
+
+    #[test]
+    fn malformed_options() {
+        for bad in [
+            "/threads:0",
+            "/libpath:",
+            "/machine:ARM64",
+            "/noentry",
+            "/entry",
+            "/subsystem:bogus",
+            "/filealign:3",
+            "/stack:1,2,3",
+            "/opt:lldlto=4",
+            "/export:x,@65536",
+            "/export:x,noname",
+            "/export:x,exportas,",
+            "/manifestinput:input.xml",
+            "/opt:misspelled",
+            "/manifest:embed,id=99999",
+            "/merge:.reloc=.custom",
+        ] {
+            assert!(options(&["a.obj", bad]).is_err(), "{bad}");
+        }
+        assert!(options(&["a.obj", "/fixed", "/dynamicbase"]).is_err());
+        let mut d = Directives::default();
+        assert!(directive(b"/out:unwanted.exe", &mut d).is_err());
+        assert!(directive(b"@file.rsp", &mut d).is_err());
+    }
+
+    #[test]
+    fn export_as() {
+        let e = Export::parse("foo,DATA,@5,EXPORTAS,exported_name").unwrap();
+        assert_eq!(e.target, "foo");
+        assert_eq!(e.name, "exported_name");
+        assert_eq!(e.import_symbol.as_deref(), Some("foo"));
+        assert_eq!(e.ordinal, Some(5));
+        assert!(e.data);
+    }
+
+    #[test]
+    fn import_only() {
+        let mut a = Args::new();
+        a.output = PathBuf::from("out/renamed.lib");
+        a.module_name = Some("library.dll".into());
+        a.import_library(Path::new("library.def")).unwrap();
+        assert!(a.import_only);
+        assert_eq!(a.implib.as_deref(), Some(Path::new("out/renamed.lib")));
+        assert_eq!(a.module_name.as_deref(), Some("library.dll"));
+        let mut b = Args::new();
+        b.implib = Some(PathBuf::from("out/declared.lib"));
+        b.import_library(Path::new("other.def")).unwrap();
+        assert_eq!(b.module_name.as_deref(), Some("declared.dll"));
+        assert_eq!(b.implib.as_deref(), Some(Path::new("out/declared.lib")));
+    }
+
+    #[test]
+    fn nested_response_files() {
+        let temp = std::env::temp_dir().join(format!("mold-coff-rsp-{}", std::process::id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let outer = temp.join("outer.rsp");
+        let inner = temp.join("inner file.rsp");
+        let text = format!("\u{feff}\"first.obj\"\r\n@\"{}\"\r\n/OUT:last.exe", inner.display());
+        let data: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&outer, data).unwrap();
+        std::fs::write(&inner, "\u{feff}\"foo 1.obj\" /out:first.exe").unwrap();
+        let a = options(&[&format!("@{}", outer.display()), "end.obj"]).unwrap();
+        std::fs::remove_file(inner).unwrap();
+        std::fs::remove_file(outer).unwrap();
+        std::fs::remove_dir(temp).unwrap();
+        assert_eq!(
+            a.inputs,
+            [Path::new("first.obj"), Path::new("foo 1.obj"), Path::new("end.obj")]
+        );
+        assert_eq!(a.output, Path::new("last.exe"));
+    }
+}
