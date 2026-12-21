@@ -337,7 +337,7 @@ fn file_exists(path: &Path) -> bool {
     if let Some(&found) = shard.lock().unwrap().get_or_insert_with(Found::new).get(path) {
         return found;
     }
-    let found = path.exists();
+    let found = crate::repro::input_path(path).exists();
     shard.lock().unwrap().get_or_insert_with(Found::new).insert(path.to_path_buf(), found);
     found
 }
@@ -484,7 +484,7 @@ fn find_framework<E: Target>(
             for dir in &ctx.args.framework_paths {
                 let mut path = dir.join(&framework).join(subdir).join(name);
                 if let Some(suffix) = suffix {
-                    path = std::fs::canonicalize(&path).unwrap_or(path);
+                    path = crate::repro::canonicalize(&path).unwrap_or(path);
                     path.as_mut_os_string().push(mold_common::bytes::os_str(suffix));
                 }
                 for path in with_image_suffixes(ctx, &path) {
@@ -638,7 +638,7 @@ fn dir_of(path: &Path) -> PathBuf {
     let bytes = mold_common::path::path_bytes(path);
     let end = memchr::memmem::find(bytes, b"(for architecture").unwrap_or(bytes.len());
     let path = Path::new(mold_common::bytes::os_str(&bytes[..end]));
-    if let Ok(real) = std::fs::canonicalize(path)
+    if let Ok(real) = crate::repro::canonicalize(path)
         && let Some(dir) = real.parent()
     {
         return dir.to_path_buf();
@@ -671,7 +671,9 @@ pub(crate) fn resolve_dylib_ref<E: Target>(
         match MappedFile::try_open(file) {
             Ok(mf) if mf.size() > 0 => return Some(mf),
             Ok(_) => fatal!("file is empty in '{}'", file.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !file.exists() => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !crate::repro::input_path(file).exists() => {}
             Err(e) => fatal!("{}", unreadable_file(file, &e)),
         }
     }

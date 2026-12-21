@@ -445,7 +445,7 @@ fn output_leaf<E: Target>(ctx: &Context<E>) -> String {
 fn trace_path(path: &Path) -> String {
     let (path, _) = crate::filetype::split_fat_arch(mold_common::path::path_bytes(path));
     let path = Path::new(mold_common::bytes::os_str(path));
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = crate::repro::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     path.to_string_lossy().into_owned()
 }
 

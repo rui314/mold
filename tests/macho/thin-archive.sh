@@ -43,7 +43,7 @@ for f in lib.a obj/answer.o extra.o; do
   grep -q "/$t/$f$" $t/paths
 done
 
-$CC --ld-path=$mold -o $t/forced $t/main.o -Wl,-force_load,$t/lib.a
+$CC --ld-path=$mold -o $t/forced $t/main.o -Wl,-force_load,$t/lib.a,--repro
 nm $t/forced | grep -q ' T _extra$'
 
 mv $t/extra.o $t/away.o
@@ -54,3 +54,9 @@ grep -q "cannot open .*/$t/extra.o" $t/log
 mv $t/obj/answer.o $t/away2.o
 not $CC --ld-path=$mold -o $t/exe $t/main.o $t/lib.a 2> $t/log
 grep -Fq "cannot open $t/obj/answer.o" $t/log
+
+# Both external members must be available when replaying the archive.
+tar -C $t -xf $t/forced.repro.tar
+cd $t/forced.repro
+$mold @response.txt
+$RUN ./forced

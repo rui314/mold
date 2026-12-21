@@ -9,7 +9,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
@@ -29,6 +29,16 @@ use mold_common::mem::{leak, leak_bytes};
 /// and debug info even when two threads open equivalent paths.
 type Files = HashMap<&'static OsStr, &'static MappedFile>;
 static FILE_CACHE: LazyLock<Mutex<Files>> = LazyLock::new(Mutex::default);
+
+/// The files actually opened, including external members of thin archives.
+pub fn files() -> Vec<&'static MappedFile> {
+    FILE_CACHE.lock().unwrap().values().copied().collect()
+}
+
+/// Keep option files such as -filelist in the same cache for --repro.
+pub fn read(path: &Path) -> io::Result<&'static [u8]> {
+    MappedFile::open_impl(path, true).map(MappedFile::data)
+}
 
 /// The contents of the files opened so far, by file_id: a file reached
 /// by another path shares them, and so do the caches keyed by data
@@ -117,19 +127,27 @@ impl MappedFile {
 
     /// A path that is not a regular file (a framework directory, say)
     /// reads as not found.
-    fn open_impl(path: &Path) -> io::Result<&'static Self> {
+    fn open_impl(path: &Path, option_file: bool) -> io::Result<&'static Self> {
         if let Some(&mf) = FILE_CACHE.lock().unwrap().get(path.as_os_str()) {
             return Ok(mf);
         }
-        let file = File::open(path)?;
+        let input = crate::repro::input_path(path);
+        let mut file = File::open(&input)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() {
+        let data = if metadata.is_file() {
+            let id = file_id(&input, &metadata)?;
+            let cell: &'static OnceLock<&'static [u8]> =
+                CONTENTS.lock().unwrap().entry(id).or_insert_with(|| leak(OnceLock::new()));
+            *cell.get_or_init(|| read_contents(&file, &metadata, path))
+        } else if option_file {
+            // Options such as -exported_symbols_list also accept /dev/null
+            // and pipes. Their reported size is not the number of bytes.
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            leak_bytes(buf)
+        } else {
             return Err(io::Error::from(io::ErrorKind::NotFound));
-        }
-        let id = file_id(path, &metadata)?;
-        let cell: &'static OnceLock<&'static [u8]> =
-            CONTENTS.lock().unwrap().entry(id).or_insert_with(|| leak(OnceLock::new()));
-        let data = *cell.get_or_init(|| read_contents(&file, &metadata, path));
+        };
         let mf = Self::from_bytes(path.to_path_buf(), data, modification_time(&metadata));
         Ok(FILE_CACHE.lock().unwrap().entry(mf.name.as_os_str()).or_insert(mf))
     }
@@ -140,7 +158,7 @@ impl MappedFile {
     /// found".
     pub fn open(path: impl AsRef<Path>) -> Option<&'static Self> {
         let path = path.as_ref();
-        match Self::open_impl(path) {
+        match Self::open_impl(path, false) {
             Ok(mf) => Some(mf),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => fatal!("cannot open {}: {e}", path.display()),
@@ -149,13 +167,14 @@ impl MappedFile {
 
     /// Opens a file, handing any failure to the caller to word.
     pub fn try_open(path: impl AsRef<Path>) -> io::Result<&'static Self> {
-        Self::open_impl(path.as_ref())
+        Self::open_impl(path.as_ref(), false)
     }
 
     /// Opens a file that must exist.
     pub fn must_open(path: impl AsRef<Path>) -> &'static Self {
         let path = path.as_ref();
-        Self::open_impl(path).unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
+        Self::open_impl(path, false)
+            .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
     }
 
     /// A member goes by "archive(member)" in traces and diagnostics.
@@ -221,7 +240,9 @@ impl MappedFile {
 /// that can't be mapped - a directory - or an empty one.
 pub fn unreadable_file(path: &Path, e: &std::io::Error) -> String {
     let p = path.display();
-    let found = std::fs::metadata(path).ok().filter(|_| e.kind() == std::io::ErrorKind::NotFound);
+    let found = std::fs::metadata(crate::repro::input_path(path))
+        .ok()
+        .filter(|_| e.kind() == std::io::ErrorKind::NotFound);
     match found {
         Some(md) if md.len() == 0 => "file is empty".to_string(),
         Some(_) => {

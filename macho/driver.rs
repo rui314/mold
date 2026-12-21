@@ -98,6 +98,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
         if ctx.args.relocatable && passes::links_only_bitcode(&ctx) {
             t.stop();
             passes::print_why_load(&ctx);
+            crate::repro::write(&ctx);
             crate::lto::write_merged_bitcode(&ctx);
             mold_common::error::checkpoint();
             crate::mapfile::write_dependency_info(&ctx);
@@ -114,8 +115,9 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     }
     passes::print_why_load(&ctx);
     passes::warn_newer_dylibs(&ctx);
-    mold_common::error::checkpoint();
     t.stop();
+    crate::repro::write(&ctx);
+    mold_common::error::checkpoint();
     bundle_hook::create_class_table(&mut ctx);
     passes::check_common_conflicts(&ctx);
 

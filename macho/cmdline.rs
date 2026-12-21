@@ -76,6 +76,7 @@ Diagnostics and linker options
   -map FILE                   Write a link map
   -why_load                   Explain why archive members were loaded
   -why_live SYMBOL            Explain why -dead_strip kept SYMBOL
+  --repro                     Save link inputs in <output>.repro.tar
   --print-dependencies        List symbol references between files
   -print_statistics, --perf   Report pass timings, input counts and output size
   --thread-count N, --threads=N
@@ -732,6 +733,8 @@ pub struct Args {
     /// -print_statistics: report pass timings and sizes to stderr;
     /// mold's --perf.
     pub perf: bool,
+    /// The response file to include in the --repro archive.
+    pub repro: Option<Vec<u8>>,
     /// -warn_duplicate_libraries (default): warn when one library is
     /// named more than once.
     pub warn_duplicate_libraries: bool,
@@ -1317,8 +1320,8 @@ fn add_patterns(glob: &mut GlobBuilder, entries: impl IntoIterator<Item: AsRef<[
 
 /// Reads a symbol list file, its names bytes, as ld-prime takes them.
 fn read_symbol_list(opt: &str, path: &Path) -> Vec<Vec<u8>> {
-    match std::fs::read(path) {
-        Ok(text) => symbol_list(&text),
+    match crate::mapped_file::read(path) {
+        Ok(text) => symbol_list(text),
         Err(e) => fatal!("cannot open {opt} file {}: {}", path.display(), strerror(&e)),
     }
 }
@@ -1412,7 +1415,7 @@ fn read_filelist(arg: &OsStr) -> (PathBuf, Vec<PathBuf>) {
         }
         None => (Path::new(arg), None),
     };
-    let text = std::fs::read(path).unwrap_or_else(|e| {
+    let text = crate::mapped_file::read(path).unwrap_or_else(|e| {
         fatal!("cannot open -filelist file {}: {}", path.display(), strerror(&e))
     });
     let files = text
@@ -1534,6 +1537,7 @@ struct SymbolLists {
 struct ArgCursor<'a> {
     args: &'a [Cow<'a, OsStr>],
     index: usize,
+    outputs: Vec<usize>,
 }
 
 impl<'a> ArgCursor<'a> {
@@ -1563,6 +1567,13 @@ impl<'a> ArgCursor<'a> {
 
     fn next_path(&mut self, opt: &str) -> PathBuf {
         PathBuf::from(self.next_arg(opt))
+    }
+
+    /// Remember which arguments write files so that a replay leaves
+    /// the original build's outputs alone.
+    fn next_output(&mut self, opt: &str) -> PathBuf {
+        self.outputs.push(self.index + 1);
+        self.next_path(opt)
     }
 
     fn next_bytes(&mut self, opt: &str) -> Vec<u8> {
@@ -1807,14 +1818,14 @@ fn parse_common_align(arg: &str) -> u8 {
 /// on each line, '#' starting a comment. ld64 links on without the
 /// aliases of a file it can't read, with a warning.
 fn read_alias_list(list: &Path, aliases: &mut Vec<(Vec<u8>, Vec<u8>)>) {
-    let contents = match std::fs::read(list) {
+    let contents = match crate::mapped_file::read(list) {
         Ok(contents) => contents,
         Err(e) => {
             warn!("cannot open -alias_list file {}: {}", list.display(), strerror(&e));
-            Vec::new()
+            &[]
         }
     };
-    for line in symbol_list(&contents) {
+    for line in symbol_list(contents) {
         let mut it = line.split(|&c| is_space(c)).filter(|w| !w.is_empty());
         match (it.next(), it.next()) {
             (Some(existing), Some(new)) => aliases.push((existing.to_vec(), new.to_vec())),
@@ -1831,8 +1842,9 @@ fn read_api_list(path: &Path) -> ApiList {
     let fail = |what: &dyn std::fmt::Display| -> ! {
         fatal!("-sdk_imports_api_list invalid list at {}: {what}", path.display());
     };
-    let data = std::fs::read(path).unwrap_or_else(|e| fail(&mold_common::error::strerror(&e)));
-    let root: Value = serde_json::from_slice(&data).unwrap_or_else(|e| fail(&e));
+    let data =
+        crate::mapped_file::read(path).unwrap_or_else(|e| fail(&mold_common::error::strerror(&e)));
+    let root: Value = serde_json::from_slice(data).unwrap_or_else(|e| fail(&e));
     let version = match &root["version"] {
         Value::Number(n) => n.as_i64(),
         Value::String(s) => s.parse().ok(),
@@ -1967,7 +1979,8 @@ pub fn parse_args(
     );
     mold_common::error::set_suppress_warnings(false);
 
-    let mut cur = ArgCursor { args: cmdline, index: 0 };
+    let mut repro = Vec::new();
+    let mut cur = ArgCursor { args: cmdline, index: 0, outputs: Vec::new() };
     while let Some(opt) = cur.advance() {
         // Every option name is ASCII; an unknown one is reported as it
         // is (see read_joined_option).
@@ -1975,7 +1988,7 @@ pub fn parse_args(
         let name: &str = &name;
         match opt.as_encoded_bytes() {
             // The output, its kind, and what it says of itself.
-            b"-o" => args.output = cur.next_path(name),
+            b"-o" => args.output = cur.next_output(name),
             b"-execute" => {
                 if st.kind != OutputKind::StaticExecutable {
                     st.kind = OutputKind::DynamicExecutable;
@@ -2126,7 +2139,7 @@ pub fn parse_args(
             b"-no_warn_unused_dylibs" => st.warn_unused_dylibs = Some(false),
             b"-warn_duplicate_libraries" => args.warn_duplicate_libraries = true,
             b"-no_warn_duplicate_libraries" => args.warn_duplicate_libraries = false,
-            b"-sdk_imports" => args.sdk_imports = Some(cur.next_path(name)),
+            b"-sdk_imports" => args.sdk_imports = Some(cur.next_output(name)),
             // ld-prime reads the list as it reads the option.
             b"-sdk_imports_api_list" => {
                 let list = read_api_list(&cur.next_path(name));
@@ -2530,10 +2543,10 @@ pub fn parse_args(
             b"-mllvm" => args.mllvm.push(cur.next_bytes(name)),
             b"-save-temps" => args.save_temps = true,
             b"-flto-codegen-only" => args.lto_codegen_only = true,
-            b"-object_path_lto" => args.object_path_lto = Some(cur.next_path(name)),
+            b"-object_path_lto" => args.object_path_lto = Some(cur.next_output(name)),
             // The ThinLTO cache, as libLTO takes it: a pruning interval
             // of -1 never prunes.
-            b"-cache_path_lto" => args.lto_cache_dir = Some(cur.next_path(name)),
+            b"-cache_path_lto" => args.lto_cache_dir = Some(cur.next_output(name)),
             b"-prune_interval_lto" => args.lto_cache_prune_interval = Some(cur.next_decimal(name)),
             b"-prune_after_lto" => args.lto_cache_expiration = cur.next_decimal(name),
             b"-max_relative_cache_size_lto" => {
@@ -2600,8 +2613,10 @@ pub fn parse_args(
             // so that Xcode drives us exactly as it drives ld-prime.
             // With something to link, ld-prime goes on to link it.
             b"-version_details" => args.version_details = true,
-            b"-map" => args.map = Some(cur.next_path(name)),
-            b"-dependency_info" => args.dependency_info = Some(cur.next_path(name)),
+            b"-map" => args.map = Some(cur.next_output(name)),
+            b"-dependency_info" => args.dependency_info = Some(cur.next_output(name)),
+            b"--repro" | b"-repro" => repro.push(cur.index),
+            b"--repro-cwd" => crate::repro::set_cwd(cur.next_path(name)),
             b"--print-dependencies" => args.print_dependencies = true,
             b"-print_statistics" | b"--perf" => args.perf = true,
             b"-why_load" | b"-whyload" => args.why_load = true,
@@ -2611,17 +2626,17 @@ pub fn parse_args(
             b"-t" => args.trace = true,
             b"-trace_symbol_layout" => args.trace_symbol_layout = true,
             b"-trace_symbol_layout_file" => {
-                args.trace_symbol_layout_file = Some(cur.next_path(name))
+                args.trace_symbol_layout_file = Some(cur.next_output(name))
             }
             b"-trace_implicit_libraries" => args.trace_implicit_libraries = true,
             b"-trace_implicit_library" => {
                 args.trace_implicit_library.push(cur.next_bytes(name));
             }
-            b"-trace_file" => args.trace_file = Some(cur.next_path(name)),
+            b"-trace_file" => args.trace_file = Some(cur.next_output(name)),
             b"-trace_file_shared_cache" => {
-                args.trace_file_shared_cache = Some(cur.next_path(name));
+                args.trace_file_shared_cache = Some(cur.next_output(name));
             }
-            b"-trace_symbols_file" => args.trace_symbols_file = Some(cur.next_path(name)),
+            b"-trace_symbols_file" => args.trace_symbols_file = Some(cur.next_output(name)),
             // ld-prime's reports on its own workings that mold does not
             // give: the branch islands it inserts, a snapshot of the link to
             // replay it from (in /tmp unless -snapshot_dir says; a
@@ -2719,6 +2734,11 @@ pub fn parse_args(
 
     finish_options(&mut args);
     set_output_kind(&mut args, st.kind);
+    if !crate::repro::is_replay()
+        && (!repro.is_empty() || std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()))
+    {
+        args.repro = Some(crate::repro::response_file(&args, cmdline, &repro, &cur.outputs));
+    }
     if let Some(triple) = &st.target_triple {
         apply_target_triple(&mut args, triple);
     }
@@ -4040,18 +4060,19 @@ fn search_dirs(args: &Args, dirs: &[PathBuf], standard: &[&str]) -> Vec<PathBuf>
 /// and so does /usr/local/lib, spelled just so, which clang gives every
 /// link.
 fn push_search_dir(syslibroot: &[PathBuf], dirs: &mut Vec<PathBuf>, dir: &Path, given: bool) {
-    let quiet = !given || dir.as_os_str() == "/usr/local/lib";
+    // An archive omits search directories from which no file was used.
+    let quiet = !given || dir.as_os_str() == "/usr/local/lib" || crate::repro::is_replay();
     let mut dir = dir.to_path_buf();
     if dir.is_absolute() {
         if memchr::memmem::find(path_bytes(&dir), b"/..").is_some()
-            && let Ok(real) = std::fs::canonicalize(&dir)
+            && let Ok(real) = crate::repro::canonicalize(&dir)
         {
             dir = real;
         }
         let len = dirs.len();
         for root in syslibroot {
             let path = under_root(root, &dir);
-            match std::fs::metadata(&path) {
+            match std::fs::metadata(crate::repro::input_path(&path)) {
                 Ok(md) if md.is_dir() => dirs.push(path),
                 Ok(_) => warn!(
                     "-syslibroot and combined search path '{}' is not a directory",
@@ -4064,7 +4085,7 @@ fn push_search_dir(syslibroot: &[PathBuf], dirs: &mut Vec<PathBuf>, dir: &Path, 
             return;
         }
     }
-    match std::fs::metadata(&dir) {
+    match std::fs::metadata(crate::repro::input_path(&dir)) {
         Ok(md) if md.is_dir() => dirs.push(dir),
         Ok(_) => warn!("search path '{}' is not a directory", dir.display()),
         Err(_) if !quiet => warn!("search path '{}' not found", dir.display()),

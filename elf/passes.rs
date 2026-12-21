@@ -1885,21 +1885,12 @@ pub fn print_dependencies<E: Target>(ctx: &Context<E>) {
 }
 
 fn create_response_file<E: Target>(ctx: &Context<E>) -> Vec<u8> {
-    fn argument(out: &mut Vec<u8>, bytes: &[u8]) {
-        out.push(b'"');
-        for &byte in bytes {
-            if byte == b'"' || byte == b'\\' {
-                out.push(b'\\');
-            }
-            out.push(byte);
-        }
-        out.extend_from_slice(b"\"\n");
-    }
+    use mold_common::response_file::append_argument;
 
     let cwd = std::env::current_dir().unwrap_or_default();
     let bytes = cwd.as_os_str().as_encoded_bytes();
     let mut out = b"-C\n".to_vec();
-    argument(&mut out, bytes.strip_prefix(b"/").unwrap_or(bytes));
+    append_argument(&mut out, bytes.strip_prefix(b"/").unwrap_or(bytes));
     if bytes != b"/" {
         out.extend_from_slice(b"--chroot ..");
         for _ in 1..bytes.iter().filter(|&&b| b == b'/').count() {
@@ -1910,7 +1901,7 @@ fn create_response_file<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     for arg in &ctx.cmdline_args[1..] {
         let arg = arg.as_encoded_bytes();
         if arg != b"-repro" && arg != b"--repro" {
-            argument(&mut out, arg);
+            append_argument(&mut out, arg);
         }
     }
     out

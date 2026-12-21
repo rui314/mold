@@ -17,6 +17,19 @@ use crate::bytes::{display, is_space, os_str};
 use crate::fatal;
 use crate::mapped_file::MappedFile;
 
+/// Appends one quoted argument, escaping the bytes the reader treats
+/// specially inside double quotes.
+pub fn append_argument(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'"');
+    for &byte in bytes {
+        if byte == b'"' || byte == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(byte);
+    }
+    out.extend_from_slice(b"\"\n");
+}
+
 /// Replaces each "@path/to/some/text/file" argument with the arguments
 /// the file holds. For the Mach-O linker (`macho`), an argument starting
 /// with "@rpath", "@loader_path" or "@executable_path" is a dylib path,

@@ -3565,9 +3565,9 @@ fn place_sectcreate_inputs<E: Target>(ctx: &mut Context<E>) {
         let sc = &ctx.args.sectcreate[i];
         let name = map.renamed(&ctx.args, (static_name(&sc.segname), static_name(&sc.sectname)));
         let data: &'static [u8] = match &sc.path {
-            Some(path) => Vec::leak(std::fs::read(path).unwrap_or_else(|e| {
+            Some(path) => crate::mapped_file::read(path).unwrap_or_else(|e| {
                 fatal!("cannot open -sectcreate file {}: {}", path.display(), error::strerror(&e))
-            })),
+            }),
             None => &[],
         };
         let place = match find_output_section(ctx, name) {
@@ -3768,14 +3768,14 @@ fn read_order_files<E: Target>(ctx: &Context<E>) -> Vec<OrderEntry> {
     let mut entries = Vec::new();
     for path in &ctx.args.order_files {
         // ld64 links on without the order a missing file would give.
-        let text = match std::fs::read(path) {
+        let text = match crate::mapped_file::read(path) {
             Ok(text) => text,
             Err(e) => {
                 warn!("cannot open order file {}: {}", path.display(), error::strerror(&e));
                 continue;
             }
         };
-        for line in mold_common::bytes::lines(&text) {
+        for line in mold_common::bytes::lines(text) {
             let mut line = trim_space(line.split(|&c| c == b'#').next().unwrap_or_default());
             if line.is_empty() {
                 continue;
