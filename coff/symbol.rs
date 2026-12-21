@@ -298,15 +298,27 @@ impl SymbolTable {
     }
 
     /// Ranking is local to a name. In particular there is no dependence on
-    /// which worker happened to finish parsing a file first.
-    pub fn resolve(&mut self, select: impl Fn(&mut Symbol, Definition) + Sync) {
+    /// which worker happened to finish parsing a file first. After
+    /// archive extraction, changed marks the files whose definitions
+    /// may now outrank the current winner.
+    pub fn resolve(
+        &mut self,
+        changed: Option<&[bool]>,
+        select: impl Fn(&mut Symbol, Definition) + Sync,
+    ) {
         self.shards.par_iter_mut().for_each(|shard| {
             for sym in &mut shard.symbols {
-                sym.owner = None;
-                sym.origin = Origin::Undefined;
+                // A new directive can change the fallback for an
+                // undefined name even when there is no new definition.
+                if changed.is_none() || sym.owner.is_none() {
+                    sym.owner = None;
+                    sym.origin = Origin::Undefined;
+                }
             }
             for &(id, def) in &shard.definitions {
-                select(&mut shard.symbols[id.index()], def);
+                if changed.is_none_or(|files| files[def.file.index()]) {
+                    select(&mut shard.symbols[id.index()], def);
+                }
             }
         });
     }
@@ -398,7 +410,7 @@ mod tests {
         let new = table.lookup(b"repeated").unwrap();
         assert_eq!(files[1].symbols, [new]);
         assert_eq!(files[3].symbols, [new]);
-        table.resolve(|s, def| {
+        table.resolve(None, |s, def| {
             assert!(s.owner.is_none_or(|prev| prev < def));
             s.owner = Some(def);
         });

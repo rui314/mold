@@ -148,15 +148,20 @@ fn select_comdat(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Scope {
+enum Scope<'a> {
     All,
+    Changed(&'a [bool]),
     Live,
 }
 
-fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
-    let _t = ctx.timers.start("resolve_symbols_pass");
+fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
+    let (name, changed) = match scope {
+        Scope::Changed(mask) => ("update_definitions", Some(mask)),
+        _ => ("resolve_symbols_pass", None),
+    };
+    let _t = ctx.timers.start(name);
     let files = &ctx.files;
-    ctx.symbols.resolve(|sym, def| {
+    ctx.symbols.resolve(changed, |sym, def| {
         let file = &files[def.file.index()];
         if scope == Scope::Live && !file.alive {
             return;
@@ -173,10 +178,15 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
             return;
         }
         if let Some(old) = sym.owner {
+            if old == def {
+                return;
+            }
             if scope == Scope::Live {
                 check_duplicate(files, sym, old, def);
             }
-            if rank::<E>(files, def) >= rank::<E>(files, old) {
+            // A newly selected member can precede the current winner.
+            // Resolve ties in input order, not in order of extraction.
+            if (rank::<E>(files, def), def) >= (rank::<E>(files, old), old) {
                 return;
             }
         }
@@ -257,7 +267,7 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     // Only COMDAT leaders compete here. If an ordinary definition
     // of the same name appeared first, using it to discard the COMDAT
     // would hide a duplicate symbol from the final resolution pass.
-    ctx.symbols.resolve(|sym, def| {
+    ctx.symbols.resolve(None, |sym, def| {
         let file = &files[def.file.index()];
         if !file.alive {
             return;
@@ -417,7 +427,7 @@ fn find_roots<E: Target>(ctx: &mut Context<E>, exports: &mut ExportRoots) {
     }
 }
 
-fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
+fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> Option<Vec<bool>> {
     let _t = ctx.timers.start("mark_live_objects");
     let live: Vec<_> = ctx.files.iter().map(|f| AtomicBool::new(f.alive)).collect();
     let mut batch: Vec<usize> =
@@ -472,21 +482,20 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) -> bool {
         .zip(&live)
         .any(|(file, marked)| !file.alive && !file.is_import_member() && marked.load(Relaxed));
 
-    let mut more = false;
-    for (file, alive) in ctx.files.iter_mut().zip(live) {
-        if !file.alive && alive.into_inner() {
-            if !extract_imports && file.is_import_member() {
-                continue;
-            }
-            file.check_machine::<E>().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
-            file.alive = true;
-            more = true;
-            if ctx.args.verbose && !file.is_import_member() {
-                notice!("Loaded {}", file.input);
-            }
+    let mut selected = None;
+    let n = ctx.files.len();
+    for (i, (file, alive)) in ctx.files.iter_mut().zip(live).enumerate() {
+        if file.alive || !alive.into_inner() || !extract_imports && file.is_import_member() {
+            continue;
+        }
+        file.check_machine::<E>().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
+        file.alive = true;
+        selected.get_or_insert_with(|| vec![false; n])[i] = true;
+        if ctx.args.verbose && !file.is_import_member() {
+            notice!("Loaded {}", file.input);
         }
     }
-    more
+    selected
 }
 
 pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
@@ -494,12 +503,23 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     let mut exports = ExportRoots::default();
     reader.read_inputs(ctx);
     let _t = ctx.timers.start("resolve_symbols");
+    let mut selected: Option<Vec<bool>> = None;
     loop {
         process_directives(ctx);
         reader.read_defaults(ctx);
-        select_definitions(ctx, Scope::All);
+        if let Some(mut changed) = selected {
+            // Loading a member can only improve the rank of its
+            // definitions. Only newly selected members and newly added
+            // default libraries can supply better definitions.
+            changed.resize(ctx.files.len(), true);
+            select_definitions(ctx, Scope::Changed(&changed));
+        } else {
+            // First pass or after LTO, which can retire old definitions.
+            select_definitions(ctx, Scope::All);
+        }
         find_roots(ctx, &mut exports);
-        if mark_live_objects(ctx) {
+        selected = mark_live_objects(ctx);
+        if selected.is_some() {
             continue;
         }
         if !reader.compile_bitcode(ctx) {
