@@ -15,7 +15,6 @@ mod symtab;
 
 use std::ops::Range;
 
-use hashbrown::HashSet;
 use mold_common::bytes::display;
 use mold_common::endian::read_ul32;
 use mold_common::mem::leak_bytes;
@@ -85,112 +84,99 @@ pub fn parse_lazy(path: &str, data: &'static [u8]) -> Result<(&'static [u8], Mod
 #[derive(Default)]
 pub struct Lto {
     outputs: Range<usize>,
-    preserve: HashSet<SymbolId>,
+    preserve: Vec<&'static [u8]>,
 }
 
 impl Lto {
-    // Before LLVM can discard a definition, diagnose duplicates and
-    // identify weak definitions overridden by regular objects. The
-    // ordinary COMDAT pass will check native-only duplicates later.
-    fn check_definitions<E: Target>(&self, ctx: &Context<E>) -> Vec<SymbolId> {
-        let check = |i: usize, g: &Global| {
-            if !g.kind.is_definition() {
-                return None;
-            }
-            let sym = &ctx.symbols[g.id];
-            let def = sym.owner?;
-            let j = def.file.index();
-            if i == j || self.outputs.contains(&j) {
-                return None;
-            }
-            let other = def.kind(&ctx.files);
-            if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (g.kind, other)
-                && matches!(
-                    k,
-                    Kind::Bitcode
-                        | Kind::ComdatBitcode { .. }
-                        | Kind::Defined(..)
-                        | Kind::Absolute(_)
-                )
-            {
-                sym.report_duplicate(&ctx.files[j], &ctx.files[i]);
-            }
+    // Decide whether a competing definition must remain visible to the
+    // native linker. Diagnose conflicting definitions here before LLVM
+    // can discard one of them. The COMDAT pass checks native duplicates.
+    fn must_preserve<E: Target>(&self, ctx: &Context<E>, i: usize, g: &Global) -> bool {
+        let sym = &ctx.symbols[g.id];
+        let Some(def) = sym.owner else { return false };
+        let j = def.file.index();
+        let winner = &ctx.files[j];
+        if i == j || self.outputs.contains(&j) || !(winner.alive || winner.replaced) {
+            return false;
+        }
+        let other = def.kind(&ctx.files);
+        if let (Kind::Bitcode, k) | (k, Kind::Bitcode) = (g.kind, other)
+            && matches!(
+                k,
+                Kind::Bitcode | Kind::ComdatBitcode { .. } | Kind::Defined(..) | Kind::Absolute(_)
+            )
+        {
+            sym.report_duplicate(winner, &ctx.files[i]);
+        }
+
+        // Keep preempted IR definitions visible to the native linker.
+        // In particular a tentative definition may lose to an initializer
+        // in another object. Otherwise LLVM can fold loads to zero.
+        match (g.kind, other) {
+            (Kind::Common(_), Kind::Common(_)) => !winner.is_lto_input(),
+            (Kind::Common(_), _) => true,
             // /GR puts RTTI before the vftable and makes its symbol
             // an alias, whereas /GR- defines the table directly. If
             // ThinLTO internalizes the alias, another module can still
             // reference it, forcing a second compilation of every input.
-            if let (Kind::ComdatBitcode { alias: a }, Kind::ComdatBitcode { alias: b }) =
-                (g.kind, other)
-            {
-                return (a != b).then_some(g.id);
-            }
-            (g.kind.is_coalescible_bitcode() && !other.is_coalescible_bitcode()).then_some(g.id)
-        };
-
-        let overrides = ctx
-            .files
-            .par_iter()
-            .enumerate()
-            .filter(|(i, f)| {
-                (f.alive || f.replaced && f.is_lto_input()) && !self.outputs.contains(i)
-            })
-            .flat_map_iter(|(i, f)| f.globals.iter().filter_map(move |g| check(i, g)))
-            .collect();
-        error::checkpoint();
-        overrides
+            (Kind::ComdatBitcode { alias: a }, Kind::ComdatBitcode { alias: b }) => a != b,
+            (a, b) => a.is_coalescible_bitcode() && !b.is_coalescible_bitcode(),
+        }
     }
 
-    // Collect definitions visible outside the IR. A reference from one
-    // generated object to another is internal to this compilation. A
-    // reference to a definition *missing* from the output needs a retry.
-    fn update_roots<E: Target>(&mut self, ctx: &Context<E>) -> bool {
-        let mut changed = false;
-        for id in self.check_definitions(ctx) {
-            changed |= self.preserve.insert(id);
-        }
-
-        let outputs = &self.outputs;
+    // Find names visible outside the IR. The second component says
+    // whether the current output needs to be regenerated. A reference
+    // to an emitted definition only matters if we compile again anyway.
+    fn roots<E: Target>(&self, ctx: &Context<E>) -> Vec<(SymbolId, bool)> {
         let keep = |id: SymbolId, generated: bool| {
             let id = match ctx.symbols[id].origin {
                 Origin::LocalImport(target) => ctx.canonical(target),
                 _ => id,
             };
-            let sym = &ctx.symbols[id];
-            let i = sym.owner?.file.index();
-            let missing = ctx.files[i].replaced;
-            (missing
-                || matches!(sym.origin, Origin::Bitcode | Origin::Common)
-                || !generated && outputs.contains(&i))
-            .then_some((id, missing))
+            let i = ctx.symbols[id].owner?.file.index();
+            let owner = &ctx.files[i];
+            // Calls between generated objects stay within the compilation.
+            (owner.is_lto_input() || !generated && self.outputs.contains(&i))
+                .then_some((id, owner.replaced))
         };
-        let references: Vec<_> = ctx
+
+        let mut roots: Vec<_> = ctx
             .files
             .par_iter()
             .enumerate()
-            .filter(|(_, f)| f.alive)
+            .filter(|(_, f)| f.alive || f.replaced && f.is_lto_input())
             .flat_map_iter(|(i, f)| {
-                let generated = outputs.contains(&i);
+                let generated = self.outputs.contains(&i);
+                let ir = f.is_lto_input();
                 f.globals.iter().filter_map(move |g| {
-                    if g.kind.is_definition() && !matches!(g.kind, Kind::Common(_)) {
+                    if g.kind.is_definition() {
+                        if generated {
+                            return None;
+                        }
+                        // A regular object's tentative definition may refer
+                        // to an IR definition of the same name.
+                        if !ir && matches!(g.kind, Kind::Common(_)) {
+                            return keep(g.id, false);
+                        }
+                        return self.must_preserve(ctx, i, g).then_some((g.id, true));
+                    }
+                    if f.replaced {
                         return None;
                     }
                     // LLVM sees the IR reference, but not a fallback
                     // from /alternatename or a local dllimport pointer.
-                    // A weak alias cycle has no IR definition to preserve.
-                    // Let GC diagnose it if a live relocation reaches it.
+                    // Let GC diagnose a cycle if a live relocation reaches it.
                     let id = ctx.try_canonical(g.id)?;
-                    if f.is_lto_input() && id == g.id && !g.name.starts_with(b"__imp_") {
+                    if ir && id == g.id && !g.name.starts_with(b"__imp_") {
                         return None;
                     }
                     keep(id, generated)
                 })
             })
             .collect();
-        let roots = ctx.resolution_roots().filter_map(|id| keep(ctx.canonical(id), false));
-        for (id, missing) in roots.chain(references) {
-            changed |= self.preserve.insert(id) && missing;
-        }
-        changed
+        error::checkpoint();
+        roots.extend(ctx.resolution_roots().filter_map(|id| keep(ctx.canonical(id), false)));
+        roots
     }
 
     /// Code generation can introduce a call to a runtime function (e.g.
@@ -203,16 +189,24 @@ impl Lto {
         if inputs.is_empty() {
             return false;
         }
-        let changed = self.update_roots(ctx);
-        if !changed && !inputs.iter().any(|f| f.alive) {
+        let mut changed = inputs.iter().any(|f| f.alive);
+        // As in ELF, mark each symbol once. libLTO treats these names
+        // as a set. Only the order of modules affects symbol selection.
+        for (id, retry) in self.roots(ctx) {
+            let sym = &mut ctx.symbols[id];
+            if !sym.lto_preserved {
+                sym.lto_preserved = true;
+                self.preserve.push(sym.name);
+                changed |= retry;
+            }
+        }
+        if !changed {
             return false;
         }
 
         let _t = ctx.timer("lto");
-        // Only libLTO needs names. Keep its input order deterministic.
-        let mut names: Vec<_> = self.preserve.iter().map(|&id| ctx.symbols[id].name).collect();
-        names.par_sort_unstable();
-        let objs = plugin::compile(&inputs, &names, &ctx.args).unwrap_or_else(|e| fatal!("{e}"));
+        let objs =
+            plugin::compile(&inputs, &self.preserve, &ctx.args).unwrap_or_else(|e| fatal!("{e}"));
 
         // Keep the original IR definitions available for late references.
         // Superseded native outputs no longer participate in resolution.

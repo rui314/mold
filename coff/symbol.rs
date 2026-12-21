@@ -142,6 +142,7 @@ pub struct Symbol {
     pub origin: Origin,
     pub addr: Option<Address>,
     pub referenced: AtomicBool,
+    pub lto_preserved: bool,
 }
 
 impl Symbol {
@@ -196,6 +197,7 @@ impl Shard {
                     origin: Origin::Undefined,
                     addr: None,
                     referenced: AtomicBool::new(false),
+                    lto_preserved: false,
                 });
                 Entry { hash, name, id }
             })

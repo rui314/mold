@@ -46,6 +46,10 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
         Kind::ComdatBitcode { .. }
         | Kind::WeakBitcode
         | Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => (1, 0),
+        // A retired tentative definition is only a placeholder for
+        // late references. Prefer the actual COMMON emitted by LLVM
+        // or its users in other generated objects will force a retry.
+        Kind::Common(_) if file.replaced => (2, u32::MAX),
         Kind::Common(size) => (2, !size),
         Kind::Weak(..) => (4, 0),
         _ => (0, 0),
