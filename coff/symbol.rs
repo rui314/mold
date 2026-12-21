@@ -236,48 +236,34 @@ impl SymbolTable {
     /// operation is needed per symbol.
     pub fn gather(&mut self, files: &mut [InputFile], first: usize) {
         let files = &mut files[first..];
-        // A few thousand large objects can precede hundreds of thousands of
-        // small import library members. Divide the work by symbol count,
-        // preserving the order of files and of symbols within each file.
-        let total: usize = files.iter().map(|f| f.globals.len()).sum();
-        if total == 0 {
+        if files.is_empty() {
             return;
         }
-        let chunk = total.div_ceil(rayon::current_num_threads() * 4);
-        let mut groups = Vec::new();
-        let mut rest = &mut *files;
-        let mut offset = first;
-        while !rest.is_empty() {
-            let mut len = 0;
-            let mut count = 0;
-            while len < rest.len() && count < chunk {
-                count += rest[len].globals.len();
-                len += 1;
-            }
-            let (head, tail) = rest.split_at_mut(len);
-            groups.push((offset, head));
-            offset += len;
-            rest = tail;
-        }
 
-        // Count distinct names while partitioning the globals. Merging
-        // one sketch per group avoids another pass over all the slots.
-        let batches: Vec<_> = groups
-            .into_par_iter()
-            .map(|(offset, chunk_files)| {
-                let mut sketch = HyperLogLog::default();
-                let mut bins: Vec<Vec<Slot>> = (0..SHARDS).map(|_| Vec::new()).collect();
-                for (i, file) in chunk_files.iter_mut().enumerate() {
-                    let file_id = FileId((offset + i) as u32);
+        // Each task groups globals by hash. Collect the batches in
+        // input order so that symbol IDs and competing definitions do
+        // not depend on which worker parsed each file. Avoid allocating
+        // a set of shard vectors for every few small files.
+        let batches: Vec<_> = files
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(64)
+            .fold(
+                || {
+                    let bins: Vec<Vec<Slot>> = (0..SHARDS).map(|_| Vec::new()).collect();
+                    (bins, HyperLogLog::default())
+                },
+                |(mut bins, mut sketch), (i, file)| {
+                    let file_id = FileId((first + i) as u32);
                     for (j, global) in file.globals.iter_mut().enumerate() {
                         let hash = global.hash;
                         sketch.insert(table_hash(hash));
                         let def = Definition { file: file_id, index: j as u32 };
                         bins[hash as usize % SHARDS].push(Slot { global, def });
                     }
-                }
-                (bins, sketch)
-            })
+                    (bins, sketch)
+                },
+            )
             .collect();
 
         let mut sketch = HyperLogLog::default();
@@ -416,22 +402,21 @@ mod tests {
         let mut table = SymbolTable::new();
         table.gather(&mut files, 0);
         let old = table.lookup(b"existing").unwrap();
-        files.extend([
-            object(*b"repeated", 1),
-            object(*b"existing", 4096),
-            object(*b"repeated", 1),
-        ]);
+        // Include enough small objects for several parallel folds.
+        files.extend((0..256).map(|_| object(*b"repeated", 1)));
+        files.push(object(*b"existing", 4096));
+        files.extend((0..256).map(|_| object(*b"repeated", 1)));
         table.gather(&mut files, 1);
-        assert!(files[2].symbols.iter().all(|&id| id == old));
+        assert!(files[257].symbols.iter().all(|&id| id == old));
         let new = table.lookup(b"repeated").unwrap();
         assert_eq!(files[1].symbols, [new]);
-        assert_eq!(files[3].symbols, [new]);
+        assert_eq!(files[513].symbols, [new]);
         table.resolve(None, |s, def| {
             assert!(s.owner.is_none_or(|prev| prev < def));
             s.owner = Some(def);
         });
-        assert_eq!(table[old].owner, Some(Definition { file: FileId(2), index: 4095 }));
-        assert_eq!(table[new].owner, Some(Definition { file: FileId(3), index: 0 }));
+        assert_eq!(table[old].owner, Some(Definition { file: FileId(257), index: 4095 }));
+        assert_eq!(table[new].owner, Some(Definition { file: FileId(513), index: 0 }));
     }
 
     #[test]
