@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use crate::arch::Target;
 use crate::cmdline::Args;
 use crate::coff::*;
-use crate::input_sections::InputSection;
+use crate::input_sections::{InputSection, SectionMap};
 use crate::lto;
 use crate::symbol::{Global, Kind, SymbolId};
 
@@ -121,6 +121,7 @@ pub struct InputFile {
     /// Indexed by the original COFF symbol number, including aux slots.
     /// Local symbols stay in the input file.
     pub symbols: Vec<SymbolId>,
+    pub section_map: SectionMap,
     pub sections: Vec<InputSection>,
 }
 
@@ -135,6 +136,7 @@ impl InputFile {
             directives: &[],
             globals: vec![],
             symbols: vec![],
+            section_map: SectionMap::default(),
             sections: vec![],
         };
 

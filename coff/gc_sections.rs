@@ -24,7 +24,7 @@ use crate::symbol::{Origin, SymbolId};
 
 fn mark<E: Target>(ctx: &Context<E>, id: SectionId, stack: &mut Vec<SectionId>) {
     let sec = ctx.section(id);
-    if sec.discarded || sec.live.load(Relaxed) {
+    if sec.live.load(Relaxed) {
         return;
     }
 
@@ -147,15 +147,12 @@ fn trace<E: Target>(ctx: &Context<E>) -> bool {
                     for (j, sec) in sections.iter().enumerate() {
                         let sid = SectionId::new(id, chunk * BLOCK + j);
                         if !ctx.args.gc {
-                            // /opt:noref keeps everything except discarded
-                            // COMDATs. Scan references for imports and
-                            // undefined symbols without following edges.
-                            if !sec.discarded {
-                                sec.live.store(true, Relaxed);
-                                scan(ctx, sid, missing, &mut stack);
-                            }
+                            // COMDAT selection has already removed duplicates.
+                            // Scan for imports and unresolved references.
+                            sec.live.store(true, Relaxed);
+                            scan(ctx, sid, missing, &mut stack);
                         } else if !sec.is_comdat()
-                            || sec.parent.is_none() && sec.name.starts_with(b".CRT")
+                            || !sec.associative && sec.name.starts_with(b".CRT")
                         {
                             // Keep the CRT's initializer lists intact. A
                             // registration can have no normal references.
@@ -288,10 +285,9 @@ mod tests {
         let missing = ctx.symbols.intern(b"missing");
         ctx.files.push(object(missing, &[b".text"]));
         let mut f = object(import, &[b".text", b".pdata", b".debug$S", b".xdata"]);
-        f.sections[0].children = vec![1, 2, 3];
+        f.sections[0].children = vec![1, 2];
         f.symbols.push(missing);
         f.sections[2].relocs = leak([Reloc { symbol: U32::new(1), ..f.sections[2].relocs[0] }]);
-        f.sections[3].discarded = true;
         ctx.files.push(f);
         assert!(!trace(&ctx));
         assert!(!ctx.files[0].sections[0].is_live());

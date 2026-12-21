@@ -554,7 +554,7 @@ mod tests {
             ]);
             f.sections[0].children = vec![1, 2, 3];
             for s in &mut f.sections[1..] {
-                s.parent = Some(0);
+                s.associative = true;
             }
             ctx.files.push(f);
         }

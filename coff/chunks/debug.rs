@@ -67,7 +67,7 @@ fn module(id: FileId, file: &InputFile) -> Option<(Module<'static>, Vec<SectionI
         contributions: Vec::new(),
     };
     for (i, sec) in file.sections.iter().enumerate() {
-        if sec.discarded || !sec.is_live() {
+        if !sec.is_live() {
             continue;
         }
         if sec.name == b".debug$S" {

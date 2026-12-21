@@ -19,7 +19,7 @@ use crate::cmdline::{self, Args, Directives};
 use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::{FileId, FileKind, InputFile};
-use crate::input_sections::SectionId;
+use crate::input_sections::{Comdat, SectionId};
 use crate::reader::Reader;
 use crate::symbol::{Definition, Kind, Origin, Symbol, SymbolId};
 
@@ -52,7 +52,10 @@ fn rank<E: Target>(files: &[InputFile], def: Definition) -> (u8, u32) {
 
 fn origin(files: &[InputFile], def: Definition) -> Origin {
     match def.kind(files) {
-        Kind::Defined(index, value) => Origin::Section(SectionId { file: def.file, index }, value),
+        Kind::Defined(raw, value) => {
+            let index = files[def.file.index()].section_map.get(raw).unwrap();
+            Origin::Section(SectionId { file: def.file, index }, value)
+        }
         Kind::Absolute(value) => Origin::Absolute(value),
         Kind::Common(size) => Origin::Common(size),
         Kind::Import(thunk) => Origin::Import(def.file, thunk),
@@ -72,15 +75,27 @@ fn origin(files: &[InputFile], def: Definition) -> Origin {
     }
 }
 
-fn select_comdat(files: &[InputFile], sym: &Symbol, old: SectionId, new: SectionId) -> bool {
+fn select_comdat(
+    files: &[InputFile],
+    groups: &[Vec<Comdat>],
+    sym: &Symbol,
+    old: SectionId,
+    new: SectionId,
+) -> bool {
     let a = &files[old.file.index()];
     let b = &files[new.file.index()];
-    let s = &a.sections[old.index as usize];
-    let t = &b.sections[new.index as usize];
-    let selection = if s.selection == t.selection {
-        s.selection
-    } else if matches!(s.selection, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
-        && matches!(t.selection, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
+    let selection_of = |id: SectionId| {
+        let Comdat::Leader(selection, _) = groups[id.file.index()][id.index as usize] else {
+            unreachable!()
+        };
+        selection
+    };
+    let x = selection_of(old);
+    let y = selection_of(new);
+    let selection = if x == y {
+        x
+    } else if matches!(x, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
+        && matches!(y, IMAGE_COMDAT_SELECT_ANY | IMAGE_COMDAT_SELECT_LARGEST)
     {
         IMAGE_COMDAT_SELECT_LARGEST
     } else {
@@ -92,31 +107,36 @@ fn select_comdat(files: &[InputFile], sym: &Symbol, old: SectionId, new: Section
         );
         return false;
     };
+    let a_obj = a.object().unwrap();
+    let b_obj = b.object().unwrap();
+    let s = &a_obj.sections[old.index as usize];
+    let t = &b_obj.sections[new.index as usize];
     match selection {
-        IMAGE_COMDAT_SELECT_LARGEST if s.size() != t.size() => return t.size() > s.size(),
-        IMAGE_COMDAT_SELECT_NEWEST => {
-            let x = a.object().unwrap().timestamp;
-            let y = b.object().unwrap().timestamp;
-            if x != y {
-                return y > x;
-            }
+        IMAGE_COMDAT_SELECT_LARGEST if s.size != t.size => return t.size.get() > s.size.get(),
+        IMAGE_COMDAT_SELECT_NEWEST if a_obj.timestamp != b_obj.timestamp => {
+            return b_obj.timestamp > a_obj.timestamp;
         }
-        IMAGE_COMDAT_SELECT_SAME_SIZE if s.size() != t.size() => {
+        IMAGE_COMDAT_SELECT_SAME_SIZE if s.size != t.size => {
+            let name = a_obj.section_name(s).unwrap_or_else(|e| fatal!("{}: {e}", a.input));
             error!(
                 "{}: COMDAT {} has different sizes in {} and {}",
                 display(sym.name),
-                display(s.name),
+                display(name),
                 a.input,
                 b.input
             );
         }
-        IMAGE_COMDAT_SELECT_EXACT_MATCH if s.size() != t.size() || s.data != t.data => {
-            error!(
-                "COMDAT {} has different contents in {} and {}",
-                display(sym.name),
-                a.input,
-                b.input
-            );
+        IMAGE_COMDAT_SELECT_EXACT_MATCH => {
+            let lhs = a_obj.section_data(s).unwrap_or_else(|e| fatal!("{}: {e}", a.input));
+            let rhs = b_obj.section_data(t).unwrap_or_else(|e| fatal!("{}: {e}", b.input));
+            if s.size != t.size || lhs != rhs {
+                error!(
+                    "COMDAT {} has different contents in {} and {}",
+                    display(sym.name),
+                    a.input,
+                    b.input
+                );
+            }
         }
         _ => (),
     }
@@ -148,7 +168,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope) {
         }
         if scope == Scope::Live
             && let Kind::Defined(i, _) = def.kind(files)
-            && file.sections[i as usize].discarded
+            && file.section_map.get(i).is_none()
         {
             return;
         }
@@ -221,11 +241,20 @@ fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Defi
 
 fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timers.start("eliminate_comdats");
+    let files = &ctx.files;
+    let groups: Vec<_> = files
+        .par_iter()
+        .map(|file| {
+            if !file.alive {
+                return Vec::new();
+            }
+            file.read_comdats().unwrap_or_else(|e| fatal!("{}: {e}", file.input))
+        })
+        .collect();
 
     // Only COMDAT leaders compete here. If an ordinary definition
     // of the same name appeared first, using it to discard the COMDAT
     // would hide a duplicate symbol from the final resolution pass.
-    let files = &ctx.files;
     ctx.symbols.resolve(|sym, def| {
         let file = &files[def.file.index()];
         if !file.alive {
@@ -233,41 +262,32 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
         }
         let global = &file.globals[def.index as usize];
         let Kind::Defined(index, value) = global.kind else { return };
-        let sec = &file.sections[index as usize];
-        if sec.global_leader() != Some(global.id) {
+        let Comdat::Leader(_, key) = groups[def.file.index()][index as usize] else { return };
+        if key != global.id {
             return;
         }
         let new = SectionId { file: def.file, index };
         if let Origin::Section(old, _) = sym.origin
-            && !select_comdat(files, sym, old, new)
+            && !select_comdat(files, &groups, sym, old, new)
         {
             return;
         }
         sym.origin = Origin::Section(new, value);
     });
 
-    // Discard each losing section together with its associative COMDATs.
-    ctx.files.par_iter_mut().enumerate().filter(|(_, f)| f.alive).for_each(|(i, f)| {
+    // During selection the IDs above refer to the original object file.
+    // The final symbol resolution pass will assign new IDs after compaction.
+    let _t = ctx.timers.start("parse_input_sections");
+    ctx.files.par_iter_mut().zip(groups).enumerate().for_each(|(i, (file, groups))| {
+        if !file.alive {
+            return;
+        }
         let id = FileId(i as u32);
-        let mut discard = Vec::new();
-        for (index, sec) in f.sections.iter().enumerate() {
-            if sec.selection == IMAGE_COMDAT_SELECT_NODUPLICATES {
-                continue;
-            }
-            if let Some(key) = sec.global_leader() {
-                let winner = ctx.symbols[key].origin;
-                if !matches!(winner, Origin::Section(s, _) if s == SectionId::new(id, index)) {
-                    discard.push(index as u32);
-                }
-            }
-        }
-        while let Some(n) = discard.pop() {
-            let sec = &mut f.sections[n as usize];
-            if !sec.discarded {
-                sec.discarded = true;
-                discard.extend_from_slice(&sec.children);
-            }
-        }
+        let winner = |index, key| {
+            let origin = ctx.symbols[key].origin;
+            matches!(origin, Origin::Section(s, _) if s == SectionId::new(id, index))
+        };
+        file.init_sections(&groups, winner).unwrap_or_else(|e| fatal!("{}: {e}", file.input));
     });
 }
 
@@ -470,12 +490,6 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
                 error!("/failifmismatch: mismatch detected for {name}: {prev} versus {val}");
             }
         }
-    }
-    {
-        let _t = ctx.timers.start("parse_input_sections");
-        ctx.files.par_iter_mut().filter(|f| f.alive).for_each(|file| {
-            file.parse_sections().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
-        });
     }
     eliminate_comdats(ctx);
     select_definitions(ctx, Scope::Live);
