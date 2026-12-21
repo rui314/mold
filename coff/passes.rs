@@ -8,7 +8,7 @@
 //! discarded COMDATs.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use hashbrown::{HashMap, HashSet};
 use mold_common::bytes::display;
@@ -529,24 +529,35 @@ fn references(file: &InputFile) -> impl Iterator<Item = SymbolId> + '_ {
     })
 }
 
+// A /defaultlib from a selected member may define the original name
+// of an /alternatename or a locally resolved dllimport. Extract those
+// fallbacks only after ordinary references, and short imports last.
+const IMPORT: u8 = 1;
+const FALLBACK: u8 = 2;
+const DIRECT: u8 = 3;
+
 // Follow each name and its aliases. As in ELF, the first worker to
-// reach a member schedules its references immediately. Short imports
-// have no outgoing edges, so marking them is sufficient.
+// reach a member by a direct reference schedules its edges immediately.
+// If we end up extracting a fallback, follow its edges in the next walk.
 fn visit_symbol<'s, E: Target>(
     ctx: &'s Context<E>,
     scope: &rayon::Scope<'s>,
-    marked: &'s [AtomicBool],
+    marked: &'s [AtomicU8],
     cycle: &'s Mutex<Option<(usize, SymbolId)>>,
     id: SymbolId,
 ) -> Option<SymbolId> {
+    let mut priority = DIRECT;
     let target = ctx.follow_aliases(id, |sym| {
         if let Some(def) = sym.owner {
             let i = def.file.index();
             let file = &ctx.files[i];
-            if !file.alive && !file.replaced && !marked[i].load(Relaxed) {
-                if file.is_import_member() {
-                    marked[i].store(true, Relaxed);
-                } else if !marked[i].swap(true, Relaxed) {
+            if !file.alive && !file.replaced {
+                // Concurrent direct references must win over fallbacks.
+                let mark = if file.is_import_member() { IMPORT } else { priority };
+                if marked[i].load(Relaxed) < mark
+                    && marked[i].fetch_max(mark, Relaxed) < mark
+                    && mark == DIRECT
+                {
                     scope.spawn(move |scope| {
                         let mut refs = references(file);
                         if let Some(id) =
@@ -561,7 +572,14 @@ fn visit_symbol<'s, E: Target>(
                         }
                     });
                 }
+                if mark != DIRECT {
+                    return None;
+                }
             }
+        } else {
+            // Weak aliases in objects (e.g. OLDNAMES.lib) do have
+            // owners. They participate in the ordinary archive search.
+            priority = FALLBACK;
         }
         match sym.origin {
             Origin::Alias(target) | Origin::LocalImport(target) => Some(target),
@@ -589,7 +607,7 @@ fn mark_live_objects<E: Target>(
             .flat_map_iter(|(_, f)| references(f)),
     );
 
-    let marked: Vec<_> = (0..ctx.files.len()).map(|_| AtomicBool::new(false)).collect();
+    let mut marked: Vec<_> = (0..ctx.files.len()).map(|_| AtomicU8::new(0)).collect();
     let cycle = Mutex::new(None);
     let error = rayon::scope(|scope| {
         ctx.roots
@@ -602,34 +620,26 @@ fn mark_live_objects<E: Target>(
         fatal!("cyclic alias for {}", display(ctx.symbols[id].name));
     }
 
-    // A short import has no outgoing references. Defer its extraction
-    // until we have seen the definitions in every newly selected object.
-    // For instance, an earlier import library may offer f, but an object
-    // loaded for g in the same parallel walk can also define f. Committing
-    // the import now would leave an unwanted DLL dependency under /opt:noref.
-    let extract_imports = marked
-        .iter()
-        .enumerate()
-        .all(|(i, flag)| !flag.load(Relaxed) || ctx.files[i].is_import_member());
-
-    let mut selected = None;
-    let n = ctx.files.len();
+    // Commit one priority at a time. Only selected members can
+    // contribute directives, dependencies or a new winning definition.
+    let priority = marked.iter_mut().map(|m| *m.get_mut()).max().unwrap_or(0);
+    if priority == 0 {
+        return None;
+    }
+    let mut selected = vec![false; ctx.files.len()];
     for (i, flag) in marked.into_iter().enumerate() {
-        if !flag.into_inner() {
+        if flag.into_inner() != priority {
             continue;
         }
         let file = &mut ctx.files[i];
-        if !extract_imports && file.is_import_member() {
-            continue;
-        }
         file.check_machine::<E>().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
         file.alive = true;
-        selected.get_or_insert_with(|| vec![false; n])[i] = true;
+        selected[i] = true;
         if ctx.args.verbose && !file.is_import_member() {
             notice!("Loaded {}", file.input);
         }
     }
-    selected
+    Some(selected)
 }
 
 /// Loading a default library or extracting a member may add directives.
