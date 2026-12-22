@@ -59,7 +59,7 @@ use crate::arch::{Family, Target, ThunkLayout};
 use crate::chunks::eh_frame;
 use crate::context::Context;
 use crate::elf::*;
-use crate::input_files::{FileId, SymbolEditor};
+use crate::input_files::FileId;
 use crate::input_sections::NonAllocReloc;
 use crate::input_sections::{InputSection, SectionRef, check_tlsle};
 use crate::symbol::{
@@ -155,7 +155,7 @@ fn toc(ctx: &Context<Ppc64V1>) -> u64 {
 fn rewrite_opd(ctx: &mut Context<Ppc64V1>) {
     let _t = ctx.timer("rewrite_opd");
 
-    let editor = SymbolEditor::new(ctx.symbols.as_mut_slice());
+    let editor = ctx.symbols.editor();
     ctx.objs.par_iter_mut().for_each(|file| {
         let Some(opd) = file
             .input_sections()

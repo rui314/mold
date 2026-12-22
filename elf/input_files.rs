@@ -35,7 +35,7 @@ use crate::input_sections::{
 };
 use crate::symbol::{
     Bins, NEEDS_CANONICAL, NEEDS_PLT, Origin, OriginValue, ParallelSymbolAllocator, Symbol,
-    SymbolId, SymbolSlot, SymbolTable, hash_key,
+    SymbolEditor, SymbolId, SymbolSlot, SymbolTable, hash_key,
 };
 use bstr::BStr;
 
@@ -3584,32 +3584,6 @@ pub fn resolved_symbol_rank(sym: &Symbol, is_dso: bool, is_in_archive: bool, pri
         | priority as u64
 }
 
-/// An exclusive view of the symbol table shared by file-parallel passes.
-/// Individual symbols are serialized by their byte-sized spin locks.
-pub struct SymbolEditor<'a> {
-    symbols: &'a [SyncUnsafeCell<Symbol>],
-}
-
-impl<'a> SymbolEditor<'a> {
-    pub(crate) fn new(symbols: &'a mut [Symbol]) -> Self {
-        SymbolEditor { symbols: SyncUnsafeCell::from_mut(symbols) }
-    }
-
-    #[inline]
-    pub(crate) fn with_symbol<R>(&self, id: SymbolId, f: impl FnOnce(&mut Symbol) -> R) -> R {
-        // SAFETY: the editor owns an exclusive borrow of the whole table,
-        // and Symbol::with_resolution_lock serializes accesses to this slot.
-        unsafe { Symbol::with_resolution_lock(self.symbols[id.index()].get(), f) }
-    }
-
-    #[inline]
-    pub(crate) fn skip_dso(&self, id: SymbolId) -> bool {
-        // SAFETY: skip_dso_at reads only the atomic state byte shared with
-        // the resolution lock.
-        unsafe { Symbol::skip_dso_at(self.symbols[id.index()].get()) }
-    }
-}
-
 /// The files and defaults needed while editing symbols during resolution.
 pub struct SymbolResolver<'a, E: Target> {
     editor: SymbolEditor<'a>,
@@ -3620,12 +3594,12 @@ pub struct SymbolResolver<'a, E: Target> {
 
 impl<'a, E: Target> SymbolResolver<'a, E> {
     pub fn new(
-        symbols: &'a mut [Symbol],
+        symbols: &'a mut SymbolTable,
         objs: &'a FileList<ObjectFile<E>>,
         dsos: &'a FileList<SharedFile<E>>,
         default_version: u16,
     ) -> Self {
-        SymbolResolver { editor: SymbolEditor::new(symbols), objs, dsos, default_version }
+        SymbolResolver { editor: symbols.editor(), objs, dsos, default_version }
     }
 
     #[inline]

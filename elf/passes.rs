@@ -38,8 +38,8 @@ use crate::cmdline::{
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::{
-    FileId, FileList, ObjId, ObjectFile, ObjectOrigin, SymbolEditor, SymbolResolver,
-    resolved_symbol_rank, symbol_resolution_rank,
+    FileId, FileList, ObjId, ObjectFile, ObjectOrigin, SymbolResolver, resolved_symbol_rank,
+    symbol_resolution_rank,
 };
 use crate::input_sections::{InputSection, InputSectionId, SectionRef};
 use crate::linker_script::{VersionPattern, has_wildcard};
@@ -471,7 +471,7 @@ fn current_rank<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u64 {
 fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_reachable: bool) {
     let _t = ctx.timer("resolve_symbols_pass");
     let Context { objs, dsos, symbols, default_version, .. } = ctx;
-    let resolver = SymbolResolver::new(symbols.as_mut_slice(), objs, dsos, *default_version);
+    let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
     files.par_iter().for_each(|&id| match id {
         FileId::Obj(id) => {
             let file = &objs[id.index()];
@@ -504,7 +504,7 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_
 fn resolve_skip_dso_symbols_pass<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("resolve_symbols_pass");
     let Context { objs, dsos, symbols, default_version, .. } = ctx;
-    let resolver = SymbolResolver::new(symbols.as_mut_slice(), objs, dsos, *default_version);
+    let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
     objs.par_iter().for_each(|file| {
         file.resolve_skip_dso_symbols(&resolver, file.id());
     });
@@ -728,9 +728,8 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
             break;
         }
         for &id in &hidden {
-            let sym = &mut ctx.symbols[id];
-            sym.set_skip_dso(true);
-            clear_symbol::<E>(sym);
+            ctx.symbols.set_skip_dso(id);
+            clear_symbol::<E>(&mut ctx.symbols[id]);
         }
         resolve_skip_dso_symbols_pass(ctx);
 
@@ -942,7 +941,7 @@ pub fn create_merged_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("reattach_section_pieces");
     let Context { objs, symbols, merged_sections, .. } = ctx;
 
-    let editor = SymbolEditor::new(symbols.as_mut_slice());
+    let editor = symbols.editor();
     let dummies: Vec<_> = objs
         .par_iter_mut()
         .map(|file| {

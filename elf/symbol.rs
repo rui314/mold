@@ -249,11 +249,6 @@ pub struct Symbol {
     name_ptr: usize,
     name_len: u32,
 
-    /// Serializes the parallel updates made while resolving definitions.
-    /// The byte also holds the resolution-only `skip_dso` bit; both fit in
-    /// the structure's existing padding.
-    mu: AtomicU8,
-
     // A symbol is owned by a file. If two or more files define the
     // same symbol, the one with the strongest definition owns the symbol.
     // If `file` is null, the symbol is not defined by any input file.
@@ -503,7 +498,6 @@ impl Symbol {
         Self {
             name_ptr: name.as_ptr() as usize,
             name_len,
-            mu: AtomicU8::new(0),
             file: SymbolFile::none(),
             origin: Origin::NONE,
             value: 0,
@@ -560,71 +554,6 @@ impl Symbol {
     #[inline]
     pub fn clear_file(&mut self) {
         self.file = SymbolFile::none();
-    }
-
-    #[inline]
-    pub fn set_skip_dso(&self, on: bool) {
-        if on {
-            mold_common::parallel::atomic_or(&self.mu, SYMBOL_SKIP_DSO);
-        } else {
-            self.mu.fetch_and(!SYMBOL_SKIP_DSO, Ordering::Relaxed);
-        }
-    }
-
-    /// Reads `skip_dso` without forming a reference to the rest of a Symbol
-    /// being edited by another resolver worker.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must point to a live Symbol.
-    #[inline]
-    pub(crate) unsafe fn skip_dso_at(ptr: *const Self) -> bool {
-        let mu = unsafe { std::ptr::addr_of!((*ptr).mu) };
-        unsafe { &*mu }.load(Ordering::Relaxed) & SYMBOL_SKIP_DSO != 0
-    }
-
-    /// Runs `f` while holding this symbol's resolution lock.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must come from an exclusively borrowed symbol table that stays
-    /// in place for the call. All concurrent access to the pointed-to symbol
-    /// must use this function.
-    #[inline]
-    pub(crate) unsafe fn with_resolution_lock<R>(
-        ptr: *mut Self,
-        f: impl FnOnce(&mut Self) -> R,
-    ) -> R {
-        let mu = unsafe { std::ptr::addr_of!((*ptr).mu) };
-        let mut unlocked = 0;
-        loop {
-            match unsafe { &*mu }.compare_exchange_weak(
-                unlocked,
-                unlocked | SYMBOL_LOCKED,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(mut actual) => {
-                    while actual & SYMBOL_LOCKED != 0 {
-                        std::hint::spin_loop();
-                        actual = unsafe { &*mu }.load(Ordering::Relaxed);
-                    }
-                    unlocked = actual;
-                }
-            }
-        }
-
-        struct Guard(*const AtomicU8, u8);
-        impl Drop for Guard {
-            #[inline]
-            fn drop(&mut self) {
-                unsafe { &*self.0 }.store(self.1, Ordering::Release);
-            }
-        }
-
-        let _guard = Guard(mu, unlocked);
-        unsafe { f(&mut *ptr) }
     }
 
     #[inline]
@@ -1497,12 +1426,63 @@ fn madvise_hugepage<T>(values: &Vec<T>) {
 #[derive(Debug)]
 pub struct SymbolTable {
     symbols: Vec<Symbol>,
+    locks: Vec<AtomicU8>,
     aux: Vec<SymbolAux>,
     shards: Vec<ShardMap>,
 
     /// The ranges of named symbols owned by each map shard. The other
     /// symbols are files' local symbols.
     globals: Vec<Vec<Range<u32>>>,
+}
+
+/// Keep the locks outside the symbols. Other workers may read the
+/// lock even while a callback holds an exclusive borrow of a Symbol.
+pub(crate) struct SymbolEditor<'a> {
+    symbols: &'a [SyncUnsafeCell<Symbol>],
+    locks: &'a [AtomicU8],
+}
+
+impl SymbolEditor<'_> {
+    #[inline]
+    pub(crate) fn skip_dso(&self, id: SymbolId) -> bool {
+        self.locks[id.index()].load(Ordering::Relaxed) & SYMBOL_SKIP_DSO != 0
+    }
+
+    #[inline]
+    pub(crate) fn with_symbol<R>(&self, id: SymbolId, f: impl FnOnce(&mut Symbol) -> R) -> R {
+        let lock = &self.locks[id.index()];
+        let mut unlocked = 0;
+        loop {
+            match lock.compare_exchange_weak(
+                unlocked,
+                unlocked | SYMBOL_LOCKED,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(mut actual) => {
+                    while actual & SYMBOL_LOCKED != 0 {
+                        std::hint::spin_loop();
+                        actual = lock.load(Ordering::Relaxed);
+                    }
+                    unlocked = actual;
+                }
+            }
+        }
+
+        struct Guard<'a>(&'a AtomicU8, u8);
+        impl Drop for Guard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.store(self.1, Ordering::Release);
+            }
+        }
+
+        let _guard = Guard(lock, unlocked);
+        // SAFETY: the editor exclusively borrows the table and all
+        // concurrent accesses to this slot take the same lock.
+        unsafe { f(&mut *self.symbols[id.index()].get()) }
+    }
 }
 
 impl Default for SymbolTable {
@@ -1515,6 +1495,7 @@ impl SymbolTable {
     pub fn new() -> Self {
         let mut table = Self {
             symbols: Vec::new(),
+            locks: Vec::new(),
             aux: Vec::new(),
             shards: (0..NUM_SHARDS).map(|_| ShardMap::default()).collect(),
             globals: (0..NUM_SHARDS).map(|_| Vec::new()).collect(),
@@ -1792,8 +1773,16 @@ impl SymbolTable {
         self.symbols.len()
     }
 
-    pub fn as_mut_slice(&mut self) -> &mut [Symbol] {
-        &mut self.symbols
+    pub(crate) fn editor(&mut self) -> SymbolEditor<'_> {
+        // Preserve the skip_dso bits across resolution passes, even
+        // when LTO has appended new symbols.
+        self.locks.resize_with(self.symbols.len(), || AtomicU8::new(0));
+        SymbolEditor { symbols: SyncUnsafeCell::from_mut(&mut self.symbols), locks: &self.locks }
+    }
+
+    // Called only after the first resolution pass.
+    pub(crate) fn set_skip_dso(&mut self, id: SymbolId) {
+        *self.locks[id.index()].get_mut() |= SYMBOL_SKIP_DSO;
     }
 
     /// The ids of all named (global) symbols.
