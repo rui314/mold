@@ -1,13 +1,18 @@
 # Linking Windows programs with mold
 
 The PE/COFF linker targets x86-64 Windows and the MSVC ABI. It is included
-in the default build. Run the following commands in a Developer PowerShell
-with the x64 compiler and Windows SDK on the search path.
+in the default build. The executable name selects the driver. Use
+`mold-link.exe` or `link.exe` for linking and `mold-lib.exe` or `lib.exe`
+for creating libraries. In a Developer PowerShell with the x64 compiler
+and Windows SDK on the search path, run
 
 ```powershell
 cargo build --locked --release -p mold
-$mold = (Resolve-Path .\target\release\mold.exe).Path
-& $mold --coff /?
+$tools = (Resolve-Path .\target\release).Path
+$link = "$tools\mold-link.exe"
+Copy-Item "$tools\mold.exe" $link
+Copy-Item "$tools\mold.exe" "$tools\mold-lib.exe"
+& $link /?
 ```
 
 You can pass object files and libraries to mold just as you would to
@@ -21,33 +26,24 @@ int main(void) { puts("Hello, world!"); }
 '@ | Set-Content -Encoding ASCII hello.c
 
 cl.exe /nologo /c /MD /Z7 hello.c
-& $mold --coff /out:hello.exe /debug hello.obj
+& $link /out:hello.exe /debug hello.obj
 .\hello.exe
 ```
 
-The driver also selects PE/COFF when invoked as `mold-link.exe` or
-`link.exe`. This lets you select it for a single build without changing
-the system toolchain. To use it for the final link of a Rust binary, run
-the following in the binary's Cargo project.
+To use mold for the final link of a Rust binary, run the following
+in the binary's Cargo project.
 
 ```powershell
-$link = Join-Path (Split-Path $mold) 'mold-link.exe'
-Copy-Item $mold $link
 cargo rustc -- -C "linker=$link" -C linker-flavor=msvc
 ```
 
 ## MSBuild and CMake
 
 MSBuild uses separate commands for linking and creating static libraries.
-Copy the same executable to `mold-link.exe` and `mold-lib.exe` in a
-directory of your choice. The latter name selects `/lib` automatically.
-You can then override both commands for one build of a Visual Studio
-project.
+The name `mold-lib.exe` selects `/lib` automatically. To override both
+commands for one build of a Visual Studio project, run
 
 ```powershell
-$tools = Split-Path $mold
-Copy-Item $mold "$tools\mold-link.exe"
-Copy-Item $mold "$tools\mold-lib.exe"
 msbuild.exe app.vcxproj /p:Platform=x64 /p:Configuration=Release `
     "/p:LinkToolPath=$tools" /p:LinkToolExe=mold-link.exe `
     "/p:LibToolPath=$tools" /p:LibToolExe=mold-lib.exe
@@ -65,11 +61,11 @@ cmake --build build
 
 Use `/dll` to build a DLL. mold writes its import library alongside the
 DLL unless you specify `/implib:FILE` or `/noimplib`. A module definition
-file by itself, as in `mold --coff /def:example.def /out:example.lib`,
+file by itself, as in `mold-link /def:example.def /out:example.lib`,
 produces just an import library.
 
 To create a static library, use
-`mold --coff /lib /out:example.lib a.obj b.obj`. Adding `/llvmlibthin`
+`mold-lib /out:example.lib a.obj b.obj`. Adding `/llvmlibthin`
 creates a thin archive that refers to the object files by path. Keep
 those files in place when linking a client.
 
@@ -90,7 +86,7 @@ above, run
 
 ```powershell
 clang-cl.exe /nologo /c /MD /O2 /clang:-flto=thin hello.c
-& $mold --coff /out:hello.exe hello.obj
+& $link /out:hello.exe hello.obj
 .\hello.exe
 ```
 
@@ -124,16 +120,17 @@ linker version in `<output>.repro.tar`. For example, to capture the
 link of hello.exe, run
 
 ```powershell
-& $mold --coff /repro /out:hello.exe hello.obj
+& $link /repro /out:hello.exe hello.obj
 ```
 
-Copy the tar file to another machine and run the following commands
-from a shell on Linux. The same response file also works on Windows.
+On Linux, `install-mold.sh` installs `mold-link` as a symlink to
+`mold`. To replay the link, copy the tar file to the Linux machine
+and run the following commands. The same response file works on Windows.
 
 ```sh
 tar xf hello.exe.repro.tar
 cd hello.exe.repro
-mold --coff @response.txt
+mold-link @response.txt
 ```
 
 The archive includes libraries found through `LIB` and `/defaultlib`,

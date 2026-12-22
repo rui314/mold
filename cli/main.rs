@@ -11,7 +11,6 @@
 #![cfg_attr(all(target_vendor = "apple", debug_assertions), allow(linker_messages))]
 
 use mold_elf::driver::Cmdline;
-use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 // A Rust executable can define only one global allocator, so select mimalloc
@@ -89,39 +88,28 @@ fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
     std::process::exit(1);
 }
 
-// As with lld's ld64.lld, the name tells mold to act as Apple's linker,
-// ld64. clang on macOS looks for ld64.mold when given -fuse-ld=mold.
-fn is_ld64(argv0: &OsStr) -> bool {
-    let name = Path::new(argv0).file_name().unwrap_or_default().as_encoded_bytes();
-    name == b"ld64" || name.starts_with(b"ld64.")
-}
-
-// MSBuild invokes separate tools for linking and creating libraries.
-// lib.exe takes the same arguments as link.exe /lib. The mold-prefixed
-// names allow installing both tools alongside the MSVC toolchain.
-fn select_coff(args: &mut Vec<OsString>) -> bool {
-    let explicit = args.get(1).is_some_and(|s| s == "--coff");
-    if explicit {
-        args.remove(1);
-    }
-
-    let Some(name) = args.first().and_then(|s| Path::new(s).file_name()).and_then(OsStr::to_str)
-    else {
-        return explicit;
-    };
-    match name.to_ascii_lowercase().as_str() {
-        "link" | "link.exe" | "mold-link" | "mold-link.exe" => true,
-        "lib" | "lib.exe" | "mold-lib" | "mold-lib.exe" => {
-            args.insert(1, "/lib".into());
-            true
-        }
-        _ => explicit,
-    }
-}
-
 fn main() {
     let mut args: Vec<_> = std::env::args_os().collect();
-    if select_coff(&mut args) {
+    let name = args.first().and_then(|s| Path::new(s).file_name()).unwrap_or_default();
+    let name = name.as_encoded_bytes();
+
+    // clang on macOS looks for ld64.mold when given -fuse-ld=mold.
+    if name == b"ld64" || name.starts_with(b"ld64.") {
+        let archs = MACHO_TARGETS.iter().map(|&(name, _)| name);
+        let link = |target: &str, parsed| link_fn(MACHO_TARGETS, target)(parsed);
+        mold_macho::driver::main(args, archs, link);
+        std::process::exit(0);
+    }
+
+    // MSBuild invokes link.exe and lib.exe separately. Accept the names
+    // mold-link and mold-lib too so we can install them alongside MSVC.
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(b".exe").unwrap_or(&name);
+    let name = name.strip_prefix(b"mold-").unwrap_or(name);
+    if name == b"link" || name == b"lib" {
+        if name == b"lib" {
+            args.insert(1, "/lib".into());
+        }
         #[cfg(feature = "coff-x86_64")]
         return mold_coff_x86_64::link(args);
         #[cfg(not(feature = "coff-x86_64"))]
@@ -129,13 +117,6 @@ fn main() {
             eprintln!("mold: rebuild mold with the coff-x86_64 feature to link PE/COFF files");
             std::process::exit(1);
         }
-    }
-
-    if args.first().is_some_and(|argv0| is_ld64(argv0)) {
-        let archs = MACHO_TARGETS.iter().map(|&(name, _)| name);
-        let link = |target: &str, parsed| link_fn(MACHO_TARGETS, target)(parsed);
-        mold_macho::driver::main(args, archs, link);
-        std::process::exit(0);
     }
 
     let Some(&(initial_target, _)) = ELF_TARGETS.first() else {
