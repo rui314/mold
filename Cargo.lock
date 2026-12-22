@@ -504,20 +504,22 @@ dependencies = [
 
 [[package]]
 name = "mold-mimalloc"
-version = "0.1.52"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b7efd1b6c74e7a09c1d296af4875b79118a5ea32d70736601a8323ddcbcb4c2"
+checksum = "845ae0ffbbb0cb92c43a7012ed9302281efa6785f6d6f051c4f7b55c9dad5fe2"
 dependencies = [
  "mold-mimalloc-sys",
+ "rustversion",
 ]
 
 [[package]]
 name = "mold-mimalloc-sys"
-version = "0.1.49"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66a79c372cdbf45bf4548fd4aa40a0b2805ef2ee8e25e5185e11bf2b5c5de366"
+checksum = "32605ea2597af92030b16b4fff288fb341f0a7ce3fc75c2a66c667a062683911"
 dependencies = [
  "cc",
+ "rustversion",
 ]
 
 [[package]]
@@ -595,6 +597,12 @@ name = "rustc-demangle"
 version = "0.1.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
+
+[[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "serde"
