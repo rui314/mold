@@ -156,13 +156,14 @@ pub struct InputFile {
 impl InputFile {
     #[cfg(test)]
     pub fn parse<E: Target>(input: Input, whole: bool) -> Result<Self, String> {
-        Self::parse_symbols::<E>(input, whole).map(|(file, _)| file)
+        let (file, _) = Self::parse_symbols::<E>(input, whole)?.expect("expected an object file");
+        Ok(file)
     }
 
     pub fn parse_symbols<E: Target>(
         input: Input,
         whole_archive: bool,
-    ) -> Result<(Self, Vec<ParsedSymbol>), String> {
+    ) -> Result<Option<(Self, Vec<ParsedSymbol>)>, String> {
         let mut names = Vec::new();
         let mut file = Self {
             input,
@@ -226,6 +227,9 @@ impl InputFile {
                 names = module.symbols;
             }
             FileType::Resource => (),
+            // Members for other tools cannot satisfy references.
+            // Diagnose them only for explicit inputs and /wholearchive.
+            _ if input.archive.is_some() && !whole_archive => return Ok(None),
             _ => return Err("unknown file type (expected a COFF object or archive)".into()),
         }
 
@@ -242,7 +246,7 @@ impl InputFile {
         if file.alive {
             file.check_machine::<E>()?;
         }
-        Ok((file, names))
+        Ok(Some((file, names)))
     }
 
     pub fn global_symbols(&self) -> impl Iterator<Item = (SymbolId, Kind)> + '_ {

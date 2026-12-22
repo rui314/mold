@@ -216,15 +216,6 @@ impl Reader {
                 .filter(|member| {
                     !matches!(member.name, b"lib.rmeta" | b"lib.rmeta-link" | b"/<ECSYMBOLS>/")
                 })
-                // A member for another tool cannot satisfy a reference.
-                // Check every /wholearchive input as usual.
-                .filter(move |member| {
-                    whole
-                        || !matches!(
-                            get_file_type(member.data),
-                            FileType::Unknown | FileType::Archive | FileType::ThinArchive
-                        )
-                })
                 .map(move |member| (member, whole));
             rayon::iter::Either::Right(members)
         });
@@ -251,7 +242,7 @@ pub fn parse_inputs<E: Target>(
     // Keep temporary names separate from the file metadata that
     // survives registration. Rayon extends both vectors in input order.
     let mut batch = (std::mem::take(&mut ctx.files), Vec::new());
-    batch.par_extend(jobs.map(|(input, whole)| {
+    batch.par_extend(jobs.filter_map(|(input, whole)| {
         InputFile::parse_symbols::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
     }));
     let (files, names) = batch;
@@ -359,6 +350,12 @@ mod tests {
         assert!(!member.alive);
         assert!(member.check_machine::<X86_64>().is_err());
         assert!(InputFile::parse::<X86_64>(member.input, true).is_err());
+
+        let note = Input { name: b"note.txt", data: b"text", ..member.input };
+        assert!(InputFile::parse_symbols::<X86_64>(note, false).unwrap().is_none());
+        assert!(InputFile::parse_symbols::<X86_64>(note, true).is_err());
+        let standalone = Input { archive: None, ..note };
+        assert!(InputFile::parse_symbols::<X86_64>(standalone, false).is_err());
         std::fs::remove_file(path).unwrap();
     }
 }
