@@ -22,6 +22,7 @@
 //! a group. The macOS linker only folds a pair after folding their
 //! callees, so it leaves such cycles apart.
 
+use std::cmp::Reverse;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mold_common::icf::{self, Digest, Icf, finish_digest};
@@ -253,7 +254,11 @@ impl<E: Target> Icf for Context<E> {
     type Section = InputSectionId;
 
     fn leader_key(&self, id: InputSectionId) -> impl Ord {
-        id
+        // Layout preserves the input address modulo the section alignment.
+        // Raising the first copy's alignment would also preserve any
+        // misalignment. Keep the best-aligned function in the group.
+        let isec = &self.isecs[id];
+        (Reverse(isec.p2align_at(isec.input_addr as u64)), id)
     }
 
     fn set_leader(&self, id: InputSectionId, leader: InputSectionId) {
@@ -404,8 +409,6 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.isecs[id].set_offset(0);
         if id != leader {
             ctx.isecs[id].replacement = leader;
-            let align = ctx.isecs[id].p2align;
-            ctx.isecs[leader].p2align = ctx.isecs[leader].p2align.max(align);
             ctx.isecs[id].set_icf_removed();
         }
     }
