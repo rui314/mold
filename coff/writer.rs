@@ -18,7 +18,6 @@ use std::io::{BufWriter, Write};
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul32, write_ul32, write_ul64};
 use mold_common::output_file::{OutputFile, split_ranges};
-use mold_common::parallel::for_each_range_mut;
 use mold_common::{error, fatal, warn};
 use rayon::prelude::*;
 
@@ -209,34 +208,7 @@ impl Image {
             .collect();
         let sections = split_ranges(image, &ranges);
         self.layout.sections.par_iter().zip(sections).for_each(|(out, bytes)| {
-            if bytes.is_empty() {
-                return;
-            }
-            // BSS can start inside the file-aligned padding after code.
-            // Leave those bytes zero. A zero-length marker preceding BSS
-            // may itself be aligned past the last byte in the file.
-            let n = out.members.partition_point(|m| !m.uninitialized);
-            let end =
-                out.members.get(n).map_or(bytes.len(), |m| (m.offset as usize).min(bytes.len()));
-            let Some(last) = out.members[..n].iter().rposition(|m| m.size != 0) else {
-                return;
-            };
-            for_each_range_mut(
-                &out.members[..=last],
-                &mut bytes[..end],
-                |m| m.offset as usize,
-                |_, m, slice| {
-                    let (own, padding) = slice.split_at_mut(m.size as usize);
-                    if !own.is_empty() {
-                        self.write_piece(ctx, m.piece, own);
-                    }
-                    // Only fill alignment gaps after code. /merge may put data
-                    // with implicitly zero fields in the same section as code.
-                    if m.code {
-                        padding.fill(E::PADDING);
-                    }
-                },
-            );
+            out.write_to::<E>(bytes, |piece, buf| self.write_piece(ctx, piece, buf));
         });
     }
 

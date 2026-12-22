@@ -5,6 +5,7 @@
 use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::fatal;
+use mold_common::parallel::for_each_range_mut;
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
@@ -61,8 +62,8 @@ pub struct Member {
     pub offset: u32,
     pub size: u32,
     align: u32,
-    pub code: bool,
-    pub uninitialized: bool,
+    code: bool,
+    uninitialized: bool,
     pdata: bool,
 }
 
@@ -171,13 +172,41 @@ impl OutputSection {
         let offset = assign_offsets(&mut self.members);
         // Keep an address for symbols in an otherwise empty section.
         self.hdr.virtual_size.set(offset.max(1));
-        let end = self
-            .members
-            .iter()
-            .rev()
-            .find(|m| !m.uninitialized && m.size > 0)
-            .map_or(0, |m| m.offset + m.size);
+        let (members, _) = self.file_members();
+        let end = members.last().map_or(0, |m| m.offset + m.size);
         self.hdr.size.set(align_to(end, args.file_align));
+    }
+
+    // Return the members with bytes in the file and the start of BSS,
+    // if any. A trailing zero-length marker can be aligned past the
+    // end of the file. It only needs a virtual address.
+    fn file_members(&self) -> (&[Member], Option<u32>) {
+        let n = self.members.partition_point(|m| !m.uninitialized);
+        let (data, bss) = self.members.split_at(n);
+        let len = data.iter().rposition(|m| m.size != 0).map_or(0, |i| i + 1);
+        (&data[..len], bss.first().map(|m| m.offset))
+    }
+
+    pub fn write_to<E: Target>(&self, buf: &mut [u8], write: impl Fn(Piece, &mut [u8]) + Sync) {
+        let (members, bss) = self.file_members();
+        // BSS may begin inside the file-aligned padding after code.
+        // Those bytes must remain zero.
+        let end = bss.map_or(buf.len(), |off| (off as usize).min(buf.len()));
+        for_each_range_mut(
+            members,
+            &mut buf[..end],
+            |m| m.offset as usize,
+            |_, m, slice| {
+                let (own, padding) = slice.split_at_mut(m.size as usize);
+                if !own.is_empty() {
+                    write(m.piece, own);
+                }
+                // /merge may put code and data in the same section.
+                if m.code {
+                    padding.fill(E::PADDING);
+                }
+            },
+        );
     }
 }
 
@@ -567,6 +596,32 @@ mod tests {
                 assert_eq!(sec.addr().unwrap().offset, index * 12);
             }
         }
+    }
+
+    #[test]
+    fn file_padding_stops_at_bss() {
+        use crate::arch::X86_64;
+
+        let args = Args { file_align: 512, ..Args::default() };
+        let piece = Piece::Synthetic(ChunkId::Thunks);
+        let mut out = OutputSection::new(b".text");
+        out.push(piece, 16, 16, IMAGE_SCN_CNT_UNINITIALIZED_DATA);
+        out.push(piece, 6, 1, CODE);
+        out.compute_size(&args);
+        let mut buf = vec![0; out.hdr.size.get() as usize];
+        out.write_to::<X86_64>(&mut buf, |_, data| data.fill(1));
+        assert_eq!(&buf[..6], &[1; 6]);
+        assert_eq!(&buf[6..16], &[0xcc; 10]);
+        assert_eq!(&buf[16..], &[0; 496]);
+
+        let mut out = OutputSection::new(b".text");
+        out.push(piece, 6, 1, CODE);
+        out.push(piece, 0, 4096, CODE);
+        out.compute_size(&args);
+        assert_eq!(out.hdr.size.get(), 512);
+        assert_eq!(out.hdr.virtual_size.get(), 4096);
+        out.write_to::<X86_64>(&mut buf, |_, data| data.fill(1));
+        assert_eq!(&buf[6..], &[0xcc; 506]);
     }
 
     #[test]
