@@ -80,7 +80,7 @@ fn module(id: FileId, file: &InputFile) -> Option<Module<'static>> {
             module.types = Some(sec.data);
         } else if sec.is_output()
             && sec.size != 0
-            && let Some(addr) = sec.addr()
+            && let Some(addr) = sec.assigned_addr()
         {
             module.contributions.push(Contribution {
                 section: addr.section,

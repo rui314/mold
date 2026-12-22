@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed};
 
 use mold_common::bytes::display;
 use mold_common::fatal;
-use portable_atomic::AtomicU64;
 
 use crate::arch::{Address, Target};
 use crate::cmdline::Args;
@@ -30,8 +29,22 @@ impl SectionId {
         (u64::from(self.file.0) << 32) | u64::from(self.index)
     }
 
-    fn decode(value: u64) -> Self {
-        Self { file: FileId((value >> 32) as u32), index: value as u32 }
+    #[inline]
+    pub fn get(self, files: &[InputFile]) -> &InputSection {
+        &files[self.file.index()].sections[self.index as usize]
+    }
+
+    // Only follow an ICF replacement if this section has no address.
+    #[inline]
+    pub fn addr(self, files: &[InputFile]) -> Option<Address> {
+        let sec = self.get(files);
+        sec.assigned_addr().or_else(|| sec.replacement()?.get(files).assigned_addr())
+    }
+
+    #[inline]
+    pub fn output_section(self, files: &[InputFile]) -> Option<u16> {
+        let sec = self.get(files);
+        sec.output_section().or_else(|| sec.replacement()?.get(files).output_section())
     }
 }
 
@@ -56,14 +69,14 @@ pub struct InputSection {
     next_sibling: u32,
     pub live: AtomicBool,
     pub address_taken: AtomicBool,
-    // A folded section remains live for CodeView. Its replacement is
-    // always the final representative, never another folded section.
-    replacement: AtomicU64,
+    icf_removed: AtomicBool,
     // Layout gives each input exactly one writer. Readers run after the
     // parallel layout pass has joined, as for ELF InputSection::offset.
-    // Output section numbers start at one, leaving zero for dead inputs.
+    // Output section numbers start at one. Zero means no output address.
     output_section: AtomicU16,
-    // Before layout, ICF uses offset for the dense vertex index.
+    // During ICF, offset holds the dense vertex index. A folded
+    // section stays live for CodeView but never gets an output
+    // address. Keep its leader's ID here instead.
     offset: AtomicU32,
     rva: AtomicU32,
 }
@@ -83,7 +96,7 @@ impl InputSection {
             next_sibling: NO_SECTION,
             live: AtomicBool::new(false),
             address_taken: AtomicBool::new(false),
-            replacement: AtomicU64::new(u64::MAX),
+            icf_removed: AtomicBool::new(false),
             output_section: AtomicU16::new(0),
             offset: AtomicU32::new(NO_SECTION),
             rva: AtomicU32::new(0),
@@ -110,20 +123,26 @@ impl InputSection {
     }
 
     pub fn replacement(&self) -> Option<SectionId> {
-        let value = self.replacement.load(Relaxed);
-        (value != u64::MAX).then(|| SectionId::decode(value))
+        self.icf_removed.load(Relaxed).then(|| SectionId {
+            file: FileId(self.rva.load(Relaxed)),
+            index: self.offset.load(Relaxed),
+        })
     }
 
     pub fn set_replacement(&self, id: SectionId) {
-        self.replacement.store(id.encode(), Relaxed);
+        self.offset.store(id.index, Relaxed);
+        self.rva.store(id.file.0, Relaxed);
+        self.icf_removed.store(true, Relaxed);
     }
 
-    pub fn output_section(&self) -> Option<u16> {
+    fn output_section(&self) -> Option<u16> {
         let section = self.output_section.load(Relaxed);
         (section != 0).then_some(section)
     }
 
-    pub fn addr(&self) -> Option<Address> {
+    /// Return the address assigned by layout. To follow references to
+    /// functions folded by ICF, use SectionId::addr.
+    pub fn assigned_addr(&self) -> Option<Address> {
         Some(Address {
             section: self.output_section()?,
             offset: self.offset.load(Relaxed),
@@ -133,7 +152,7 @@ impl InputSection {
 
     pub fn set_addr(&self, addr: Address) {
         debug_assert_ne!(addr.section, 0);
-        debug_assert!(self.addr().is_none());
+        debug_assert!(self.assigned_addr().is_none() && self.replacement().is_none());
         self.offset.store(addr.offset, Relaxed);
         self.rva.store(addr.rva, Relaxed);
         self.output_section.store(addr.section, Relaxed);
@@ -178,7 +197,7 @@ impl InputSection {
     }
 
     pub fn is_output(&self) -> bool {
-        !self.is_metadata() && self.is_live() && self.replacement().is_none()
+        !self.is_metadata() && self.is_live() && !self.icf_removed.load(Relaxed)
     }
 
     // The PE writer owns a disjoint part of the output buffer for this
@@ -191,7 +210,7 @@ impl InputSection {
     }
 
     fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
-        let base = self.addr().unwrap_or_default();
+        let base = self.assigned_addr().unwrap_or_default();
         for rel in self.relocs {
             if rel.ty.get() == 0 {
                 continue;

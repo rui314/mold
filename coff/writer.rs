@@ -125,9 +125,7 @@ impl Image {
         let files = &ctx.files;
         ctx.symbols.update(|sym| {
             sym.addr = match sym.origin {
-                Origin::Section(id, off) => {
-                    files[id.file.index()].sections[id.index as usize].addr().map(|a| a.plus(off))
-                }
+                Origin::Section(id, off) => id.addr(files).map(|a| a.plus(off)),
                 Origin::Absolute(v) => Some(Address::absolute(v)),
                 // The image base is relocatable, but outside the sections.
                 Origin::ImageBase => Some(Address { rva: 0, offset: 0, section: u16::MAX }),

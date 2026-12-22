@@ -114,7 +114,7 @@ impl<E: Target> Context<E> {
 
     #[inline]
     pub fn section(&self, id: SectionId) -> &InputSection {
-        &self.files[id.file.index()].sections[id.index as usize]
+        id.get(&self.files)
     }
 
     #[cfg(test)]
@@ -231,7 +231,7 @@ impl<E: Target> Context<E> {
             return self.symbol_addr(id).map(|addr| addr.section);
         }
         match obj.local_origin(file, raw) {
-            Origin::Section(sec, _) => self.section(sec).output_section(),
+            Origin::Section(sec, _) => sec.output_section(&self.files),
             Origin::Absolute(_) => Some(0),
             _ => None,
         }
@@ -245,7 +245,7 @@ impl<E: Target> Context<E> {
             return self.symbol_addr(id);
         }
         match obj.local_origin(file, raw) {
-            Origin::Section(sec, offset) => self.section(sec).addr().map(|a| a.plus(offset)),
+            Origin::Section(sec, offset) => sec.addr(&self.files).map(|a| a.plus(offset)),
             Origin::Absolute(value) => Some(Address::absolute(value)),
             _ => None,
         }

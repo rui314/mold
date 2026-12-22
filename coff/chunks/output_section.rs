@@ -438,19 +438,6 @@ impl Layout {
                 align_to(add(self.image_size, out.hdr.virtual_size.get()), ctx.args.section_align);
         }
         self.assign_members(ctx);
-
-        if !ctx.args.icf {
-            return;
-        }
-        // ICF points every loser directly at its representative, whose
-        // address is now known.
-        ctx.par_objects().flat_map(|(_, f)| &f.sections).for_each(|sec| {
-            if let Some(id) = sec.replacement()
-                && let Some(addr) = ctx.section(id).addr()
-            {
-                sec.set_addr(addr);
-            }
-        });
     }
 
     fn assign_members<E: Target>(&mut self, ctx: &Context<E>) {
@@ -588,13 +575,15 @@ mod tests {
         layout.add_chunk(ChunkId::DelayPdata, b".pdata", 12, 4, RDATA);
         layout.assign_addresses(&ctx);
         assert_eq!(layout.pdata.size, 12 * (n + 1));
-        for (a, b) in ctx.files[0].sections.iter().zip(&ctx.files[n as usize].sections) {
-            assert_eq!(a.addr(), b.addr());
+        for (i, sec) in ctx.files[0].sections.iter().enumerate() {
+            let folded = SectionId::new(FileId(n), i);
+            assert_eq!(sec.assigned_addr(), folded.addr(&ctx.files));
+            assert_eq!(folded.output_section(&ctx.files), sec.assigned_addr().map(|a| a.section));
         }
         for (i, file) in (0..n).zip(&ctx.files) {
             let order = [3 * n + 1 + i, i, n + 1 + 2 * i, n + 2 + 2 * i];
             for (sec, index) in file.sections.iter().zip(order) {
-                assert_eq!(sec.addr().unwrap().offset, index * 12);
+                assert_eq!(sec.assigned_addr().unwrap().offset, index * 12);
             }
         }
     }

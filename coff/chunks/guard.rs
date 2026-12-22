@@ -160,9 +160,7 @@ impl GuardTables {
             let mut rvas: Vec<_> = entries
                 .into_par_iter()
                 .filter_map(|entry| match entry {
-                    Entry::Section(sec, offset) => {
-                        ctx.section(sec).addr().map(|a| a.plus(offset).rva)
-                    }
+                    Entry::Section(sec, offset) => sec.addr(&ctx.files).map(|a| a.plus(offset).rva),
                     Entry::Import(id) => ctx.symbols[id].addr.map(|a| a.rva),
                     Entry::DelayThunk(offset) => Some(delay_text_rva + offset),
                 })
