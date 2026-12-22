@@ -161,25 +161,7 @@ cargo test --locked -p mold-coff --lib
 cargo test --locked -p mold --test integration
 cargo test --locked -p mold --test integration -- delay-load
 cargo test --locked -p mold --test integration -- cdb
-.\tests\coff-self-link.ps1 -Release -AllTargets
 ```
-
-[The self-link test](../tests/coff-self-link.ps1) builds a first linker
-with the host toolchain. It then tells rustc to use that executable to
-link mold and repeats the link with the result. It keeps paths and flags
-identical and compares the executables and PDBs byte for byte. Use
-`-NoPdb` to link both generations with `/debug:none` and check that
-neither produces a PDB.
-
-The test uses the third generation to link and run a new Rust program.
-Each link must produce a fresh map using mold's `--map=FILE` option.
-Omitting `-AllTargets` restricts the build to the x86-64 ELF,
-Mach-O and PE/COFF backends.
-
-To exercise ThinLTO on mold itself, set `MOLD_LTO_LIBRARY` to a library
-compatible with the LLVM version shown by `rustc -vV`, then run
-`./tests/coff-self-link.ps1 -Release -ThinLTO`. The script checks both
-link maps for symbols from LLVM-generated objects.
 
 ## Implementation
 

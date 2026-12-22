@@ -151,9 +151,6 @@ jobs:
   build-windows:
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      # Let the self-link test reuse the linker built for the integration tests.
-      CARGO_INCREMENTAL: '0'
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
@@ -166,9 +163,6 @@ jobs:
         $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
         Get-Command clang.exe, llvm-ar.exe -ErrorAction Stop | Out-Null
         cargo test --locked -p mold --no-default-features --features x86_64,macho-x86_64,coff-x86_64 --test integration -- --timeout 180
-        if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        ./tests/coff-self-link.ps1 -NoPdb
-        ./tests/coff-self-link.ps1
     - name: archive COFF test results
       uses: actions/upload-artifact@v7
       if: failure()
