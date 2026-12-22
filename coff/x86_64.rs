@@ -11,6 +11,7 @@ pub struct X86_64;
 
 impl Target for X86_64 {
     const MACHINE: u16 = IMAGE_FILE_MACHINE_AMD64;
+    const SECTION_RELOCATION: u16 = IMAGE_REL_AMD64_SECTION;
     const IMPORT_THUNK_SIZE: u32 = 6;
     const PADDING: u8 = 0xcc;
 

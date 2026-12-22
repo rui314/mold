@@ -34,7 +34,12 @@ use mold_common::endian::{read_ul16, read_ul32};
 use mold_common::perf::Timer;
 use rayon::prelude::*;
 
-use crate::coff::{SectionHeader, records_from_bytes};
+use crate::coff::{Reloc, SectionHeader, records_from_bytes};
+use crate::input_sections::SectionId;
+
+pub use symbols::DebugSection;
+
+type Relocate<'a> = dyn Fn(SectionId, &Reloc, &mut [u8]) + Sync + 'a;
 
 mod dbi;
 mod gsi;
@@ -85,6 +90,7 @@ pub struct Module<'a> {
     pub archive: Option<&'a [u8]>,
     /// .debug$T (or .debug$P for a precompiled header).
     pub types: Option<&'a [u8]>,
+    pub symbols: Vec<DebugSection<'a>>,
     pub contributions: Vec<Contribution>,
 }
 
@@ -201,19 +207,14 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
     }
 }
 
-/// Plan a complete PDB. For module i, read_symbols(i) returns its live
-/// .debug$S sections in object order with CodeView relocations applied.
-/// These copies can total many GiB on a large C++ link. Delaying each
-/// copy until its consumer runs bounds their lifetime to a single module.
-pub fn build<'a, F>(
+/// Plan a complete PDB. The callback applies one relocation to the
+/// field at the start of a slice in the corresponding CodeView record.
+pub fn build<'a>(
     path: &Path,
     pdb: Input<'a>,
-    read_symbols: F,
+    relocate: &'a Relocate<'a>,
     timer: &Timer,
-) -> Result<Output<'a, F>, String>
-where
-    F: Fn(usize) -> Vec<Vec<u8>> + Sync,
-{
+) -> Result<Output<'a>, String> {
     if !pdb.section_headers.len().is_multiple_of(size_of::<SectionHeader>()) {
         return Err("invalid section table in PDB".into());
     }
@@ -238,8 +239,7 @@ where
         .map(|(i, (module, map))| {
             // S_PROCREF uses a one-based module number. Unlike a stream
             // number it counts every module, even one without debug data.
-            let symbols = read_symbols(i);
-            symbols::plan(&symbols, i as u16 + 1, map, root)
+            symbols::plan(&module.symbols, i as u16 + 1, map, root, relocate)
                 .map_err(|e| format!("{}: malformed .debug$S: {e}", display(module.name)))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -277,7 +277,12 @@ where
         *len = module.size();
     }
     let layout = msf::layout(&lengths, pdb.page_size)?;
-    let maps = pdb.modules.into_iter().map(|m| m.name).zip(maps).collect();
+    let inputs = pdb
+        .modules
+        .into_iter()
+        .zip(maps)
+        .map(|(m, types)| ModuleInput { name: m.name, sections: m.symbols, types })
+        .collect();
     Ok(Output {
         layout,
         names,
@@ -288,15 +293,23 @@ where
         psi,
         records,
         modules: data,
-        maps,
-        read_symbols,
+        inputs,
+        relocate,
     })
+}
+
+// The DBI has consumed each module's section contributions. Only its
+// CodeView records and local-to-global type map are still needed.
+struct ModuleInput<'a> {
+    name: &'a [u8],
+    sections: Vec<DebugSection<'a>>,
+    types: types::TypeMap,
 }
 
 /// The layout assigns a contiguous destination to every stream. Retain
 /// the input records and the offsets assigned to them until the output
 /// is mapped. Stream writers do not need to know the MSF page numbers.
-pub struct Output<'a, F> {
+pub struct Output<'a> {
     layout: msf::Layout,
     names: names::NamedStreams,
     section_headers: &'a [u8],
@@ -306,14 +319,11 @@ pub struct Output<'a, F> {
     psi: gsi::Psi,
     records: gsi::Records<'a>,
     modules: Vec<symbols::ModuleData>,
-    maps: Vec<(&'a [u8], types::TypeMap)>,
-    read_symbols: F,
+    inputs: Vec<ModuleInput<'a>>,
+    relocate: &'a Relocate<'a>,
 }
 
-impl<F> Output<'_, F>
-where
-    F: Fn(usize) -> Vec<Vec<u8>> + Sync,
-{
+impl Output<'_> {
     pub fn file_size(&self) -> u64 {
         self.layout.file_size()
     }
@@ -329,8 +339,8 @@ where
             psi,
             records,
             modules,
-            maps,
-            read_symbols,
+            inputs,
+            relocate,
         } = self;
         let mut buffers = layout.streams(out);
 
@@ -361,16 +371,16 @@ where
             .zip(&mut buffers[MODULES as usize..])
             .collect();
         jobs.into_par_iter().try_for_each(|((i, module), dst)| {
-            if i == maps.len() {
+            if i == inputs.len() {
                 dst.copy_from_slice(&module.linker);
                 return Ok(());
             }
-            let (name, map) = &maps[i];
+            let input = &inputs[i];
             module
-                .write(&read_symbols(i), map, dst)
-                .map_err(|e| format!("{}: malformed .debug$S: {e}", display(name)))
+                .write(&input.sections, &input.types, dst, relocate)
+                .map_err(|e| format!("{}: malformed .debug$S: {e}", display(input.name)))
         })?;
-        drop(maps);
+        drop(inputs);
         drop(t);
 
         let t = timer.child("write_names");
@@ -446,6 +456,7 @@ mod tests {
             name,
             archive: None,
             types: None,
+            symbols: vec![],
             contributions: vec![Contribution {
                 section: 1,
                 offset,
@@ -467,7 +478,7 @@ mod tests {
             ],
         };
         let timer = mold_common::perf::Timers::disabled().start("prepare_pdb");
-        let output = build(Path::new("test.pdb"), pdb, |_| vec![], &timer).unwrap();
+        let output = build(Path::new("test.pdb"), pdb, &|_, _, _| unreachable!(), &timer).unwrap();
         let mut bytes = vec![0; output.file_size() as usize];
         let guid = output.write(&mut bytes, b"image", &timer).unwrap();
         let stream = |n| msf::read_stream(&bytes, n).unwrap();

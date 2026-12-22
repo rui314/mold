@@ -190,27 +190,47 @@ impl InputSection {
         self.apply_relocations(ctx, file, buf);
     }
 
-    pub fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
+    fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
         let base = self.addr().unwrap_or_default();
         for rel in self.relocs {
-            let ty = rel.ty.get();
-            if ty == 0 {
+            if rel.ty.get() == 0 {
                 continue;
             }
-            let fail = |msg| -> ! { self.bad_relocation(&ctx.files[file.index()], rel, msg) };
-            let offset = rel.offset.get();
-            let Some(dest) = buf.get_mut(offset as usize..) else {
-                fail("relocation offset out of bounds");
+            let Some(dest) = buf.get_mut(rel.offset.get() as usize..) else {
+                self.bad_relocation(
+                    &ctx.files[file.index()],
+                    rel,
+                    "relocation offset out of bounds",
+                );
             };
-            let target = match ctx.address(file, rel.symbol.get()) {
-                Some(a) => a,
-                // A shared CodeView record may refer to a discarded section.
-                // Leave its segment zero so the PDB writer drops the record.
-                None if self.name == b".debug$S" => continue,
-                None => fail("relocation to a discarded section"),
-            };
-            E::relocate(ctx, dest, ty, target, base.plus(offset)).unwrap_or_else(|msg| fail(msg));
+            self.apply_relocation(ctx, file, base, rel, dest);
         }
+    }
+
+    pub fn apply_relocation<E: Target>(
+        &self,
+        ctx: &Context<E>,
+        file: FileId,
+        base: Address,
+        rel: &Reloc,
+        dest: &mut [u8],
+    ) {
+        let fail = |msg| -> ! { self.bad_relocation(&ctx.files[file.index()], rel, msg) };
+        let sym = rel.symbol.get();
+        let target = if rel.ty.get() == E::SECTION_RELOCATION {
+            ctx.symbol_section(file, sym).map(|section| Address { section, ..Address::default() })
+        } else {
+            ctx.address(file, sym)
+        };
+        let target = match target {
+            Some(a) => a,
+            // A shared CodeView record may refer to a discarded section.
+            // Leave its segment unchanged so the PDB writer can drop it.
+            None if self.name == b".debug$S" => return,
+            None => fail("relocation to a discarded section"),
+        };
+        E::relocate(ctx, dest, rel.ty.get(), target, base.plus(rel.offset.get()))
+            .unwrap_or_else(|msg| fail(msg));
     }
 
     #[cold]

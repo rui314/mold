@@ -475,7 +475,13 @@ mod tests {
     }
 
     fn module(data: &[u8]) -> Module<'_> {
-        Module { name: b"source.obj", archive: None, types: Some(data), contributions: Vec::new() }
+        Module {
+            name: b"source.obj",
+            archive: None,
+            types: Some(data),
+            symbols: vec![],
+            contributions: Vec::new(),
+        }
     }
 
     fn record(data: &mut Vec<u8>, kind: u16, fields: &[u32]) {

@@ -7,14 +7,20 @@
 //! globals and file names. Once the MSF layout and /names offsets are
 //! known, write the local records directly to the module stream. Both
 //! passes use the same rules for dropping records and adjusting offsets.
+//! Only a record's segment tells us whether it survives. Save that
+//! field during measurement and relocate the rest as we copy the record.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 
-use super::append_path;
+use crate::coff::Reloc;
+use crate::input_sections::SectionId;
+
 use super::names::Names;
 use super::types::{TypeMap, numeric_size};
+use super::{Relocate, append_path};
 
 const C13: u32 = 4;
 const SYMBOLS: u32 = 0xf1;
@@ -57,6 +63,73 @@ const S_HEAPALLOCSITE: u16 = 0x115e;
 const S_INLINEES: u16 = 0x1168;
 const S_REGREL32_INDIR: u16 = 0x1171;
 
+// Most COFF producers already sort relocations by offset. For others
+// sort a private copy once. Ties keep their original application order.
+pub struct DebugSection<'a> {
+    id: SectionId,
+    data: &'a [u8],
+    relocs: Cow<'a, [Reloc]>,
+}
+
+impl<'a> DebugSection<'a> {
+    pub fn new(id: SectionId, data: &'a [u8], relocs: &'a [Reloc]) -> Self {
+        let mut relocs = Cow::Borrowed(relocs);
+        if !relocs.is_sorted_by_key(|r| r.offset.get()) {
+            relocs.to_mut().sort_by_key(|r| r.offset.get());
+        }
+        Self { id, data, relocs }
+    }
+}
+
+// Each subsection and each record has a contiguous run of relocations.
+// Walk them in input order even when records move to a different stream.
+#[derive(Clone, Copy)]
+struct Relocations<'a> {
+    id: SectionId,
+    base: usize,
+    entries: &'a [Reloc],
+    apply: &'a Relocate<'a>,
+}
+
+impl Relocations<'_> {
+    fn take(&mut self, size: usize) -> Self {
+        let end = self.base + size;
+        let n = self.entries.iter().take_while(|r| (r.offset.get() as usize) < end).count();
+        let (entries, rest) = self.entries.split_at(n);
+        let result = Self { entries, ..*self };
+        self.base = end;
+        self.entries = rest;
+        result
+    }
+
+    // The record boundaries and kinds have to be known before we can
+    // relocate the payload. A relocation cannot change this framing.
+    fn check_header(&self, size: usize) -> Result<()> {
+        let end = self.base + size;
+        if self
+            .entries
+            .iter()
+            .take_while(|r| (r.offset.get() as usize) < end)
+            .any(|r| r.ty.get() != 0)
+        {
+            return Err("relocation in a CodeView header");
+        }
+        Ok(())
+    }
+
+    fn write(self, dst: &mut [u8], segment: Option<(usize, u16)>) {
+        if let Some((pos, value)) = segment {
+            write_ul16(&mut dst[pos..], value);
+        }
+        for rel in self.entries {
+            let pos = rel.offset.get() as usize - self.base;
+            if !matches!(segment, Some((i, _)) if pos == i) {
+                (self.apply)(self.id, rel, &mut dst[pos..]);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ModuleData {
     // Only the synthetic linker module has no input to read at write time.
@@ -65,6 +138,7 @@ pub(super) struct ModuleData {
     pub c13_bytes: u32,
     global_records: Vec<u8>,
     globals: Vec<Global>,
+    segments: Vec<u16>,
     strings: StringFixups,
     num_files: usize,
 }
@@ -146,8 +220,16 @@ fn offset(n: usize) -> Result<u32> {
 // Record offsets below include the CodeView length and kind, four bytes in
 // all. Object records need not be aligned. A PDB includes padding in the
 // length of each symbol, so all references must use the new offsets.
-fn write_symbol(kind: u16, sym: &[u8], out: &mut [u8], types: &TypeMap) -> Result<()> {
+fn write_symbol(
+    kind: u16,
+    sym: &[u8],
+    out: &mut [u8],
+    types: &TypeMap,
+    relocs: Relocations,
+    segment: Option<(usize, u16)>,
+) -> Result<()> {
     out[..sym.len()].copy_from_slice(sym);
+    relocs.write(&mut out[..sym.len()], segment);
     if out.len() != sym.len() {
         write_ul16(out, (out.len() - 2) as u16);
         out[sym.len()..].fill(0);
@@ -196,17 +278,15 @@ fn remap_types(kind: u16, buf: &mut [u8], types: &TypeMap) -> Result<()> {
 
 // A discarded contribution has a null segment. Its non-COMDAT debug
 // records may still be present in a shared .debug$S, e.g. for static data.
-fn discarded(kind: u16, data: &[u8]) -> Result<bool> {
-    let pos = match kind {
+fn segment_position(kind: u16) -> Option<usize> {
+    Some(match kind {
         S_LPROC32 | S_GPROC32 | S_LPROC32_ID | S_GPROC32_ID => 36,
         S_LDATA32 | S_GDATA32 | S_LTHREAD32 | S_GTHREAD32 => 12,
         S_BLOCK32 | S_THUNK32 => 20,
         S_SEPCODE => 28,
         S_LABEL32 | S_CALLSITEINFO | S_HEAPALLOCSITE => 8,
-        _ => return Ok(false),
-    };
-    let segment = read_ul16(data.get(pos..pos + 2).ok_or("missing symbol address")?);
-    Ok(matches!(segment, 0 | 0xffff))
+        _ => return None,
+    })
 }
 
 fn opens_scope(kind: u16) -> bool {
@@ -263,11 +343,28 @@ impl ModuleData {
         self.sym_bytes as usize + self.c13_bytes as usize + 4
     }
 
-    pub fn write(&self, symbols: &[Vec<u8>], types: &TypeMap, out: &mut [u8]) -> Result<()> {
+    pub fn write(
+        &self,
+        symbols: &[DebugSection],
+        types: &TypeMap,
+        out: &mut [u8],
+        relocate: &Relocate,
+    ) -> Result<()> {
         if out.len() != self.size() {
             return Err("incorrect module stream size");
         }
-        let sizes = Pass::Write(out).walk(symbols, types)?;
+        // File-scope statics are also in the GSI. Reuse their relocated
+        // records so that we never apply their relocations twice.
+        let mut statics = self.globals().filter_map(|(_, record)| match record {
+            GlobalRecord::Bytes(bytes)
+                if matches!(read_ul16(&bytes[2..]), S_LDATA32 | S_LTHREAD32) =>
+            {
+                Some(bytes)
+            }
+            _ => None,
+        });
+        let mut pass = Pass::Write { out, segments: &self.segments, statics: &mut statics };
+        let sizes = pass.walk(symbols, types, relocate)?;
         if sizes != (self.sym_bytes, self.c13_bytes) {
             return Err("module size changed during link");
         }
@@ -300,26 +397,51 @@ impl ModuleData {
 }
 
 pub(super) fn plan(
-    symbols: &[Vec<u8>],
+    symbols: &[DebugSection],
     module: u16,
     types: &TypeMap,
     root: Option<&Path>,
+    relocate: &Relocate,
 ) -> Result<ModuleData> {
     let mut data = ModuleData::default();
     let mut pass = Pass::Measure { data: &mut data, module, root };
-    (data.sym_bytes, data.c13_bytes) = pass.walk(symbols, types)?;
+    (data.sym_bytes, data.c13_bytes) = pass.walk(symbols, types, relocate)?;
     Ok(data)
 }
 
 enum Pass<'a> {
     Measure { data: &'a mut ModuleData, module: u16, root: Option<&'a Path> },
-    Write(&'a mut [u8]),
+    Write { out: &'a mut [u8], segments: &'a [u16], statics: &'a mut dyn Iterator<Item = &'a [u8]> },
 }
 
 impl Pass<'_> {
+    // Only the segment determines whether a record survives. Resolve
+    // this field once while measuring and save the final value, including
+    // its addend and any synthetic segment for an absolute symbol.
+    fn segment(&mut self, bytes: &[u8], pos: usize, relocs: Relocations) -> Result<u16> {
+        match self {
+            Self::Measure { data, .. } => {
+                let mut field: [u8; 2] =
+                    bytes.get(pos..pos + 2).ok_or("missing symbol address")?.try_into().unwrap();
+                for rel in relocs.entries {
+                    if rel.offset.get() as usize == relocs.base + pos {
+                        (relocs.apply)(relocs.id, rel, &mut field);
+                    }
+                }
+                let value = u16::from_le_bytes(field);
+                data.segments.push(value);
+                Ok(value)
+            }
+            Self::Write { segments, .. } => {
+                Ok(*segments.split_off_first().ok_or("missing segment")?)
+            }
+        }
+    }
+
     fn symbols(
         &mut self,
         mut data: &[u8],
+        mut relocs: Relocations,
         types: &TypeMap,
         strings: &[u8],
         scopes: &mut Vec<usize>,
@@ -335,7 +457,16 @@ impl Pass<'_> {
             }
             let (sym, rest) = data.split_at(size);
             data = rest;
+            let record = relocs.take(size);
+            record.check_header(4)?;
             let kind = read_ul16(&sym[2..]);
+            let segment = if scopes.last() != Some(&0)
+                && let Some(i) = segment_position(kind)
+            {
+                Some((i, self.segment(sym, i, record)?))
+            } else {
+                None
+            };
 
             // A scope starts with two links, Parent and End. Both are
             // byte offsets from the start of this module stream. Record
@@ -348,10 +479,10 @@ impl Pass<'_> {
                 if open == 0 {
                     continue;
                 }
-                if let Self::Write(out) = self {
+                if let Self::Write { out, .. } = self {
                     write_ul32(&mut out[open + 8..], offset(pos)?);
                 }
-            } else if scopes.last() == Some(&0) || discarded(kind, sym)? {
+            } else if scopes.last() == Some(&0) || matches!(segment, Some((_, 0 | 0xffff))) {
                 if opening {
                     scopes.push(0);
                 }
@@ -375,6 +506,13 @@ impl Pass<'_> {
             };
             if global {
                 if let Self::Measure { data, .. } = self {
+                    let start = data.global_records.len();
+                    data.global_records.resize(start + len, 0);
+                    let dst = &mut data.global_records[start..];
+                    write_symbol(kind, sym, dst, types, record, segment)?;
+                    // A global constant can itself carry relocations.
+                    // Read its value and name from the completed record.
+                    let sym = &dst[..size];
                     let name_pos = match kind {
                         S_UDT => 8,
                         S_CONSTANT => {
@@ -384,14 +522,11 @@ impl Pass<'_> {
                         _ => 14,
                     };
                     let name = string(sym, name_pos)?;
-                    let start = data.global_records.len();
                     data.globals.push(Global::Record {
                         offset: offset(start)?,
                         name_offset: name_pos as u16,
                         name_len: name.len() as u16,
                     });
-                    data.global_records.resize(start + len, 0);
-                    write_symbol(kind, sym, &mut data.global_records[start..], types)?;
                 }
                 if !matches!(kind, S_LDATA32 | S_LTHREAD32) {
                     continue;
@@ -421,9 +556,13 @@ impl Pass<'_> {
                     }
                     _ => (),
                 },
-                Self::Write(out) => {
+                Self::Write { out, statics, .. } => {
                     let buf = out.get_mut(pos..end).ok_or("module size changed during link")?;
-                    write_symbol(kind, sym, buf, types)?;
+                    if global {
+                        buf.copy_from_slice(statics.next().ok_or("missing file static")?);
+                    } else {
+                        write_symbol(kind, sym, buf, types, record, segment)?;
+                    }
                     if opening {
                         write_ul32(&mut buf[4..], offset(scopes.last().copied().unwrap_or(0))?);
                     }
@@ -440,7 +579,12 @@ impl Pass<'_> {
         Ok(pos)
     }
 
-    fn walk(&mut self, symbols: &[Vec<u8>], types: &TypeMap) -> Result<(u32, u32)> {
+    fn walk(
+        &mut self,
+        symbols: &[DebugSection],
+        types: &TypeMap,
+        relocate: &Relocate,
+    ) -> Result<(u32, u32)> {
         // A module's string and checksum tables can appear after the
         // COMDAT sections that use them. Emit the checksums last so their
         // names occupy the tail of the fixups in DBI file order.
@@ -448,24 +592,31 @@ impl Pass<'_> {
         let mut strings = &[][..];
         let mut checksums = None;
         for section in symbols {
-            if section.is_empty() {
+            if section.data.is_empty() {
                 continue;
             }
             let (magic, mut data) =
-                section.split_at_checked(4).ok_or("short CodeView signature")?;
+                section.data.split_at_checked(4).ok_or("short CodeView signature")?;
             if read_ul32(magic) != C13 {
                 continue;
             }
+            let mut relocs =
+                Relocations { id: section.id, entries: &section.relocs, base: 0, apply: relocate };
             while !data.is_empty() {
                 let (header, rest) = data.split_at_checked(8).ok_or("short subsection header")?;
                 let kind = read_ul32(header);
                 let size = read_ul32(&header[4..]) as usize;
                 let body = rest.get(..size).ok_or("subsection extends past end of section")?;
                 data = rest.get(size.next_multiple_of(4)..).unwrap_or_default();
+                // Skip the signature, any padding, and the subsection header.
+                let prefix = section.data.len() - rest.len() - relocs.base;
+                relocs.check_header(prefix)?;
+                relocs.take(prefix);
+                let range = relocs.take(size);
                 match kind {
                     STRING_TABLE => strings = body,
-                    FILE_CHECKSUMS => checksums = Some((kind, body)),
-                    SYMBOLS | LINES | INLINEE_LINES => sections.push((kind, body)),
+                    FILE_CHECKSUMS => checksums = Some((kind, body, range)),
+                    SYMBOLS | LINES | INLINEE_LINES => sections.push((kind, body, range)),
                     _ => (),
                 }
             }
@@ -476,29 +627,33 @@ impl Pass<'_> {
         {
             data.strings.bytes.reserve_exact(strings.len());
         }
-        if let Self::Write(out) = self {
+        if let Self::Write { out, .. } = self {
             write_ul32(out, C13);
         }
         let mut pos = 4;
         let mut scopes = Vec::new();
-        for &(kind, data) in &sections {
+        for &(kind, data, relocs) in &sections {
             if kind == SYMBOLS {
-                pos = self.symbols(data, types, strings, &mut scopes, pos)?;
+                pos = self.symbols(data, relocs, types, strings, &mut scopes, pos)?;
             }
         }
         let sym_bytes = offset(pos)?;
-        for (kind, data) in sections.into_iter().chain(checksums) {
+        for (kind, data, relocs) in sections.into_iter().chain(checksums) {
             if kind == SYMBOLS {
                 continue;
             }
-            if kind == LINES {
+            let segment = if kind == LINES {
                 if data.len() < 12 {
                     return Err("short lines header");
                 }
-                if matches!(read_ul16(&data[4..]), 0 | 0xffff) {
+                let value = self.segment(data, 4, relocs)?;
+                if matches!(value, 0 | 0xffff) {
                     continue;
                 }
-            }
+                Some((4, value))
+            } else {
+                None
+            };
             let len = data.len().next_multiple_of(4);
             let end = pos.checked_add(8 + len).ok_or("module stream too large")?;
             match self {
@@ -507,15 +662,17 @@ impl Pass<'_> {
                         plan.checksums(data, strings, *root, pos + 8)?;
                     }
                 }
-                Self::Write(out) => {
+                Self::Write { out, .. } => {
                     let buf = out.get_mut(pos..end).ok_or("module size changed during link")?;
                     write_ul32(buf, kind);
                     write_ul32(&mut buf[4..], offset(data.len())?);
-                    buf[8..8 + data.len()].copy_from_slice(data);
-                    buf[8 + data.len()..].fill(0);
+                    let (body, padding) = buf[8..].split_at_mut(data.len());
+                    body.copy_from_slice(data);
+                    relocs.write(body, segment);
+                    padding.fill(0);
                     match kind {
-                        LINES => check_lines(data)?,
-                        INLINEE_LINES => remap_inlinees(&mut buf[8..8 + data.len()], types)?,
+                        LINES => check_lines(body)?,
+                        INLINEE_LINES => remap_inlinees(body, types)?,
                         _ => (),
                     }
                 }
@@ -523,7 +680,7 @@ impl Pass<'_> {
             pos = end;
         }
         let c13_bytes = offset(pos)? - sym_bytes;
-        if let Self::Write(out) = self {
+        if let Self::Write { out, .. } = self {
             // Length of the global references substream.
             write_ul32(out.get_mut(pos..pos + 4).ok_or("module size changed during link")?, 0);
         }
@@ -579,9 +736,23 @@ mod tests {
     use super::super::WriteBytes;
     use super::*;
 
+    fn sections(input: &[Vec<u8>]) -> Vec<DebugSection<'_>> {
+        let id = SectionId::new(crate::input_files::FileId(0), 0);
+        input.iter().map(|s| DebugSection::new(id, s, &[])).collect()
+    }
+
+    fn plan(
+        input: &[Vec<u8>],
+        module: u16,
+        types: &TypeMap,
+        root: Option<&Path>,
+    ) -> Result<ModuleData> {
+        super::plan(&sections(input), module, types, root, &|_, _, _| unreachable!())
+    }
+
     fn emit(plan: &ModuleData, input: &[Vec<u8>]) -> Result<Vec<u8>> {
         let mut stream = vec![0xcc; plan.size()];
-        plan.write(input, &TypeMap::default(), &mut stream)?;
+        plan.write(&sections(input), &TypeMap::default(), &mut stream, &|_, _, _| unreachable!())?;
         Ok(stream)
     }
 
@@ -767,5 +938,88 @@ mod tests {
             let input = [section];
             assert!(plan(&input, 1, &types, None).and_then(|p| emit(&p, &input)).is_err());
         }
+    }
+
+    #[test]
+    fn global_constant_relocations() {
+        use crate::coff::{IMAGE_REL_AMD64_SECTION, U16, U32};
+        let mut sym = Vec::new();
+        sym.u16(10);
+        sym.u16(S_CONSTANT);
+        sym.u32(0x74);
+        sym.u16(3);
+        sym.cstring(b"x");
+        let bytes = section(SYMBOLS, &sym);
+        let id = SectionId::new(crate::input_files::FileId(0), 0);
+        let types = TypeMap::default();
+        let build = |pos| {
+            let relocs = [Reloc {
+                offset: U32::new(pos),
+                ty: U16::new(IMAGE_REL_AMD64_SECTION),
+                ..Default::default()
+            }];
+            let sections = [DebugSection::new(id, &bytes, &relocs)];
+            super::plan(&sections, 1, &types, None, &|_, _, dst| {
+                write_ul16(dst, read_ul16(dst) + 2)
+            })
+        };
+
+        // The only record moves to the GSI, so no module stream will
+        // be written. Its value must be final before deduplication.
+        let plan = build(20).unwrap();
+        assert_eq!(read_ul16(&plan.global_records[8..]), 5);
+        assert_eq!(plan.globals().next().unwrap().0, b"x");
+        for pos in [0, 4, 8, 12, 14] {
+            assert!(build(pos).is_err());
+        }
+    }
+
+    #[test]
+    fn relocations_follow_kept_records_only_once() {
+        use crate::coff::{IMAGE_REL_AMD64_SECREL, IMAGE_REL_AMD64_SECTION, U16, U32};
+        let mut syms = Vec::new();
+        for (kind, addend) in [(S_GDATA32, 0), (S_LDATA32, 1), (S_LTHREAD32, 0xfffe)] {
+            syms.u16(14);
+            syms.u16(kind);
+            syms.u32(0x74);
+            syms.u32(4);
+            syms.u16(addend);
+            syms.cstring(b"x");
+        }
+        let mut bytes = section(SYMBOLS, &syms);
+        bytes.extend_from_slice(&section(LINES, &[0; 12])[4..]);
+
+        // The line record follows the three data records. Reverse the
+        // relocation table to exercise producers that don't sort it.
+        let relocs = [72, 68, 56, 52, 40, 36, 24, 20].map(|pos| {
+            let ty = if pos % 8 == 0 { IMAGE_REL_AMD64_SECTION } else { IMAGE_REL_AMD64_SECREL };
+            Reloc { offset: U32::new(pos), ty: U16::new(ty), ..Default::default() }
+        });
+        let id = SectionId::new(crate::input_files::FileId(0), 0);
+        let input = [DebugSection::new(id, &bytes, &relocs)];
+        let calls = std::sync::Mutex::new(Vec::new());
+        let relocate = |_, rel: &Reloc, dst: &mut [u8]| {
+            calls.lock().unwrap().push(rel.offset.get());
+            if rel.ty.get() == IMAGE_REL_AMD64_SECTION {
+                write_ul16(dst, read_ul16(dst) + 1);
+            } else {
+                write_ul32(dst, read_ul32(dst) + 8);
+            }
+        };
+        let types = TypeMap::default();
+        let plan = super::plan(&input, 1, &types, None, &relocate).unwrap();
+        let mut out = vec![0; plan.size()];
+        plan.write(&input, &types, &mut out, &relocate).unwrap();
+
+        // The third segment becomes 0xffff, so its SECREL is unused.
+        // The second record appears in both streams but is relocated once.
+        let mut calls = calls.into_inner().unwrap();
+        calls.sort_unstable();
+        assert_eq!(calls, [20, 24, 36, 40, 56, 68, 72]);
+        assert_eq!(&out[4..20], &plan.global_records[16..32]);
+        assert_eq!(read_ul32(&out[12..]), 12);
+        assert_eq!(read_ul16(&out[16..]), 2);
+        assert_eq!(read_ul32(&out[28..]), 8);
+        assert_eq!(read_ul16(&out[32..]), 1);
     }
 }

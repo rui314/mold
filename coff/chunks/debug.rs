@@ -5,10 +5,10 @@ use mold_common::endian::write_ul32;
 use mold_common::output_file::OutputFile;
 use rayon::prelude::*;
 
-use crate::arch::Target;
+use crate::arch::{Address, Target};
 use crate::chunks::output_section::{ChunkId, Layout, Location};
 use crate::cmdline::Args;
-use crate::coff::{FileRecord, SectionHeader};
+use crate::coff::{FileRecord, Reloc, SectionHeader};
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::SectionId;
@@ -57,14 +57,13 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
 
 // A PDB module represents an object file, including a member extracted
 // from a library. Most of its metadata can be read directly from the
-// object. The .debug$S sections contain addresses needing relocation.
-// Keep their section IDs here so we can relocate them one object at a time.
-fn module(id: FileId, file: &InputFile) -> Option<(Module<'static>, Vec<SectionId>)> {
-    let mut symbols = Vec::new();
+// object. Keep .debug$S in the input mapping until we write the PDB.
+fn module(id: FileId, file: &InputFile) -> Option<Module<'static>> {
     let mut module = Module {
         name: file.input.name,
         archive: file.input.archive,
         types: None,
+        symbols: Vec::new(),
         contributions: Vec::new(),
     };
     for (i, sec) in file.sections.iter().enumerate() {
@@ -72,7 +71,11 @@ fn module(id: FileId, file: &InputFile) -> Option<(Module<'static>, Vec<SectionI
             continue;
         }
         if sec.name == b".debug$S" {
-            symbols.push(SectionId::new(id, i));
+            module.symbols.push(pdb::DebugSection::new(
+                SectionId::new(id, i),
+                sec.data,
+                sec.relocs,
+            ));
         } else if matches!(sec.name, b".debug$T" | b".debug$P") {
             module.types = Some(sec.data);
         } else if sec.is_output()
@@ -92,10 +95,10 @@ fn module(id: FileId, file: &InputFile) -> Option<(Module<'static>, Vec<SectionI
     // only symbol references, e.g. rustc's symbols.o. Recording its
     // random path would change the PDB and its GUID on every build.
     // Keep type-only objects, including precompiled headers.
-    if module.contributions.is_empty() && module.types.is_none() && symbols.is_empty() {
+    if module.contributions.is_empty() && module.types.is_none() && module.symbols.is_empty() {
         return None;
     }
-    Some((module, symbols))
+    Some(module)
 }
 
 pub fn write_pdb<E: Target>(
@@ -129,23 +132,13 @@ pub fn write_pdb<E: Target>(
             Some(Public { name: sym.name, section: addr.section, offset: addr.offset, function })
         })
         .collect();
-    let (modules, symbols): (Vec<_>, Vec<_>) =
-        ctx.par_objects().filter_map(|(id, file)| module(id, file)).unzip();
+    let modules = ctx.par_objects().filter_map(|(id, file)| module(id, file)).collect();
     drop(inputs);
 
-    // The module number is its index among live objects. It differs from
-    // a FileId because dead files, import records and empty objects
-    // have been skipped.
-    let read_symbols = |i: usize| {
-        symbols[i]
-            .iter()
-            .map(|&id| {
-                let sec = ctx.section(id);
-                let mut data = sec.data.to_vec();
-                sec.apply_relocations(ctx, id.file, &mut data);
-                data
-            })
-            .collect()
+    let relocate = |id: SectionId, rel: &Reloc, dst: &mut [u8]| {
+        if rel.ty.get() != 0 {
+            ctx.section(id).apply_relocation(ctx, id.file, Address::default(), rel, dst);
+        }
     };
     let input = pdb::Input {
         machine: E::MACHINE,
@@ -156,7 +149,7 @@ pub fn write_pdb<E: Target>(
         publics,
         modules,
     };
-    let pdb = pdb::build(path, input, read_symbols, &timer)
+    let pdb = pdb::build(path, input, &relocate, &timer)
         .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
     drop(timer);
 
