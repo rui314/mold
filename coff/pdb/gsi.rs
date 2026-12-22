@@ -31,16 +31,14 @@ impl<'a> Entry<'a> {
     // A reader may stop searching a bucket early. In particular,
     // shorter names must precede longer ones regardless of spelling.
     fn compare(&self, rhs: &Self) -> Ordering {
-        self.bucket
-            .cmp(&rhs.bucket)
-            .then_with(|| self.name.len().cmp(&rhs.name.len()))
-            .then_with(|| {
+        self.bucket.cmp(&rhs.bucket).then_with(|| self.name.len().cmp(&rhs.name.len())).then_with(
+            || {
                 self.name
                     .iter()
                     .map(u8::to_ascii_lowercase)
                     .cmp(rhs.name.iter().map(u8::to_ascii_lowercase))
-            })
-            .then_with(|| self.offset.cmp(&rhs.offset))
+            },
+        )
     }
 }
 
@@ -55,7 +53,11 @@ const BITMAP_SIZE: usize = (BUCKETS / 32 + 1) * 4; // includes a sentinel bucket
 
 impl Gsi {
     fn new(mut entries: Vec<Entry<'_>>) -> Self {
-        entries.par_sort_unstable_by(Entry::compare);
+        entries.par_sort_unstable_by(|a, b| a.compare(b).then(a.offset.cmp(&b.offset)));
+        Self::from_sorted(entries)
+    }
+
+    fn from_sorted(entries: Vec<Entry<'_>>) -> Self {
         let mut offsets = Vec::with_capacity(entries.len());
         let mut buckets = Vec::new();
         let mut previous = None;
@@ -147,9 +149,7 @@ impl Public<'_> {
 }
 
 // The public records form the prefix of the shared symbol stream.
-// Assign their offsets now so the name and address indices can proceed
-// in parallel with type merging. Allocate the stream only once we know
-// the sizes of both the public and global records.
+// Their offsets are known before the global records are collected.
 pub(super) struct Publics<'a> {
     symbols: Vec<Public<'a>>,
     batches: Vec<u64>,
@@ -172,9 +172,11 @@ impl Publics<'_> {
 }
 
 pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Psi, Publics<'_>), String> {
-    syms.par_sort_unstable_by_key(|s| (s.name, s.section, s.offset, s.function));
+    // Put S_PUB32 records in address order so their stream offsets
+    // already form the address map. Only aliases and ICF need a name
+    // comparison to break ties. Name lookup uses the separate hash index.
+    syms.par_sort_unstable_by_key(|s| (s.section, s.offset, s.name, s.function));
 
-    // Assign record offsets in lexical order.
     let mut offsets = Vec::with_capacity(syms.len());
     let mut total = 0u32;
     for s in &syms {
@@ -182,27 +184,18 @@ pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Psi, Publics<'_>), S
         total = total.checked_add(s.size() as u32).ok_or("public symbol stream exceeds 4 GiB")?;
     }
 
-    let by_name = || {
-        let entries = syms
-            .par_iter()
-            .zip(&offsets)
-            .map(|(s, &offset)| Entry::new(s.short_name(), offset))
-            .collect();
-        Gsi::new(entries)
-    };
-    let by_address = || {
-        // Record offsets break ties by name for aliases and ICF.
-        let mut addresses: Vec<_> = syms
-            .par_iter()
-            .zip(&offsets)
-            .map(|(s, &offset)| (s.section, s.offset, offset))
-            .collect();
-        addresses.par_sort_unstable();
-        addresses.into_iter().map(|(_, _, offset)| offset).collect()
-    };
-    let (hash, addresses) = rayon::join(by_name, by_address);
-    let psi = Psi { hash, addresses };
+    let mut entries: Vec<_> = syms
+        .par_iter()
+        .zip(&offsets)
+        .map(|(s, &offset)| Entry::new(s.short_name(), offset))
+        .collect();
+    // A case-insensitive lookup can match several distinct symbols.
+    // Preserve lexical order among those names regardless of address.
+    entries.par_sort_unstable_by(|a, b| {
+        a.compare(b).then_with(|| a.name.cmp(b.name)).then(a.offset.cmp(&b.offset))
+    });
     let batches = offsets.iter().step_by(BATCH).map(|&x| u64::from(x)).collect();
+    let psi = Psi { hash: Gsi::from_sorted(entries), addresses: offsets };
     Ok((psi, Publics { symbols: syms, batches, size: total }))
 }
 
@@ -314,6 +307,17 @@ mod tests {
     }
 
     #[test]
+    fn case_variants_in_address_order() {
+        let syms = vec![
+            Public { name: b"a", section: 1, offset: 0, function: true },
+            Public { name: b"A", section: 1, offset: 4, function: true },
+        ];
+        let (plan, _) = publics(syms).unwrap();
+        assert_eq!(plan.addresses, [0, 16]);
+        assert_eq!(plan.hash.offsets, [16, 0]);
+    }
+
+    #[test]
     fn alias_address_order() {
         let syms = vec![
             Public { name: b"c", section: 1, offset: 4, function: true },
@@ -328,8 +332,11 @@ mod tests {
         let indices = &psi[28 + read_ul32(&psi) as usize..];
         assert_eq!(
             indices.as_chunks::<4>().0.iter().map(|s| read_ul32(s)).collect::<Vec<_>>(),
-            [16, 32, 0]
+            [0, 16, 32]
         );
+        let mut data = vec![0; records.size()];
+        records.write(&[], &mut data);
+        assert_eq!([data[14], data[30], data[46]], *b"bca");
     }
 
     #[test]
