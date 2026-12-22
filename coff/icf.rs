@@ -52,16 +52,13 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     if matches!(name, b".CRT" | b".tls" | b".ctors" | b".dtors") {
         return false;
     }
-    // /section applies to the output name after /merge. The last
-    // directive for a given output section wins.
+    // /section applies to the output name after /merge.
     let overrides = &ctx.args.directives.section_flags;
-    if !overrides.is_empty() {
-        let dest = output_name(&ctx.args, name);
-        if let Some((_, flags)) = overrides.iter().rev().find(|(s, _)| s.as_bytes() == dest)
-            && flags & IMAGE_SCN_MEM_WRITE != 0
-        {
-            return false;
-        }
+    if !overrides.is_empty()
+        && let Some(flags) = overrides.get(output_name(&ctx.args, name))
+        && flags & IMAGE_SCN_MEM_WRITE != 0
+    {
+        return false;
     }
 
     // /opt:icf permits folding even address-taken functions, unwind
@@ -497,8 +494,8 @@ mod tests {
         let exported = ctx.symbols.intern(b"exported");
         ctx.symbols[exported].origin = Origin::Section(first(3), 0);
         ctx.roots.push(exported);
-        ctx.args.directives.merges.push((".text".into(), ".custom".into()));
-        ctx.args.directives.section_flags.push((".custom".into(), IMAGE_SCN_MEM_WRITE));
+        ctx.args.directives.merges.insert(".text".into(), ".custom".into());
+        ctx.args.directives.section_flags.insert(".custom".into(), IMAGE_SCN_MEM_WRITE);
         fold_identical_sections(&ctx);
         assert_eq!(ctx.section(first(1)).replacement(), Some(first(0)));
         for i in 2..10 {

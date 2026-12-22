@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
-use hashbrown::HashSet;
+use hashbrown::{HashMap, HashSet};
 use mold_common::bytes::{display, os_str, split_once};
 use mold_common::perf::Counter;
 use mold_common::{error, fatal, out, warn};
@@ -102,8 +102,8 @@ pub struct Directives {
     pub alternate_names: Vec<(String, String)>,
     pub fail_if_mismatch: Vec<(String, String)>,
     pub exports: Vec<Export>,
-    pub merges: Vec<(String, String)>,
-    pub section_flags: Vec<(String, u32)>,
+    pub merges: HashMap<Vec<u8>, Vec<u8>>,
+    pub section_flags: HashMap<Vec<u8>, u32>,
     pub entry: Option<String>,
     /// Some(None) is an explicit /subsystem:default. It can cancel
     /// a subsystem specified by the command line or an earlier object.
@@ -430,9 +430,12 @@ impl Directives {
                         return Err(format!("cannot merge {s} with any section"));
                     }
                 }
-                self.merges.push((from, to));
+                self.merges.entry(from.into_bytes()).or_insert(to.into_bytes());
             }
-            "section" => self.section_flags.push(section(required(value)?)?),
+            "section" => {
+                let (name, flags) = section(required(value)?)?;
+                self.section_flags.insert(name.into_bytes(), flags);
+            }
             "entry" => self.entry = Some(required(value)?.into()),
             "subsystem" => self.parse_subsystem(required(value)?)?,
             "stack" => self.stack = Some(sizes(required(value)?)?),
@@ -1143,7 +1146,7 @@ mod tests {
         let data = br#" /DEFAULTLIB:"My CRT.lib" /DisallowLib:other
             -alternatename:weak=Strong /INCLUDE:Force /failifmismatch:"RuntimeLibrary=MD"
             /EXPORT:Alias=KERNEL32.Sleep,@7,NONAME /export:Value,DATA,PRIVATE
-            /merge:.CRT=.rdata /section:.custom,er
+            /merge:.CRT=.rdata /merge:.CRT=.other /section:.custom,w /section:.custom,er
             /manifestdependency:"type='win32' name='myAssembly'""#;
         let (d, errors) = parse_directives(data, "input.obj", &mut HashSet::new()).unwrap();
         assert!(errors.is_empty());
@@ -1157,10 +1160,10 @@ mod tests {
         assert_eq!(d.exports[0].ordinal, Some(7));
         assert!(d.exports[0].noname);
         assert!(d.exports[1].data && d.exports[1].private);
-        assert_eq!(d.merges, [(".CRT".into(), ".rdata".into())]);
+        assert_eq!(d.merges[b".CRT".as_slice()], b".rdata");
         assert_eq!(
-            d.section_flags,
-            [(".custom".into(), IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ)]
+            d.section_flags[b".custom".as_slice()],
+            IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
         );
         assert_eq!(d.manifest_dependencies, ["type='win32' name='myAssembly'"]);
     }

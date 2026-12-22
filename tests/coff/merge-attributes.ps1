@@ -39,3 +39,12 @@ New-TestExe @objects '/section:.middle,RW'
 Test-ExitCode 1
 New-TestExe @objects /merge:.middle=.text
 Test-ExitCode 2
+
+# Directives in objects follow the command line. The first /merge
+# selects the destination and the last /section sets its permissions.
+@'
+#pragma comment(linker, "/merge:.alpha=.other")
+#pragma comment(linker, "/section:.middle,R")
+'@ | New-TestObject overrides.c /Zl
+New-TestExe @objects '/section:.middle,RW' overrides.obj
+Test-ExitCode 0

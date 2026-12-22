@@ -399,7 +399,11 @@ fn add_directives(args: &mut Args, d: Directives) {
     dest.alternate_names.extend(d.alternate_names);
     dest.fail_if_mismatch.extend(d.fail_if_mismatch);
     dest.exports.extend(d.exports);
-    dest.merges.extend(d.merges);
+    // Many objects can contain the same directive. Keep the first
+    // /merge and the last /section for each name, as on the command line.
+    for (src, dest_name) in d.merges {
+        dest.merges.entry(src).or_insert(dest_name);
+    }
     dest.section_flags.extend(d.section_flags);
     dest.manifest_dependencies.extend(d.manifest_dependencies);
     args.entry = args.entry.take().or(d.entry);

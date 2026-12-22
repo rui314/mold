@@ -105,14 +105,12 @@ pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
     // Implicit merges may occur at several points along the chain.
     let mut remaining = args.directives.merges.len();
     loop {
-        if let Some((_, dest)) =
-            args.directives.merges.iter().find(|(src, _)| src.as_bytes() == name)
-        {
+        if let Some(dest) = args.directives.merges.get(name) {
             if remaining == 0 {
                 fatal!("cycle in /merge directives for {}", display(original));
             }
             remaining -= 1;
-            name = dest.as_bytes();
+            name = dest;
             continue;
         }
         name = match name {
@@ -165,10 +163,8 @@ impl OutputSection {
         } else if flags & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
             flags &= !IMAGE_SCN_CNT_UNINITIALIZED_DATA;
         }
-        for (name, attrs) in &args.directives.section_flags {
-            if name.as_bytes() == self.name {
-                flags = (flags & CONTENTS) | attrs;
-            }
+        if let Some(attrs) = args.directives.section_flags.get(&self.name) {
+            flags = (flags & CONTENTS) | attrs;
         }
         self.hdr.characteristics.set(flags);
 
@@ -509,7 +505,7 @@ mod tests {
     #[test]
     fn merge_chain_with_implicit_edges() {
         let mut args = Args::default();
-        args.directives.merges.push((".rdata".into(), ".bss".into()));
+        args.directives.merges.insert(".rdata".into(), ".bss".into());
         assert_eq!(output_name(&args, b".xdata"), b".data");
     }
 
@@ -542,7 +538,7 @@ mod tests {
         let input =
             Input { name: b"test.obj", archive: None, data: mold_common::mem::leak_bytes(buf) };
         let mut args = Args { section_align: 4096, file_align: 512, icf: true, ..Args::default() };
-        args.directives.merges.push((".pdata".into(), ".rdata".into()));
+        args.directives.merges.insert(".pdata".into(), ".rdata".into());
         let mut ctx = Context::<X86_64>::new(args);
         let n = 129;
         for i in 0..=n {
