@@ -253,18 +253,13 @@ where
     }
 
     // All output indices use input order, independent of worker count.
-    let (dbi, gsi) = rayon::join(
-        || {
-            let _t = timer.child("pdb_dbi");
-            dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data)
-        },
-        || {
-            let _t = timer.child("pdb_globals");
-            gsi::globals(&data, publics)
-        },
-    );
-    let dbi = dbi?;
-    let (gsi, records) = gsi?;
+    let t = timer.child("pdb_dbi");
+    let dbi = dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data)?;
+    drop(t);
+
+    let t = timer.child("pdb_globals");
+    let (gsi, records) = gsi::globals(&data, publics)?;
+    drop(t);
 
     let _t = timer.child("pdb_names");
     let names = names::build(count, &mut data, pdb.natvis)?;
