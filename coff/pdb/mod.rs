@@ -21,8 +21,7 @@
 //! The compiler uses type indices local to each object. Before copying a
 //! symbol we have to translate its indices into the PDB's shared type (TPI)
 //! and item ID (IPI) streams. This is why type merging precedes processing
-//! the module streams. The PE addresses of the public symbols are already
-//! known, so we build the public index in parallel with type merging.
+//! the module streams. Public symbols use addresses assigned by PE layout.
 //!
 //! Each worker can process a module independently once its type map is
 //! ready. We assign all externally visible numbers and offsets in input
@@ -223,17 +222,10 @@ where
         return Err("too many sections or modules in PDB".into());
     }
 
-    // Public symbols are independent of all the CodeView data. Module
-    // debug records, on the other hand, need the merged type indices.
-    let (types, publics) = rayon::join(
-        || types::merge(&pdb.modules, path, &timer.child("pdb_types")),
-        || {
-            let _t = timer.child("pdb_publics");
-            gsi::publics(pdb.publics)
-        },
-    );
-    let (types, maps) = types?;
-    let (psi, publics) = publics?;
+    let (types, maps) = types::merge(&pdb.modules, path, &timer.child("pdb_types"))?;
+    let t = timer.child("pdb_publics");
+    let (psi, publics) = gsi::publics(pdb.publics)?;
+    drop(t);
 
     let cwd = std::env::current_dir().ok();
     let root = pdb.source_path.or(cwd.as_deref());
