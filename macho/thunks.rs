@@ -345,9 +345,6 @@ fn create_thunks<E: Target>(ctx: &mut Context<E>, reach: &mut Reach) {
         }
     }
 
-    // Entry order only matters when assigning addresses. Sort the
-    // symbols of all thunks in parallel for deterministic output.
-    thunks.par_iter_mut().for_each(|t| t.syms.sort_unstable());
     let osec = &mut ctx.output_sections[id.index()];
     osec.hdr.size = offset;
     osec.thunks = thunks;
@@ -382,40 +379,34 @@ fn batches_left<E: Target>(ctx: &Context<E>, members: &[InputSectionId], b: usiz
 /// may be out of reach and that no thunk still within reach covers (a
 /// symbol claims its entry with mark()). A thunk entry jumps to its
 /// symbol, so a branch with an addend never gets one; applying it
-/// reports it if it is out of reach. mold scans each batch's members
-/// with par_iter and dedups with the symbol's atomic mark the same way.
+/// reports it if it is out of reach.
 fn scan_batch<E: Target>(
     ctx: &Context<E>,
     batch: &[InputSectionId],
     reach: &Reach,
 ) -> Vec<SymbolId> {
-    // Each batch has its own parallel scan. Avoid splitting it into
-    // many tiny jobs on machines with a large number of workers.
-    batch
+    // Collect candidates in branch order. Earlier thunks have already
+    // marked the targets they cover. Deduplicate this batch after the
+    // scan, so the first branch wins regardless of which worker saw it.
+    let mut syms: Vec<_> = batch
         .par_iter()
         .with_min_len(128)
-        .fold(Vec::new, |mut syms, &id| {
+        .flat_map_iter(|&id| {
             let isec = &ctx.isecs[id];
             let file = &ctx.objs[isec.file as usize];
             let offset = isec.offset() as u64;
-            for rel in isec.rels(file) {
+            isec.rels(file).iter().filter_map(move |rel| {
                 if !rel.is_func_call::<E>() || rel.addend != 0 {
-                    continue;
+                    return None;
                 }
-                let Some(sym) = rel.sym(file) else {
-                    continue;
-                };
+                let sym = rel.sym(file)?;
                 let p = offset + rel.offset as u64;
-                if requires_thunk(ctx, reach, p, sym) && ctx.symbols[sym].mark() {
-                    syms.push(sym);
-                }
-            }
-            syms
+                (!ctx.symbols[sym].is_marked() && requires_thunk(ctx, reach, p, sym)).then_some(sym)
+            })
         })
-        .reduce(Vec::new, |mut syms, mut other| {
-            syms.append(&mut other);
-            syms
-        })
+        .collect();
+    syms.retain(|&id| ctx.symbols[id].mark());
+    syms
 }
 
 /// Whether a branch at offset `p` of the section being laid out may not

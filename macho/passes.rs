@@ -36,7 +36,7 @@ use crate::input_sections::{
 };
 use crate::macho::*;
 use crate::mapped_file::MappedFile;
-use crate::symbol::{NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId};
+use crate::symbol::{NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId, symbols_in_file_order};
 use crate::symbol_moves::{Move, MoveOption};
 
 /// Adds the object that owns what the linker synthesizes: the
@@ -2626,57 +2626,8 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
     // reverse.
     mold_common::error::checkpoint();
 
-    // Create the stubs and GOT slots in the order of the files that own
-    // the symbols: each live object's, in its symbol table's order. A
-    // symbol can appear more than once; its flags are gone after the
-    // first.
-    let objs: Vec<Vec<SymbolId>> = {
-        let ctx_ref: &Context<E> = ctx;
-        ctx_ref
-            .objs
-            .par_iter()
-            .enumerate()
-            .filter(|(_, file)| file.is_reachable)
-            .map(|(i, file)| {
-                let id = FileId::Obj(i as u32);
-                file.symbols
-                    .iter()
-                    .copied()
-                    .filter(|&s| {
-                        let sym = &ctx_ref.symbols[s];
-                        sym.file() == Some(id) && sym.flags() != 0
-                    })
-                    .collect()
-            })
-            .collect()
-    };
-    let mut syms: Vec<SymbolId> = objs.into_iter().flatten().collect();
-
-    // Then the rest: the symbols the linker made, which no object
-    // lists, then the dylibs', dylib by dylib, and last those dyld looks
-    // up in whatever image has them. Each file's go by name, the order
-    // in which a dylib lists its exports (its export trie or .tbd).
-    let mut rest: Vec<SymbolId> = {
-        let ctx_ref: &Context<E> = ctx;
-        let listed: hashbrown::HashSet<SymbolId> = syms.iter().copied().collect();
-        (0..ctx_ref.symbols.syms.len() as SymbolId)
-            .into_par_iter()
-            .filter(|&id| ctx_ref.symbols[id].flags() != 0 && !listed.contains(&id))
-            .collect()
-    };
-    let num_objs = ctx.objs.len();
-    rest.sort_by_key(|&id| {
-        let sym = &ctx.symbols[id];
-        let file = match sym.file() {
-            Some(FileId::Obj(i)) => i as usize,
-            Some(FileId::Dylib(d)) if d != u32::MAX => num_objs + d as usize,
-            _ => usize::MAX,
-        };
-        (file, sym.name())
-    });
-    syms.extend(rest);
-
-    for id in syms {
+    // Create stubs and GOT slots in the order of their definitions.
+    for id in symbols_in_file_order(ctx, |id| ctx.symbols[id].flags() != 0) {
         let flags = ctx.symbols[id].flags();
         if flags & NEEDS_GOT != 0 {
             chunks::got::add_got_symbol(ctx, id);
@@ -4812,6 +4763,9 @@ fn claim_boundary_symbols<E: Target>(ctx: &mut Context<E>, internal: u32) {
         sym.layout_sect = 1;
         ctx.boundary_syms.push((id as u32, is_start, seg, sect));
     }
+    // Empty sections with equal rank keep their creation order. Create
+    // them by boundary name just as add_boundary_segments does.
+    ctx.boundary_syms.sort_unstable_by_key(|&(id, ..)| ctx.symbols[id].name());
 }
 
 /// Fills in the boundary symbols' addresses and returns whether an

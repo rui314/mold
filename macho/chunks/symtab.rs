@@ -701,12 +701,14 @@ pub const STAB_END: MachSym =
 /// stubs. -x drops them all, the demoted private externals too, as ld64
 /// lists no local symbol under it. (ld-prime lists them by address, the
 /// names at one address by rank, a subsection's own name last.)
-fn plan_local_symbols<E: Target>(ctx: &Context<E>, pexts: &[usize]) -> Vec<NamedEntry> {
+fn plan_local_symbols<E: Target>(ctx: &Context<E>, classes: &[SymbolClass]) -> Vec<NamedEntry> {
     if ctx.args.strip_locals {
         return Vec::new();
     }
     let per_obj: Vec<Vec<LocalSymbol>> =
         ctx.objs.par_iter().enumerate().map(|(i, obj)| obj.populate_symtab(ctx, i)).collect();
+    let pexts =
+        crate::symbol::symbols_in_file_order(ctx, |id| classes[id as usize] == SymbolClass::Pext);
     let synthetic = linker_locals(ctx);
     let nlocals = per_obj.iter().map(Vec::len).sum::<usize>();
     let mut ents = Vec::with_capacity(nlocals + pexts.len() + synthetic.len());
@@ -714,9 +716,9 @@ fn plan_local_symbols<E: Target>(ctx: &Context<E>, pexts: &[usize]) -> Vec<Named
 
     // Private external symbols resolve globally but appear as locals
     // (with N_PEXT still set) in the output.
-    ents.par_extend(pexts.par_iter().map(|&i| {
-        let sym = &ctx.symbols[i];
-        let id = Some(i as SymbolId);
+    ents.par_extend(pexts.par_iter().map(|&id| {
+        let sym = &ctx.symbols[id];
+        let id = Some(id);
         let (ent, id) = match (sym.file(), sym.input_section()) {
             (_, Some(isec)) => {
                 let isec = &ctx.isecs[ctx.isecs.resolve(isec as usize)];
@@ -832,10 +834,8 @@ pub fn create_output_symtab<E: Target>(
     drop(t);
 
     // Local symbols, then the debugger's notes: N_AST paths and stabs.
-    let pexts: Vec<usize> =
-        (0..classes.len()).into_par_iter().filter(|&i| classes[i] == SymbolClass::Pext).collect();
     let t = ctx.timer("symtab-locals");
-    let locals = plan_local_symbols(ctx, &pexts);
+    let locals = plan_local_symbols(ctx, &classes);
     drop(t);
 
     // Debug stabs (see plan_stabs).

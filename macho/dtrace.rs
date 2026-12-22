@@ -161,13 +161,10 @@ pub fn create_dof_sections<E: Target>(ctx: &mut Context<E>) {
 /// The undefined symbols with the DTrace prefix that live objects refer
 /// to; most links have none.
 fn dtrace_symbols<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
-    (0..ctx.symbols.syms.len() as SymbolId)
-        .into_par_iter()
-        .filter(|&id| {
-            let sym = &ctx.symbols[id];
-            sym.is_used() && !sym.is_defined() && is_dtrace_symbol(sym.name())
-        })
-        .collect()
+    crate::symbol::references_in_order(ctx, |id| {
+        let sym = &ctx.symbols[id];
+        sym.is_used() && !sym.is_defined() && is_dtrace_symbol(sym.name())
+    })
 }
 
 /// The probe sites: by file in input order, by section and address in a

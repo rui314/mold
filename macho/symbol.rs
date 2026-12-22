@@ -80,11 +80,8 @@ pub struct Symbol {
     /// The NEEDS_* flags scan_relocations sets, in parallel, and then
     /// turns into stubs and GOT slots - mold's flags.
     flags: std::sync::atomic::AtomicU8,
-    /// The boolean attributes, packed into one atomic word as mold
-    /// keeps its Symbol bits: the eight is_* bits, read with plain
-    /// loads and written through &mut without an atomic operation, plus
-    /// the MARK bit that parallel passes set with a compare-and-swap
-    /// (thunk creation dedups its entries that way, in the scan itself).
+    /// The mark used for thunk targets shares this word with the
+    /// symbol attributes updated during parallel resolution.
     bits: std::sync::atomic::AtomicU16,
     pub common_p2align: u8,
     /// Output section number for a layout symbol or its alias, which
@@ -288,8 +285,7 @@ impl Symbol {
         }
     }
 
-    /// Atomically sets the transient mark; true if it was clear (the
-    /// caller won the race to claim this symbol).
+    /// Returns true when this symbol first claims a thunk entry.
     #[inline]
     pub fn mark(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -814,6 +810,86 @@ impl Default for SymbolAux {
             thunk_addrs: Vec::new(),
         }
     }
+}
+
+/// List each selected symbol once, in the order of its defining file
+/// and its position in that file's symbol table. An earlier reference
+/// in another file doesn't affect the order of the definitions.
+pub(crate) fn symbols_in_file_order<E: Target>(
+    ctx: &Context<E>,
+    select: impl Fn(SymbolId) -> bool + Sync,
+) -> Vec<SymbolId> {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    let wanted: Vec<_> = (0..ctx.symbols.syms.len() as SymbolId)
+        .into_par_iter()
+        .map(|id| AtomicBool::new(select(id)))
+        .collect();
+    let mut ids: Vec<_> = ctx
+        .objs
+        .par_iter()
+        .enumerate()
+        .filter(|(_, obj)| obj.is_reachable)
+        .flat_map_iter(|(i, obj)| {
+            let owner = Some(FileId::Obj(i as u32));
+            let wanted = &wanted;
+            obj.symbols.iter().copied().filter(move |&id| {
+                let slot = &wanted[id as usize];
+                if !slot.load(Relaxed) || ctx.symbols[id].file() != owner {
+                    return false;
+                }
+                // Only the defining file clears the flag. A symbol can
+                // occur more than once in that file.
+                slot.store(false, Relaxed);
+                true
+            })
+        })
+        .collect();
+
+    // Linker-defined names and aliases without a symbol table entry,
+    // then dylib exports by library, then dynamic lookups. Order the
+    // names in each group as in a dylib's export table.
+    let mut rest: Vec<_> = wanted
+        .into_par_iter()
+        .enumerate()
+        .filter_map(|(i, w)| w.into_inner().then_some(i as SymbolId))
+        .collect();
+    rest.par_sort_unstable_by_key(|&id| {
+        let sym = &ctx.symbols[id];
+        let file = match sym.file() {
+            Some(FileId::Obj(i)) => i as usize,
+            Some(FileId::Dylib(d)) if d != u32::MAX => ctx.objs.len() + d as usize,
+            _ => usize::MAX,
+        };
+        (file, sym.name())
+    });
+    ids.extend(rest);
+    ids
+}
+
+/// An undefined symbol has no defining file. Use its first reference
+/// in a live object, then any command-line or alias targets by name.
+pub(crate) fn references_in_order<E: Target>(
+    ctx: &Context<E>,
+    select: impl Fn(SymbolId) -> bool + Sync,
+) -> Vec<SymbolId> {
+    let mut wanted: Vec<_> =
+        (0..ctx.symbols.syms.len() as SymbolId).into_par_iter().map(&select).collect();
+    if !wanted.contains(&true) {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for obj in ctx.objs.iter().filter(|obj| obj.is_reachable) {
+        for &id in &obj.symbols[obj.global_range()] {
+            if std::mem::take(&mut wanted[id as usize]) {
+                ids.push(id);
+            }
+        }
+    }
+    let n = ids.len();
+    ids.extend(wanted.iter().enumerate().filter_map(|(i, &keep)| keep.then_some(i as SymbolId)));
+    ids[n..].sort_unstable_by_key(|&id| ctx.symbols[id].name());
+    ids
 }
 
 /// All symbols in this link. Global symbols are interned by name so that

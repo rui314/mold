@@ -490,7 +490,7 @@ fn dylib_imports<E: Target>(ctx: &Context<E>) -> Vec<Vec<&'static [u8]>> {
 
 /// -trace_symbol_layout prints, or -trace_symbol_layout_file writes,
 /// the output section each symbol the map lists (see is_map_symbol)
-/// went to, in symbol order: "symbol '_x', mapped to __TEXT/__text". A
+/// went to, by name: "symbol '_x', mapped to __TEXT/__text". A
 /// file that can't be written is a warning, ending with a blank line as
 /// ld-prime's does, and the trace goes nowhere then. A -r link reports
 /// nothing.
@@ -514,16 +514,20 @@ pub fn trace_symbol_layout<E: Target>(ctx: &Context<E>) {
         None if args.trace_symbol_layout => Box::new(std::io::stdout().lock()),
         None => return,
     };
-    for sym in &ctx.symbols.syms {
-        let Some(isec) = sym.input_section() else { continue };
-        if !is_map_symbol(sym) {
-            continue;
-        }
-        let Some(chunk) = ctx.isecs[ctx.isecs.resolve(isec as usize)].output_section() else {
-            continue;
-        };
-        let hdr = ctx.chunk_header(chunk);
-        let line = [b"symbol '", sym.name(), b"', mapped to ", hdr.segname, b"/", hdr.sectname];
+    let mut entries: Vec<_> = ctx
+        .symbols
+        .syms
+        .par_iter()
+        .filter_map(|sym| {
+            let isec = sym.input_section()?;
+            let chunk = ctx.isecs[ctx.isecs.resolve(isec as usize)].output_section()?;
+            let hdr = ctx.chunk_header(chunk);
+            is_map_symbol(sym).then_some((sym.name(), hdr.segname, hdr.sectname))
+        })
+        .collect();
+    entries.par_sort_unstable();
+    for (name, seg, sect) in entries {
+        let line = [b"symbol '", name, b"', mapped to ", seg, b"/", sect];
         let _ = out.write_all(&line.concat());
         let _ = out.write_all(b"\n");
     }
@@ -666,7 +670,8 @@ fn subsec_labels<E: Target>(ctx: &Context<E>) -> Vec<Label> {
             is_map_symbol(sym).then_some(((isec as u32, sym.value, isec != own), sym.name()))
         })
         .collect();
-    labels.par_sort_by_key(|&(place, _)| place);
+    // Keep the survivor first, with aliases at the same place by name.
+    labels.par_sort_unstable();
     labels.into_iter().map(|((isec, value, _), name)| (isec, value, name)).collect()
 }
 

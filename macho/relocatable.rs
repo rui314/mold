@@ -50,7 +50,7 @@ use crate::input_files::{FileId, LocalSymbol};
 use crate::input_sections::{InputSection, Reloc, RelocTarget};
 use crate::macho::*;
 use crate::output_file;
-use crate::symbol::SymbolId;
+use crate::symbol::{SymbolId, references_in_order, symbols_in_file_order};
 
 /// N_NO_DEAD_STRIP for a symbol from this input section: ld-prime
 /// marks every symbol of a no_dead_strip section, local or global, so
@@ -1148,13 +1148,6 @@ fn create_output_symtab<E: Target>(ctx: &Context<E>) -> RSymtab {
     RSymtab { table, index_of_sym }
 }
 
-/// The symbols `pred` takes, in symbol order, found on all cores. The
-/// order is the inputs': nothing reads an object's symbol order (a -r
-/// output has no LC_DYSYMTAB to sort externals by name for).
-fn symbols_where<E: Target>(ctx: &Context<E>, pred: impl Fn(usize) -> bool + Sync) -> Vec<usize> {
-    (0..ctx.symbols.syms.len()).into_par_iter().filter(|&i| pred(i)).collect()
-}
-
 /// A -r output's defined externals, with their entries.
 fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
     // The desc flags a defined global carries in its object, which the
@@ -1180,7 +1173,7 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
     });
 
     let keep_pext = ctx.args.keep_private_externs;
-    let globals = symbols_where(ctx, |i| {
+    let globals = symbols_in_file_order(ctx, |i| {
         let sym = &ctx.symbols[i];
         sym.is_extern()
             && (keep_pext || !sym.is_private_extern())
@@ -1202,14 +1195,14 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
                     value: U64::new(sym.value),
                     ..MachSym::default()
                 };
-                return (ent, i as u32);
+                return (ent, i);
             };
             let n_type = N_SECT | N_EXT | pext;
             let sect = ctx.isecs[ctx.isecs.resolve(input as usize)].sect_idx(ctx);
             // N_WEAK_REF on a definition is .weak_def_can_be_hidden: with
             // N_WEAK_DEF it lets a final link auto-hide the symbol, which
             // the -r output must leave it free to do.
-            let mut desc = desc_of[i].load(Ordering::Relaxed)
+            let mut desc = desc_of[i as usize].load(Ordering::Relaxed)
                 & (N_WEAK_DEF
                     | N_WEAK_REF
                     | N_ALT_ENTRY
@@ -1221,7 +1214,7 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
                 desc |= N_WEAK_DEF;
             }
             desc |= section_desc(ctx, input as usize);
-            let value = sym_addr(ctx, i as u32);
+            let value = sym_addr(ctx, i);
             (
                 MachSym {
                     stroff: U32::new(0),
@@ -1230,7 +1223,7 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
                     desc: U16::new(desc),
                     value: U64::new(value),
                 },
-                i as u32,
+                i,
             )
         })
         .collect()
@@ -1244,7 +1237,7 @@ fn defined_externals<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
 /// one (N_PEXT), -keep_private_externs or not: a -r link allocates no
 /// commons, and so has none to demote.
 fn undefined_symbols<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
-    let undefs = symbols_where(ctx, |i| {
+    let undefs = references_in_order(ctx, |i| {
         let sym = &ctx.symbols[i];
         sym.is_used() && (sym.is_common() || !sym.is_defined())
     });
@@ -1272,7 +1265,7 @@ fn undefined_symbols<E: Target>(ctx: &Context<E>) -> Vec<(MachSym, SymbolId)> {
                     desc: U16::new(desc),
                     value: U64::new(value),
                 },
-                i as u32,
+                i,
             )
         })
         .collect()

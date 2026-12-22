@@ -187,6 +187,7 @@ fn collect_root_set<E: Target>(
     // Liveness is marked in place, on the section's atomic visited bit
     // (mold's IS_VISITED), rather than in side arrays copied back at
     // the end.
+    let explain = why.is_some();
     let mut enqueue = |id: usize, root: Root| {
         let id = redirects[id];
         if ctx.isecs[id].visit() {
@@ -222,7 +223,7 @@ fn collect_root_set<E: Target>(
     // link: an archive member left unloaded keeps its local symbols
     // (`__attribute__((used))` ones are no-dead-strip), but none of its
     // sections.
-    let syms: Vec<(usize, Root)> = ctx
+    let mut syms: Vec<(usize, Root)> = ctx
         .symbols
         .syms
         .par_iter()
@@ -234,6 +235,12 @@ fn collect_root_set<E: Target>(
             ctx.isecs[isec].is_alive().then_some((isec, root))
         })
         .collect();
+    // The serial -why_live walk reports the first chain it follows.
+    // Visit roots in input subsection order, preferring a no-dead-strip
+    // entry if a subsection also defines an exported name.
+    if explain {
+        syms.sort_unstable_by_key(|&(i, why)| (i, matches!(why, Root::Export)));
+    }
     for (id, root) in syms {
         enqueue(id, root);
     }
