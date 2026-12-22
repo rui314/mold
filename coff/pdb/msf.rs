@@ -7,8 +7,8 @@
 //!
 //! The directory gives the reader random access to a stream even if its
 //! pages are scattered around the file. Incremental linkers make use of
-//! this freedom. Since we always create a new file, we can keep the pages
-//! for each stream together and copy the streams independently.
+//! this freedom. We produce each stream in one contiguous range and
+//! relocate the few pages reserved for free page maps at the end.
 //!
 //! MSF records the length of a stream in a 32-bit field. The whole file
 //! can be much larger. A PDB with 4096-byte pages can grow to almost 4 GiB,
@@ -16,8 +16,8 @@
 
 use std::path::Path;
 
-use mold_common::endian::read_ul32;
-use mold_common::output_file::{OutputFile, split_at_offsets};
+use mold_common::endian::{read_ul32, write_ul32};
+use mold_common::output_file::OutputFile;
 use mold_common::perf::Timer;
 use rayon::prelude::*;
 
@@ -28,9 +28,11 @@ const MAGIC: &[u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
 pub(super) struct Layout {
     pub page_size: usize,
     pages: usize,
+    data_pages: usize,
+    lengths: Vec<usize>,
 }
 
-fn layout(lengths: &[usize], requested: Option<u32>) -> Result<Layout, String> {
+pub(super) fn layout(lengths: &[usize], requested: Option<u32>) -> Result<Layout, String> {
     if lengths.len() > u16::MAX as usize {
         return Err("too many PDB streams".into());
     }
@@ -67,7 +69,7 @@ fn layout(lengths: &[usize], requested: Option<u32>) -> Result<Layout, String> {
         // MSVC readers support fewer than 2^20 pages at the standard
         // page sizes. On a 32-bit host we may run out of address space first.
         if pages < 1 << 20 && (pages as u64) * (page_size as u64) <= isize::MAX as u64 {
-            return Ok(Layout { page_size, pages });
+            return Ok(Layout { page_size, pages, data_pages, lengths: lengths.to_vec() });
         }
     }
     if let Some(size) = requested
@@ -78,116 +80,115 @@ fn layout(lengths: &[usize], requested: Option<u32>) -> Result<Layout, String> {
     Err("PDB too large for the MSF directory".into())
 }
 
+impl Layout {
+    pub(super) fn file_size(&self) -> u64 {
+        (self.pages * self.page_size) as u64
+    }
+
+    /// Borrow each logical stream as one disjoint slice of a zero-filled
+    /// output file. The header, both initial free page maps, and directory
+    /// map occupy pages 0 through 3. Temporarily use all later pages for
+    /// stream data, even those reserved for further free page maps.
+    pub(super) fn streams<'a>(&self, out: &'a mut [u8]) -> Vec<&'a mut [u8]> {
+        assert_eq!(out.len() as u64, self.file_size());
+        let mut rest = &mut out[4 * self.page_size..];
+        self.lengths
+            .iter()
+            .map(|&len| {
+                let pages = rest.split_off_mut(..len.next_multiple_of(self.page_size)).unwrap();
+                &mut pages[..len]
+            })
+            .collect()
+    }
+
+    /// Call after all streams and the GUID are final. Relocate just the
+    /// pages that overlap a free page map and record their new addresses
+    /// in the directory. No stream references survive the move.
+    pub(super) fn finish(self, out: &mut [u8]) {
+        assert_eq!(out.len() as u64, self.file_size());
+        let Self { page_size, pages, data_pages, lengths } = self;
+        let end = 4 + data_pages;
+        let is_map = |page| matches!(page % page_size, 1 | 2);
+        let mut tail = (end..pages).filter(|&page| !is_map(page));
+
+        let mut dir = Vec::with_capacity((1 + lengths.len() + data_pages) * 4);
+        dir.u32(lengths.len() as u32);
+        for len in lengths {
+            dir.u32(len as u32);
+        }
+        for page in 4..end {
+            if is_map(page) {
+                let to = tail.next().unwrap();
+                out.copy_within(page * page_size..(page + 1) * page_size, to * page_size);
+                dir.u32(to as u32);
+            } else {
+                dir.u32(page as u32);
+            }
+        }
+
+        // Use the remaining pages for the directory. Page 3 contains
+        // the page numbers of the directory itself.
+        for (i, chunk) in dir.chunks(page_size).enumerate() {
+            let page = tail.next().unwrap();
+            out[page * page_size..][..chunk.len()].copy_from_slice(chunk);
+            write_ul32(&mut out[3 * page_size + 4 * i..], page as u32);
+        }
+        assert!(tail.next().is_none());
+
+        let mut header = MAGIC.to_vec();
+        header.u32(page_size as u32);
+        header.u32(2); // active free page map
+        header.u32(pages as u32);
+        header.u32(dir.len() as u32);
+        header.u32(0);
+        header.u32(3); // directory map
+        out[..header.len()].copy_from_slice(&header);
+
+        // Both copies occur every page_size pages. Each bit of the
+        // active map is zero for an allocated page. Clear any stream
+        // data that occupied the map before setting unused bits.
+        for (i, page) in (1..pages).step_by(page_size).enumerate() {
+            let (inactive, active) =
+                out[page * page_size..][..2 * page_size].split_at_mut(page_size);
+            inactive.fill(0xff);
+            active.fill(0);
+            let used = pages.saturating_sub(i * page_size * 8);
+            if used < page_size * 8 {
+                active[used / 8..].fill(0xff);
+                active[used / 8] <<= used % 8;
+            }
+        }
+    }
+}
+
+// Existing callers supply fully materialized streams. Direct writers
+// can instead call layout() with their planned sizes.
 pub(super) fn plan(streams: &[Vec<u8>], requested: Option<u32>) -> Result<Layout, String> {
     let lengths: Vec<_> = streams.iter().map(Vec::len).collect();
     layout(&lengths, requested)
 }
 
 pub(super) fn write(path: &Path, streams: Vec<Vec<u8>>, layout: Layout, timer: &Timer) {
-    let Layout { page_size, pages } = layout;
     let t = timer.child("open_file");
-    let mut output = OutputFile::open(path, (pages * page_size) as u64, 0o666, false, true);
+    let mut output = OutputFile::open(path, layout.file_size(), 0o666, false, true);
     drop(t);
+
     let t = timer.child("copy_streams");
-    fill(output.buf(), streams, page_size);
-    drop(t);
-    let _t = timer.child("close_file");
-    output.close();
-}
-
-// Append this stream's physical page numbers to the directory. The first
-// two pages of each page_size-page interval starting at page one belong
-// to the free page maps. They are reserved even in intervals where the
-// maps are unused.
-fn assign(next: &mut usize, size: usize, page_size: usize, map: &mut Vec<u8>) -> u64 {
-    let offset = *next * page_size;
-    for _ in 0..size.div_ceil(page_size) {
-        if *next % page_size == 1 {
-            *next += 2;
-        }
-        map.u32(*next as u32);
-        *next += 1;
-    }
-    offset as u64
-}
-
-// The stream occupies one contiguous region of the file except for any
-// intervening free page maps. Copy a run of ordinary pages at a time.
-fn copy_stream(mut dst: &mut [u8], mut src: &[u8], mut page: usize, page_size: usize) {
-    while !src.is_empty() {
-        if page % page_size == 1 {
-            dst = &mut dst[2 * page_size..];
-            page += 2;
-        }
-        let pages = page_size - (page - 1) % page_size;
-        let len = src.len().min(pages * page_size);
-        let from = src.split_off(..len).unwrap();
-        let to = dst.split_off_mut(..len).unwrap();
-
-        // Most modules are small and we already process them in parallel.
-        // A few streams such as TPI and IPI can each be several GiB.
-        if len < 4 << 20 {
-            to.copy_from_slice(from);
+    let out = output.buf();
+    layout.streams(out).into_par_iter().zip_eq(streams).for_each(|(dst, src)| {
+        if src.len() < 4 << 20 {
+            dst.copy_from_slice(&src);
         } else {
-            to.par_chunks_mut(256 << 10)
-                .zip(from.par_chunks(256 << 10))
+            dst.par_chunks_mut(256 << 10)
+                .zip_eq(src.par_chunks(256 << 10))
                 .for_each(|(out, bytes)| out.copy_from_slice(bytes));
         }
-        page += pages;
-    }
-}
-
-fn fill(out: &mut [u8], mut streams: Vec<Vec<u8>>, page_size: usize) {
-    let count = out.len() / page_size;
-    let mut dir = Vec::with_capacity((1 + streams.len() + count) * 4);
-    dir.u32(streams.len() as u32);
-    for s in &streams {
-        dir.u32(s.len() as u32);
-    }
-
-    // The directory describes each stream. It is itself a stream, whose
-    // page numbers go in a separate map on page 3. It has no entry in
-    // the directory it describes.
-    let mut next = 4;
-    let mut offsets = Vec::with_capacity(streams.len() + 1);
-    for s in &streams {
-        offsets.push(assign(&mut next, s.len(), page_size, &mut dir));
-    }
-    let mut map = Vec::new();
-    offsets.push(assign(&mut next, dir.len(), page_size, &mut map));
-    assert_eq!(next, count);
-    out[3 * page_size..][..map.len()].copy_from_slice(&map);
-
-    let mut header = MAGIC.to_vec();
-    header.u32(page_size as u32);
-    header.u32(2); // active free page map
-    header.u32(count as u32);
-    header.u32(dir.len() as u32);
-    header.u32(0);
-    header.u32(3); // directory map
-    out[..header.len()].copy_from_slice(&header);
-
-    // Both copies occur every page_size pages. One free page map page
-    // contains page_size * 8 bits, so only the first eighth of the map
-    // pages are needed. Each allocated page is represented by a zero bit.
-    for (i, page) in (1..count).step_by(page_size).enumerate() {
-        let (inactive, active) = out[page * page_size..][..2 * page_size].split_at_mut(page_size);
-        inactive.fill(0xff);
-        let used = count.saturating_sub(i * page_size * 8);
-        if used < page_size * 8 {
-            active[used / 8..].fill(0xff);
-            active[used / 8] <<= used % 8;
-        }
-    }
-
-    // Consume each stream as we copy it to the memory-mapped file.
-    // This lets the allocator reclaim the module buffers while workers
-    // are still faulting in the pages of a large output file.
-    streams.push(dir);
-    let regions = split_at_offsets(out, &offsets);
-    regions.into_par_iter().zip(streams).zip(offsets).for_each(|((dst, src), start)| {
-        copy_stream(dst, &src, start as usize / page_size, page_size);
     });
+    layout.finish(out);
+    drop(t);
+
+    let _t = timer.child("close_file");
+    output.close();
 }
 
 /// Extracts a stream from an external type server PDB. Unlike our own
@@ -252,15 +253,23 @@ pub(super) fn read_stream(data: &[u8], index: u32) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mold_common::endian::write_ul32;
+
+    fn encode(streams: &[Vec<u8>], page_size: usize) -> Vec<u8> {
+        let layout = plan(streams, Some(page_size as u32)).unwrap();
+        let mut bytes = vec![0; layout.file_size() as usize];
+        for (dst, src) in layout.streams(&mut bytes).into_iter().zip(streams) {
+            dst.copy_from_slice(src);
+        }
+        layout.finish(&mut bytes);
+        bytes
+    }
 
     #[test]
     fn streams_crossing_page_maps() {
         let streams = [vec![], vec![7; 123], vec![0xab; 512 * 512 * 8], vec![1, 2, 3]];
-        let lengths = streams.each_ref().map(Vec::len);
-        let Layout { page_size, pages } = layout(&lengths, Some(512)).unwrap();
-        let mut bytes = vec![0; page_size * pages];
-        fill(&mut bytes, streams.to_vec(), page_size);
+        let page_size = 512;
+        let bytes = encode(&streams, page_size);
+        let pages = bytes.len() / page_size;
         for (i, stream) in streams.iter().enumerate() {
             assert_eq!(&read_stream(&bytes, i as u32).unwrap(), stream);
         }
@@ -273,6 +282,23 @@ mod tests {
         assert!(bytes[second..second + used / 8].iter().all(|&b| b == 0));
         assert_eq!(bytes[second + used / 8], 0xff << (used % 8));
         assert_eq!(bytes[(page_size * 2 + 2) * page_size], 0xff);
+    }
+
+    #[test]
+    fn streams_starting_on_page_maps() {
+        // Data starts at page 4. Arrange for the next two streams to
+        // start on the inactive and active map pages respectively.
+        let size = 512;
+        let first = vec![1; (size - 3) * size];
+        let streams = [first, vec![2; size], vec![3; size + 1]];
+        let data = encode(&streams, size);
+        for (i, expected) in streams.iter().enumerate() {
+            assert_eq!(&read_stream(&data, i as u32).unwrap(), expected);
+        }
+        // Also cover the case where the tail starts on the second
+        // map page. The relocated data must skip that page.
+        let data = encode(&streams[..2], size);
+        assert_eq!(read_stream(&data, 1).unwrap(), streams[1]);
     }
 
     #[test]
@@ -301,9 +327,8 @@ mod tests {
     #[test]
     fn reject_damaged_directory() {
         let streams = [vec![1, 2, 3]];
-        let Layout { page_size, pages } = layout(&[3], None).unwrap();
-        let mut bytes = vec![0; page_size * pages];
-        fill(&mut bytes, streams.to_vec(), page_size);
+        let page_size = 4096;
+        let mut bytes = encode(&streams, page_size);
         assert!(read_stream(&bytes, 1).is_err());
         assert!(read_stream(&bytes[..bytes.len() - 1], 0).is_err());
         let dir = read_ul32(&bytes[page_size * 3..]) as usize * page_size;
