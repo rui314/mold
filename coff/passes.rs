@@ -417,12 +417,17 @@ fn add_directives(args: &mut Args, d: Directives) {
 
 fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
     let _t = ctx.timer("parse_directives");
+    // Most archive members have no directives to process. Gather the
+    // files that do before Rayon divides the work, or a few workers
+    // can end up parsing most of the directives.
+    let files: Vec<_> =
+        ctx.files[first..].par_iter_mut().filter(|f| f.alive && !f.directives.is_empty()).collect();
+
     // Drop repeated /EXPORT directives within each job. The first
     // occurrence in input order survives regardless of job boundaries.
-    let directives: Vec<_> = ctx.files[first..]
-        .par_iter_mut()
+    let directives: Vec<_> = files
+        .into_par_iter()
         .with_min_len(256)
-        .filter(|f| f.alive && !f.directives.is_empty())
         .map_init(HashSet::new, |seen, f| {
             let data = std::mem::take(&mut f.directives);
             cmdline::parse_directives(data, f.input, seen)
