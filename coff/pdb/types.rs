@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use hashbrown::{HashTable, hash_table::Entry};
 use mold_common::endian::{read_ul16, read_ul32};
 use mold_common::output_file::split_at_offsets;
+use mold_common::perf::Timer;
 use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
 
@@ -355,10 +356,14 @@ impl Stream {
     }
 }
 
-pub(super) fn merge(modules: &[Module<'_>], output: &Path) -> Result<Types, String> {
+pub(super) fn merge(modules: &[Module<'_>], output: &Path, timer: &Timer) -> Result<Types, String> {
+    let t = timer.child("intern_types");
     let interner = Interner::new();
     let (sources, module_sources) = sources::load(modules, output, &interner)?;
     let mut table = interner.finish();
+    drop(t);
+
+    let t = timer.child("assign_type_indices");
     let mut types = Stream::default();
     let mut ids = Stream::default();
     let mut source_maps = Vec::with_capacity(sources.len());
@@ -385,6 +390,8 @@ pub(super) fn merge(modules: &[Module<'_>], output: &Path) -> Result<Types, Stri
         source_maps.push((Arc::new(indices), source.prefix));
     }
 
+    drop(t);
+    let _t = timer.child("write_type_streams");
     let ((tpi, tpi_hash), (ipi, ipi_hash)) = {
         let (tpi, ipi) =
             rayon::join(|| types.write(&table, TPI_HASH), || ids.write(&table, IPI_HASH));
@@ -412,6 +419,11 @@ pub(super) fn merge(modules: &[Module<'_>], output: &Path) -> Result<Types, Stri
 mod tests {
     use super::*;
     use records::{LF_ENDPRECOMP, LF_PRECOMP};
+
+    fn merge(modules: &[Module<'_>]) -> Result<Types, String> {
+        let timer = mold_common::perf::Timers::disabled().start("pdb_types");
+        super::merge(modules, Path::new("test.pdb"), &timer)
+    }
 
     fn module(data: &[u8]) -> Module<'_> {
         Module { name: b"source.obj", archive: None, types: Some(data), contributions: Vec::new() }
@@ -441,7 +453,7 @@ mod tests {
         record(&mut b, 0x1201, &[0]);
         record(&mut b, 0x1008, &[0x74, 0, FIRST + 1]);
         record(&mut b, LF_FUNC_ID, &[0, FIRST + 2, b'f' as u32]);
-        let merged = merge(&[module(&a), module(&b)], Path::new("test.pdb")).unwrap();
+        let merged = merge(&[module(&a), module(&b)]).unwrap();
         assert_eq!(&merged.tpi[HEADER..], &a[4..28]);
         assert_eq!(read_ul32(&merged.ipi[12..]), FIRST + 2);
         assert_eq!(merged.maps[1].ty(FIRST + 2), FIRST + 1);
@@ -472,7 +484,7 @@ mod tests {
         let modules = objects.iter().map(|obj| module(obj)).collect::<Vec<_>>();
         let link = |threads| {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-            pool.install(|| merge(&modules, Path::new("test.pdb")).unwrap())
+            pool.install(|| merge(&modules).unwrap())
         };
         let single = link(1);
         let parallel = link(4);
@@ -493,7 +505,7 @@ mod tests {
         let mut user = 4u32.to_le_bytes().to_vec();
         record(&mut user, LF_PRECOMP, &[FIRST, 3, 123, 0]);
         record(&mut user, 0x1002, &[FIRST + 1, 0x1000c]); // LF_POINTER
-        let pdb = merge(&[module(&user), module(&header)], Path::new("test.pdb")).unwrap();
+        let pdb = merge(&[module(&user), module(&header)]).unwrap();
         assert_eq!(pdb.maps[0].ty(FIRST + 3), FIRST + 2);
         assert_eq!(pdb.maps[0].function_type(FIRST + 2), FIRST + 1);
         assert_eq!(read_ul32(&pdb.tpi[12..]), FIRST + 3);
@@ -505,7 +517,7 @@ mod tests {
         let mut obj = 4u32.to_le_bytes().to_vec();
         record(&mut obj, 0x1008, &[0x74, 0, FIRST + 1]);
         record(&mut obj, 0x1201, &[0]);
-        let pdb = merge(&[module(&obj)], Path::new("test.pdb")).unwrap();
+        let pdb = merge(&[module(&obj)]).unwrap();
         assert_eq!(pdb.maps[0].ty(FIRST), FIRST + 1);
         assert_eq!(pdb.maps[0].ty(FIRST + 1), FIRST);
         assert_eq!(&pdb.tpi[HEADER..], &types()[4..28]);
@@ -518,7 +530,7 @@ mod tests {
         for i in 0..1500 {
             record(&mut obj, 0x1605, &[0, i]);
         }
-        let pdb = merge(&[module(&obj)], Path::new("test.pdb")).unwrap();
+        let pdb = merge(&[module(&obj)]).unwrap();
         assert_eq!(&pdb.ipi[HEADER..], &obj[4..]);
         let offsets = &pdb.ipi_hash[1500 * 4..];
         assert_eq!(offsets.len(), 3 * 8);
@@ -532,15 +544,15 @@ mod tests {
     fn bad_type_records() {
         let mut obj = 4u32.to_le_bytes().to_vec();
         record(&mut obj, 0x1002, &[FIRST, 0x1000c]); // cycle
-        assert!(merge(&[module(&obj)], Path::new("test.pdb")).is_err());
+        assert!(merge(&[module(&obj)]).is_err());
         obj.truncate(4);
         record(&mut obj, 0x1201, &[u32::MAX]);
-        assert!(merge(&[module(&obj)], Path::new("test.pdb")).is_err());
+        assert!(merge(&[module(&obj)]).is_err());
         obj.truncate(4);
         record(&mut obj, 0x1203, &[0x150d, 0x74]); // LF_MEMBER missing offset and name
-        assert!(merge(&[module(&obj)], Path::new("test.pdb")).is_err());
+        assert!(merge(&[module(&obj)]).is_err());
         for n in 5..obj.len() {
-            assert!(merge(&[module(&obj[..n])], Path::new("test.pdb")).is_err());
+            assert!(merge(&[module(&obj[..n])]).is_err());
         }
     }
 }

@@ -103,7 +103,8 @@ pub fn prepare_pdb<E: Target>(
     image: &mut [u8],
 ) -> Option<pdb::Output> {
     let path = ctx.args.pdb.as_deref()?;
-    let _t = ctx.timer("prepare_pdb");
+    let timer = ctx.timer("prepare_pdb");
+    let inputs = timer.child("pdb_inputs");
     let mut section_headers =
         Vec::with_capacity(layout.sections.len() * size_of::<SectionHeader>());
     for section in &layout.sections {
@@ -129,6 +130,7 @@ pub fn prepare_pdb<E: Target>(
         .collect();
     let (modules, symbols): (Vec<_>, Vec<_>) =
         ctx.par_objects().filter_map(|(id, file)| module(id, file)).unzip();
+    drop(inputs);
 
     // The module number is its index among live objects. It differs from
     // a FileId because dead files, import records and empty objects
@@ -153,12 +155,12 @@ pub fn prepare_pdb<E: Target>(
         publics,
         modules,
     };
-    let mut output = pdb::build(path, input, read_symbols)
+    let mut output = pdb::build(path, input, read_symbols, &timer)
         .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
 
     // Hash both files with zero GUIDs, then fill the same GUID into the
     // PDB info stream and the PE CodeView record before the PE checksum.
-    let _t = ctx.timer("pdb_guid");
+    let _t = timer.child("pdb_guid");
     let offset = layout.location(ChunkId::Debug).file_offset
         + directory_size(&ctx.args)
         + 4 * u32::from(ctx.args.cet_compat)

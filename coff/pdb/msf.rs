@@ -18,6 +18,7 @@ use std::path::Path;
 
 use mold_common::endian::read_ul32;
 use mold_common::output_file::{OutputFile, split_at_offsets};
+use mold_common::perf::Timer;
 use rayon::prelude::*;
 
 use super::WriteBytes;
@@ -82,10 +83,15 @@ pub(super) fn plan(streams: &[Vec<u8>], requested: Option<u32>) -> Result<Layout
     layout(&lengths, requested)
 }
 
-pub(super) fn write(path: &Path, streams: Vec<Vec<u8>>, layout: Layout) {
+pub(super) fn write(path: &Path, streams: Vec<Vec<u8>>, layout: Layout, timer: &Timer) {
     let Layout { page_size, pages } = layout;
+    let t = timer.child("open_file");
     let mut output = OutputFile::open(path, (pages * page_size) as u64, 0o666, false, true);
+    drop(t);
+    let t = timer.child("copy_streams");
     fill(output.buf(), streams, page_size);
+    drop(t);
+    let _t = timer.child("close_file");
     output.close();
 }
 

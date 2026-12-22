@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul16, read_ul32};
+use mold_common::perf::Timer;
 use rayon::prelude::*;
 
 use crate::coff::{SectionHeader, records_from_bytes};
@@ -201,11 +202,16 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
     }
 }
 
-fn build_streams(
+/// Build a complete PDB. For module i, read_symbols(i) returns its live
+/// .debug$S sections in object order with CodeView relocations applied.
+/// These copies can total many GiB on a large C++ link. Delaying each
+/// copy until its consumer runs bounds their lifetime to a single module.
+pub fn build(
     path: &Path,
     pdb: Input<'_>,
     read_symbols: impl Fn(usize) -> Vec<Vec<u8>> + Sync,
-) -> Result<Vec<Vec<u8>>, String> {
+    timer: &Timer,
+) -> Result<Output, String> {
     if !pdb.section_headers.len().is_multiple_of(size_of::<SectionHeader>()) {
         return Err("invalid section table in PDB".into());
     }
@@ -216,13 +222,19 @@ fn build_streams(
 
     // Public symbols are independent of all the CodeView data. Module
     // debug records, on the other hand, need the merged type indices.
-    let (types, publics) =
-        rayon::join(|| types::merge(&pdb.modules, path), || gsi::publics(pdb.publics));
+    let (types, publics) = rayon::join(
+        || types::merge(&pdb.modules, path, &timer.child("pdb_types")),
+        || {
+            let _t = timer.child("pdb_publics");
+            gsi::publics(pdb.publics)
+        },
+    );
     let types = types?;
     let (psi, publics) = publics?;
 
     let cwd = std::env::current_dir().ok();
     let root = pdb.source_path.or(cwd.as_deref());
+    let t = timer.child("pdb_modules");
     let mut data = pdb
         .modules
         .par_iter()
@@ -236,6 +248,7 @@ fn build_streams(
                 .map_err(|e| format!("{}: malformed .debug$S: {e}", display(module.name)))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    drop(t);
 
     let pdb_path = absolute_path(path.as_os_str().as_encoded_bytes(), root);
     data.push(dbi::linker(&pdb_path, sections, root));
@@ -253,13 +266,21 @@ fn build_streams(
 
     // All output indices use input order, independent of worker count.
     let (dbi, gsi) = rayon::join(
-        || dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data),
-        || gsi::globals(&data, publics),
+        || {
+            let _t = timer.child("pdb_dbi");
+            dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data)
+        },
+        || {
+            let _t = timer.child("pdb_globals");
+            gsi::globals(&data, publics)
+        },
     );
     streams[DBI] = dbi?;
     let (gsi, records) = gsi?;
     streams[GLOBALS as usize] = gsi;
     streams[SYMBOLS as usize] = records;
+
+    let _t = timer.child("pdb_names");
     names::add_streams(&mut streams, &mut data, pdb.natvis)?;
 
     for (out, module) in
@@ -267,7 +288,8 @@ fn build_streams(
     {
         *out = module.stream;
     }
-    Ok(streams)
+    let layout = msf::plan(&streams, pdb.page_size)?;
+    Ok(Output { path: path.to_owned(), layout, streams })
 }
 
 /// The PE header needs the PDB's GUID before its checksum can be
@@ -306,24 +328,9 @@ impl Output {
         guid
     }
 
-    pub fn write(self) {
-        msf::write(&self.path, self.streams, self.layout);
+    pub fn write(self, timer: &Timer) {
+        msf::write(&self.path, self.streams, self.layout, timer);
     }
-}
-
-/// Build a complete PDB. For module i, read_symbols(i) returns its live
-/// .debug$S sections in object order with CodeView relocations applied.
-/// These copies can total many GiB on a large C++ link. Delaying each
-/// copy until its consumer runs bounds their lifetime to a single module.
-pub fn build(
-    path: &Path,
-    input: Input<'_>,
-    read_symbols: impl Fn(usize) -> Vec<Vec<u8>> + Sync,
-) -> Result<Output, String> {
-    let page_size = input.page_size;
-    let streams = build_streams(path, input, read_symbols)?;
-    let layout = msf::plan(&streams, page_size)?;
-    Ok(Output { path: path.to_owned(), layout, streams })
 }
 
 #[cfg(test)]
@@ -376,7 +383,8 @@ mod tests {
                 module(b"a.obj", 0, 16),
             ],
         };
-        let mut output = build(Path::new("test.pdb"), pdb, |_| vec![]).unwrap();
+        let timer = mold_common::perf::Timers::disabled().start("prepare_pdb");
+        let mut output = build(Path::new("test.pdb"), pdb, |_| vec![], &timer).unwrap();
         let guid = output.set_guid(b"image");
         let streams = output.streams;
         // Only the synthetic linker module has its own symbol stream.

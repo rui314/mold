@@ -434,8 +434,8 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &Image) {
 
     write_import_library(&ctx.args, &image.exports);
     if let Some(pdb) = pdb {
-        let _t = ctx.timer("write_pdb");
-        pdb.write();
+        let t = ctx.timer("write_pdb");
+        pdb.write(&t);
     }
     write_map(ctx, &image.layout).unwrap_or_else(|e| fatal!("cannot write map file: {e}"));
 }
