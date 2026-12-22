@@ -69,6 +69,12 @@ To create a static library, use
 creates a thin archive that refers to the object files by path. Keep
 those files in place when linking a client.
 
+## Identifying the linker
+
+Every EXE and DLL contains the linker name and version, such as
+`mold 3.0.0`, at file offset `0x28` in the DOS header. You can see it
+with `strings` even when the image was linked with `/debug:none`.
+
 ## Debug information and LTO
 
 `/debug` writes a complete PDB. mold reads CodeView records from objects

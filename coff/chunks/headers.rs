@@ -1,5 +1,6 @@
 //! PE32+ image headers and the optional checksum of the whole file.
 
+use mold_common::bytes::write_cstr;
 use mold_common::endian::{read_ul16, write_ul32};
 use mold_common::fatal;
 use rayon::prelude::*;
@@ -76,6 +77,12 @@ impl Headers {
         // and e_lfanew to locate the PE header.
         buf[..PE].fill(0);
         buf[..2].copy_from_slice(b"MZ");
+
+        // Put our version in the 20-byte e_res2 field so that strings(1)
+        // can identify the linker even if the image has no debug info.
+        const VERSION: &str = concat!("mold ", env!("CARGO_PKG_VERSION"));
+        const _: () = assert!(VERSION.len() < 20);
+        write_cstr(&mut buf[40..60], VERSION.as_bytes());
         write_ul32(&mut buf[60..], PE as u32); // e_lfanew
         buf[PE..COFF].copy_from_slice(b"PE\0\0");
 
