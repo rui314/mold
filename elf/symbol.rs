@@ -1552,13 +1552,12 @@ impl SymbolTable {
         let id = SymbolId(self.symbols.len() as u32);
         self.symbols.push(Symbol::new(BStr::new(name)));
         shard.insert(Key { hash, key }, id);
-        self.note_globals(shard_idx, id.0..id.0 + 1);
+        Self::note_globals(&mut self.globals[shard_idx], id.0..id.0 + 1);
         id
     }
 
-    /// Records that the symbols in `range` are globals owned by `shard`.
-    fn note_globals(&mut self, shard: usize, range: Range<u32>) {
-        let globals = &mut self.globals[shard];
+    /// Records a range of globals owned by one shard.
+    fn note_globals(globals: &mut Vec<Range<u32>>, range: Range<u32>) {
         match globals.last_mut() {
             Some(last) if last.end == range.start => last.end = range.end,
             _ => globals.push(range),
@@ -1647,85 +1646,70 @@ impl SymbolTable {
         additional_capacity: usize,
         assign: impl Fn(S, SymbolId) + Sync,
     ) {
-        // Reserve the Rust vector once, then hand each shard 256-slot blocks
-        // from an atomic bump pointer. At most one partial block per shard is
-        // left unused.
+        // Each shard claims blocks of up to 256 symbols from the shared
+        // vector. Even if every name is new, we need at most one slot per
+        // input name.
         const BLOCK_SIZE: usize = 256;
         let count: usize = bins.iter().flat_map(|bin| &bin.0).map(Vec::len).sum();
         let first = self.symbols.len();
-        let capacity =
-            count.saturating_add(NUM_SHARDS * (BLOCK_SIZE - 1)).saturating_add(additional_capacity);
         let old_capacity = self.symbols.capacity();
-        self.symbols.reserve(capacity);
+        self.symbols.reserve(count.saturating_add(additional_capacity));
         if self.symbols.capacity() != old_capacity {
             madvise_hugepage(&self.symbols);
         }
         let slots = SyncUnsafeCell::from_mut(self.symbols.spare_capacity_mut());
         let next = AtomicUsize::new(0);
 
-        let ranges: Vec<Vec<Range<u32>>> = self
-            .shards
-            .par_iter_mut()
-            .enumerate()
-            .map(|(i, shard)| {
+        self.shards.par_iter_mut().zip(&mut self.globals).enumerate().for_each(
+            |(i, (shard, globals))| {
                 // Most names occur in many files, so reserve for the
                 // estimated number of distinct names rather than for all
                 // occurrences. An oversized table spreads its entries over
                 // many more pages, all of which have to be faulted in.
-                let hashes = bins.iter().flat_map(|bin| &bin.0[i]).map(|p| p.key.hash);
-                let estimate = estimate_num_symbols(hashes);
+                let pending = bins.iter().flat_map(|bin| &bin.0[i]);
                 let count: usize = bins.iter().map(|bin| bin.0[i].len()).sum();
+                let estimate = estimate_num_symbols(pending.clone().map(|p| p.key.hash));
                 // HyperLogLog already overestimates by about 10%.
                 shard.reserve(count.min(estimate));
-                let mut blocks: Vec<(usize, usize)> = Vec::new();
-                for p in bins.iter().flat_map(|bin| &bin.0[i]) {
-                    let id = match shard.entry(p.key) {
-                        hashbrown::hash_map::Entry::Occupied(entry) => *entry.get(),
-                        hashbrown::hash_map::Entry::Vacant(entry) => {
-                            if blocks.last().is_none_or(|&(_, used)| used == BLOCK_SIZE) {
-                                let start = next.fetch_add(BLOCK_SIZE, Ordering::Relaxed);
-                                assert!(first + start + BLOCK_SIZE < u32::MAX as usize);
-                                blocks.push((start, 0));
-                            }
-                            let (start, used) = blocks.last_mut().unwrap();
-                            let index = *start + *used;
-                            *used += 1;
-                            let id = SymbolId((first + index) as u32);
-                            let name = BStr::new(&p.key.key[..p.name_len as usize]);
-                            // SAFETY: the atomic bump pointer gives this shard
-                            // exclusive ownership of the slot.
-                            unsafe { (*slots[index].get()).write(Symbol::new(name)) };
-                            entry.insert(id);
-                            id
+
+                let mut block = &mut [][..];
+                let mut index = 0;
+                for (j, p) in pending.enumerate() {
+                    let id = *shard.entry(p.key).or_insert_with(|| {
+                        if block.is_empty() {
+                            let n = BLOCK_SIZE.min(count - j);
+                            let start = next.fetch_add(n, Ordering::Relaxed);
+                            index = first + start;
+                            assert!(index + n < u32::MAX as usize);
+                            Self::note_globals(globals, index as u32..(index + n) as u32);
+                            // SAFETY: the atomic counter gives this worker
+                            // exclusive ownership of the entire block.
+                            block =
+                                unsafe { SyncUnsafeCell::as_mut_slice(&slots[start..start + n]) };
                         }
-                    };
+                        let id = SymbolId(index as u32);
+                        index += 1;
+                        let name = BStr::new(&p.key.key[..p.name_len as usize]);
+                        block.split_off_first_mut().unwrap().write(Symbol::new(name));
+                        id
+                    });
                     assign(p.slot, id);
                 }
 
-                for &(start, used) in &blocks {
-                    for slot in &slots[start + used..start + BLOCK_SIZE] {
-                        // SAFETY: these are the unused slots in this shard's
-                        // exclusive block. Initializing them makes the whole
-                        // vector prefix valid while global scans skip them.
-                        unsafe { (*slot.get()).write(Symbol::new(BStr::new(b""))) };
-                    }
+                // Only the last block can have an unused tail. Initialize
+                // those slots but leave them out of global symbol scans.
+                if !block.is_empty() {
+                    globals.last_mut().unwrap().end = index as u32;
                 }
-                blocks
-                    .into_iter()
-                    .map(|(start, used)| (first + start) as u32..(first + start + used) as u32)
-                    .collect()
-            })
-            .collect();
+                for slot in block {
+                    slot.write(Symbol::new(BStr::new(b"")));
+                }
+            },
+        );
 
-        let len = first + next.load(Ordering::Relaxed);
-        // SAFETY: every allocated block, including its unused tail, was
-        // initialized by its owning shard.
-        unsafe { self.symbols.set_len(len) };
-        for (shard, shard_ranges) in ranges.into_iter().enumerate() {
-            for range in shard_ranges {
-                self.note_globals(shard, range);
-            }
-        }
+        // SAFETY: the workers have joined and initialized every element
+        // of every allocated block, including each unused tail.
+        unsafe { self.symbols.set_len(first + next.load(Ordering::Relaxed)) };
     }
 
     /// Gathers keys recorded against stable input-file symbol slots.
@@ -1931,6 +1915,29 @@ mod tests {
         table.allocate_aux(&[vec![a, b], vec![old, c]]);
         assert_eq!(table.aux.len(), 4);
         assert_eq!(table[old].got_idx(&table), Some(17));
+    }
+
+    #[test]
+    fn gather_excludes_unused_slots_and_local_symbols() {
+        let mut table = SymbolTable::new();
+        let first = table.len();
+        let mut bin = Bins::new();
+        bin.record(b"foo", 3, ());
+        bin.record(b"foo", 3, ());
+        table.gather(&[bin], 0, |_, _| {});
+        assert!(table.len() <= first + 2);
+        let foo = table.lookup(b"foo").unwrap();
+
+        table.add(Symbol::new(BStr::new(b"local")));
+        let mut bin = Bins::new();
+        bin.record(b"foo", 3, ());
+        bin.record(b"bar", 3, ());
+        table.gather(&[bin], 0, |_, _| {});
+        assert_eq!(table.lookup(b"foo"), Some(foo));
+        let bar = table.lookup(b"bar").unwrap();
+        let mut globals: Vec<_> = table.global_ids().collect();
+        globals.sort_unstable();
+        assert_eq!(globals, [foo, bar]);
     }
 
     #[test]
