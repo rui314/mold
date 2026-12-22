@@ -1,76 +1,11 @@
-//! This file implements the Identical Code Folding feature which can
-//! reduce the output file size of a typical program by a few percent.
-//! ICF identifies read-only input sections that happen to be identical
-//! and thus can be used interchangeably. ICF leaves one of them and discards
-//! the others.
-//!
-//! ICF is usually used in combination with the -ffunction-sections and
-//! -fdata-sections compiler options, so that object files have one section
-//! for each function or variable instead of having one large .text or .data.
-//! The unit of ICF merging is a section.
-//!
-//! Two sections are considered identical by ICF if they have the exact
-//! same contents, metadata such as section flags, exception handling
-//! records, and relocations. The last one is interesting because two
-//! relocations are considered identical if they point to the _same_
-//! section in terms of ICF.
-//!
-//! To see what that means, consider two sections, A and B, which are
-//! identical except for one pair of relocations. Say, A has a relocation to
-//! section C, and B has a relocation to D. In this case, A and B are
-//! considered identical if C and D are considered identical. C and D can be
-//! either really the same section or two different sections that are
-//! considered identical by ICF. Below is an example of such inputs, A, B, C
-//! and D:
-//!
-//!   void A() { C(); }
-//!   void B() { D(); }
-//!   void C() { A(); }
-//!   void D() { B(); }
-//!
-//! If we assume A and B are mergeable, we can merge C and D, which makes A
-//! and B mergeable. There's no contradiction in our assumption, so we can
-//! conclude that A and B as well as C and D are mergeable.
-//!
-//! This problem boils down to one in graph theory. Input to ICF can be
-//! considered as a directed graph in which vertices are sections and edges
-//! are relocations. Vertices have labels (section contents, etc.), and so
-//! do edges (relocation offsets, etc.). Two vertices are considered
-//! identical if and only if their (possibly infinite) unfoldings into
-//! regular trees are equal. Given this formulation, we want to find as
-//! many identical vertices as possible.
-//!
-//! Just like a lot of problems with graphs, this problem doesn't have a
-//! straightforward "optimal" solution, and we need to resort to heuristics.
-//!
-//! mold approaches this problem by hashing program trees with increasing depth
-//! on each iteration.
-//! For example, when we start, we only hash individual functions with
-//! their calls into other functions omitted. From the second iteration, we
-//! put the functions they call into the hash by appending the hash of those
-//! functions from the previous iteration. This means that the nth iteration
-//! hashes call chains up to (n-1) levels deep.
-//! We use a cryptographic hash function, so the number of unique hashes will
-//! only monotonically increase as we take into account deeper trees with
-//! iterations (otherwise, we would have found a hash collision). We stop
-//! when the number of unique hashes stops increasing; this is based on the
-//! fact that once we observe an iteration with the same number of unique
-//! hashes as the previous iteration, it will remain unchanged for further
-//! iterations. This is provable, but here we omit the proof for brevity.
-//!
-//! When compared to other approaches, mold's approach has a relatively low
-//! cost per iteration, and as a bonus, is highly parallelizable.
-//! For Chromium, mold's ICF finishes in less than 1 second with 20 threads,
-//! whereas lld takes 5 seconds and gold takes 50 seconds under the same
-//! conditions.
+//! ELF section selection and graph construction for identical code folding.
+//! See mold_common::icf for the algorithm.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
-use mold_common::fatal;
+use mold_common::icf::{self, Digest, Icf, finish_digest};
 use mold_common::perf::Counter;
 use mold_common::siphash::SipHash13_128;
-use portable_atomic::AtomicU64;
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -80,186 +15,6 @@ use crate::elf::*;
 use crate::input_files::{FileId, ObjId};
 use crate::input_sections::{InputSection, SectionRef};
 use crate::symbol::{OriginValue, Symbol, SymbolId, is_c_identifier};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Digest {
-    hi: u64,
-    lo: u64,
-}
-
-impl Digest {
-    #[inline]
-    fn update(self, hasher: &mut SipHash13_128) {
-        hasher.update_u64(self.hi);
-        hasher.update_u64(self.lo);
-    }
-
-    fn from_ne_bytes(bytes: [u8; 16]) -> Self {
-        Self {
-            hi: u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
-            lo: u64::from_ne_bytes(bytes[8..].try_into().unwrap()),
-        }
-    }
-}
-
-#[inline(always)]
-fn finish_digest(hasher: SipHash13_128) -> Digest {
-    let mut bytes = [0; 16];
-    hasher.finish(&mut bytes);
-    Digest::from_ne_bytes(bytes)
-}
-
-// A concurrent hash map from digest to section. We use it to count the
-// number of distinct digests and to elect the leader section of each
-// digest's equivalence class.
-//
-// The number of distinct digests cannot exceed the number of digests,
-// so we can allocate a large enough table upfront and never need to
-// grow it.
-//
-// The map is reused across propagation rounds. Instead of clearing the
-// table at the start of each round, we stamp each slot with the round
-// number in which it was written; a slot stamped with an earlier round
-// is treated as vacant.
-//
-// Each slot consists of two 64-bit words and an encoded SectionRef.
-// The first word packs the round number, a busy bit, and the upper 48
-// bits of digest.hi; the second word holds digest.lo. An inserter
-// claims a vacant slot by using compare-and-swap to install the first
-// word with the busy bit set, writes the second word and the
-// SectionRef, and then rewrites the first word with the busy bit
-// cleared to publish the slot.
-//
-// A match compares only the 112 digest bits stored in the two words.
-// The low 16 bits of digest.hi determine only where probing starts, and
-// linear probing can place a digest past its home slot, so those bits
-// are not checked. 112 bits are still plenty under the hash-collision
-// assumption that the whole algorithm relies on.
-//
-// Of all sections inserted with the same digest in the same round, the
-// slot ends up pointing to the one with the smallest leader_key, which
-// ICF uses as the leader of the digest's equivalence class.
-struct DigestMap {
-    // Time begins in round 1 so that all-zero slots, the initial state
-    // of the table, read as vacant.
-    round: u64,
-    mask: usize,
-    slots: Vec<DigestSlot>,
-}
-
-#[derive(Default)]
-struct DigestSlot {
-    hi: AtomicU64,
-    lo: AtomicU64,
-    leader: AtomicU64,
-}
-
-impl DigestMap {
-    fn new(n: usize) -> Self {
-        let len = n.saturating_mul(2).next_power_of_two();
-        Self { round: 1, mask: len - 1, slots: (0..len).map(|_| DigestSlot::default()).collect() }
-    }
-
-    fn next_round(&mut self) {
-        self.round += 1;
-        if self.round == 1 << 15 {
-            // The round number wrapped around, making stale slot stamps
-            // ambiguous, so reset the table. In practice, ICF converges long
-            // before this point.
-            self.slots.par_iter().for_each(|slot| slot.hi.store(0, Ordering::Relaxed));
-            self.round = 1;
-        }
-    }
-
-    // Returns true if the digest was not in the table.
-    fn insert<E: Target>(&self, ctx: &Context<E>, digest: Digest, isec: SectionRef) -> bool {
-        const BUSY_BIT: u64 = 1 << 48;
-        let tag = digest.hi >> 16;
-        let value = (self.round << 49) | tag;
-
-        let mut i = digest.hi as usize & self.mask;
-        loop {
-            let slot = &self.slots[i];
-            let mut x = slot.hi.load(Ordering::Acquire);
-
-            // If the slot was last written in an earlier round, it's vacant;
-            // try to claim it.
-            while x >> 49 != self.round {
-                match slot.hi.compare_exchange_weak(
-                    x,
-                    value | BUSY_BIT,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        slot.lo.store(digest.lo, Ordering::Relaxed);
-                        slot.leader.store(isec.encode(), Ordering::Relaxed);
-                        slot.hi.store(value, Ordering::Release);
-                        return true;
-                    }
-                    Err(actual) => x = actual,
-                }
-            }
-
-            // The slot is occupied. If it holds a different digest, try the
-            // next slot.
-            if x & 0xffff_ffff_ffff != tag {
-                i = (i + 1) & self.mask;
-                continue;
-            }
-
-            // The tags match; compare the digest bits in the second word,
-            // waiting for the writer to publish them if the slot is still
-            // being claimed.
-            while x & BUSY_BIT != 0 {
-                std::hint::spin_loop();
-                x = slot.hi.load(Ordering::Acquire);
-            }
-            if slot.lo.load(Ordering::Relaxed) != digest.lo {
-                i = (i + 1) & self.mask;
-                continue;
-            }
-
-            // The digest is already in the table; keep the slot pointing to
-            // the section with the smallest leader key.
-            let candidate_key = leader_key(ctx, isec);
-            let candidate = isec.encode();
-            let mut cur = slot.leader.load(Ordering::Relaxed);
-            loop {
-                if candidate_key >= leader_key(ctx, SectionRef::decode(cur)) {
-                    break;
-                }
-                match slot.leader.compare_exchange_weak(
-                    cur,
-                    candidate,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
-            return false;
-        }
-    }
-
-    // Returns the section associated with a digest. The digest must have
-    // been inserted in the current round, and no insertion may be running
-    // concurrently.
-    fn find(&self, digest: Digest) -> SectionRef {
-        let value = (self.round << 49) | (digest.hi >> 16);
-        let mut i = digest.hi as usize & self.mask;
-        loop {
-            let slot = &self.slots[i];
-            if slot.hi.load(Ordering::Relaxed) == value
-                && slot.lo.load(Ordering::Relaxed) == digest.lo
-            {
-                return SectionRef::decode(slot.leader.load(Ordering::Relaxed));
-            }
-            i = (i + 1) & self.mask;
-        }
-    }
-}
 
 fn uniquify_cies<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("uniquify_cies");
@@ -330,123 +85,6 @@ fn edge_target<E: Target>(ctx: &Context<E>, from: SectionRef, to: &InputSection<
     (to.section_ref() == from || !needs_unique_address(ctx, to)).then_some(index)
 }
 
-// The section with the smallest key in an equivalence class becomes the
-// leader. A section whose address must be unique takes precedence, so
-// that the sections whose addresses don't matter are merged into it.
-fn leader_key<E: Target>(ctx: &Context<E>, r: SectionRef) -> (bool, u64) {
-    let isec = ctx.section(r);
-    (!needs_unique_address(ctx, isec), isec.priority(&ctx.objs[r.file.index()]))
-}
-
-fn compute_digest<E: Target>(
-    ctx: &Context<E>,
-    key: &[u8; 16],
-    r: SectionRef,
-    edges: &mut Vec<u32>,
-) -> Digest {
-    let file = &ctx.objs[r.file.index()];
-    let isec = file.section_at(r.shndx);
-    let mut h = SipHash13_128::new(key);
-
-    let hash_u32 = |h: &mut SipHash13_128, v: u32| h.update(&v.to_ne_bytes());
-    let hash_u64 = |h: &mut SipHash13_128, v: u64| h.update(&v.to_ne_bytes());
-    let hash_i64 = |h: &mut SipHash13_128, v: i64| h.update(&v.to_ne_bytes());
-    let hash_bytes = |h: &mut SipHash13_128, b: &[u8]| {
-        h.update(&b.len().to_ne_bytes());
-        h.update(b);
-    };
-
-    // Record edges in the order we hash the relocations, including
-    // references from FDEs to LSDAs. Without those edges, we could fold
-    // identical functions whose exception tables catch different types.
-    let mut hash_target = |h: &mut SipHash13_128, id: SymbolId, sym: &Symbol, addend: i64| {
-        if sym.file().is_none() || sym.is_imported() {
-            // A preemptible definition in this DSO can still have an
-            // input section. Preserve its edge as well as its symbol ID.
-            if let Some(target) =
-                sym.input_section_ref(ctx).and_then(|isec| edge_target(ctx, r, isec))
-            {
-                edges.push(target);
-            }
-            h.update(b"1");
-            hash_u64(h, id.0 as u64);
-        } else {
-            match sym.origin() {
-                OriginValue::Fragment(frag) => {
-                    // A string literal shared by two input files may be at
-                    // different offsets in their mergeable sections, so
-                    // relocations to it can have different symbol values and
-                    // addends. Only their sum, the offset in the fragment,
-                    // identifies the place.
-                    h.update(b"2");
-                    hash_u64(h, ((frag.section.0 as u64) << 32) | frag.entry.raw() as u64);
-                    hash_u64(h, sym.value.wrapping_add(addend as u64));
-                    return;
-                }
-                OriginValue::InputSection(sec) => {
-                    let isec = ctx.input_section(sec);
-                    if let Some(target) = edge_target(ctx, r, isec) {
-                        edges.push(target);
-                        h.update(b"4");
-                    } else {
-                        h.update(b"5");
-                        hash_u64(h, isec.section_ref().encode());
-                    }
-                }
-                _ => {
-                    // The symbol is absolute or linker-synthesized. An
-                    // absolute symbol in an input file already has its final
-                    // value, but one defined by the linker, such as a
-                    // --defsym'd symbol, gets its value after ICF.
-                    h.update(b"3");
-                    if sym.file() == ctx.internal_obj.map(FileId::Obj) {
-                        hash_u64(h, id.0 as u64);
-                    }
-                }
-            }
-        }
-        hash_u64(h, sym.value);
-        hash_i64(h, addend);
-    };
-
-    hash_bytes(&mut h, isec.contents());
-    hash_u64(&mut h, isec.sh_flags);
-    let fdes = isec.fdes(file);
-    h.update(&fdes.len().to_ne_bytes());
-    h.update(&isec.rels(file).len().to_ne_bytes());
-
-    for fde in fdes {
-        let cie = &file.cies[fde.cie_idx as usize];
-        hash_u32(&mut h, cie.icf_idx);
-        // Bytes 0 to 4 contain the length of this record, and bytes 4 to 8
-        // contain an offset to the CIE. A record may end with any number of
-        // DW_CFA_nops, which are zero bytes; LLVM pads the last record of
-        // .eh_frame to the section's alignment. Two records that differ only
-        // in the number of trailing zeros mean the same thing, so trailing
-        // zeros are not hashed.
-        let body = &fde.contents::<E>(file)[8..];
-        let len = body.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
-        hash_bytes(&mut h, &body[..len]);
-        let rels = fde.rels(file);
-        h.update(&rels.len().to_ne_bytes());
-        for rel in rels.iter().skip(1) {
-            let id = file.base.symbols[rel.r_sym() as usize];
-            let addend = file.section_at(cie.section).rel_addend(rel);
-            hash_target(&mut h, id, &ctx.symbols[id], addend);
-            hash_u32(&mut h, rel.r_type());
-            hash_u64(&mut h, rel.r_offset() - fde.input_offset as u64);
-        }
-    }
-
-    for rel in isec.rels(file) {
-        hash_u64(&mut h, rel.r_offset());
-        hash_u32(&mut h, rel.r_type());
-        let id = file.base.symbols[rel.r_sym() as usize];
-        hash_target(&mut h, id, &ctx.symbols[id], isec.rel_addend(rel));
-    }
-    finish_digest(h)
-}
-
 fn gather_sections<E: Target>(ctx: &Context<E>) -> Vec<SectionRef> {
     let _t = ctx.timer("gather_sections");
 
@@ -478,120 +116,142 @@ fn gather_sections<E: Target>(ctx: &Context<E>) -> Vec<SectionRef> {
         })
         .collect();
 
-    let mut file_indices = Vec::with_capacity(counts.len() + 1);
-    file_indices.push(0usize);
-    for count in counts {
-        file_indices.push(file_indices.last().unwrap() + count);
+    let init = SectionRef { file: ObjId(0), shndx: 0 };
+    icf::collect_sections(&counts, init, |i, base, out| {
+        let file = ctx.objs.live_file(i);
+        let mut local = 0;
+        for isec in file.input_sections() {
+            if isec.icf_index().is_some() {
+                isec.set_icf_index(base + local as u32);
+                out[local] = isec.section_ref();
+                local += 1;
+            }
+        }
+        debug_assert_eq!(local, out.len());
+    })
+}
+
+impl<E: Target> Icf for Context<E> {
+    type Section = SectionRef;
+
+    // The section with the smallest key in an equivalence class becomes the
+    // leader. A section whose address must be unique takes precedence, so
+    // that the sections whose addresses don't matter are merged into it.
+    fn leader_key(&self, r: SectionRef) -> impl Ord {
+        let isec = self.section(r);
+        (!needs_unique_address(self, isec), isec.priority(&self.objs[r.file.index()]))
     }
-    let total = *file_indices.last().unwrap();
-    assert!(u32::try_from(total).is_ok(), "too many ICF-eligible sections");
-    let mut sections = vec![SectionRef { file: ObjId(0), shndx: 0 }; total];
 
-    let mut rest = sections.as_mut_slice();
-    let mut section_chunks = Vec::with_capacity(ctx.objs.len());
-    for range in file_indices.windows(2) {
-        let (chunk, tail) = rest.split_at_mut(range[1] - range[0]);
-        section_chunks.push(chunk);
-        rest = tail;
+    fn compute_digest(&self, key: &[u8; 16], r: SectionRef, edges: &mut Vec<u32>) -> Digest {
+        let file = &self.objs[r.file.index()];
+        let isec = file.section_at(r.shndx);
+        let mut h = SipHash13_128::new(key);
+
+        let hash_u32 = |h: &mut SipHash13_128, v: u32| h.update(&v.to_ne_bytes());
+        let hash_u64 = |h: &mut SipHash13_128, v: u64| h.update(&v.to_ne_bytes());
+        let hash_i64 = |h: &mut SipHash13_128, v: i64| h.update(&v.to_ne_bytes());
+        let hash_bytes = |h: &mut SipHash13_128, b: &[u8]| {
+            h.update(&b.len().to_ne_bytes());
+            h.update(b);
+        };
+
+        // Record edges in the order we hash the relocations, including
+        // references from FDEs to LSDAs. Without those edges, we could fold
+        // identical functions whose exception tables catch different types.
+        let mut hash_target = |h: &mut SipHash13_128, id: SymbolId, sym: &Symbol, addend: i64| {
+            if sym.file().is_none() || sym.is_imported() {
+                // A preemptible definition in this DSO can still have an
+                // input section. Preserve its edge as well as its symbol ID.
+                if let Some(target) =
+                    sym.input_section_ref(self).and_then(|isec| edge_target(self, r, isec))
+                {
+                    edges.push(target);
+                }
+                h.update(b"1");
+                hash_u64(h, id.0 as u64);
+            } else {
+                match sym.origin() {
+                    OriginValue::Fragment(frag) => {
+                        // A string literal shared by two input files may be at
+                        // different offsets in their mergeable sections, so
+                        // relocations to it can have different symbol values and
+                        // addends. Only their sum, the offset in the fragment,
+                        // identifies the place.
+                        h.update(b"2");
+                        hash_u64(h, ((frag.section.0 as u64) << 32) | frag.entry.raw() as u64);
+                        hash_u64(h, sym.value.wrapping_add(addend as u64));
+                        return;
+                    }
+                    OriginValue::InputSection(sec) => {
+                        let isec = self.input_section(sec);
+                        if let Some(target) = edge_target(self, r, isec) {
+                            edges.push(target);
+                            h.update(b"4");
+                        } else {
+                            h.update(b"5");
+                            hash_u64(h, isec.section_ref().encode());
+                        }
+                    }
+                    _ => {
+                        // The symbol is absolute or linker-synthesized. An
+                        // absolute symbol in an input file already has its final
+                        // value, but one defined by the linker, such as a
+                        // --defsym'd symbol, gets its value after ICF.
+                        h.update(b"3");
+                        if sym.file() == self.internal_obj.map(FileId::Obj) {
+                            hash_u64(h, id.0 as u64);
+                        }
+                    }
+                }
+            }
+            hash_u64(h, sym.value);
+            hash_i64(h, addend);
+        };
+
+        hash_bytes(&mut h, isec.contents());
+        hash_u64(&mut h, isec.sh_flags);
+        let fdes = isec.fdes(file);
+        h.update(&fdes.len().to_ne_bytes());
+        h.update(&isec.rels(file).len().to_ne_bytes());
+
+        for fde in fdes {
+            let cie = &file.cies[fde.cie_idx as usize];
+            hash_u32(&mut h, cie.icf_idx);
+            // Bytes 0 to 4 contain the length of this record, and bytes 4 to 8
+            // contain an offset to the CIE. A record may end with any number of
+            // DW_CFA_nops, which are zero bytes; LLVM pads the last record of
+            // .eh_frame to the section's alignment. Two records that differ only
+            // in the number of trailing zeros mean the same thing, so trailing
+            // zeros are not hashed.
+            let body = &fde.contents::<E>(file)[8..];
+            let len = body.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+            hash_bytes(&mut h, &body[..len]);
+            let rels = fde.rels(file);
+            h.update(&rels.len().to_ne_bytes());
+            for rel in rels.iter().skip(1) {
+                let id = file.base.symbols[rel.r_sym() as usize];
+                let addend = file.section_at(cie.section).rel_addend(rel);
+                hash_target(&mut h, id, &self.symbols[id], addend);
+                hash_u32(&mut h, rel.r_type());
+                hash_u64(&mut h, rel.r_offset() - fde.input_offset as u64);
+            }
+        }
+
+        for rel in isec.rels(file) {
+            hash_u64(&mut h, rel.r_offset());
+            hash_u32(&mut h, rel.r_type());
+            let id = file.base.symbols[rel.r_sym() as usize];
+            hash_target(&mut h, id, &self.symbols[id], isec.rel_addend(rel));
+        }
+        finish_digest(h)
     }
 
-    // Fill in the contents of `sections`.
-    ctx.objs.par_iter().zip(section_chunks.into_par_iter()).enumerate().for_each(
-        |(fi, (file, out))| {
-            let base = file_indices[fi];
-            let mut local = 0;
-            for isec in file.input_sections() {
-                if isec.icf_index().is_some() {
-                    isec.set_icf_index((base + local) as u32);
-                    out[local] = SectionRef { file: file.id(), shndx: isec.shndx };
-                    local += 1;
-                }
-            }
-            debug_assert_eq!(local, out.len());
-        },
-    );
-
-    sections
-}
-
-// Keep the edges of consecutive candidates together. A block is
-// large enough to amortize allocation and small enough to distribute
-// the work of hashing the candidates across cores.
-const BLOCK_SIZE: usize = 64;
-
-// The candidate edges of one block in CSR form. The edges of its
-// ith candidate are values[indices[i]..indices[i + 1]].
-struct Edges {
-    values: Vec<u32>,
-    indices: Vec<u32>,
-}
-
-// Gather candidate edges while hashing the relocations so each
-// target is looked up just once. The propagation rounds use the
-// blocks directly, without copying the edges into a single array.
-fn compute_digests<E: Target>(
-    ctx: &Context<E>,
-    key: &[u8; 16],
-    candidates: &[SectionRef],
-) -> (Vec<Digest>, Vec<Edges>) {
-    let mut digests = vec![Digest::default(); candidates.len()];
-    let edges = digests
-        .par_chunks_mut(BLOCK_SIZE)
-        .zip(candidates.par_chunks(BLOCK_SIZE))
-        .map(|(block, ids)| {
-            let mut values = Vec::new();
-            let mut indices = Vec::with_capacity(ids.len() + 1);
-            indices.push(0);
-            for (digest, &id) in block.iter_mut().zip(ids) {
-                *digest = compute_digest(ctx, key, id, &mut values);
-                indices.push(u32::try_from(values.len()).expect("too many ICF edges"));
-            }
-            Edges { values, indices }
-        })
-        .collect();
-    (digests, edges)
-}
-
-// Hash the current digest of each vertex and those of the vertices
-// it refers to. For a vertex without outgoing edges, compute_digest
-// already included all of its references.
-fn propagate(key: &[u8; 16], cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &[Edges]) {
-    next.par_chunks_mut(BLOCK_SIZE).zip(cur.par_chunks(BLOCK_SIZE)).zip(edges).for_each(
-        |((out, block), edges)| {
-            for (i, digest) in out.iter_mut().enumerate() {
-                let begin = edges.indices[i] as usize;
-                let end = edges.indices[i + 1] as usize;
-                if begin == end {
-                    *digest = block[i];
-                    continue;
-                }
-                let mut h = SipHash13_128::new(key);
-                block[i].update(&mut h);
-                for &j in &edges.values[begin..end] {
-                    cur[j as usize].update(&mut h);
-                }
-                *digest = finish_digest(h);
-            }
-        },
-    );
-    std::mem::swap(cur, next);
-}
-
-fn count_num_classes<E: Target>(
-    ctx: &Context<E>,
-    digests: &[Digest],
-    sections: &[SectionRef],
-    map: &mut DigestMap,
-) -> usize {
-    map.next_round();
-    let count = digests
-        .par_iter()
-        .zip(sections)
-        .map(|(&digest, &isec)| usize::from(map.insert(ctx, digest, isec)))
-        .sum();
-    static COUNTER: Counter = Counter::new("icf_round");
-    COUNTER.increment();
-    count
+    fn set_leader(&self, r: SectionRef, leader: SectionRef) {
+        let isec = self.section(r);
+        // A section whose address must be unique stays even if it
+        // is not the leader.
+        isec.set_icf_leader(if needs_unique_address(self, isec) { r } else { leader });
+    }
 }
 
 fn print_icf_sections<E: Target>(ctx: &Context<E>, sections: &[SectionRef], output: &ReportOutput) {
@@ -627,63 +287,9 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
     if ctx.objs.is_empty() {
         return;
     }
-    let mut key = [0u8; 16];
-    getrandom::fill(&mut key).unwrap_or_else(|err| fatal!("cannot get random bytes: {err}"));
-
     uniquify_cies(ctx);
-    // Prepare for the propagation rounds.
     let sections = gather_sections(ctx);
-
-    // `digests` holds the current digest of each vertex.
-    let (mut digests, edges) = {
-        let _t = ctx.timer("compute_digests");
-        compute_digests(ctx, &key, &sections)
-    };
-
-    // The digest map is used to count the number of distinct digests in
-    // the loop below. As a side effect, it elects a leader for each
-    // digest's equivalence class, which the grouping step after the loop
-    // uses.
-    let mut map = DigestMap::new(digests.len());
-
-    // Execute the propagation rounds until convergence is obtained.
-    //
-    // The number of distinct digests can only monotonically increase as
-    // the rounds hash ever-deeper trees, so once two consecutive rounds
-    // yield the same count, the partition of sections into equivalence
-    // classes has stopped changing and will remain unchanged for further
-    // iterations. Digests of vertices with outgoing edges keep changing,
-    // but those of sections in the same class change in lockstep.
-    {
-        let _t = ctx.timer("propagate");
-        let mut num_classes = usize::MAX;
-        let mut scratch = vec![Digest::default(); digests.len()];
-        loop {
-            // count_num_classes is as expensive as propagate, so we propagate
-            // a few times before counting the number of distinct groups.
-            propagate(&key, &mut digests, &mut scratch, &edges);
-            propagate(&key, &mut digests, &mut scratch, &edges);
-            propagate(&key, &mut digests, &mut scratch, &edges);
-
-            let n = count_num_classes(ctx, &digests, &sections, &mut map);
-            if n == num_classes {
-                break;
-            }
-            num_classes = n;
-        }
-    }
-
-    // Group sections by digest. The final counting round has already
-    // elected a leader for each digest; look it up. A section whose
-    // address must be unique stays even if it is not the leader.
-    {
-        let _t = ctx.timer("group");
-        sections.par_iter().zip(&digests).for_each(|(&r, &digest)| {
-            let isec = ctx.section(r);
-            let leader = if needs_unique_address(ctx, isec) { r } else { map.find(digest) };
-            isec.set_icf_leader(leader);
-        });
-    }
+    icf::find_leaders(ctx, &ctx.timers, &sections);
 
     if let Some(output) = &ctx.args.print_icf_sections {
         print_icf_sections(ctx, &sections, output);

@@ -322,6 +322,7 @@ dependencies = [
  "bstr",
  "cpp_demangle",
  "flate2",
+ "getrandom",
  "hashbrown",
  "libc",
  "libz-rs-sys",

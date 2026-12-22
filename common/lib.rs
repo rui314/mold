@@ -12,6 +12,7 @@ pub mod endian;
 pub mod error;
 pub mod glob;
 pub mod hyperloglog;
+pub mod icf;
 pub mod jobs;
 pub mod layout;
 pub mod leb128;
