@@ -241,7 +241,14 @@ impl<E: Target> Icf for Context<E> {
             h.update(&ty.to_ne_bytes());
             h.update(&rel.offset.get().to_ne_bytes());
             let raw = rel.symbol.get();
-            match self.origin(id.file, raw) {
+            let sym = file.symbols[raw as usize];
+            let (sym, origin) = if sym.is_global() {
+                let target = self.canonical(sym);
+                (target, self.symbols[target].origin)
+            } else {
+                (sym, file.local_origin(id.file, raw))
+            };
+            match origin {
                 Origin::Section(target, offset) => {
                     hash_section(&mut h, target);
                     h.update(&offset.to_ne_bytes());
@@ -250,18 +257,16 @@ impl<E: Target> Icf for Context<E> {
                     h.update(b"3");
                     h.update(&value.to_ne_bytes());
                 }
-                _ => {
+                _ if sym.is_global() => {
                     // Imports and linker-defined symbols such as
                     // __ImageBase get their addresses after ICF.
-                    let sym = file.symbols[raw as usize];
-                    if sym.is_global() {
-                        h.update(b"4");
-                        h.update(&self.canonical(sym).raw().to_ne_bytes());
-                    } else {
-                        h.update(b"5");
-                        h.update(&id.file.0.to_ne_bytes());
-                        h.update(&raw.to_ne_bytes());
-                    }
+                    h.update(b"4");
+                    h.update(&sym.raw().to_ne_bytes());
+                }
+                _ => {
+                    h.update(b"5");
+                    h.update(&id.file.0.to_ne_bytes());
+                    h.update(&raw.to_ne_bytes());
                 }
             }
         }
@@ -452,6 +457,9 @@ mod tests {
             (b".text$A", &[0]),
             (b".data", &[]),
             (b".data", &[]),
+            (b".text", &[10]),
+            (b".text", &[11]),
+            (b".text", &[12]),
         ]));
         let mut define = |i, origin| {
             let id = ctx.symbols.intern(format!("sym{i}").as_bytes());
@@ -464,10 +472,14 @@ mod tests {
         let var = define(4, Origin::Section(first(8), 0));
         define(5, Origin::Section(first(9), 0));
         define(6, Origin::Alias(var));
+        let import = define(10, Origin::Import(FileId(0), true));
+        define(11, Origin::Alias(import));
+        define(12, Origin::Import(FileId(0), true));
         fold_identical_sections(&ctx);
         assert_eq!(ctx.section(first(2)).replacement(), Some(first(1)));
         assert_eq!(ctx.section(first(6)).replacement(), Some(first(4)));
-        for i in [0, 1, 3, 4, 5, 7, 8, 9] {
+        assert_eq!(ctx.section(first(11)).replacement(), Some(first(10)));
+        for i in [0, 1, 3, 4, 5, 7, 8, 9, 10, 12] {
             assert!(ctx.section(first(i)).is_output());
         }
     }

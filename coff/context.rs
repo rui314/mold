@@ -213,17 +213,6 @@ impl<E: Target> Context<E> {
     }
 
     #[inline]
-    pub fn origin(&self, file: FileId, raw: u32) -> Origin {
-        let obj = &self.files[file.index()];
-        let id = obj.symbols[raw as usize];
-        if id.is_global() {
-            self.symbols[self.canonical(id)].origin
-        } else {
-            obj.local_origin(file, raw)
-        }
-    }
-
-    #[inline]
     pub fn symbol_addr(&self, id: SymbolId) -> Option<Address> {
         self.symbols[self.canonical(id)].addr
     }
