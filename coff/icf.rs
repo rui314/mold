@@ -15,38 +15,22 @@ use mold_common::{fatal, notice};
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::chunks::output_section::output_name;
+use crate::chunks::output_section::{OUTPUT_FLAGS, name_without_suffix, output_name};
 use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
 use crate::symbol::{Origin, SymbolId};
 
-/// Only section type and permissions are significant. The surviving
-/// section gets the largest alignment required by any member.
-fn flags(sec: &InputSection) -> u32 {
-    sec.flags
-        & (IMAGE_SCN_CNT_CODE
-            | IMAGE_SCN_CNT_INITIALIZED_DATA
-            | IMAGE_SCN_CNT_UNINITIALIZED_DATA
-            | IMAGE_SCN_MEM_READ
-            | IMAGE_SCN_MEM_WRITE
-            | IMAGE_SCN_MEM_EXECUTE
-            | IMAGE_SCN_MEM_DISCARDABLE
-            | IMAGE_SCN_MEM_SHARED
-            | IMAGE_SCN_MEM_NOT_CACHED
-            | IMAGE_SCN_MEM_NOT_PAGED)
-}
-
 fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     if !sec.is_comdat()
         || !sec.is_output()
         || sec.data.is_empty()
-        || flags(sec) & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0
+        || sec.flags & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0
     {
         return false;
     }
-    let name = sec.name.split(|&b| b == b'$').next().unwrap();
+    let name = name_without_suffix(sec.name);
     // The number of CRT registrations matters, and the TLS template
     // is copied to writable memory for each thread.
     if matches!(name, b".CRT" | b".tls" | b".ctors" | b".dtors") {
@@ -65,7 +49,7 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     // tables and vtables. Other read-only data needs an explicit
     // indication that its address is insignificant.
     !sec.address_taken.load(Relaxed)
-        || flags(sec) & IMAGE_SCN_MEM_EXECUTE != 0
+        || sec.flags & IMAGE_SCN_MEM_EXECUTE != 0
         || matches!(name, b".pdata" | b".xdata")
         || sec.global_leader().is_some_and(|sym| {
             let name = ctx.symbols[sym].name;
@@ -227,7 +211,7 @@ impl<E: Target> Icf for Context<E> {
 
         h.update(&sec.name.len().to_ne_bytes());
         h.update(sec.name);
-        h.update(&flags(sec).to_ne_bytes());
+        h.update(&(sec.flags & OUTPUT_FLAGS).to_ne_bytes());
         h.update(&sec.data.len().to_ne_bytes());
         h.update(sec.data);
 

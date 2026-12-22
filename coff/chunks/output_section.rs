@@ -27,6 +27,7 @@ const ATTRS: u32 = IMAGE_SCN_MEM_READ
     | IMAGE_SCN_MEM_SHARED
     | IMAGE_SCN_MEM_NOT_CACHED
     | IMAGE_SCN_MEM_NOT_PAGED;
+pub(crate) const OUTPUT_FLAGS: u32 = CONTENTS | ATTRS;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChunkId {
@@ -96,7 +97,7 @@ fn align_to(val: u32, align: u32) -> u32 {
     val.checked_next_multiple_of(align).unwrap_or_else(|| too_large())
 }
 
-fn name_without_suffix(name: &[u8]) -> &[u8] {
+pub(crate) fn name_without_suffix(name: &[u8]) -> &[u8] {
     name.split(|&c| c == b'$').next().unwrap()
 }
 
@@ -144,7 +145,7 @@ impl OutputSection {
     }
 
     fn push(&mut self, piece: Piece, size: u32, align: u32, flags: u32) {
-        let flags = flags & (CONTENTS | ATTRS);
+        let flags = flags & OUTPUT_FLAGS;
         self.hdr.characteristics.set(self.hdr.characteristics.get() | flags);
         let code = flags & IMAGE_SCN_CNT_CODE != 0;
         let uninitialized = flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0;
