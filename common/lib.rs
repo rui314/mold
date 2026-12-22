@@ -13,6 +13,7 @@ pub mod error;
 pub mod glob;
 pub mod hyperloglog;
 pub mod jobs;
+pub mod layout;
 pub mod leb128;
 pub mod mapped_file;
 pub mod mem;

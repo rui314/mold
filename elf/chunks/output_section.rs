@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use bstr::BStr;
 use mold_common::bits::align_to;
+use mold_common::layout::Group;
 use mold_common::{error, warn};
 use rayon::prelude::*;
 
@@ -111,13 +112,7 @@ pub fn compute_section_size<E: Target>(ctx: &mut Context<E>, id: OutputSectionId
 }
 
 /// Assigns the members their offsets and returns the section size.
-///
-/// An output section such as `.text` has a million members, so the
-/// members are split into groups: the sizes of the groups are computed
-/// in parallel, then the offsets within each group.
 pub fn layout<E: Target>(ctx: &Context<E>, id: OutputSectionId) -> u64 {
-    const GROUP_SIZE: usize = 10000;
-
     let osec = &ctx.output_sections[id.index()];
 
     // Text sections must be handled by create_range_extension_thunks()
@@ -128,48 +123,26 @@ pub fn layout<E: Target>(ctx: &Context<E>, id: OutputSectionId) -> u64 {
             || ctx.args.relocatable
     );
 
-    // Since one output section may contain millions of input sections,
-    // we first split input sections into groups and assign offsets to
-    // groups.
-    struct Group {
-        size: u64,
-        offset: u64,
-        align: u64,
-    }
-
-    let mut groups: Vec<Group> = osec
-        .members
-        .par_chunks(GROUP_SIZE)
-        .map(|members| {
-            let mut off = 0;
-            let mut align = 1;
-            for &m in members {
-                let isec = ctx.input_section(m);
-                off = align_to(off, 1 << isec.p2align()) + isec.sh_size;
-                align = align.max(1 << isec.p2align());
+    mold_common::layout::assign_offsets(
+        &osec.members,
+        |members| {
+            let mut group = Group::default();
+            for &id in members {
+                let isec = ctx.input_section(id);
+                group.append(isec.sh_size, 1 << isec.p2align(), 0);
             }
-            Group { size: off, offset: 0, align }
-        })
-        .collect();
-
-    let mut off = 0;
-    for g in &mut groups {
-        off = align_to(off, g.align);
-        g.offset = off;
-        off += g.size;
-    }
-
-    // Assign offsets to input sections.
-    osec.members.par_chunks(GROUP_SIZE).zip(&groups).for_each(|(members, g)| {
-        let mut off = g.offset;
-        for &m in members {
-            let isec = ctx.input_section(m);
-            off = align_to(off, 1 << isec.p2align());
-            isec.set_offset(off);
-            off += isec.sh_size;
-        }
-    });
-    off
+            group
+        },
+        |members, mut off| {
+            for &id in members {
+                let isec = ctx.input_section(id);
+                off = align_to(off, 1 << isec.p2align());
+                isec.set_offset(off);
+                off += isec.sh_size;
+            }
+            off
+        },
+    )
 }
 
 /// Runs `f` in parallel on each member's bytes in `buf`, the output

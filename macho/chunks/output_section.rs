@@ -13,7 +13,8 @@
 //! subsections, and some Objective-C data the linker creates is appended
 //! after them as the section's tail (see Tail).
 
-use mold_common::bits::{align_down, align_to};
+use mold_common::bits::align_to;
+use mold_common::layout::Group;
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -97,35 +98,14 @@ pub(crate) fn append_tail(osec: &mut OutputSection, p2align: u32, tail: Tail, ta
     osec.hdr.size = osec.tail_off + tail_size;
 }
 
-/// The end of a group of consecutive members as a function of its
-/// starting offset. All alignments are powers of two, so moving the
-/// start by the largest alignment shifts the whole group by that much.
-/// A smaller shift either fits in the padding or pushes the end by
-/// exactly one alignment.
-pub(crate) struct Group {
-    size: u64,  // End if the group starts at zero
-    align: u64, // Largest alignment
-    slack: u64, // Largest start that still gives the same end
-}
-
-impl Group {
-    pub(crate) fn new(isecs: &InputSections, members: &[InputSectionId]) -> Self {
-        let (mut size, mut align, mut slack) = (0, 1, 0);
-        for &id in members {
-            let isec = &isecs[id];
-            let start = isec.align_offset(size);
-            // The preceding members' end moves in steps of `align`.
-            // Only whole steps fit in the padding before this member.
-            slack += align_down(start - size, align);
-            align = align.max(1 << isec.p2align);
-            size = start + isec.size as u64;
-        }
-        Self { size, align, slack }
+pub(crate) fn layout_group(isecs: &InputSections, members: &[InputSectionId]) -> Group {
+    let mut group = Group::default();
+    for &id in members {
+        let isec = &isecs[id];
+        // Aligning zero gives the residue we must preserve.
+        group.append(isec.size as u64, 1 << isec.p2align, isec.align_offset(0));
     }
-
-    pub(crate) fn end(&self, start: u64) -> u64 {
-        self.size + align_to(start.saturating_sub(self.slack), self.align)
-    }
+    group
 }
 
 pub(crate) fn place_members(
@@ -143,28 +123,13 @@ pub(crate) fn place_members(
 }
 
 /// Assigns member offsets and returns the output section's size.
-/// Split large sections into groups as in the ELF linker, preserving
-/// each member's input address modulo its alignment across boundaries.
+/// Preserve each member's input address modulo its alignment.
 pub fn layout(isecs: &InputSections, members: &[InputSectionId]) -> u64 {
-    const GROUP_SIZE: usize = 10000;
-    if members.len() <= GROUP_SIZE {
-        return place_members(isecs, members, 0);
-    }
-
-    let groups: Vec<_> = members.par_chunks(GROUP_SIZE).map(|m| Group::new(isecs, m)).collect();
-    let mut off = 0;
-    let starts: Vec<_> = groups
-        .iter()
-        .map(|g| {
-            let start = off;
-            off = g.end(start);
-            start
-        })
-        .collect();
-    members.par_chunks(GROUP_SIZE).zip(starts).for_each(|(m, start)| {
-        place_members(isecs, m, start);
-    });
-    off
+    mold_common::layout::assign_offsets(
+        members,
+        |m| layout_group(isecs, m),
+        |m, start| place_members(isecs, m, start),
+    )
 }
 
 /// Runs `f` in parallel on each member's bytes in `buf`, the output
@@ -425,7 +390,7 @@ fn grouped_layout_matches_serial_layout() {
 
     // Thunk batches can start after padding and earlier thunks.
     for chunk in members.chunks(512).take(3) {
-        let group = Group::new(&isecs, chunk);
+        let group = layout_group(&isecs, chunk);
         for start in 0..2048 {
             let end = chunk.iter().fold(start, |off, &id| {
                 let s = &isecs[id];

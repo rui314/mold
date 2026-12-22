@@ -37,7 +37,7 @@ use mold_common::bits::align_to;
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::chunks::output_section::{Group, place_members};
+use crate::chunks::output_section::{layout_group, place_members};
 use crate::chunks::{ChunkId, OutputSection, OutputSectionId};
 use crate::context::Context;
 use crate::input_files::FileId;
@@ -250,7 +250,7 @@ fn create_thunks<E: Target>(ctx: &mut Context<E>, reach: &mut Reach) {
             for &id in m {
                 ctx.isecs[id].set_offset(UNPLACED);
             }
-            Group::new(&ctx.isecs, m)
+            layout_group(&ctx.isecs, m)
         })
         .collect();
     let mut starts = Vec::new();
