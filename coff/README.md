@@ -172,9 +172,13 @@ Like the ELF linker, the COFF driver runs a sequence of parallel passes.
 Input order breaks ties independently of the order in which workers finish.
 
 * Read the symbol tables of objects and archive members in parallel.
-  Partition names by hash. Each partition owns all occurrences of its
-  names and writes their IDs directly into the slots used by relocations.
-  The same partition selects definitions without per-symbol locks.
+  Partition global names by hash and intern each partition independently.
+  The resulting IDs index a single vector of symbols. Each file keeps
+  the IDs in input order so relocations can use the original COFF symbol
+  numbers. Local symbols stay in the input files.
+* Resolve definitions in parallel by file. A lock per symbol protects
+  the choice of definition. As archive extraction proceeds, consider
+  definitions from newly loaded files and newly selected members.
 * Start from explicit inputs, the entry point, exports and `/include`
   symbols. Search archives in input order. A larger COMMON in a later
   library cannot pull in its member by size alone. Compare sizes only
@@ -193,15 +197,20 @@ Input order breaks ties independently of the order in which workers finish.
 * Select COMDATs and their associated sections. MSVC emits different
   copies of a virtual function table with and without RTTI. Prefer the
   `LARGEST` copy with RTTI over an `ANY` copy. Compare sizes only between
-  `LARGEST` copies.
-* Trace live relocations with worker-local stacks. Fold identical
-  sections with the same parallel graph algorithm as ELF. Include
+  `LARGEST` copies. After discarding the other copies, resolve symbols
+  again using the surviving sections and their new indices.
+* Trace relocations from live sections, following a few edges locally
+  before handing a batch to another worker. Fold identical sections
+  with the same parallel graph algorithm as ELF. Include
   edges from a function to its associated COMDATs so that differences
   in unwind records also distinguish the functions.
 * Order section contributions by name, including the suffix after `$`.
-  Assign file offsets and virtual addresses, then apply relocations and
-  write the PE image. Build PDB streams from the selected objects and
-  use the same identifier in the PDB and the image's CodeView record.
+  Compute offsets in parallel using the same layout algorithm as ELF
+  and Mach-O. Each output section copies its members and applies their
+  relocations in parallel.
+* For `/debug`, merge CodeView types, assign stream offsets and write
+  the streams directly into the PDB. The PDB and the image's CodeView
+  record share the same identifier.
 
 When merging into an existing section with `/merge:FROM=TO`, mold keeps
 the permissions of the destination. Use `/section:TO,ER` if you move code
