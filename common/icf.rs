@@ -31,7 +31,7 @@
 //! increasing, every pair still in the same class has the same tree
 //! to any depth. Each vertex can be processed independently in parallel.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
 
 use portable_atomic::AtomicU64;
 use rayon::prelude::*;
@@ -67,7 +67,7 @@ pub struct Digest {
 
 impl Digest {
     #[inline]
-    fn update(self, hasher: &mut SipHash13_128) {
+    pub fn update(self, hasher: &mut SipHash13_128) {
         hasher.update_u64(self.hi);
         hasher.update_u64(self.lo);
     }
@@ -87,161 +87,114 @@ pub fn finish_digest(hasher: SipHash13_128) -> Digest {
     Digest::from_ne_bytes(bytes)
 }
 
-// A concurrent hash map from digest to section. We use it to count the
-// number of distinct digests and to elect the leader section of each
-// digest's equivalence class.
-//
-// The number of distinct digests cannot exceed the number of digests,
-// so we can allocate a large enough table upfront and never need to
-// grow it.
-//
-// The map is reused across propagation rounds. Instead of clearing the
-// table at the start of each round, we stamp each slot with the round
-// number in which it was written; a slot stamped with an earlier round
-// is treated as vacant.
-//
-// Each slot consists of two 64-bit words and a vertex index.
-// The first word packs the round number, a busy bit, and the upper 48
-// bits of digest.hi; the second word holds digest.lo. An inserter
-// claims a vacant slot by using compare-and-swap to install the first
-// word with the busy bit set, writes the second word and the
-// vertex index, and then rewrites the first word with the busy bit
-// cleared to publish the slot.
-//
-// A match compares only the 112 digest bits stored in the two words.
-// The low 16 bits of digest.hi determine only where probing starts, and
-// linear probing can place a digest past its home slot, so those bits
-// are not checked. 112 bits are still plenty under the hash-collision
-// assumption that the whole algorithm relies on.
-//
-// Of all sections inserted with the same digest in the same round, the
-// slot ends up pointing to the one with the smallest leader_key, which
-// ICF uses as the leader of the digest's equivalence class.
-struct DigestMap {
-    // Time begins in round 1 so that all-zero slots, the initial state
-    // of the table, read as vacant.
+/// A concurrent map from digest to the candidate with the smallest key.
+/// ICF reuses it across rounds. The PDB type graph is acyclic, so the
+/// linker can compute its digests in dependency order in a single round.
+///
+/// Each slot packs a 16-bit round, a 16-bit hash tag and a 32-bit leader
+/// index. A slot from an earlier round counts as empty. The tag avoids
+/// fetching the full digest on most probe misses.
+///
+/// Each candidate's digest and key are immutable throughout a round.
+/// Once occupied, a slot can only change to a better leader with the
+/// same digest. The slot fits in one atomic word and there is no other
+/// data to publish, so relaxed loads and compare-and-swaps suffice.
+pub struct DigestMap {
     round: u64,
-    mask: usize,
-    slots: Vec<DigestSlot>,
-}
-
-#[derive(Default)]
-struct DigestSlot {
-    hi: AtomicU64,
-    lo: AtomicU64,
-    leader: AtomicU32,
+    slots: Vec<AtomicU64>,
 }
 
 impl DigestMap {
-    fn new(n: usize) -> Self {
-        let len = n.saturating_mul(2).next_power_of_two();
-        Self { round: 1, mask: len - 1, slots: (0..len).map(|_| DigestSlot::default()).collect() }
+    /// The caller knows an upper bound on the number of candidates,
+    /// so the table never needs to grow.
+    pub fn new(n: usize) -> Self {
+        let len = n.saturating_add(n.div_ceil(2)).max(1);
+        let mut slots = Vec::<AtomicU64>::with_capacity(len);
+        crate::mem::madvise_hugepage_for_vec(&slots);
+        (0..len).into_par_iter().map(|_| AtomicU64::new(0)).collect_into_vec(&mut slots);
+        Self { round: 1, slots }
     }
 
     fn next_round(&mut self) {
         self.round += 1;
-        if self.round == 1 << 15 {
-            // The round number wrapped around, making stale slot stamps
-            // ambiguous, so reset the table. In practice, ICF converges long
-            // before this point.
-            self.slots.par_iter().for_each(|slot| slot.hi.store(0, Ordering::Relaxed));
+        if self.round == 1 << 16 {
+            // A wrapped stamp could make an old entry appear current.
+            self.slots.par_iter().for_each(|slot| slot.store(0, Relaxed));
             self.round = 1;
         }
     }
 
-    // Returns true if the digest was not in the table.
-    fn insert<K: Ord>(
-        &self,
-        digest: Digest,
-        candidate: u32,
-        leader_key: impl Fn(u32) -> K,
-    ) -> bool {
-        const BUSY_BIT: u64 = 1 << 48;
-        let tag = digest.hi >> 16;
-        let value = (self.round << 49) | tag;
+    fn tag(&self, digest: Digest) -> u64 {
+        (self.round << 16) | (digest.hi >> 48)
+    }
 
-        let mut i = digest.hi as usize & self.mask;
+    // Find the matching slot or the first vacant slot.
+    fn probe(&self, digest: Digest, digest_at: impl Fn(u32) -> Digest) -> (usize, u64) {
+        let tag = self.tag(digest);
+        // Map a uniform 64-bit hash into an arbitrary number of slots
+        // without rounding the table size up to a power of two.
+        let len = self.slots.len();
+        let mut i = ((u128::from(digest.lo) * len as u128) >> 64) as usize;
         loop {
-            let slot = &self.slots[i];
-            let mut x = slot.hi.load(Ordering::Acquire);
-
-            // If the slot was last written in an earlier round, it's vacant;
-            // try to claim it.
-            while x >> 49 != self.round {
-                match slot.hi.compare_exchange_weak(
-                    x,
-                    value | BUSY_BIT,
-                    Ordering::Acquire,
-                    // On failure the returned value can already be
-                    // the published tag. It must acquire the payload.
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        slot.lo.store(digest.lo, Ordering::Relaxed);
-                        slot.leader.store(candidate, Ordering::Relaxed);
-                        slot.hi.store(value, Ordering::Release);
-                        return true;
-                    }
-                    Err(actual) => x = actual,
-                }
+            let x = self.slots[i].load(Relaxed);
+            if x >> 48 != self.round || (x >> 32 == tag && digest_at(x as u32) == digest) {
+                return (i, x);
             }
-
-            // The slot is occupied. If it holds a different digest, try the
-            // next slot.
-            if x & 0xffff_ffff_ffff != tag {
-                i = (i + 1) & self.mask;
-                continue;
+            i += 1;
+            if i == len {
+                i = 0;
             }
-
-            // The tags match; compare the digest bits in the second word,
-            // waiting for the writer to publish them if the slot is still
-            // being claimed.
-            while x & BUSY_BIT != 0 {
-                std::hint::spin_loop();
-                x = slot.hi.load(Ordering::Acquire);
-            }
-            if slot.lo.load(Ordering::Relaxed) != digest.lo {
-                i = (i + 1) & self.mask;
-                continue;
-            }
-
-            // The digest is already in the table; keep the slot pointing to
-            // the section with the smallest leader key.
-            let candidate_key = leader_key(candidate);
-            let mut cur = slot.leader.load(Ordering::Relaxed);
-            loop {
-                if candidate_key >= leader_key(cur) {
-                    break;
-                }
-                match slot.leader.compare_exchange_weak(
-                    cur,
-                    candidate,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
-            return false;
         }
     }
 
-    // Returns the section associated with a digest. The digest must have
-    // been inserted in the current round, and no insertion may be running
-    // concurrently.
-    fn find(&self, digest: Digest) -> u32 {
-        let value = (self.round << 49) | (digest.hi >> 16);
-        let mut i = digest.hi as usize & self.mask;
+    /// Return a stable slot number and whether the digest was new.
+    /// All insertions in one round must agree on the digest and key
+    /// of each candidate. The minimum key wins, independent of order.
+    pub fn insert<K: Ord>(
+        &self,
+        digest: Digest,
+        candidate: u32,
+        digest_at: impl Fn(u32) -> Digest,
+        leader_key: impl Fn(u32) -> K,
+    ) -> (usize, bool) {
+        let value = (self.tag(digest) << 32) | u64::from(candidate);
         loop {
-            let slot = &self.slots[i];
-            if slot.hi.load(Ordering::Relaxed) == value
-                && slot.lo.load(Ordering::Relaxed) == digest.lo
-            {
-                return slot.leader.load(Ordering::Relaxed);
+            let (i, x) = self.probe(digest, &digest_at);
+            let vacant = x >> 48 != self.round;
+            if !vacant && leader_key(x as u32) <= leader_key(candidate) {
+                return (i, false);
             }
-            i = (i + 1) & self.mask;
+            if self.slots[i].compare_exchange_weak(x, value, Relaxed, Relaxed).is_ok() {
+                return (i, vacant);
+            }
         }
+    }
+
+    /// Finish grouping. The returned array can be reused to replace
+    /// each group's leader with its final output index.
+    pub fn finish(self) -> Groups {
+        Groups(self.slots)
+    }
+
+    // ICF looks up each digest again to avoid saving slots in every round.
+    fn find(&self, digest: Digest, digest_at: impl Fn(u32) -> Digest) -> u32 {
+        let (_, x) = self.probe(digest, digest_at);
+        debug_assert_eq!(x >> 48, self.round);
+        x as u32
+    }
+}
+
+/// A value for each group, initially its leader. The caller indexes
+/// these values by slot numbers returned by DigestMap::insert.
+pub struct Groups(Vec<AtomicU64>);
+
+impl Groups {
+    pub fn get(&self, slot: usize) -> u32 {
+        self.0[slot].load(Relaxed) as u32
+    }
+
+    pub fn set(&self, slot: usize, id: u32) {
+        self.0[slot].store(u64::from(id), Relaxed);
     }
 }
 
@@ -346,7 +299,13 @@ fn count_num_classes<C: Icf>(
         .par_iter()
         .enumerate()
         .map(|(i, &digest)| {
-            usize::from(map.insert(digest, i as u32, |j| ctx.leader_key(sections[j as usize])))
+            let (_, new) = map.insert(
+                digest,
+                i as u32,
+                |j| digests[j as usize],
+                |j| ctx.leader_key(sections[j as usize]),
+            );
+            usize::from(new)
         })
         .sum();
     static COUNTER: Counter = Counter::new("icf_round");
@@ -354,13 +313,20 @@ fn count_num_classes<C: Icf>(
     count
 }
 
+/// Use a fresh SipHash key for each graph. Only equality of digests,
+/// never their numerical order, affects the choice of representatives.
+pub fn new_key() -> [u8; 16] {
+    let mut key = [0u8; 16];
+    getrandom::fill(&mut key).unwrap_or_else(|err| fatal!("cannot get random bytes: {err}"));
+    key
+}
+
 /// Find the equivalence classes and install the leader of each section.
 pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) {
     if sections.is_empty() {
         return;
     }
-    let mut key = [0u8; 16];
-    getrandom::fill(&mut key).unwrap_or_else(|err| fatal!("cannot get random bytes: {err}"));
+    let key = new_key();
 
     // `digests` holds the current digest of each vertex.
     let (mut digests, edges) = {
@@ -398,7 +364,7 @@ pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) {
     // The last counting round also elected a leader for each digest.
     let _t = timers.start("group");
     sections.par_iter().zip(&digests).for_each(|(&r, &digest)| {
-        let leader = sections[map.find(digest) as usize];
+        let leader = sections[map.find(digest, |j| digests[j as usize]) as usize];
         ctx.set_leader(r, leader);
     });
 }
@@ -421,17 +387,56 @@ mod tests {
 
     #[test]
     fn leader_selection_starts_over_each_round() {
-        let mut map = DigestMap::new(2);
-        let digest = Digest::default();
+        let mut map = DigestMap::new(3);
+        let d = Digest::default();
         let key = |i: u32| [2, 0, 1][i as usize];
-        assert!(map.insert(digest, 2, key));
-        assert!(!map.insert(digest, 1, key));
-        assert!(!map.insert(digest, 0, key));
-        assert_eq!(map.find(digest), 1);
+        let (slot, new) = map.insert(d, 2, |_| d, key);
+        assert!(new);
+        assert_eq!(map.insert(d, 1, |_| d, key), (slot, false));
+        assert_eq!(map.insert(d, 0, |_| d, key), (slot, false));
+        assert_eq!(map.find(d, |_| d), 1);
 
         map.next_round();
-        assert!(map.insert(digest, 0, key));
-        assert!(!map.insert(digest, 2, key));
-        assert_eq!(map.find(digest), 2);
+        assert!(map.insert(d, 0, |_| d, key).1);
+        assert!(!map.insert(d, 2, |_| d, key).1);
+        assert_eq!(map.find(d, |_| d), 2);
+        let groups = map.finish();
+        assert_eq!(groups.get(slot), 2);
+        groups.set(slot, 17);
+        assert_eq!(groups.get(slot), 17);
+    }
+
+    #[test]
+    fn same_slot_and_tag_still_compare_the_whole_digest() {
+        let map = DigestMap::new(3);
+        let digests = [
+            Digest { hi: 0, lo: u64::MAX },
+            Digest { hi: 8, lo: u64::MAX },
+            Digest { hi: 0, lo: u64::MAX - 1 },
+        ];
+        let get = |i: u32| digests[i as usize];
+        for i in 0..3 {
+            assert!(map.insert(get(i), i, get, |j| j).1);
+        }
+        for i in 0..3 {
+            assert_eq!(map.find(get(i), get), i);
+        }
+    }
+
+    #[test]
+    fn concurrent_insertion_elects_one_leader_per_digest() {
+        let digests: Vec<_> = (0..4096).map(|i| Digest { hi: i % 17, lo: 0 }).collect();
+        let map = DigestMap::new(digests.len());
+        let get = |i: u32| digests[i as usize];
+        let entries: Vec<_> = (0..digests.len() as u32)
+            .into_par_iter()
+            .map(|i| map.insert(get(i), i, get, std::cmp::Reverse))
+            .collect();
+        assert_eq!(entries.iter().filter(|(_, new)| *new).count(), 17);
+        let leaders = map.finish();
+        let last = digests.len() as u32 - 1;
+        for (i, (slot, _)) in entries.into_iter().enumerate() {
+            assert_eq!(leaders.get(slot), last - (last - i as u32) % 17);
+        }
     }
 }
