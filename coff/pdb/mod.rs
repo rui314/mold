@@ -206,12 +206,15 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
 /// .debug$S sections in object order with CodeView relocations applied.
 /// These copies can total many GiB on a large C++ link. Delaying each
 /// copy until its consumer runs bounds their lifetime to a single module.
-pub fn build<'a>(
+pub fn build<'a, F>(
     path: &Path,
     pdb: Input<'a>,
-    read_symbols: impl Fn(usize) -> Vec<Vec<u8>> + Sync,
+    read_symbols: F,
     timer: &Timer,
-) -> Result<Output<'a>, String> {
+) -> Result<Output<'a, F>, String>
+where
+    F: Fn(usize) -> Vec<Vec<u8>> + Sync,
+{
     if !pdb.section_headers.len().is_multiple_of(size_of::<SectionHeader>()) {
         return Err("invalid section table in PDB".into());
     }
@@ -238,13 +241,13 @@ pub fn build<'a>(
     let mut data = pdb
         .modules
         .par_iter()
-        .zip(maps)
+        .zip(&maps)
         .enumerate()
         .map(|(i, (module, map))| {
             // S_PROCREF uses a one-based module number. Unlike a stream
             // number it counts every module, even one without debug data.
             let symbols = read_symbols(i);
-            symbols::merge(&symbols, i as u16 + 1, &map, root)
+            symbols::plan(&symbols, i as u16 + 1, map, root)
                 .map_err(|e| format!("{}: malformed .debug$S: {e}", display(module.name)))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -285,16 +288,17 @@ pub fn build<'a>(
     for (len, module) in
         lengths[MODULES as usize..count].iter_mut().zip(data.iter().filter(|m| dbi::has_stream(m)))
     {
-        *len = module.stream.len();
+        *len = module.size();
     }
     let layout = msf::layout(&lengths, pdb.page_size)?;
-    Ok(Output { layout, streams, types, dbi, gsi, psi, records, modules: data })
+    let maps = pdb.modules.into_iter().map(|m| m.name).zip(maps).collect();
+    Ok(Output { layout, streams, types, dbi, gsi, psi, records, modules: data, maps, read_symbols })
 }
 
 /// The layout assigns a contiguous destination to every stream. Retain
 /// the input records and the offsets assigned to them until the output
 /// is mapped. Stream writers do not need to know the MSF page numbers.
-pub struct Output<'a> {
+pub struct Output<'a, F> {
     layout: msf::Layout,
     streams: Vec<Vec<u8>>,
     types: types::Types,
@@ -303,15 +307,21 @@ pub struct Output<'a> {
     psi: gsi::Psi,
     records: gsi::Records<'a>,
     modules: Vec<symbols::ModuleData>,
+    maps: Vec<(&'a [u8], types::TypeMap)>,
+    read_symbols: F,
 }
 
-impl Output<'_> {
+impl<F> Output<'_, F>
+where
+    F: Fn(usize) -> Vec<Vec<u8>> + Sync,
+{
     pub fn file_size(&self) -> u64 {
         self.layout.file_size()
     }
 
     pub fn write(self, out: &mut [u8], image: &[u8], timer: &Timer) -> Result<[u8; 16], String> {
-        let Self { layout, mut streams, types, dbi, gsi, psi, records, modules } = self;
+        let Self { layout, streams, types, dbi, gsi, psi, records, modules, maps, read_symbols } =
+            self;
         let mut buffers = layout.streams(out);
 
         let t = timer.child("write_type_streams");
@@ -331,12 +341,29 @@ impl Output<'_> {
         records.write(&modules, buffers[SYMBOLS as usize]);
         drop(t);
 
+        let t = timer.child("write_modules");
+        // An object with no debug records has a module number but no
+        // stream. Preserve the original number to look up its type map.
+        let jobs: Vec<_> = modules
+            .into_iter()
+            .enumerate()
+            .filter(|(_, module)| dbi::has_stream(module))
+            .zip(&mut buffers[MODULES as usize..])
+            .collect();
+        jobs.into_par_iter().try_for_each(|((i, module), dst)| {
+            if i == maps.len() {
+                dst.copy_from_slice(&module.linker);
+                return Ok(());
+            }
+            let (name, map) = &maps[i];
+            module
+                .write(&read_symbols(i), map, dst)
+                .map_err(|e| format!("{}: malformed .debug$S: {e}", display(name)))
+        })?;
+        drop(maps);
+        drop(t);
+
         let t = timer.child("copy_streams");
-        for (dst, module) in
-            streams[MODULES as usize..].iter_mut().zip(modules.into_iter().filter(dbi::has_stream))
-        {
-            *dst = module.stream;
-        }
         buffers.par_iter_mut().zip_eq(streams).for_each(|(dst, src)| {
             if src.len() >= 4 << 20 {
                 dst.par_chunks_mut(256 << 10)
