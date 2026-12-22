@@ -51,23 +51,27 @@ pub fn record(path: &Path, data: &'static [u8]) {
     }
 }
 
-// CodeView identifies a type server by GUID. Its embedded filename may
-// be stale, with the actual PDB found next to the object or output PDB.
-// Give it a location independent of the original directory search.
-fn type_server(root: &Path, guid: &[u8; 16]) -> PathBuf {
-    let id = u128::from_be_bytes(*guid);
-    root.join(format!("pdb/{id:032x}.pdb"))
+// Keep the original GUID-based name for the first PDB. If several
+// paths have the same GUID, distinguish them in input order, before
+// any worker opens the files.
+fn type_server(root: &Path, (guid, index): ([u8; 16], usize)) -> PathBuf {
+    let id = u128::from_be_bytes(guid);
+    if index == 0 {
+        root.join(format!("pdb/{id:032x}.pdb"))
+    } else {
+        root.join(format!("pdb/{id:032x}-{index}.pdb"))
+    }
 }
 
-pub fn record_type_server(guid: &[u8; 16], data: &'static [u8]) {
+pub fn record_type_server(key: ([u8; 16], usize), data: &'static [u8]) {
     if let Some(state) = CAPTURE.get() {
-        let path = type_server(Path::new("files"), guid);
+        let path = type_server(Path::new("files"), key);
         state.lock().unwrap().files.insert(path, data);
     }
 }
 
-pub fn type_server_path(guid: &[u8; 16]) -> Option<PathBuf> {
-    Some(type_server(ROOT.get()?, guid))
+pub fn type_server_path(key: ([u8; 16], usize)) -> Option<PathBuf> {
+    Some(type_server(ROOT.get()?, key))
 }
 
 pub fn flush() {

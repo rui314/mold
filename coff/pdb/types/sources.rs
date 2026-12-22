@@ -1,8 +1,10 @@
 //! An object's .debug$T may contain types directly, refer to the types
 //! in a precompiled header (.debug$P), or name a compiler PDB (/Zi).
-//! A compiler PDB may be shared by many objects. Read it once per GUID.
+//! A compiler PDB may be shared by many objects. Open a candidate once
+//! and give all objects that chose it the same type index map.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use bstr::ByteSlice;
 use hashbrown::HashMap;
@@ -14,6 +16,7 @@ use rayon::prelude::*;
 use super::super::msf::read_stream;
 use super::records::{self, LF_ENDPRECOMP, LF_PRECOMP, LF_TYPESERVER2};
 use super::{FIRST, Indices, Interner, Module, NOT_TRANSLATED};
+use crate::cmdline::repro;
 
 /// The intermediate map of one source. Most compilers emit types in
 /// dependency order. When they do not, remember the topological order
@@ -132,12 +135,46 @@ impl Source {
 }
 
 type Guid = [u8; 16];
+type ServerId = (Guid, usize);
+
+// The Visual C++ runtime ships several different PDBs with the same
+// all-ones GUID. Check each candidate's GUID and age, and share a type
+// index map only between objects that resolve to the same file.
+struct Candidate {
+    id: ServerId,
+    path: PathBuf,
+    data: OnceLock<Result<Option<Header>, String>>,
+}
+
+struct Header {
+    signature: Result<(Guid, u32), String>,
+    data: &'static [u8],
+}
+
+impl Candidate {
+    fn open(&self) -> Result<Option<Header>, String> {
+        let path = repro::type_server_path(self.id);
+        let path = path.as_deref().unwrap_or(&self.path);
+        let data = match crate::input_files::read(path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let signature = read_stream(data, 1).and_then(|info| {
+            let guid = info.get(12..28).ok_or("truncated PDB info stream")?.try_into().unwrap();
+            Ok((guid, read_ul32(&info[8..])))
+        });
+        Ok(Some(Header { signature, data }))
+    }
+}
+
+type Candidates = HashMap<(usize, PathBuf), Arc<Candidate>>;
 
 struct Server<'a> {
     guid: Guid,
     name: &'a [u8],
     age: u32,
-    paths: Vec<PathBuf>,
+    paths: Vec<Arc<Candidate>>,
 }
 
 impl<'a> Server<'a> {
@@ -152,67 +189,62 @@ impl<'a> Server<'a> {
         Ok(Self { guid, name, age, paths: Vec::new() })
     }
 
-    fn search(&mut self, name: &[u8], object: &[u8], output: &Path) -> Result<(), String> {
-        if let Some(path) = crate::cmdline::repro::type_server_path(&self.guid) {
-            if self.paths.is_empty() {
-                self.paths.push(path);
-            }
-            return Ok(());
-        }
-        let filename = name.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap();
+    fn search(
+        &mut self,
+        object: &Path,
+        output: &Path,
+        files: &mut Candidates,
+    ) -> Result<(), String> {
+        let filename = self.name.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap();
         let filename = filename.to_os_str().map_err(|_| "invalid type server file name")?;
-        let path = name.to_os_str().map_err(|_| "invalid type server path")?;
-        let obj = object.to_os_str().map_err(|_| "invalid object path")?;
-        for path in [
-            PathBuf::from(path),
-            Path::new(obj).with_file_name(filename),
-            output.with_file_name(filename),
-        ] {
-            if !self.paths.contains(&path) {
-                self.paths.push(path);
-            }
+        let path = self.name.to_os_str().map_err(|_| "invalid type server path")?;
+        let paths =
+            [PathBuf::from(path), object.with_file_name(filename), output.with_file_name(filename)];
+        // The three roots can coincide in the original build but refer
+        // to different directories after extracting a reproducer.
+        for (i, path) in paths.into_iter().enumerate() {
+            let id = (self.guid, files.len());
+            let file = files
+                .entry((i, path.clone()))
+                .or_insert_with(|| Arc::new(Candidate { id, path, data: OnceLock::new() }));
+            self.paths.push(file.clone());
         }
         Ok(())
     }
 
     // A moved object or archive can have a valid PDB next to it while
-    // a new build is still writing the file at the original path. Use
-    // only the info stream to select a file before interning any types.
-    fn find(&self) -> Result<&'static [u8], String> {
+    // a new build is still writing the file at the original path.
+    fn find(&self) -> Result<(ServerId, &'static [u8]), String> {
         let mut error = None;
         let mut last = None;
-        for path in &self.paths {
-            let data = match crate::input_files::read(path) {
-                Ok(data) => data,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        for file in &self.paths {
+            let path = file.path.display();
+            let header = match file.data.get_or_init(|| file.open()) {
+                Ok(Some(h)) => h,
+                Ok(None) => continue,
                 Err(e) => {
-                    error = Some(format!("{}: {e}", path.display()));
+                    error = Some(format!("{path}: {e}"));
                     continue;
                 }
             };
-            last = Some(data);
-            let info = match read_stream(data, 1) {
-                Ok(info) => info,
-                Err(e) => {
-                    error = Some(format!("{}: {e}", path.display()));
-                    continue;
+            last = Some((file.id, header.data));
+            match &header.signature {
+                Ok((guid, age)) if *guid == self.guid && *age >= self.age => {
+                    repro::record_type_server(file.id, header.data);
+                    return Ok((file.id, header.data));
                 }
-            };
-            if info.len() >= 28 && info[12..28] == self.guid && read_ul32(&info[8..]) >= self.age {
-                crate::cmdline::repro::record_type_server(&self.guid, data);
-                return Ok(data);
+                Ok(_) => error = Some(format!("{path} does not match the object file")),
+                Err(e) => error = Some(format!("{path}: {e}")),
             }
-            error = Some(format!("{} does not match the object file", path.display()));
         }
         // Preserve a mismatched or malformed PDB for a failing link.
-        if let Some(data) = last {
-            crate::cmdline::repro::record_type_server(&self.guid, data);
+        if let Some((id, data)) = last {
+            repro::record_type_server(id, data);
         }
         Err(error.unwrap_or_else(|| format!("{} not found", display(self.name))))
     }
 
-    fn load(&self, table: &Interner) -> Result<Source, String> {
-        let data = self.find()?;
+    fn load(data: &[u8], table: &Interner) -> Result<Source, String> {
         let mut source = Source::default();
         // The MSF reader gathers pages into a contiguous buffer.
         // Release the TPI copy before loading the IPI stream.
@@ -230,7 +262,7 @@ impl<'a> Server<'a> {
 
 enum Job<'a> {
     Object(&'a [u8]),
-    Server(Server<'a>),
+    Server(usize),
 }
 
 struct Precomp<'a> {
@@ -250,7 +282,9 @@ pub(super) fn load(
 ) -> Result<(Vec<Source>, Vec<usize>), String> {
     let mut jobs = Vec::<(usize, Job<'_>)>::new();
     let mut module_sources = vec![0; modules.len()];
-    let mut servers = HashMap::<Guid, usize>::new();
+    let mut requests = HashMap::<_, usize>::new();
+    let mut servers = Vec::<(usize, Server<'_>)>::new();
+    let mut candidates = HashMap::<Guid, Candidates>::new();
     let mut users = Vec::new();
 
     for (i, module) in modules.iter().enumerate() {
@@ -265,18 +299,24 @@ pub(super) fn load(
         let first = data.get(2..4).map_or(0, read_ul16);
         match first {
             LF_TYPESERVER2 => {
-                let server = Server::parse(next_record(&mut data)?)?;
-                let name = server.name;
-                let age = server.age;
-                let id = *servers.entry(server.guid).or_insert_with(|| {
-                    let id = jobs.len();
-                    jobs.push((i, Job::Server(server)));
+                let mut server = Server::parse(next_record(&mut data)?)?;
+                let name = module.archive.unwrap_or(module.name);
+                let object = Path::new(name.to_os_str().map_err(|_| "invalid object path")?);
+                // Objects in different directories may have been shipped
+                // with different copies of the same named compiler PDB.
+                let key = (server.guid, server.name, object.parent());
+                let id = if let Some(&id) = requests.get(&key) {
+                    let prev = &mut servers[id].1;
+                    prev.age = prev.age.max(server.age);
                     id
-                });
-                let Job::Server(job) = &mut jobs[id].1 else { unreachable!() };
-                job.age = job.age.max(age);
-                job.search(name, module.archive.unwrap_or(module.name), output)?;
-                module_sources[i] = id;
+                } else {
+                    server.search(object, output, candidates.entry(server.guid).or_default())?;
+                    let id = servers.len();
+                    servers.push((i, server));
+                    requests.insert(key, id);
+                    id
+                };
+                jobs.push((i, Job::Server(id)));
             }
             LF_PRECOMP => {
                 let rec = next_record(&mut data)?;
@@ -297,6 +337,38 @@ pub(super) fn load(
         }
     }
 
+    // Different requests can resolve to a single PDB. Keep the first
+    // job for each actual file and redirect later modules to its map.
+    let resolved: Vec<_> = servers
+        .par_iter()
+        .map(|(i, server)| match server.find() {
+            Ok(file) => Some(file),
+            Err(e) => {
+                let name = display(modules[*i].name);
+                warn!("{name}: unable to load type server PDB: {e}");
+                None
+            }
+        })
+        .collect();
+    if !servers.is_empty() {
+        let mut seen = HashMap::new();
+        let mut next = 0;
+        jobs.retain(|&(i, ref job)| {
+            if let Job::Server(id) = job
+                && let Some((file, _)) = resolved[*id]
+            {
+                let first = *seen.entry(file).or_insert(next);
+                if first != next {
+                    module_sources[i] = first;
+                    return false;
+                }
+            }
+            module_sources[i] = next;
+            next += 1;
+            true
+        });
+    }
+
     let mut sources = jobs
         .into_par_iter()
         .map(|(i, job)| -> Result<Source, String> {
@@ -307,10 +379,13 @@ pub(super) fn load(
                     source.read(records, &[], table).map_err(|e| format!("{name}: {e}"))?;
                     Ok(source)
                 }
-                Job::Server(server) => Ok(server.load(table).unwrap_or_else(|e| {
-                    warn!("{name}: unable to load type server PDB: {e}");
-                    Source::default()
-                })),
+                Job::Server(id) => match resolved[id] {
+                    None => Ok(Source::default()),
+                    Some((_, data)) => Ok(Server::load(data, table).unwrap_or_else(|e| {
+                        warn!("{name}: unable to load type server PDB: {e}");
+                        Source::default()
+                    })),
+                },
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
