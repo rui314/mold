@@ -126,7 +126,7 @@ fn check_comdat(
     sym: &Symbol,
     new: SectionId,
 ) -> Option<String> {
-    let Origin::Section(old, _) = sym.origin else { unreachable!() };
+    let Origin::Comdat(old) = sym.origin else { unreachable!() };
     if old == new {
         return None;
     }
@@ -201,9 +201,6 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     }
 
     let files = &ctx.files;
-    if changed.is_none() {
-        ctx.symbols.clear_definitions();
-    }
     let editor = ctx.symbols.editor();
     files.par_iter().enumerate().for_each(|(i, file)| {
         if changed.is_some_and(|mask| !mask[i]) || scope == Scope::Live && !file.alive {
@@ -434,16 +431,15 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
             })
         })
     };
-    ctx.symbols.clear_definitions();
     let editor = ctx.symbols.editor();
     leaders().for_each(|(new, key)| {
         editor.with_symbol(key, |sym| {
-            if let Origin::Section(old, _) = sym.origin
+            if let Origin::Comdat(old) = sym.origin
                 && !prefer_comdat(files, &groups, old, new)
             {
                 return;
             }
-            sym.origin = Origin::Section(new, 0);
+            sym.origin = Origin::Comdat(new);
         });
     });
 
@@ -462,10 +458,8 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     // The final symbol resolution pass will assign new IDs after compaction.
     let _t = ctx.timer("parse_input_sections");
     par_objects_mut(&ctx.object_ids, &mut ctx.files).for_each(|(id, file)| {
-        let winner = |index, key| {
-            let origin = ctx.symbols[key].origin;
-            matches!(origin, Origin::Section(s, _) if s == SectionId::new(id, index))
-        };
+        let winner =
+            |index, key| ctx.symbols[key].origin == Origin::Comdat(SectionId::new(id, index));
         file.init_sections(&ctx.args, &groups[id.index()], winner)
             .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
     });
@@ -883,6 +877,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
             ctx.args.subsystem = Some(subsystem);
             break;
         }
+        ctx.symbols.clear_definitions();
     }
 
     {
@@ -896,6 +891,9 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         }
     }
     eliminate_comdats(ctx);
+
+    // Resolve the selected definitions using the compacted section IDs.
+    ctx.symbols.clear_definitions();
     select_definitions(ctx, Scope::Live);
     check_duplicate_symbols(ctx);
     resolve_fallbacks(ctx, &mut state);

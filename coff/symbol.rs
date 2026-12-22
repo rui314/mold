@@ -128,6 +128,9 @@ impl Definition {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Origin {
     Undefined,
+    // A temporary selection before section indices are compacted.
+    // Keep it distinct from definitions made during archive extraction.
+    Comdat(SectionId),
     Section(SectionId, u32),
     Absolute(u32),
     Common,
