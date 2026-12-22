@@ -320,8 +320,14 @@ impl Output {
             hash.update(&(data.len() as u64).to_le_bytes());
             chunks.extend(data.chunks(4 << 20));
         }
-        let hashes: Vec<_> =
-            chunks.into_par_iter().map(|data| *blake3::hash(data).as_bytes()).collect();
+        // The large streams come first, followed by thousands of small
+        // modules. Let other workers steal individual 4 MiB chunks, or
+        // one task can end up hashing most of the bytes.
+        let hashes: Vec<_> = chunks
+            .into_par_iter()
+            .with_max_len(1)
+            .map(|data| *blake3::hash(data).as_bytes())
+            .collect();
         hash.update(hashes.as_flattened());
         let guid = hash.finalize().as_bytes()[..16].try_into().unwrap();
         names::set_guid(&mut self.streams[INFO], &guid);
