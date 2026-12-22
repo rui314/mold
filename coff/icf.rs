@@ -265,8 +265,12 @@ impl<E: Target> Icf for Context<E> {
     }
 
     fn set_leader(&self, id: SectionId, leader: SectionId) {
+        // CodeView and Guard CF still refer to the original sections.
+        // Keep the redirect and align the single copy that survives.
         if id != leader {
-            self.section(id).set_replacement(leader);
+            let sec = self.section(id);
+            sec.set_replacement(leader);
+            self.section(leader).update_alignment(sec.alignment());
         }
     }
 }
@@ -275,24 +279,8 @@ pub fn fold_identical_sections<E: Target>(ctx: &Context<E>) {
     compute_address_significance(ctx);
     let _t = ctx.timer("icf");
     let sections = gather_sections(ctx);
-    icf::find_leaders(ctx, &ctx.timers, &sections);
-
-    // CodeView and Guard CF still refer to the original sections.
-    // Preserve those sections, but give each the address of its leader
-    // during layout. The leader must satisfy every member's alignment.
-    let _t = ctx.timer("update_alignment");
-    let folded: usize = sections
-        .par_iter()
-        .map(|&id| {
-            let sec = ctx.section(id);
-            if let Some(leader) = sec.replacement() {
-                ctx.section(leader).update_alignment(sec.alignment());
-                1
-            } else {
-                0
-            }
-        })
-        .sum();
+    let classes = icf::find_leaders(ctx, &ctx.timers, &sections);
+    let folded = sections.len() - classes;
 
     static ELIGIBLE: Counter = Counter::new("icf_eligibles");
     static ELIMINATED: Counter = Counter::new("icf_eliminated");

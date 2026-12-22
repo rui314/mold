@@ -250,7 +250,11 @@ impl<E: Target> Icf for Context<E> {
         let isec = self.section(r);
         // A section whose address must be unique stays even if it
         // is not the leader.
-        isec.set_icf_leader(if needs_unique_address(self, isec) { r } else { leader });
+        let leader = if needs_unique_address(self, isec) { r } else { leader };
+        isec.set_icf_leader(leader);
+        if leader != r {
+            self.section(leader).update_p2align(isec.p2align());
+        }
     }
 }
 
@@ -293,18 +297,6 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
 
     if let Some(output) = &ctx.args.print_icf_sections {
         print_icf_sections(ctx, &sections, output);
-    }
-
-    // Update alignment of leaders.
-    {
-        let _t = ctx.timer("update_alignment");
-        sections.par_iter().for_each(|&r| {
-            let isec = ctx.section(r);
-            let leader = isec.icf_leader_in_round();
-            if leader != r {
-                ctx.section(leader).update_p2align(isec.p2align());
-            }
-        });
     }
 
     // Eliminate duplicate sections.

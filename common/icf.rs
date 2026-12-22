@@ -321,10 +321,11 @@ pub fn new_key() -> [u8; 16] {
     key
 }
 
-/// Find the equivalence classes and install the leader of each section.
-pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) {
+/// Install the leader of each section and return the number of classes.
+/// A format may keep additional members whose addresses must be unique.
+pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) -> usize {
     if sections.is_empty() {
-        return;
+        return 0;
     }
     let key = new_key();
 
@@ -340,11 +341,14 @@ pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) {
     // uses.
     let mut map = DigestMap::new(digests.len());
 
-    // Digests of vertices with outgoing edges keep changing even after
-    // the partition stabilizes. Compare class counts between rounds.
-    {
+    // Without edges the initial digests fully describe the sections.
+    let classes = if edges.iter().all(|block| block.values.is_empty()) {
+        count_num_classes(ctx, &digests, sections, &mut map)
+    } else {
         let _t = timers.start("propagate");
-        let mut num_classes = usize::MAX;
+        // Digests of vertices with outgoing edges keep changing even after
+        // the partition stabilizes. Compare class counts between rounds.
+        let mut num_classes = 0;
         let mut scratch = vec![Digest::default(); digests.len()];
         loop {
             // count_num_classes is as expensive as propagate, so we propagate
@@ -354,12 +358,12 @@ pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) {
             propagate(&key, &mut digests, &mut scratch, &edges);
 
             let n = count_num_classes(ctx, &digests, sections, &mut map);
-            if n == num_classes {
-                break;
+            if n == num_classes || n == sections.len() {
+                break n;
             }
             num_classes = n;
         }
-    }
+    };
 
     // The last counting round also elected a leader for each digest.
     let _t = timers.start("group");
@@ -367,6 +371,7 @@ pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) {
         let leader = sections[map.find(digest, |j| digests[j as usize]) as usize];
         ctx.set_leader(r, leader);
     });
+    classes
 }
 
 #[cfg(test)]
