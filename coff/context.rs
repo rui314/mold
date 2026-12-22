@@ -280,6 +280,17 @@ mod tests {
         assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
         ctx.symbols[cpp].origin = Origin::Absolute(2);
         assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), cpp);
+
+        // A later library can introduce an overload whose name sorts
+        // first. The diagnostic must not depend on symbol ID allocation.
+        let overload = ctx.symbols.intern(b"?answer@@YAHF@Z");
+        ctx.symbols[overload].origin = Origin::Absolute(4);
+        names.find(&ctx.symbols, [plain].into_iter());
+        assert_eq!(
+            ctx.resolve_undecorated(&names, plain).unwrap_err(),
+            "cannot find unique match for symbol answer: ?answer@@YAHF@Z and ?answer@@YAHH@Z"
+        );
+
         ctx.symbols[plain].origin = Origin::Absolute(3);
         assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
         assert_eq!(ctx.resolve_undecorated(&names, cpp).unwrap(), cpp);

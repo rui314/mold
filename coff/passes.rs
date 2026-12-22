@@ -7,6 +7,7 @@
 //! .drectve. Finally we resolve again, excluding unextracted files and
 //! discarded COMDATs.
 
+use std::cmp::Reverse;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -74,10 +75,11 @@ fn origin(files: &[InputFile], def: Definition, scope: Scope<'_>) -> Origin {
                 Origin::Alias(id)
             } else if id == SymbolId::LOCAL {
                 file.local_origin(def.file, index)
-            } else if search == IMAGE_WEAK_EXTERN_SEARCH_ALIAS || scope == Scope::Live {
+            } else if search != IMAGE_WEAK_EXTERN_SEARCH_ALIAS && scope == Scope::Live {
                 fatal!("{}: weak external refers to an auxiliary record", file.input);
             } else {
-                // An unselected member's private fallback may never be used.
+                // A public alias may still lose to a stronger definition.
+                // Check its target once we know which definition won.
                 Origin::Undefined
             }
         }
@@ -85,76 +87,95 @@ fn origin(files: &[InputFile], def: Definition, scope: Scope<'_>) -> Origin {
     }
 }
 
-fn select_comdat(
+fn comdat_selection(groups: &[Vec<Comdat>], id: SectionId) -> u8 {
+    let Comdat::Leader(selection, _) = groups[id.file.index()][id.index as usize] else {
+        unreachable!()
+    };
+    selection
+}
+
+fn prefer_comdat(
     files: &[InputFile],
     groups: &[Vec<Comdat>],
-    sym: &Symbol,
     old: SectionId,
     new: SectionId,
 ) -> bool {
+    let rank = |id: SectionId| {
+        let file = &files[id.file.index()];
+        let selection = comdat_selection(groups, id);
+        let value = match selection {
+            IMAGE_COMDAT_SELECT_LARGEST => {
+                file.object().unwrap().sections[id.index as usize].size.get()
+            }
+            IMAGE_COMDAT_SELECT_NEWEST => file.object().unwrap().timestamp,
+            _ => 0,
+        };
+
+        // MSVC uses LARGEST (6) for vftables with RTTI and ANY (2)
+        // without it. Prefer LARGEST, and give incompatible selections
+        // a deterministic winner for the diagnostics below. Break ties
+        // in input order, with standalone objects before archive members.
+        (selection, value, Reverse((file.input.archive.is_some(), id)))
+    };
+    rank(new) > rank(old)
+}
+
+fn check_comdat(
+    files: &[InputFile],
+    groups: &[Vec<Comdat>],
+    sym: &Symbol,
+    new: SectionId,
+) -> Option<String> {
+    let Origin::Section(old, _) = sym.origin else { unreachable!() };
+    if old == new {
+        return None;
+    }
+    let winner = comdat_selection(groups, old);
+    let selection = comdat_selection(groups, new);
+    if (selection, winner) == (IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_LARGEST) {
+        return None;
+    }
     let a = &files[old.file.index()];
     let b = &files[new.file.index()];
-    let selection_of = |id: SectionId| {
-        let Comdat::Leader(selection, _) = groups[id.file.index()][id.index as usize] else {
-            unreachable!()
-        };
-        selection
-    };
-    let selection = match (selection_of(old), selection_of(new)) {
-        (x, y) if x == y => x,
-        // MSVC uses LARGEST for vftables with RTTI and ANY without.
-        // Prefer the RTTI copy. Comparing sizes only between LARGEST
-        // copies keeps the result independent of the comparison order.
-        (IMAGE_COMDAT_SELECT_ANY, IMAGE_COMDAT_SELECT_LARGEST) => return true,
-        (IMAGE_COMDAT_SELECT_LARGEST, IMAGE_COMDAT_SELECT_ANY) => return false,
-        _ => {
-            error!(
-                "{}: conflicting COMDAT selection for {} in {}",
-                a.input,
-                display(sym.name),
-                b.input
-            );
-            return false;
-        }
-    };
+    if selection != winner {
+        let (a, b) = if old < new { (a, b) } else { (b, a) };
+        return Some(format!(
+            "{}: conflicting COMDAT selection for {} in {}",
+            a.input,
+            display(sym.name),
+            b.input
+        ));
+    }
+    if !matches!(selection, IMAGE_COMDAT_SELECT_SAME_SIZE | IMAGE_COMDAT_SELECT_EXACT_MATCH) {
+        return None;
+    }
     let a_obj = a.object().unwrap();
     let b_obj = b.object().unwrap();
     let s = &a_obj.sections[old.index as usize];
     let t = &b_obj.sections[new.index as usize];
-    match selection {
-        IMAGE_COMDAT_SELECT_LARGEST if s.size != t.size => return t.size.get() > s.size.get(),
-        IMAGE_COMDAT_SELECT_NEWEST if a_obj.timestamp != b_obj.timestamp => {
-            return b_obj.timestamp > a_obj.timestamp;
+    if selection == IMAGE_COMDAT_SELECT_SAME_SIZE {
+        if s.size == t.size {
+            return None;
         }
-        IMAGE_COMDAT_SELECT_SAME_SIZE if s.size != t.size => {
-            let name = a_obj.section_name(s).unwrap_or_else(|e| fatal!("{}: {e}", a.input));
-            error!(
-                "{}: COMDAT {} has different sizes in {} and {}",
-                display(sym.name),
-                display(name),
-                a.input,
-                b.input
-            );
-        }
-        IMAGE_COMDAT_SELECT_EXACT_MATCH => {
-            let lhs = a_obj.section_data(s).unwrap_or_else(|e| fatal!("{}: {e}", a.input));
-            let rhs = b_obj.section_data(t).unwrap_or_else(|e| fatal!("{}: {e}", b.input));
-            if s.size != t.size || lhs != rhs {
-                error!(
-                    "COMDAT {} has different contents in {} and {}",
-                    display(sym.name),
-                    a.input,
-                    b.input
-                );
-            }
-        }
-        _ => (),
+        let name = a_obj.section_name(s).unwrap_or_else(|e| fatal!("{}: {e}", a.input));
+        return Some(format!(
+            "{}: COMDAT {} has different sizes in {} and {}",
+            display(sym.name),
+            display(name),
+            a.input,
+            b.input
+        ));
     }
-
-    // link.exe considers standalone objects before archive members,
-    // including members loaded by /wholearchive. Within each group,
-    // keep the first definition in input order.
-    (b.input.archive.is_some(), new) < (a.input.archive.is_some(), old)
+    let lhs = a_obj.section_data(s).unwrap_or_else(|e| fatal!("{}: {e}", a.input));
+    let rhs = b_obj.section_data(t).unwrap_or_else(|e| fatal!("{}: {e}", b.input));
+    (s.size != t.size || lhs != rhs).then(|| {
+        format!(
+            "COMDAT {} has different contents in {} and {}",
+            display(sym.name),
+            a.input,
+            b.input
+        )
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -180,37 +201,47 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     }
 
     let files = &ctx.files;
-    ctx.symbols.resolve(changed, |_, sym, def| {
-        let file = &files[def.file.index()];
-        if scope == Scope::Live && !file.alive {
+    if changed.is_none() {
+        ctx.symbols.clear_definitions();
+    }
+    let editor = ctx.symbols.editor();
+    files.par_iter().enumerate().for_each(|(i, file)| {
+        if changed.is_some_and(|mask| !mask[i]) || scope == Scope::Live && !file.alive {
             return;
         }
-        // During extraction a late reference to a bitcode definition
-        // can require another round of LTO. Ignore superseded outputs.
+        // A late reference to a bitcode definition can require another
+        // round of LTO. Ignore superseded outputs.
         if file.replaced && !file.is_lto_input() {
             return;
         }
-        if scope == Scope::Live
-            && let Kind::Defined(i, _) = def.kind(files)
-            && file.section_map.get(i).is_none()
-        {
-            return;
+        for (j, (id, kind)) in file.global_symbols().enumerate() {
+            if !kind.is_definition()
+                && !matches!(kind, Kind::Weak(_, IMAGE_WEAK_EXTERN_SEARCH_ALIAS))
+            {
+                continue;
+            }
+            if scope == Scope::Live
+                && let Kind::Defined(index, _) = kind
+                && file.section_map.get(index).is_none()
+            {
+                continue;
+            }
+            let def = Definition { file: FileId(i as u32), index: j as u32 };
+            editor.with_symbol(id, |sym| {
+                if let Some(old) = sym.owner() {
+                    if old == def {
+                        return;
+                    }
+                    // Resolve ties in input order, independent of thread
+                    // scheduling and of the order of archive extraction.
+                    if (rank::<E>(files, def), def) >= (rank::<E>(files, old), old) {
+                        return;
+                    }
+                }
+                sym.set_owner(def);
+                sym.origin = origin(files, def, scope);
+            });
         }
-        if let Some(old) = sym.owner() {
-            if old == def {
-                return;
-            }
-            if scope == Scope::Live {
-                check_duplicate(files, sym, old, def);
-            }
-            // A newly selected member can precede the current winner.
-            // Resolve ties in input order, not in order of extraction.
-            if (rank::<E>(files, def), def) >= (rank::<E>(files, old), old) {
-                return;
-            }
-        }
-        sym.set_owner(def);
-        sym.origin = origin(files, def, scope);
     });
 
     // Guard table addresses, counts and flags aren't known until after
@@ -320,20 +351,57 @@ fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
     ctx.local_imports = local;
 }
 
-fn check_duplicate(files: &[InputFile], sym: &Symbol, old: Definition, new: Definition) {
-    let (a, b) = (old.kind(files), new.kind(files));
-    // Extracting a short import for __imp_f also defines f. Silently
-    // accepting a local definition of f could send direct calls to the
-    // local function and dllimport calls to a different one in the DLL.
-    // Two short imports can also conflict if a data import provides
-    // __imp_f and a function import is extracted for f.
-    if matches!(a, Kind::Common(_) | Kind::Weak(..))
-        || matches!(b, Kind::Common(_) | Kind::Weak(..))
-        || matches!(a, Kind::Absolute(_)) && a == b
-    {
-        return;
+// Report conflicts against the final winner in input order, independent
+// of the order in which workers presented the definitions. Include short
+// imports, as extracting __imp_f can also introduce a definition of f.
+fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
+    let _t = ctx.timer("check_duplicate_symbols");
+    let conflicts: Vec<_> = ctx
+        .files
+        .par_iter()
+        .enumerate()
+        .filter(|(_, file)| file.alive)
+        .flat_map_iter(|(i, file)| {
+            file.global_symbols().enumerate().filter_map(move |(j, (id, kind))| {
+                let def = Definition { file: FileId(i as u32), index: j as u32 };
+                let sym = &ctx.symbols[id];
+                match kind {
+                    Kind::Weak(index, IMAGE_WEAK_EXTERN_SEARCH_ALIAS) => {
+                        return (file.symbols[index as usize] == SymbolId::AUX
+                            && sym.owner() == Some(def))
+                        .then_some((id, def));
+                    }
+                    Kind::Defined(index, _) if file.section_map.get(index).is_none() => {
+                        return None;
+                    }
+                    Kind::Common(_) | Kind::Weak(..) | Kind::Undefined | Kind::Optional => {
+                        return None;
+                    }
+                    _ => (),
+                }
+                let owner = sym.owner()?;
+                if owner == def {
+                    return None;
+                }
+                let other = owner.kind(&ctx.files);
+                if matches!(other, Kind::Weak(..) | Kind::Common(_))
+                    || matches!(kind, Kind::Absolute(_)) && kind == other
+                {
+                    return None;
+                }
+                Some((id, def))
+            })
+        })
+        .collect();
+
+    for (id, def) in conflicts {
+        let file = &ctx.files[def.file.index()];
+        if matches!(def.kind(&ctx.files), Kind::Weak(..)) {
+            fatal!("{}: weak external refers to an auxiliary record", file.input);
+        }
+        let sym = &ctx.symbols[id];
+        sym.report_duplicate(&ctx.files[sym.owner().unwrap().file.index()], file);
     }
-    sym.report_duplicate(&files[old.file.index()], &files[new.file.index()]);
 }
 
 fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
@@ -358,24 +426,37 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     // Only COMDAT leaders compete here. If an ordinary definition
     // of the same name appeared first, using it to discard the COMDAT
     // would hide a duplicate symbol from the final resolution pass.
-    ctx.symbols.resolve(None, |id, sym, def| {
-        let file = &files[def.file.index()];
-        if !file.alive {
-            return;
-        }
-        let Kind::Defined(index, value) = def.kind(files) else { return };
-        let Comdat::Leader(_, key) = groups[def.file.index()][index as usize] else { return };
-        if key != id {
-            return;
-        }
-        let new = SectionId { file: def.file, index };
-        if let Origin::Section(old, _) = sym.origin
-            && !select_comdat(files, &groups, sym, old, new)
-        {
-            return;
-        }
-        sym.origin = Origin::Section(new, value);
+    let leaders = || {
+        ctx.object_ids.par_iter().flat_map_iter(|&file| {
+            groups[file.index()].iter().enumerate().filter_map(move |(i, group)| {
+                let Comdat::Leader(_, key) = *group else { return None };
+                key.is_global().then(|| (SectionId::new(file, i), key))
+            })
+        })
+    };
+    ctx.symbols.clear_definitions();
+    let editor = ctx.symbols.editor();
+    leaders().for_each(|(new, key)| {
+        editor.with_symbol(key, |sym| {
+            if let Origin::Section(old, _) = sym.origin
+                && !prefer_comdat(files, &groups, old, new)
+            {
+                return;
+            }
+            sym.origin = Origin::Section(new, 0);
+        });
     });
+
+    // Compare against the winner. An intermediate choice can depend
+    // on which worker acquired the symbol lock first.
+    let t = ctx.timer("check_comdats");
+    let errors: Vec<_> = leaders()
+        .filter_map(|(id, key)| check_comdat(files, &groups, &ctx.symbols[key], id))
+        .collect();
+    for msg in errors {
+        error!("{msg}");
+    }
+    drop(t);
 
     // During selection the IDs above refer to the original object file.
     // The final symbol resolution pass will assign new IDs after compaction.
@@ -816,6 +897,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     }
     eliminate_comdats(ctx);
     select_definitions(ctx, Scope::Live);
+    check_duplicate_symbols(ctx);
     resolve_fallbacks(ctx, &mut state);
 
     for (i, plain) in state.undecorated {
