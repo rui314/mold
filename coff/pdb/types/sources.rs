@@ -15,7 +15,7 @@ use rayon::prelude::*;
 
 use super::super::msf::read_stream;
 use super::records::{self, LF_ENDPRECOMP, LF_PRECOMP, LF_TYPESERVER2};
-use super::{FIRST, Indices, Interner, Module, NOT_TRANSLATED};
+use super::{FIRST, Indices, Interner, Module, NOT_TRANSLATED, Table};
 use crate::cmdline::repro;
 
 /// The intermediate map of one source. Most compilers emit types in
@@ -23,9 +23,9 @@ use crate::cmdline::repro;
 /// used while interning to assign PDB indices in that same order.
 #[derive(Default)]
 pub(super) struct Source {
-    pub indices: Indices,
-    pub order: Option<Vec<usize>>,
-    pub prefix: Option<usize>,
+    indices: Indices,
+    order: Option<Vec<usize>>,
+    prefix: Option<usize>,
     end_pch: Option<(u32, usize)>,
 }
 
@@ -43,6 +43,27 @@ fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
 }
 
 impl Source {
+    // Visit the records in dependency order. LF_ENDPRECOMP consumes
+    // a slot but has no corresponding record in the type table.
+    pub(super) fn records(&self) -> impl Iterator<Item = u32> + '_ {
+        let slots = &self.indices.slots;
+        let ids = match &self.order {
+            Some(order) => rayon::iter::Either::Left(order.iter().map(|&i| slots[i])),
+            None => rayon::iter::Either::Right(slots.iter().copied()),
+        };
+        ids.filter(|&id| id >= FIRST)
+    }
+
+    pub(super) fn finish(self, table: &Table) -> (Arc<Indices>, Option<usize>) {
+        let mut indices = self.indices;
+        for id in &mut indices.slots {
+            if *id >= FIRST {
+                *id = table.index(*id);
+            }
+        }
+        (Arc::new(indices), self.prefix)
+    }
+
     fn read(&mut self, mut bytes: &[u8], prefix: &[u32], table: &Interner) -> Result<(), String> {
         let mut buf = Vec::new();
         // Usually a record only refers backwards, so both collections
