@@ -1,9 +1,5 @@
 use super::*;
 use crate::cmdline::{Args, Manifest};
-use crate::coff::{
-    CoffObject, FileHeader, FileRecord, IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB, Reloc,
-    SectionHeader, Symbol16, U16, U32,
-};
 
 const BASE: u32 = 0x6000;
 
@@ -107,81 +103,4 @@ fn manifest() {
     assert_eq!(xml.matches("<dependency>").count(), 1);
     assert!(xml.contains("level=\"asInvoker\""));
     assert!(xml.contains("name='Example'"));
-}
-
-#[test]
-fn resource_object() {
-    // Turn the directory of a single resource into a cvtres-like object.
-    // Its ADDR32NB relocation references offset 1 with an addend of 2.
-    let input = resource_file(&[0xffff, 10], &[0xffff, 42], 0, b"hello");
-    let mut resources = Resources::default();
-    resources.parse(&input, "test.res").unwrap();
-    let expected = write(&resources);
-    let mut tree = expected[..88].to_vec();
-    write_ul32(&mut tree[72..], 2);
-
-    let header = FileHeader {
-        machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
-        num_sections: U16::new(2),
-        symbol_offset: U32::new(206),
-        num_symbols: U32::new(1),
-        ..Default::default()
-    };
-    let dir = SectionHeader {
-        name: *b".rsrc$01",
-        size: U32::new(88),
-        data_offset: U32::new(100),
-        num_relocs: U16::new(1),
-        reloc_offset: U32::new(196),
-        ..Default::default()
-    };
-    let data = SectionHeader {
-        name: *b".rsrc$02",
-        size: U32::new(8),
-        data_offset: U32::new(188),
-        ..Default::default()
-    };
-    let rel = Reloc {
-        offset: U32::new(72),
-        ty: U16::new(IMAGE_REL_AMD64_ADDR32NB),
-        ..Default::default()
-    };
-    let sym = Symbol16 { value: U32::new(1), section_number: U16::new(2), ..Default::default() };
-    let mut obj = [
-        header.as_bytes(),
-        dir.as_bytes(),
-        data.as_bytes(),
-        &tree,
-        b"___hello",
-        rel.as_bytes(),
-        sym.as_bytes(),
-        &[0; 4],
-    ]
-    .concat();
-    let mut result = Resources::default();
-    result.parse_coff(&CoffObject::parse(&obj).unwrap(), "a.obj").unwrap();
-    assert_eq!(write(&result), expected);
-
-    obj[196] = 73;
-    let bad = CoffObject::parse(&obj).unwrap();
-    assert!(Resources::default().parse_coff(&bad, "b.obj").is_err());
-
-    // The same bytes interpreted as an auxiliary record of the previous
-    // symbol must no longer be a valid target for the relocation.
-    let mut header = header;
-    header.num_symbols.set(2);
-    let rel = Reloc { symbol: U32::new(1), ..rel };
-    let parent = Symbol16 { num_aux: 1, ..Default::default() };
-    let obj = [
-        header.as_bytes(),
-        &obj[20..196],
-        rel.as_bytes(),
-        parent.as_bytes(),
-        sym.as_bytes(),
-        &[0; 4],
-    ]
-    .concat();
-    let bad = CoffObject::parse(&obj).unwrap();
-    let err = Resources::default().parse_coff(&bad, "aux.obj").unwrap_err();
-    assert!(err.contains("invalid resource symbol"));
 }

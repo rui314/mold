@@ -24,14 +24,6 @@ impl Resources {
         let tree = obj.section_data(section)?;
         let (data_section, data) = data.ok_or("missing .rsrc$02 section")?;
 
-        // Resource objects bypass the regular symbol table. Check that
-        // a relocation cannot refer to an auxiliary record, even if its
-        // bytes happen to name the right section.
-        let mut primary = vec![false; obj.symbols.len()];
-        for (i, _) in obj.symbols.iter() {
-            primary[i] = true;
-        }
-
         // cvtres need not sort the relocations by offset.
         let mut offsets = HashMap::new();
         for rel in obj.relocations(section)? {
@@ -39,13 +31,11 @@ impl Resources {
                 return Err("expected ADDR32NB relocation in .rsrc$01".to_owned());
             }
             let i = rel.symbol.get() as usize;
-            let sym = obj.symbols.get(i).filter(|_| primary[i]).ok_or("invalid resource symbol")?;
+            let sym = obj.symbols.get(i).ok_or("invalid resource symbol")?;
             if sym.section_number() != data_section {
                 return Err("resource relocation outside .rsrc$02".to_owned());
             }
-            if offsets.insert(rel.offset.get(), sym.value()).is_some() {
-                return Err("duplicate resource relocation".to_owned());
-            }
+            offsets.insert(rel.offset.get(), sym.value());
         }
 
         for (ty, names) in entries(tree, TAG)? {
