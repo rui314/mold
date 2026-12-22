@@ -37,6 +37,11 @@ pub fn collect<E: Target>(ctx: &Context<E>, layout: &Layout, delay: &DelayImport
                             v.push((rva + off, IMAGE_REL_BASED_DIR64));
                         }
                     }
+                    Piece::Synthetic(id @ (ChunkId::Delay | ChunkId::DelayIat)) => {
+                        for off in delay.base_relocs(id) {
+                            v.push((rva + off, IMAGE_REL_BASED_DIR64));
+                        }
+                    }
                     _ => (),
                 }
                 v
@@ -45,9 +50,8 @@ pub fn collect<E: Target>(ctx: &Context<E>, layout: &Layout, delay: &DelayImport
         .flatten_iter()
         .collect();
 
-    let ro = layout.location(ChunkId::Delay).addr.rva;
-    let data = layout.location(ChunkId::DelayIat).addr.rva;
-    relocs.extend(delay.base_relocs(ro, data).map(|rva| (rva, IMAGE_REL_BASED_DIR64)));
+    // Collect in output order so the sort is usually a linear scan.
+    // Relocations within a single input section can be out of order.
     relocs.par_sort_unstable();
     encode(&relocs)
 }

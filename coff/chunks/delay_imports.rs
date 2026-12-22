@@ -26,6 +26,7 @@ use crate::coff::IMAGE_FILE_MACHINE_AMD64;
 use crate::symbol::{SymbolId, SymbolTable};
 
 use super::imports::{Dll, Import, Tables, checked_size};
+use super::output_section::ChunkId;
 
 const DESCRIPTOR_SIZE: u32 = 32;
 
@@ -137,14 +138,16 @@ impl DelayImports {
         }
     }
 
-    /// Both copies of the IAT contain absolute pointers to our code.
-    /// Rebasing must adjust both copies, leaving the null terminators
-    /// untouched. All the descriptor fields are image-relative.
-    pub fn base_relocs(&self, ro: u32, data: u32) -> impl Iterator<Item = u32> + '_ {
-        let unload = (self.unload != 0).then_some(ro + self.unload);
-        let mut bases = [Some(data), unload];
-        bases.sort_unstable();
-        bases.into_iter().flatten().flat_map(|base| {
+    /// Return offsets within this chunk. The writable IAT and the
+    /// pristine copy restored on unload both contain absolute pointers.
+    /// Their null terminators do not need rebasing.
+    pub(super) fn base_relocs(&self, chunk: ChunkId) -> impl Iterator<Item = u32> + '_ {
+        let start = match chunk {
+            ChunkId::DelayIat => Some(0),
+            ChunkId::Delay if self.unload != 0 => Some(self.unload),
+            _ => None,
+        };
+        start.into_iter().flat_map(|base| {
             self.tables.dlls.iter().flat_map(Dll::slots).map(move |slot| base + slot)
         })
     }
@@ -366,11 +369,9 @@ mod tests {
         assert_eq!(&ro[orig..], &data[..40]);
         assert_eq!(read_ul64(&data[16..]), 0);
         assert_eq!(&data[32..], &[0; 24]);
-        let base = RVAS.ro + orig as u32;
-        assert_eq!(
-            d.base_relocs(RVAS.ro, RVAS.data).collect::<Vec<_>>(),
-            [base, base + 8, base + 24, RVAS.data, RVAS.data + 8, RVAS.data + 24]
-        );
+        let base = orig as u32;
+        assert_eq!(d.base_relocs(ChunkId::Delay).collect::<Vec<_>>(), [base, base + 8, base + 24]);
+        assert_eq!(d.base_relocs(ChunkId::DelayIat).collect::<Vec<_>>(), [0, 8, 24]);
 
         // Decode the leaf thunks, then the shared call to the helper.
         let target = |off: u32| {
@@ -406,6 +407,7 @@ mod tests {
         let mut ro = vec![0xff; d.size() as usize];
         d.write(&mut ro, RVAS);
         assert_eq!(read_ul32(&ro[24..]), 0);
-        assert_eq!(d.base_relocs(RVAS.ro, RVAS.data).collect::<Vec<_>>(), [RVAS.data]);
+        assert_eq!(d.base_relocs(ChunkId::Delay).next(), None);
+        assert_eq!(d.base_relocs(ChunkId::DelayIat).collect::<Vec<_>>(), [0]);
     }
 }
