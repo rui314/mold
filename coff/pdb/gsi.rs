@@ -9,7 +9,7 @@ use mold_common::output_file::split_at_offsets;
 use rayon::prelude::*;
 
 use super::symbols::{GlobalRecord, ModuleData};
-use super::{Public, WriteBytes, hash_string_v1};
+use super::{Public, hash_string_v1};
 
 const S_PUB32: u16 = 0x110e;
 const S_UDT: u16 = 0x1108;
@@ -44,39 +44,84 @@ impl<'a> Entry<'a> {
     }
 }
 
-fn hash_table(mut entries: Vec<Entry<'_>>) -> Vec<u8> {
-    entries.par_sort_unstable_by(Entry::compare);
-    let mut bitmap = [0u32; BUCKETS / 32 + 1]; // includes a sentinel bucket
-    let mut starts = Vec::new();
-    let mut out = Vec::with_capacity(16 + entries.len() * 8 + size_of_val(&bitmap) + BUCKETS * 4);
-    out.u32(u32::MAX);
-    out.u32(0xeffe_0000 + 19990810);
-    out.u32((entries.len() * 8) as u32);
-    out.u32(0);
+// Record offsets in hash order, and the first record of each nonempty
+// bucket. The names are no longer needed after sorting.
+pub(super) struct Gsi {
+    offsets: Vec<u32>,
+    buckets: Vec<(u16, u32)>,
+}
 
-    let mut previous = BUCKETS;
-    for (i, entry) in entries.iter().enumerate() {
-        let bucket = entry.bucket as usize;
-        if bucket != previous {
+const BITMAP_SIZE: usize = (BUCKETS / 32 + 1) * 4; // includes a sentinel bucket
+
+impl Gsi {
+    fn new(mut entries: Vec<Entry<'_>>) -> Self {
+        entries.par_sort_unstable_by(Entry::compare);
+        let mut offsets = Vec::with_capacity(entries.len());
+        let mut buckets = Vec::new();
+        let mut previous = None;
+        for entry in entries {
+            if previous != Some(entry.bucket) {
+                buckets.push((entry.bucket, offsets.len() as u32));
+                previous = Some(entry.bucket);
+            }
+            offsets.push(entry.offset);
+        }
+        Self { offsets, buckets }
+    }
+
+    pub(super) fn size(&self) -> usize {
+        16 + self.offsets.len() * 8 + BITMAP_SIZE + self.buckets.len() * 4
+    }
+
+    /// Write the index into a zero-filled stream.
+    pub(super) fn write(self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.size());
+        let (header, data) = dst.split_at_mut(16);
+        let (records, table) = data.split_at_mut(self.offsets.len() * 8);
+        write_ul32(header, u32::MAX);
+        write_ul32(&mut header[4..], 0xeffe_0000 + 19990810);
+        write_ul32(&mut header[8..], records.len() as u32);
+        write_ul32(&mut header[12..], table.len() as u32);
+
+        for (offset, record) in self.offsets.into_iter().zip(records.as_chunks_mut::<8>().0) {
+            write_ul32(record, offset + 1); // one based
+            write_ul32(&mut record[4..], 1); // reference count
+        }
+
+        let (bitmap, starts) = table.split_at_mut(BITMAP_SIZE);
+        for ((bucket, first), slot) in self.buckets.into_iter().zip(starts.as_chunks_mut::<4>().0) {
+            let bucket = bucket as usize;
+            bitmap[bucket / 8] |= 1 << (bucket % 8);
             // Offsets into the hash record array refer to its layout
             // with an extra 32-bit next pointer per record.
-            starts.push(i as u32 * 12);
-            bitmap[bucket / 32] |= 1 << (bucket % 32);
-            previous = bucket;
+            write_ul32(slot, first * 12);
         }
-        out.u32(entry.offset + 1); // one based
-        out.u32(1); // reference count
+    }
+}
+
+pub(super) struct Psi {
+    hash: Gsi,
+    addresses: Vec<u32>,
+}
+
+impl Psi {
+    pub(super) fn size(&self) -> usize {
+        28 + self.hash.size() + self.addresses.len() * 4
     }
 
-    let bytes = size_of_val(&bitmap) + starts.len() * 4;
-    write_ul32(&mut out[12..], bytes as u32);
-    for bits in bitmap {
-        out.u32(bits);
+    /// Write the index into a zero-filled stream.
+    pub(super) fn write(self, dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.size());
+        let (header, data) = dst.split_at_mut(28);
+        let (hash, addresses) = data.split_at_mut(self.hash.size());
+        write_ul32(header, hash.len() as u32);
+        write_ul32(&mut header[4..], addresses.len() as u32);
+        // No incremental link thunks. Leave the remaining fields zero.
+        self.hash.write(hash);
+        for (offset, slot) in self.addresses.into_iter().zip(addresses.as_chunks_mut::<4>().0) {
+            write_ul32(slot, offset);
+        }
     }
-    for off in starts {
-        out.u32(off);
-    }
-    out
 }
 
 impl Public<'_> {
@@ -126,7 +171,7 @@ impl Publics<'_> {
     }
 }
 
-pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Publics<'_>), String> {
+pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Psi, Publics<'_>), String> {
     syms.par_sort_unstable_by_key(|s| (s.name, s.section, s.offset, s.function));
 
     // Assign record offsets in lexical order.
@@ -143,7 +188,7 @@ pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Publics<'_>
             .zip(&offsets)
             .map(|(s, &offset)| Entry::new(s.short_name(), offset))
             .collect();
-        hash_table(entries)
+        Gsi::new(entries)
     };
     let by_address = || {
         // Record offsets break ties by name for aliases and ICF.
@@ -153,17 +198,10 @@ pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Publics<'_>
             .map(|(s, &offset)| (s.section, s.offset, offset))
             .collect();
         addresses.par_sort_unstable();
-        addresses
+        addresses.into_iter().map(|(_, _, offset)| offset).collect()
     };
     let (hash, addresses) = rayon::join(by_name, by_address);
-    let mut psi = Vec::with_capacity(28 + hash.len() + addresses.len() * 4);
-    psi.u32(hash.len() as u32);
-    psi.u32((addresses.len() * 4) as u32);
-    psi.resize(28, 0); // no incremental link thunks
-    psi.extend_from_slice(&hash);
-    for (_, _, offset) in addresses {
-        psi.u32(offset);
-    }
+    let psi = Psi { hash, addresses };
     let batches = offsets.iter().step_by(BATCH).map(|&x| u64::from(x)).collect();
     Ok((psi, Publics { symbols: syms, batches, size: total }))
 }
@@ -181,7 +219,7 @@ pub(super) struct Records<'a> {
 pub(super) fn globals<'a>(
     modules: &[ModuleData],
     publics: Publics<'a>,
-) -> Result<(Vec<u8>, Records<'a>), String> {
+) -> Result<(Gsi, Records<'a>), String> {
     // Assign offsets in input order. Remember which UDTs and constants
     // survived deduplication so each module can write independently.
     let mut entries = Vec::new();
@@ -210,7 +248,7 @@ pub(super) fn globals<'a>(
     }
     drop(seen);
 
-    Ok((hash_table(entries), Records { publics, offsets, keep, size }))
+    Ok((Gsi::new(entries), Records { publics, offsets, keep, size }))
 }
 
 impl Records<'_> {
@@ -249,11 +287,30 @@ mod tests {
     fn hash_bucket_order() {
         // Case variants have the same hash. The earlier record wins ties.
         let entries = vec![Entry::new(b"Name", 27), Entry::new(b"name", 15)];
-        let hash = hash_table(entries);
+        let plan = Gsi::new(entries);
+        let mut hash = vec![0; plan.size()];
+        plan.write(&mut hash);
         assert_eq!(read_ul32(&hash[8..]), 16);
         assert_eq!(read_ul32(&hash[12..]), 520);
         assert_eq!(read_ul32(&hash[16..]), 16);
         assert_eq!(read_ul32(&hash[24..]), 28);
+    }
+
+    #[test]
+    fn sparse_hash_buckets() {
+        let plan = Gsi::new(vec![
+            Entry { name: b"z", offset: 32, bucket: 4095 },
+            Entry { name: b"a", offset: 0, bucket: 0 },
+            Entry { name: b"b", offset: 16, bucket: 0 },
+        ]);
+        let mut hash = vec![0; plan.size()];
+        plan.write(&mut hash);
+        let (bitmap, starts) = hash[16 + 3 * 8..].split_at(516);
+        assert_eq!(bitmap[0], 1);
+        assert_eq!(bitmap[511], 0x80);
+        assert_eq!(&bitmap[512..], &[0; 4]); // sentinel
+        assert_eq!(read_ul32(starts), 0);
+        assert_eq!(read_ul32(&starts[4..]), 24);
     }
 
     #[test]
@@ -263,7 +320,9 @@ mod tests {
             Public { name: b"a", section: 2, offset: 0, function: false },
             Public { name: b"b", section: 1, offset: 4, function: true },
         ];
-        let (psi, pubs) = publics(syms).unwrap();
+        let (plan, pubs) = publics(syms).unwrap();
+        let mut psi = vec![0; plan.size()];
+        plan.write(&mut psi);
         let (_, records) = globals(&[], pubs).unwrap();
         assert_eq!(records.size(), 48);
         let indices = &psi[28 + read_ul32(&psi) as usize..];

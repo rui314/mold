@@ -102,15 +102,36 @@ pub(super) fn has_stream(data: &ModuleData) -> bool {
 
 const RECORD_SIZE: usize = 28;
 
-fn contribution(c: &Contribution, index: u16) -> [u8; RECORD_SIZE] {
-    let mut bytes = [0; RECORD_SIZE];
-    write_ul16(&mut bytes, c.section);
-    write_ul32(&mut bytes[4..], c.offset);
-    write_ul32(&mut bytes[8..], c.size);
-    write_ul32(&mut bytes[12..], c.characteristics);
-    write_ul16(&mut bytes[16..], index);
-    // Data and relocation CRCs are only needed for incremental links.
-    bytes
+// Keep the owning module number alongside each section number until
+// we write the 28-byte record to the DBI stream. Sorting these compact
+// records doesn't require keeping the input modules alive.
+struct Record {
+    section: u16,
+    module: u16,
+    offset: u32,
+    size: u32,
+    characteristics: u32,
+}
+
+impl Record {
+    fn new(c: &Contribution, module: u16) -> Self {
+        Self {
+            section: c.section,
+            module,
+            offset: c.offset,
+            size: c.size,
+            characteristics: c.characteristics,
+        }
+    }
+
+    fn write(self, buf: &mut [u8]) {
+        write_ul16(buf, self.section);
+        write_ul32(&mut buf[4..], self.offset);
+        write_ul32(&mut buf[8..], self.size);
+        write_ul32(&mut buf[12..], self.characteristics);
+        write_ul16(&mut buf[16..], self.module);
+        // Leave the padding and the two CRCs for incremental links zero.
+    }
 }
 
 fn module_info(
@@ -125,13 +146,19 @@ fn module_info(
         let m = modules.get(i);
         let first = m.and_then(|m| m.contributions.iter().find(|c| c.size > 0));
         out.u32(i as u32);
-        if let Some(c) = first {
-            out.extend_from_slice(&contribution(c, i as u16));
-        } else {
-            let none =
-                Contribution { section: u16::MAX, offset: 0, size: u32::MAX, characteristics: 0 };
-            out.extend_from_slice(&contribution(&none, u16::MAX));
-        }
+        let record = match first {
+            Some(c) => Record::new(c, i as u16),
+            None => Record {
+                section: u16::MAX,
+                module: u16::MAX,
+                offset: 0,
+                size: u32::MAX,
+                characteristics: 0,
+            },
+        };
+        let pos = out.len();
+        out.resize(pos + RECORD_SIZE, 0);
+        record.write(&mut out[pos..]);
         out.u16(0); // flags
         if has_stream(d) {
             out.u16(next);
@@ -164,14 +191,16 @@ fn module_info(
     Ok(out)
 }
 
-fn contributions<'a>(modules: &'a [Module<'_>]) -> Vec<(u16, &'a Contribution)> {
+fn contributions(modules: &[Module<'_>]) -> Vec<Record> {
     let total = modules.iter().map(|m| m.contributions.len()).sum();
     let mut records = Vec::with_capacity(total);
     for (i, m) in modules.iter().enumerate() {
-        records.extend(m.contributions.iter().filter(|c| c.size > 0).map(|c| (i as u16, c)));
+        records.extend(
+            m.contributions.iter().filter(|c| c.size > 0).map(|c| Record::new(c, i as u16)),
+        );
     }
     // The debugger locates a module given an address by binary search.
-    records.par_sort_unstable_by_key(|(i, c)| (c.section, c.offset, *i));
+    records.par_sort_unstable_by_key(|r| (r.section, r.offset, r.module));
     records
 }
 
@@ -236,6 +265,16 @@ fn file_info(modules: &[ModuleData]) -> Vec<u8> {
     out
 }
 
+// Only the contribution array is large. Prepare the small substreams
+// separately so we can emit that array directly into the final PDB.
+pub(super) struct Dbi {
+    size: usize,
+    header: Vec<u8>,
+    info: Vec<u8>,
+    records: Vec<Record>,
+    tail: [Vec<u8>; 3],
+}
+
 pub(super) fn build(
     path: &[u8],
     machine: u16,
@@ -243,7 +282,7 @@ pub(super) fn build(
     sections: &[SectionHeader],
     modules: &[Module<'_>],
     data: &[ModuleData],
-) -> Result<Vec<u8>, String> {
+) -> Result<Dbi, String> {
     let mut names = Names::new();
     let pdb_name = names.insert(path);
     let names = names.finish();
@@ -279,30 +318,38 @@ pub(super) fn build(
     header.u32(0);
     debug_assert_eq!(header.len(), 64);
 
-    // Apart from the section contributions these substreams are small.
-    // Write the contribution array directly into the final stream.
     let len = header.len() + info.len() + size + map.len() + files.len() + names.len() + 22;
     if len >= u32::MAX as usize {
         return Err("DBI stream exceeds 4 GiB".into());
     }
-    let mut out = vec![0; len];
-    out[..64].copy_from_slice(&header);
-    let (info_buf, rest) = out[64..].split_at_mut(info.len());
-    info_buf.copy_from_slice(&info);
-    let (contrib_buf, mut rest) = rest.split_at_mut(size);
-    if !records.is_empty() {
-        write_ul32(contrib_buf, 0xeffe_0000 + 19970605); // DBI section contributions version 60
-        contrib_buf[4..].par_chunks_exact_mut(RECORD_SIZE).zip(records).for_each(
-            |(buf, (i, c))| {
-                buf.copy_from_slice(&contribution(c, i));
-            },
-        );
+    Ok(Dbi { size: len, header, info, records, tail: [map, files, names] })
+}
+
+impl Dbi {
+    pub(super) fn size(&self) -> usize {
+        self.size
     }
-    for stream in [map, files, names] {
-        rest.split_off_mut(..stream.len()).unwrap().copy_from_slice(&stream);
+
+    // The MSF writer supplies a zero-filled slice of exactly size() bytes.
+    pub(super) fn write(self, mut dst: &mut [u8]) {
+        assert_eq!(dst.len(), self.size);
+        for stream in [self.header, self.info] {
+            dst.split_off_mut(..stream.len()).unwrap().copy_from_slice(&stream);
+        }
+        if !self.records.is_empty() {
+            // DBI section contributions version 60
+            write_ul32(dst.split_off_mut(..4).unwrap(), 0xeffe_0000 + 19970605);
+            let records = dst.split_off_mut(..RECORD_SIZE * self.records.len()).unwrap();
+            records
+                .par_chunks_exact_mut(RECORD_SIZE)
+                .zip_eq(self.records)
+                .for_each(|(buf, r)| r.write(buf));
+        }
+        for stream in self.tail {
+            dst.split_off_mut(..stream.len()).unwrap().copy_from_slice(&stream);
+        }
+        // The sixth stream in the optional debug header has the PE section headers.
+        dst.fill(0xff);
+        write_ul16(&mut dst[10..], SECTIONS);
     }
-    // The sixth stream in the optional debug header has the PE section headers.
-    rest.fill(0xff);
-    write_ul16(&mut rest[10..], SECTIONS);
-    Ok(out)
 }

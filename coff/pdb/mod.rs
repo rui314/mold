@@ -257,7 +257,6 @@ pub fn build<'a>(
         return Err("too many PDB module streams".into());
     }
     let mut streams = vec![Vec::new(); count];
-    streams[PUBLICS as usize] = psi;
     streams[SECTIONS as usize] = pdb.section_headers.to_vec();
 
     // All output indices use input order, independent of worker count.
@@ -271,15 +270,17 @@ pub fn build<'a>(
             gsi::globals(&data, publics)
         },
     );
-    streams[DBI] = dbi?;
+    let dbi = dbi?;
     let (gsi, records) = gsi?;
-    streams[GLOBALS as usize] = gsi;
 
     let _t = timer.child("pdb_names");
     names::add_streams(&mut streams, &mut data, pdb.natvis)?;
 
     let mut lengths: Vec<_> = streams.iter().map(Vec::len).collect();
     types.set_sizes(&mut lengths)?;
+    lengths[DBI] = dbi.size();
+    lengths[GLOBALS as usize] = gsi.size();
+    lengths[PUBLICS as usize] = psi.size();
     lengths[SYMBOLS as usize] = records.size();
     for (len, module) in
         lengths[MODULES as usize..count].iter_mut().zip(data.iter().filter(|m| dbi::has_stream(m)))
@@ -287,16 +288,19 @@ pub fn build<'a>(
         *len = module.stream.len();
     }
     let layout = msf::layout(&lengths, pdb.page_size)?;
-    Ok(Output { layout, streams, types, records, modules: data })
+    Ok(Output { layout, streams, types, dbi, gsi, psi, records, modules: data })
 }
 
-/// Small streams are already serialized. The public and global symbol
-/// records share one large stream whose offsets have been assigned but
-/// whose contents still reference the input names and module records.
+/// The layout assigns a contiguous destination to every stream. Retain
+/// the input records and the offsets assigned to them until the output
+/// is mapped. Stream writers do not need to know the MSF page numbers.
 pub struct Output<'a> {
     layout: msf::Layout,
     streams: Vec<Vec<u8>>,
     types: types::Types,
+    dbi: dbi::Dbi,
+    gsi: gsi::Gsi,
+    psi: gsi::Psi,
     records: gsi::Records<'a>,
     modules: Vec<symbols::ModuleData>,
 }
@@ -307,11 +311,20 @@ impl Output<'_> {
     }
 
     pub fn write(self, out: &mut [u8], image: &[u8], timer: &Timer) -> Result<[u8; 16], String> {
-        let Self { layout, mut streams, types, records, modules } = self;
+        let Self { layout, mut streams, types, dbi, gsi, psi, records, modules } = self;
         let mut buffers = layout.streams(out);
 
         let t = timer.child("write_type_streams");
         types.write(&mut buffers)?;
+        drop(t);
+
+        let t = timer.child("write_indices");
+        let [globals, publics, debug] =
+            buffers.get_disjoint_mut([GLOBALS as usize, PUBLICS as usize, DBI]).unwrap();
+        rayon::join(
+            || dbi.write(debug),
+            || rayon::join(|| gsi.write(globals), || psi.write(publics)),
+        );
         drop(t);
 
         let t = timer.child("write_symbols");
