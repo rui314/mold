@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use hashbrown::HashSet;
 use mold_common::bytes::{display, os_str, split_once};
+use mold_common::perf::Counter;
 use mold_common::{error, fatal, out, warn};
 
 use crate::coff::*;
@@ -770,7 +771,10 @@ impl Args {
             }
             "no-threads" => self.thread_count = Some(1),
             "verbose" => self.verbose = true,
-            "stats" if value.is_none() => self.stats = true,
+            "stats" if value.is_none() => {
+                self.stats = true;
+                Counter::enable();
+            }
             "time" | "perf" => self.perf = true,
             "wx" => opts.fatal_warnings = boolean(value)?,
             "color-diagnostics" => error::set_color(match value.unwrap_or("always") {

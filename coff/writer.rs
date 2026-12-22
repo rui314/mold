@@ -312,7 +312,7 @@ impl Image {
             if len as usize > available {
                 fatal!("invalid _load_config_used size: {len}");
             }
-            GuardTables::check_load_config(ctx, sec.align, off, &data[..len as usize]);
+            GuardTables::check_load_config(ctx, sec.alignment(), off, &data[..len as usize]);
             dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (addr.rva, len);
         } else if ctx.args.guard_cf {
             warn!("Control Flow Guard is enabled but '_load_config_used' is missing");

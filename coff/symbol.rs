@@ -58,6 +58,10 @@ impl SymbolId {
     pub fn is_global(self) -> bool {
         self.0 < Self::AUX.0
     }
+
+    pub fn raw(self) -> u32 {
+        self.0
+    }
 }
 
 /// What a particular file says about a name, before symbol resolution.

@@ -117,7 +117,7 @@ impl<E: Target> Context<E> {
         &self.files[id.file.index()].sections[id.index as usize]
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn section_mut(&mut self, id: SectionId) -> &mut InputSection {
         &mut self.files[id.file.index()].sections[id.index as usize]
     }

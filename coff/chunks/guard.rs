@@ -69,7 +69,7 @@ pub struct GuardTables {
 }
 
 impl GuardTables {
-    pub fn collect<E: Target>(ctx: &mut Context<E>, delay: &DelayImports) -> Self {
+    pub fn collect<E: Target>(ctx: &Context<E>, delay: &DelayImports) -> Self {
         if !ctx.args.guard_cf {
             // Even without the linker flag, MSVC marks the image as
             // instrumented if any linked object was compiled with /guard:cf.
@@ -134,8 +134,7 @@ impl GuardTables {
         // code contributions now, before the layout pass packs them.
         for &entry in &entries[FIDS] {
             if let Entry::Section(id, _) = entry {
-                let sec = ctx.section_mut(id);
-                sec.align = sec.align.max(16);
+                ctx.section(id).update_alignment(16);
             }
         }
 
@@ -382,7 +381,7 @@ fn is_function<E: Target>(ctx: &Context<E>, file: FileId, raw: u32) -> bool {
 }
 
 fn section<E: Target>(ctx: &Context<E>, id: SectionId, off: u32, infer: bool) -> Option<Entry> {
-    let id = ctx.section(id).replacement.unwrap_or(id);
+    let id = ctx.section(id).replacement().unwrap_or(id);
     let sec = ctx.section(id);
     if !sec.is_output() || (infer && sec.flags & IMAGE_SCN_MEM_EXECUTE == 0) {
         return None;
@@ -502,8 +501,8 @@ mod tests {
         let FileKind::Import(imp) = ctx.files[1].kind else { unreachable!() };
         let f = crate::chunks::imports::Import::test(&mut ctx.symbols, imp, false);
         let delay = DelayImports::new(&[f], false);
-        let mut tables = GuardTables::collect(&mut ctx, &delay);
-        assert_eq!(ctx.files[0].sections[1].align, 16);
+        let mut tables = GuardTables::collect(&ctx, &delay);
+        assert_eq!(ctx.files[0].sections[1].alignment(), 16);
         assert_eq!(tables.size(), 24);
         tables.finalize(&mut ctx, RDATA, 0x1010);
         let mut bytes = [0; 24];
@@ -531,7 +530,7 @@ mod tests {
         ctx.symbols[f].origin = Origin::Import(FileId(1), true);
         *ctx.symbols[f].referenced.get_mut() = true;
         let (_, delay) = crate::chunks::imports::Imports::collect(&ctx);
-        let mut tables = GuardTables::collect(&mut ctx, &delay);
+        let mut tables = GuardTables::collect(&ctx, &delay);
         delay.assign_addresses::<X86_64>(&mut ctx.symbols, RDATA, TEXT.plus(16));
         tables.finalize(&mut ctx, RDATA.plus(128), 0x1010);
         assert_eq!(tables.rvas[IAT], [RDATA.rva]);
@@ -556,7 +555,7 @@ mod tests {
                 .exports
                 .push(crate::cmdline::Export { symbol: Some(id), ..Default::default() });
         }
-        let mut tables = GuardTables::collect(&mut ctx, &DelayImports::default());
+        let mut tables = GuardTables::collect(&ctx, &DelayImports::default());
         assert_eq!(tables.size(), 24);
         tables.finalize(&mut ctx, RDATA, 0);
         assert_eq!(tables.rvas[FIDS], [0x1000, 0x1010, 0x1020]);
@@ -578,7 +577,7 @@ mod tests {
         ctx.args.guard_ehcont = false;
         ctx.args.guard_longjmp = false;
         ctx.args.delay_loads.clear();
-        let mut tables = GuardTables::collect(&mut ctx, &DelayImports::default());
+        let mut tables = GuardTables::collect(&ctx, &DelayImports::default());
         assert_eq!(tables.size(), 4);
         tables.finalize(&mut ctx, RDATA, 0);
         assert_eq!(ctx.lookup_addr(b"__guard_fids_count"), Some(Address::absolute(0)));
@@ -590,7 +589,7 @@ mod tests {
     fn instrumented_input() {
         let mut ctx = fixture();
         ctx.args.guard_cf = false;
-        let mut tables = GuardTables::collect(&mut ctx, &DelayImports::default());
+        let mut tables = GuardTables::collect(&ctx, &DelayImports::default());
         assert_eq!(tables.size(), 0);
         tables.finalize(&mut ctx, RDATA, 0);
         assert_eq!(ctx.lookup_addr(b"__guard_flags"), Some(Address::absolute(0x100)));
@@ -609,8 +608,8 @@ mod tests {
         };
         file.sections[0].relocs =
             Box::leak(Box::new([reloc(0), reloc(0), reloc(1), reloc(3), reloc(4), reloc(5)]));
-        file.sections[1].replacement = Some(SectionId::new(FileId(0), 0));
-        let mut tables = GuardTables::collect(&mut ctx, &DelayImports::default());
+        file.sections[1].set_replacement(SectionId::new(FileId(0), 0));
+        let mut tables = GuardTables::collect(&ctx, &DelayImports::default());
         // Only live function symbols. The second function folded into the first.
         assert_eq!(tables.size(), 4);
         tables.finalize(&mut ctx, RDATA, 0);

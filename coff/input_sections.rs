@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed};
 
 use mold_common::bytes::display;
 use mold_common::fatal;
+use portable_atomic::AtomicU64;
 
 use crate::arch::{Address, Target};
 use crate::cmdline::Args;
@@ -24,6 +25,14 @@ impl SectionId {
     pub fn new(file: FileId, index: usize) -> Self {
         Self { file, index: index as u32 }
     }
+
+    pub fn encode(self) -> u64 {
+        (u64::from(self.file.0) << 32) | u64::from(self.index)
+    }
+
+    fn decode(value: u64) -> Self {
+        Self { file: FileId((value >> 32) as u32), index: value as u32 }
+    }
 }
 
 // Even BigObj uses a 32-bit section count, so this can't be an index.
@@ -34,7 +43,7 @@ pub struct InputSection {
     // Uninitialized data has a size but no bytes in the object.
     pub size: u32,
     pub flags: u32,
-    pub align: u32,
+    align: AtomicU32,
     pub data: &'static [u8],
     pub relocs: &'static [Reloc],
     /// The COMDAT leader, or SymbolId::LOCAL if the key is private to
@@ -46,11 +55,15 @@ pub struct InputSection {
     first_child: u32,
     next_sibling: u32,
     pub live: AtomicBool,
-    pub replacement: Option<SectionId>,
+    pub address_taken: AtomicBool,
+    // A folded section remains live for CodeView. Its replacement is
+    // always the final representative, never another folded section.
+    replacement: AtomicU64,
     // Layout gives each input exactly one writer. Readers run after the
     // parallel layout pass has joined, as for ELF InputSection::offset.
     // Output section numbers start at one, leaving zero for dead inputs.
     output_section: AtomicU16,
+    // Before layout, ICF uses offset for the dense vertex index.
     offset: AtomicU32,
     rva: AtomicU32,
 }
@@ -60,7 +73,7 @@ impl InputSection {
         Self {
             name,
             size,
-            align,
+            align: AtomicU32::new(align),
             flags,
             data: &[],
             relocs: &[],
@@ -69,11 +82,40 @@ impl InputSection {
             first_child: NO_SECTION,
             next_sibling: NO_SECTION,
             live: AtomicBool::new(false),
-            replacement: None,
+            address_taken: AtomicBool::new(false),
+            replacement: AtomicU64::new(u64::MAX),
             output_section: AtomicU16::new(0),
-            offset: AtomicU32::new(0),
+            offset: AtomicU32::new(NO_SECTION),
             rva: AtomicU32::new(0),
         }
+    }
+
+    pub fn alignment(&self) -> u32 {
+        self.align.load(Relaxed)
+    }
+
+    pub fn update_alignment(&self, align: u32) {
+        if align > self.alignment() {
+            self.align.fetch_max(align, Relaxed);
+        }
+    }
+
+    pub fn icf_index(&self) -> Option<u32> {
+        let index = self.offset.load(Relaxed);
+        (index != NO_SECTION).then_some(index)
+    }
+
+    pub fn set_icf_index(&self, index: u32) {
+        self.offset.store(index, Relaxed);
+    }
+
+    pub fn replacement(&self) -> Option<SectionId> {
+        let value = self.replacement.load(Relaxed);
+        (value != u64::MAX).then(|| SectionId::decode(value))
+    }
+
+    pub fn set_replacement(&self, id: SectionId) {
+        self.replacement.store(id.encode(), Relaxed);
     }
 
     pub fn addr(&self) -> Option<Address> {
@@ -132,7 +174,7 @@ impl InputSection {
     }
 
     pub fn is_output(&self) -> bool {
-        !self.is_metadata() && self.is_live() && self.replacement.is_none()
+        !self.is_metadata() && self.is_live() && self.replacement().is_none()
     }
 
     // The PE writer owns a disjoint part of the output buffer for this

@@ -265,7 +265,7 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
             };
             // RUNTIME_FUNCTION records must be consecutive even if
             // an input requests stronger alignment.
-            let align = if out.name == b".pdata" { 4 } else { sec.align };
+            let align = if out.name == b".pdata" { 4 } else { sec.alignment() };
             out.push(Piece::Input(id), sec.size, align, flags);
             groups
         })
@@ -419,7 +419,7 @@ impl Layout {
         // ICF points every loser directly at its representative, whose
         // address is now known.
         ctx.par_objects().flat_map(|(_, f)| &f.sections).for_each(|sec| {
-            if let Some(id) = sec.replacement
+            if let Some(id) = sec.replacement()
                 && let Some(addr) = ctx.section(id).addr()
             {
                 sec.set_addr(addr);
@@ -552,7 +552,7 @@ mod tests {
                 sec.live.store(true, Relaxed);
                 // Fold the last file into the first one.
                 if i == n {
-                    sec.replacement = Some(SectionId::new(FileId(0), j));
+                    sec.set_replacement(SectionId::new(FileId(0), j));
                 }
             }
             ctx.push_object(file);
