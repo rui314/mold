@@ -47,6 +47,8 @@ use std::path::{Path, PathBuf};
 
 use mold_common::bytes::display;
 use mold_common::path::path_bytes;
+use mold_common::symbol_map::Bins;
+use mold_common::worker_local::WorkerLocal;
 use mold_common::{error, fatal, warn};
 use rayon::prelude::*;
 
@@ -1480,21 +1482,16 @@ fn load_pending<E: Target>(ctx: &mut Context<E>, pending: Vec<PendingObject>) {
         obj.warn_about_sections();
     }
 
-    // Intern the objects' globals in input order. Staging has already
-    // collected their names and hashes in parallel.
+    // Read each name once, recording the slot that needs the ID.
     let t = ctx.timer("gather");
-    let mut batch = Vec::new();
-    input_files::append_in_parallel(
-        &mut batch,
-        staged.iter_mut().map(|st| std::mem::take(&mut st.globals)),
-    );
-    let num_locals = staged.iter().map(|st| st.mach_syms.len()).sum::<usize>() - batch.len();
-    let ids = ctx.symbols.gather(&batch, num_locals);
-    drop(batch);
+    let bins = WorkerLocal::new(Bins::new);
+    let n: usize =
+        staged.par_iter_mut().map(|obj| obj.register_global_symbols(&mut bins.get())).sum();
+    ctx.symbols.gather(bins.into_values().collect(), n);
     drop(t);
 
     let t = ctx.timer("integrate");
-    input_files::integrate_objects(ctx, staged, ids);
+    input_files::integrate_objects(ctx, staged);
     drop(t);
 }
 

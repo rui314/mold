@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mold_common::bytes::display;
-use mold_common::symbol_map::hash_key;
+use mold_common::symbol_map::Bins;
 use mold_common::{error, fatal, warn};
 use portable_atomic::AtomicU64;
 use rayon::prelude::*;
@@ -1314,10 +1314,12 @@ pub struct StagedObject {
     /// Index of the first external MachSym, if the table is partitioned
     /// locals-then-externals (see first_global_of).
     pub first_global: Option<u32>,
-    /// Local names (stabs included) in input order.
-    local_names: Vec<&'static [u8]>,
-    /// External names and their hashes in input order, ready for gather.
-    pub globals: Vec<(&'static [u8], u64)>,
+    /// Number of slots to reserve for local symbols, including stabs.
+    num_locals: usize,
+    /// The symbol table's strings, borrowed until we read the names.
+    strtab: &'static [u8],
+    /// One slot per MachSym, filled directly by gather and rebase.
+    symbols: Vec<SymbolId>,
     /// Each N_INDR's symbol index and target name. Its n_value is a
     /// string table offset, not an index into the object's symbols.
     aliases: Vec<(usize, &'static [u8])>,
@@ -1601,8 +1603,9 @@ pub fn stage_object<E: Target>(
         sym_subsecs: Vec::new(),
         mach_syms,
         first_global,
-        local_names: Vec::new(),
-        globals: Vec::new(),
+        num_locals: 0,
+        strtab,
+        symbols: Vec::new(),
         aliases: Vec::new(),
         unwind: Vec::new(),
         cies: Vec::new(),
@@ -1617,7 +1620,6 @@ pub fn stage_object<E: Target>(
     obj.demote_unnamed_subsec_names();
     obj.demote_thread_local_zerofill_names();
     let sect_isecs = obj.initialize_sections(&bare, relocatable);
-    obj.read_symbol_names(strtab);
     obj.read_relocations::<E>(&bare, &sect_isecs);
     obj.check_init_pointers();
     obj.parse_unwind_info::<E>(kept_fdes);
@@ -1926,29 +1928,26 @@ impl StagedObject {
             self.mach_syms.iter().map(|s| find(s).unwrap_or(crate::symbol::NONE)).collect();
     }
 
-    /// Records each symbol's name, and for an external symbol the hash
-    /// its name is interned by; the interning itself happens at
-    /// integration, in one batch for all objects.
-    fn read_symbol_names(&mut self, strtab: &'static [u8]) {
-        if let Some(i) = self.first_global {
-            self.local_names.reserve_exact(i as usize);
-            self.globals.reserve_exact(self.mach_syms.len() - i as usize);
-        }
-        for (i, msym) in self.mach_syms.iter().enumerate() {
-            let name = symbol_name(strtab, msym);
+    /// Record global names in the index. Read the local names when
+    /// initializing their symbols, once the file has a range of IDs.
+    pub fn register_global_symbols<'a>(&'a mut self, bins: &mut Bins<&'a mut SymbolId>) -> usize {
+        self.symbols = vec![crate::symbol::NONE; self.mach_syms.len()];
+        for (i, (msym, slot)) in self.mach_syms.iter().zip(&mut self.symbols).enumerate() {
             if msym.is_stab() || !msym.is_extern() {
-                self.local_names.push(name);
+                self.num_locals += 1;
             } else {
-                self.globals.push((name, hash_key(name)));
+                bins.record(symbol_name(self.strtab, msym), slot);
             }
             if msym.ty() == N_INDR && !msym.is_stab() {
-                let target = string_at(strtab, msym.value.get() as usize);
+                let target = string_at(self.strtab, msym.value.get() as usize);
                 if target.is_empty() {
+                    let name = symbol_name(self.strtab, msym);
                     fatal!("{}: invalid target of alias {}", self.mf.name.display(), display(name));
                 }
                 self.aliases.push((i, target));
             }
         }
+        self.num_locals
     }
 
     /// ld-prime warns of some sections of every object it parses -
@@ -2091,18 +2090,19 @@ fn literal_split_points(sect: &MachSection, data: &[u8]) -> Vec<u64> {
 }
 
 impl StagedObject {
-    /// Rebases the object's local indices to the global arenas, where
-    /// it is object `obj_idx` and its subsections, CIEs and FDEs start at
-    /// the given bases. `syms` maps its MachSyms to symbols, for the
-    /// personality functions its unwind info names by MachSym index.
-    fn rebase(
-        &mut self,
-        obj_idx: usize,
-        isec_base: usize,
-        cie_base: usize,
-        fde_base: usize,
-        syms: &[crate::symbol::SymbolId],
-    ) {
+    /// Rebases the object's local indices to the global arenas. Gather
+    /// filled the global slots. Assign the remaining slots consecutive
+    /// IDs in the object's range of local symbols, including stabs.
+    fn rebase(&mut self, obj_idx: usize, base: &ArenaBases, locals: &mut [MaybeUninit<Symbol>]) {
+        let ArenaBases { isec: isec_base, cie: cie_base, fde: fde_base, .. } = *base;
+        let mut ids =
+            self.symbols.iter_mut().enumerate().filter(|(_, id)| **id == crate::symbol::NONE);
+        for (i, slot) in locals.iter_mut().enumerate() {
+            let (idx, id) = ids.next().unwrap();
+            *id = (base.locals + i) as SymbolId;
+            slot.write(Symbol::new(symbol_name(self.strtab, &self.mach_syms[idx])));
+        }
+        let syms = &self.symbols;
         for isec in &mut self.isecs {
             isec.file = obj_idx as u32;
         }
@@ -2151,7 +2151,8 @@ impl StagedObject {
     /// The object file a rebased staged object becomes, once its
     /// subsections, unwind records, CIEs and FDEs have moved to the
     /// global arenas.
-    fn into_object_file(self, symbols: Vec<SymbolId>, table: &mut SymbolTable) -> ObjectFile {
+    fn into_object_file(self, table: &mut SymbolTable) -> ObjectFile {
+        let symbols = self.symbols;
         let aliases =
             self.aliases.into_iter().map(|(i, name)| (symbols[i], table.intern(name))).collect();
         ObjectFile {
@@ -2180,11 +2181,7 @@ impl StagedObject {
     }
 }
 
-/// Where a staged object of a batch goes in the global arenas: the
-/// first of its subsections, CIEs, FDEs, unwind records and local
-/// symbols there, and the first of its globals' ids among those
-/// interned for the batch. Prefix sums over the batch (see
-/// integrate_objects).
+/// Each staged object's starting positions in the global arenas.
 #[derive(Clone, Copy)]
 struct ArenaBases {
     isec: usize,
@@ -2192,31 +2189,9 @@ struct ArenaBases {
     fde: usize,
     unwind: usize,
     locals: usize,
-    ids: usize,
 }
 
 impl StagedObject {
-    /// The symbol of each of the object's MachSyms: its locals' are the
-    /// slots from `first_local` on, its globals' the `ids` interned for
-    /// them, in order.
-    fn symbol_ids(
-        &self,
-        first_local: usize,
-        mut ids: impl Iterator<Item = SymbolId>,
-    ) -> Vec<SymbolId> {
-        let mut syms = Vec::with_capacity(self.mach_syms.len());
-        let mut next_local = first_local as u32;
-        for msym in self.mach_syms.iter() {
-            if msym.is_stab() || !msym.is_extern() {
-                syms.push(next_local);
-                next_local += 1;
-            } else {
-                syms.push(ids.next().unwrap());
-            }
-        }
-        syms
-    }
-
     /// Hands each subsection its run of the unwind records (see
     /// group_unwind_records), which start at `base` in the global arena.
     fn set_unwind_ranges(&mut self, base: usize) {
@@ -2298,8 +2273,7 @@ pub(crate) fn redirect_symbols_to_replacements<E: Target>(ctx: &mut Context<E>) 
     });
 }
 
-/// Each staged object's place in the global arenas and in the batch
-/// of interned global symbols.
+/// Each staged object's place in the global arenas.
 fn arena_bases<E: Target>(ctx: &Context<E>, staged: &[StagedObject]) -> Vec<ArenaBases> {
     let mut next = ArenaBases {
         isec: ctx.isecs.len(),
@@ -2307,7 +2281,6 @@ fn arena_bases<E: Target>(ctx: &Context<E>, staged: &[StagedObject]) -> Vec<Aren
         fde: ctx.fdes.len(),
         unwind: ctx.unwind_records.len(),
         locals: ctx.symbols.syms.len(),
-        ids: 0,
     };
     let mut bases = Vec::with_capacity(staged.len());
     for st in staged {
@@ -2316,9 +2289,7 @@ fn arena_bases<E: Target>(ctx: &Context<E>, staged: &[StagedObject]) -> Vec<Aren
         next.cie += st.cies.len();
         next.fde += st.fdes.len();
         next.unwind += st.unwind.len();
-        next.locals += st.local_names.len();
-        // load_pending has already moved the global names into the batch.
-        next.ids += st.mach_syms.len() - st.local_names.len();
+        next.locals += st.num_locals;
     }
     bases
 }
@@ -2327,44 +2298,21 @@ fn arena_bases<E: Target>(ctx: &Context<E>, staged: &[StagedObject]) -> Vec<Aren
 /// object's arena positions come from prefix sums over the batch (see
 /// arena_bases), so the rebasing of indices - the actual work - runs on
 /// all cores, and so does moving the rebased vectors into the global
-/// arenas. `ids` are the symbols interned for the batch's globals, in
-/// object order.
-pub fn integrate_objects<E: Target>(
-    ctx: &mut Context<E>,
-    mut staged: Vec<StagedObject>,
-    ids: Vec<SymbolId>,
-) {
+/// arenas.
+pub fn integrate_objects<E: Target>(ctx: &mut Context<E>, mut staged: Vec<StagedObject>) {
     let bases = arena_bases(ctx, &staged);
     let obj_base = ctx.objs.len();
-
-    // The rebasing, in parallel. Each object's MachSyms map to symbols
-    // first: its locals to the slots its prefix sum reserved (they are
-    // initialized below), its globals to the ids interned for the batch.
-    let syms_of: Vec<Vec<SymbolId>> = (staged.par_iter_mut().zip(&bases).enumerate())
-        .map(|(i, (st, base))| {
-            let syms = st.symbol_ids(base.locals, ids[base.ids..].iter().copied());
-            st.set_unwind_ranges(base.unwind);
-            st.rebase(obj_base + i, base.isec, base.cie, base.fde, &syms);
-            syms
-        })
-        .collect();
-
-    // Local symbols initialize in parallel into pre-reserved disjoint
-    // ranges - mold's ParallelSymbolAllocator contract: the arena is
-    // sized up front, each object owns the exclusive range its prefix
-    // sum assigned, and init writes every slot in it.
     let syms = &mut ctx.symbols.syms;
     let old_len = syms.len();
-    let num_locals: Vec<usize> = staged.iter().map(|st| st.local_names.len()).collect();
-    let slots = spare_ranges(syms, &num_locals);
-    staged.par_iter().zip(slots).for_each(|(st, slots)| {
-        for (slot, &name) in slots.iter_mut().zip(&st.local_names) {
-            slot.write(Symbol::new(name));
-        }
+    let counts: Vec<_> = staged.iter().map(|st| st.num_locals).collect();
+    let locals = spare_ranges(syms, &counts);
+    (&mut staged, &bases, locals).into_par_iter().enumerate().for_each(|(i, (st, base, slots))| {
+        st.set_unwind_ranges(base.unwind);
+        st.rebase(obj_base + i, base, slots);
     });
-    // SAFETY: the loop above initialized every slot spare_ranges handed
-    // out, each object its own range.
-    unsafe { syms.set_len(old_len + num_locals.iter().sum::<usize>()) };
+    // SAFETY: rebase initializes every slot in the disjoint range
+    // assigned to each object. All the workers have joined.
+    unsafe { syms.set_len(old_len + counts.iter().sum::<usize>()) };
 
     // Each object's staged vectors move into the arenas at the ranges
     // the prefix sums assigned, the same way, so hundreds of megabytes
@@ -2377,8 +2325,8 @@ pub fn integrate_objects<E: Target>(
     append_in_parallel(&mut ctx.cies, staged.iter_mut().map(|st| std::mem::take(&mut st.cies)));
     append_in_parallel(&mut ctx.fdes, staged.iter_mut().map(|st| std::mem::take(&mut st.fdes)));
 
-    for (st, syms) in staged.into_iter().zip(syms_of) {
-        ctx.objs.push(st.into_object_file(syms, &mut ctx.symbols));
+    for st in staged {
+        ctx.objs.push(st.into_object_file(&mut ctx.symbols));
     }
 }
 

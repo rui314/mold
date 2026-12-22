@@ -12,15 +12,15 @@ use crate::hyperloglog::HyperLogLog;
 use crate::mem::madvise_hugepage_for_vec;
 use crate::parallel::SyncUnsafeCell;
 
-pub const NUM_SHARDS: usize = 64;
+const NUM_SHARDS: usize = 64;
 
 #[inline]
-pub fn hash_key(key: &[u8]) -> u64 {
+fn hash_key(key: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(key)
 }
 
 #[inline]
-pub fn shard_of(hash: u64) -> usize {
+fn shard_of(hash: u64) -> usize {
     hash as usize % NUM_SHARDS
 }
 
@@ -76,7 +76,7 @@ struct Entry<Id> {
 }
 
 #[derive(Debug)]
-pub struct ShardMap<Id>(HashTable<Entry<Id>>);
+struct ShardMap<Id>(HashTable<Entry<Id>>);
 
 impl<Id> Default for ShardMap<Id> {
     fn default() -> Self {
@@ -87,26 +87,21 @@ impl<Id> Default for ShardMap<Id> {
 impl<Id: Copy> ShardMap<Id> {
     /// Names often occur in many files. Reserve space for the estimated
     /// number of distinct names to avoid touching unnecessary pages.
-    pub fn reserve(&mut self, count: usize, hashes: impl Iterator<Item = u64>) {
+    fn reserve(&mut self, count: usize, hashes: impl Iterator<Item = u64>) {
         let estimate = estimate_num_symbols(hashes);
         // HyperLogLog already overestimates by about 10%.
         self.0.reserve(count.min(estimate), |e| table_hash(e.hash));
     }
 
     #[inline]
-    pub fn get(&self, hash: u64, key: &[u8]) -> Option<Id> {
+    fn get(&self, hash: u64, key: &[u8]) -> Option<Id> {
         self.0.find(table_hash(hash), |e| e.hash == hash && e.key == key).map(|e| e.id)
     }
 
     /// The key may be temporary. Only a new entry needs a persistent
     /// copy of the bytes, which the caller provides along with its ID.
     #[inline]
-    pub fn intern(
-        &mut self,
-        hash: u64,
-        key: &[u8],
-        add: impl FnOnce() -> (&'static [u8], Id),
-    ) -> Id {
+    fn intern(&mut self, hash: u64, key: &[u8], add: impl FnOnce() -> (&'static [u8], Id)) -> Id {
         self.0
             .entry(table_hash(hash), |e| e.hash == hash && e.key == key, |e| table_hash(e.hash))
             .or_insert_with(|| {
@@ -116,22 +111,6 @@ impl<Id: Copy> ShardMap<Id> {
             })
             .get()
             .id
-    }
-
-    pub fn get_mut(&mut self, hash: u64, key: &[u8]) -> Option<&mut Id> {
-        self.0.find_mut(table_hash(hash), |e| e.hash == hash && e.key == key).map(|e| &mut e.id)
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Id> {
-        self.0.iter_mut().map(|e| &mut e.id)
     }
 }
 
