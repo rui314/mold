@@ -10,8 +10,10 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::sync::Mutex;
+use std::sync::OnceLock;
 #[cfg(not(windows))]
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicPtr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use memmap2::MmapMut;
 #[cfg(not(windows))]
@@ -20,50 +22,93 @@ use memmap2::MmapOptions;
 use crate::error::strerror;
 use crate::fatal;
 
-/// The temporary file being written, removed on a fatal error.
-#[cfg(windows)]
-static TMPFILE: Mutex<Option<PathBuf>> = Mutex::new(None);
-#[cfg(not(windows))]
-static TMPFILE: AtomicPtr<libc::c_char> = AtomicPtr::new(std::ptr::null_mut());
-
-/// Registers the file that cleanup() removes. The Mach-O linker doesn't
-/// use OutputFile but registers its output, which it writes in place.
-pub fn set_tmpfile(path: Option<&Path>) {
-    #[cfg(not(windows))]
-    {
-        // Published paths live until process exit: a signal handler on another
-        // thread may still be using the old pointer when this registration
-        // changes.
-        let ptr = path.map_or(std::ptr::null_mut(), |path| {
-            std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-                .expect("temporary path contains NUL")
-                .into_raw()
-        });
-        TMPFILE.store(ptr, Ordering::Release);
-    }
+// Several outputs can be open together. A signal handler must be able
+// to inspect them without locking, even while another thread opens or
+// closes a file. Keep one small record per output for the life of the
+// process, clearing its path and mapping when the file is closed.
+struct OutputRecord {
+    next: OnceLock<&'static OutputRecord>,
     #[cfg(windows)]
-    {
-        *TMPFILE.lock().unwrap() = path.map(Path::to_path_buf);
+    path: Mutex<Option<PathBuf>>,
+    #[cfg(not(windows))]
+    path: AtomicPtr<libc::c_char>,
+    #[cfg(not(windows))]
+    start: AtomicUsize,
+    #[cfg(not(windows))]
+    end: AtomicUsize,
+}
+
+// Mach-O writes its output in place instead of using OutputFile. Use
+// the first record for its path, followed by the other output files.
+static FIRST: OutputRecord = OutputRecord::new();
+
+impl OutputRecord {
+    const fn new() -> Self {
+        Self {
+            next: OnceLock::new(),
+            #[cfg(windows)]
+            path: Mutex::new(None),
+            #[cfg(not(windows))]
+            path: AtomicPtr::new(std::ptr::null_mut()),
+            #[cfg(not(windows))]
+            start: AtomicUsize::new(0),
+            #[cfg(not(windows))]
+            end: AtomicUsize::new(0),
+        }
+    }
+
+    fn register() -> &'static Self {
+        let record = crate::mem::leak(Self::new());
+        let mut last = &FIRST;
+        while last.next.set(record).is_err() {
+            last = last.next.get().unwrap();
+        }
+        record
+    }
+
+    fn set_path(&self, path: Option<&Path>) {
+        #[cfg(not(windows))]
+        {
+            // Another thread's signal handler may still have the old
+            // pointer. Keep published paths until process exit.
+            let ptr = path.map_or(std::ptr::null_mut(), |path| {
+                std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+                    .expect("temporary path contains NUL")
+                    .into_raw()
+            });
+            self.path.store(ptr, Ordering::Release);
+        }
+        #[cfg(windows)]
+        {
+            *self.path.lock().unwrap() = path.map(Path::to_path_buf);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn set_buffer_range(&self, start: usize, len: usize) {
+        self.end.store(0, Ordering::SeqCst);
+        self.start.store(start, Ordering::SeqCst);
+        self.end.store(start + len, Ordering::SeqCst);
     }
 }
 
-#[cfg(not(windows))]
-static OUTPUT_BUFFER_START: AtomicUsize = AtomicUsize::new(0);
-#[cfg(not(windows))]
-static OUTPUT_BUFFER_END: AtomicUsize = AtomicUsize::new(0);
+fn outputs() -> impl Iterator<Item = &'static OutputRecord> {
+    // OnceLock::get never waits, even if a signal interrupted register().
+    std::iter::successors(Some(&FIRST), |file| file.next.get().copied())
+}
 
-#[cfg(not(windows))]
-fn set_output_buffer_range(start: usize, len: usize) {
-    OUTPUT_BUFFER_END.store(0, Ordering::SeqCst);
-    OUTPUT_BUFFER_START.store(start, Ordering::SeqCst);
-    OUTPUT_BUFFER_END.store(start + len, Ordering::SeqCst);
+/// Register the in-place output for removal on failure.
+pub fn set_tmpfile(path: Option<&Path>) {
+    FIRST.set_path(path);
 }
 
 #[cfg(not(windows))]
 pub fn output_buffer_contains(addr: usize) -> bool {
-    let start = OUTPUT_BUFFER_START.load(Ordering::SeqCst);
-    let end = OUTPUT_BUFFER_END.load(Ordering::SeqCst);
-    start != 0 && start <= addr && addr < end
+    outputs().any(|file| {
+        let start = file.start.load(Ordering::SeqCst);
+        let end = file.end.load(Ordering::SeqCst);
+        start != 0 && start <= addr && addr < end
+    })
 }
 
 #[cfg(not(windows))]
@@ -92,22 +137,22 @@ fn set_permissions(file: &File, perm: u32) -> io::Result<()> {
     }
 }
 
-/// Removes a partially written output file.
+/// Remove all partially written outputs.
 pub fn cleanup() {
-    #[cfg(not(windows))]
-    {
-        let path = TMPFILE.swap(std::ptr::null_mut(), Ordering::AcqRel);
-        if !path.is_null() {
-            // SAFETY: path is a published, NUL-terminated string that is never
-            // freed. This function is also called from a signal handler, so it
-            // must not lock, allocate or drop owned storage. unlink is
-            // signal-safe.
-            unsafe { libc::unlink(path) };
+    for file in outputs() {
+        #[cfg(not(windows))]
+        {
+            let path = file.path.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            if !path.is_null() {
+                // SAFETY: path is a permanent NUL-terminated string.
+                // unlink is async-signal-safe.
+                unsafe { libc::unlink(path) };
+            }
         }
-    }
-    #[cfg(windows)]
-    if let Ok(mut guard) = TMPFILE.lock() {
-        if let Some(path) = guard.take() {
+        #[cfg(windows)]
+        if let Ok(mut guard) = file.path.lock()
+            && let Some(path) = guard.take()
+        {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -126,6 +171,7 @@ enum Storage {
 
 /// An output file, either memory-mapped or buffered in memory.
 pub struct OutputFile {
+    record: &'static OutputRecord,
     path: PathBuf,
     tmp_path: Option<PathBuf>,
     storage: Storage,
@@ -200,9 +246,9 @@ impl OutputFile {
     fn publish_output_buffer(&self) {
         match &self.storage {
             Storage::File { map: Some(map), len, .. } => {
-                set_output_buffer_range(map.as_ptr() as usize, *len);
+                self.record.set_buffer_range(map.as_ptr() as usize, *len);
             }
-            _ => set_output_buffer_range(0, 0),
+            _ => self.record.set_buffer_range(0, 0),
         }
     }
 
@@ -217,10 +263,12 @@ impl OutputFile {
     /// assembled in memory too and then written out to the temporary file.
     pub fn open(path: &Path, size: u64, perm: u32, overwrite_in_place: bool, mmap: bool) -> Self {
         let len = buffer_len(path, size);
+        let record = OutputRecord::register();
         let is_special =
             path == Path::new("-") || std::fs::metadata(path).is_ok_and(|m| !m.is_file());
         if is_special {
             return Self {
+                record,
                 path: path.to_path_buf(),
                 tmp_path: None,
                 storage: Storage::Memory(vec![0; len]),
@@ -234,11 +282,15 @@ impl OutputFile {
             .unwrap_or(Path::new("."));
         let mut name = std::ffi::OsString::from(".");
         name.push(path.file_name().unwrap_or_default());
-        name.push(format!(".{}", std::process::id()));
+        // A second open must never truncate an existing mapping, even
+        // if two paths refer to the same destination.
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        name.push(format!(".{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
         let tmp = dir.join(name);
 
         if !mmap {
             return Self {
+                record,
                 path: path.to_path_buf(),
                 tmp_path: Some(tmp),
                 storage: Storage::Memory(vec![0; len]),
@@ -274,7 +326,7 @@ impl OutputFile {
                 .open(&tmp)
                 .unwrap_or_else(|e| fatal!("cannot open {}: {}", tmp.display(), strerror(&e)))
         });
-        set_tmpfile(Some(&tmp));
+        record.set_path(Some(&tmp));
 
         set_permissions(&file, perm)
             .unwrap_or_else(|e| fatal!("{}: fchmod failed: {}", tmp.display(), strerror(&e)));
@@ -285,6 +337,7 @@ impl OutputFile {
         let map = map_file(&file, len)
             .unwrap_or_else(|e| fatal!("{}: mmap failed: {}", path.display(), strerror(&e)));
         let output = Self {
+            record,
             path: path.to_path_buf(),
             tmp_path: Some(tmp),
             storage: Storage::File { file, map, len },
@@ -318,6 +371,7 @@ impl OutputFile {
         file.write_all(&[0; 256])
             .unwrap_or_else(|e| fatal!("{}: write failed: {}", path.display(), strerror(&e)));
         Self {
+            record: OutputRecord::register(),
             path: path.to_path_buf(),
             tmp_path: None,
             storage: Storage::File { file, map: None, len: 0 },
@@ -408,7 +462,7 @@ impl OutputFile {
     /// released without waiting for the data to reach the disk.
     pub fn close(self) {
         #[cfg(not(windows))]
-        set_output_buffer_range(0, 0);
+        self.record.set_buffer_range(0, 0);
         // Hold the file (and any lock) through publication of the output.
         let _file = match self.storage {
             Storage::File { file, map, .. } => {
@@ -436,7 +490,7 @@ impl OutputFile {
                 // A regular file is written to the temporary file, which is
                 // renamed below.
                 let dest = self.tmp_path.as_deref().unwrap_or(&self.path);
-                set_tmpfile(self.tmp_path.as_deref());
+                self.record.set_path(self.tmp_path.as_deref());
                 let mut file = open_options(self.perm)
                     .write(true)
                     .create(true)
@@ -466,7 +520,7 @@ impl OutputFile {
                     strerror(&e)
                 )
             });
-            set_tmpfile(None);
+            self.record.set_path(None);
         }
     }
 }
@@ -522,18 +576,56 @@ pub fn split_ranges<'a>(buf: &'a mut [u8], ranges: &[Range<u64>]) -> Vec<&'a mut
     result.into_iter().map(|s| s.unwrap()).collect()
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    // Run these checks together because cleanup affects the whole process.
     #[test]
+    fn tracks_outputs() {
+        #[cfg(not(windows))]
+        tracks_output_buffer_addresses();
+
+        let dir = std::env::temp_dir().join(format!("mold-outputs-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let c = dir.join("c");
+        std::fs::write(&b, b"old").unwrap();
+        let mut first = OutputFile::open(&a, 4, 0o600, false, true);
+        let mut second = OutputFile::open(&b, 4, 0o600, false, true);
+        first.buf().copy_from_slice(b"done");
+        second.buf().copy_from_slice(b"work");
+        #[cfg(not(windows))]
+        let (x, y) = (first.buf().as_ptr() as usize, second.buf().as_ptr() as usize);
+        #[cfg(not(windows))]
+        assert!(output_buffer_contains(x) && output_buffer_contains(y));
+
+        // Closing either file must leave the other registered.
+        first.close();
+        #[cfg(not(windows))]
+        assert!(!output_buffer_contains(x) && output_buffer_contains(y));
+        let third = OutputFile::open(&c, 4, 0o600, false, true);
+        let tmp_b = second.tmp_path.clone().unwrap();
+        let tmp_c = third.tmp_path.clone().unwrap();
+        assert!(tmp_b.exists() && tmp_c.exists());
+        cleanup();
+        drop((second, third));
+        assert!(!tmp_b.exists() && !tmp_c.exists());
+        assert_eq!(std::fs::read(a).unwrap(), b"done");
+        assert_eq!(std::fs::read(b).unwrap(), b"old");
+        assert!(!c.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(windows))]
     fn tracks_output_buffer_addresses() {
-        set_output_buffer_range(0x1000, 0x100);
+        FIRST.set_buffer_range(0x1000, 0x100);
         assert!(!output_buffer_contains(0x0fff));
         assert!(output_buffer_contains(0x1000));
         assert!(output_buffer_contains(0x10ff));
         assert!(!output_buffer_contains(0x1100));
-        set_output_buffer_range(0, 0);
+        FIRST.set_buffer_range(0, 0);
 
         let path = std::env::temp_dir().join(format!("mold-output-{}", std::process::id()));
         let mut file = OutputFile::open(&path, 8192, 0o600, true, true);
