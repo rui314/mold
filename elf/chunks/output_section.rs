@@ -57,6 +57,13 @@ pub struct OutputSection<E: Target> {
     /// The number of dynamic relocations before each shard of `abs_rels`.
     pub dynrel_offsets: Vec<u64>,
     pub relr_offsets: Vec<u64>,
+
+    /// When set, `write_to` emits these bytes verbatim instead of the
+    /// per-member concatenation. Used by the BPF relocatable BTF merge,
+    /// which replaces the concatenated `.BTF`/`.BTF.ext` members with a
+    /// single valid merged blob. `hdr.shdr.sh_size` is set to the length
+    /// of the override.
+    pub btf_data: Option<Vec<u8>>,
 }
 
 /// Shard size for parallel processing of absolute relocations.
@@ -72,6 +79,7 @@ impl<E: Target> OutputSection<E> {
             abs_rels: Vec::new(),
             dynrel_offsets: Vec::new(),
             relr_offsets: Vec::new(),
+            btf_data: None,
         }
     }
 }
@@ -211,6 +219,16 @@ pub(crate) fn for_each_member<E: Target>(
 /// applies relocations.
 pub fn write_to<E: Target>(ctx: &Context<E>, id: OutputSectionId, buf: &mut [u8]) {
     let osec = &ctx.output_sections[id.index()];
+
+    // The BPF relocatable BTF merge replaces the concatenated `.BTF`/`.BTF.ext`
+    // members with a single precomputed blob. Emit it verbatim instead of
+    // copying each member. `buf` is exactly `sh_size` (== the merged length)
+    // because the merge pass set `sh_size` to the blob length.
+    if let Some(data) = &osec.btf_data {
+        buf[..data.len()].copy_from_slice(data);
+        return;
+    }
+
     let abs_rels = &osec.abs_rels;
 
     // Copy section contents to an output file.

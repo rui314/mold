@@ -9,6 +9,8 @@
 //! x86_64 under Rosetta and on simulator devices (see macho.rs).
 
 pub mod elf;
+#[cfg(not(target_os = "macos"))]
+pub mod bpf;
 #[cfg(target_os = "macos")]
 pub mod macho;
 #[cfg(target_os = "macos")]
