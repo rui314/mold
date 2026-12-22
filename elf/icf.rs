@@ -77,7 +77,7 @@ use crate::arch::Target;
 use crate::cmdline::ReportOutput;
 use crate::context::Context;
 use crate::elf::*;
-use crate::input_files::{FileId, ObjId, ObjectFile};
+use crate::input_files::{FileId, ObjId};
 use crate::input_sections::{InputSection, SectionRef};
 use crate::symbol::{OriginValue, Symbol, SymbolId, is_c_identifier};
 
@@ -338,7 +338,12 @@ fn leader_key<E: Target>(ctx: &Context<E>, r: SectionRef) -> (bool, u64) {
     (!needs_unique_address(ctx, isec), isec.priority(&ctx.objs[r.file.index()]))
 }
 
-fn compute_digest<E: Target>(ctx: &Context<E>, key: &[u8; 16], r: SectionRef) -> Digest {
+fn compute_digest<E: Target>(
+    ctx: &Context<E>,
+    key: &[u8; 16],
+    r: SectionRef,
+    edges: &mut Vec<u32>,
+) -> Digest {
     let file = &ctx.objs[r.file.index()];
     let isec = file.section_at(r.shndx);
     let mut h = SipHash13_128::new(key);
@@ -350,9 +355,19 @@ fn compute_digest<E: Target>(ctx: &Context<E>, key: &[u8; 16], r: SectionRef) ->
         h.update(&b.len().to_ne_bytes());
         h.update(b);
     };
-    // Hashes the place a relocation refers to.
-    let hash_target = |h: &mut SipHash13_128, id: SymbolId, sym: &Symbol, addend: i64| {
+
+    // Record edges in the order we hash the relocations, including
+    // references from FDEs to LSDAs. Without those edges, we could fold
+    // identical functions whose exception tables catch different types.
+    let mut hash_target = |h: &mut SipHash13_128, id: SymbolId, sym: &Symbol, addend: i64| {
         if sym.file().is_none() || sym.is_imported() {
+            // A preemptible definition in this DSO can still have an
+            // input section. Preserve its edge as well as its symbol ID.
+            if let Some(target) =
+                sym.input_section_ref(ctx).and_then(|isec| edge_target(ctx, r, isec))
+            {
+                edges.push(target);
+            }
             h.update(b"1");
             hash_u64(h, id.0 as u64);
         } else {
@@ -370,7 +385,8 @@ fn compute_digest<E: Target>(ctx: &Context<E>, key: &[u8; 16], r: SectionRef) ->
                 }
                 OriginValue::InputSection(sec) => {
                     let isec = ctx.input_section(sec);
-                    if edge_target(ctx, r, isec).is_some() {
+                    if let Some(target) = edge_target(ctx, r, isec) {
+                        edges.push(target);
                         h.update(b"4");
                     } else {
                         h.update(b"5");
@@ -498,102 +514,66 @@ fn gather_sections<E: Target>(ctx: &Context<E>) -> Vec<SectionRef> {
     sections
 }
 
-fn for_each_edge<E: Target>(ctx: &Context<E>, r: SectionRef, mut f: impl FnMut(u32)) {
-    let file: &ObjectFile<E> = &ctx.objs[r.file.index()];
-    let isec = file.section_at(r.shndx);
-    let mut add = |sym_idx: u32| {
-        let sym = &ctx.symbols[file.base.symbols[sym_idx as usize]];
-        if let Some(target_isec) = sym.input_section_ref(ctx)
-            && let Some(target) = edge_target(ctx, r, target_isec)
-        {
-            f(target);
-        }
-    };
-    for fde in isec.fdes(file) {
-        for rel in fde.rels(file).iter().skip(1) {
-            add(rel.r_sym());
-        }
-    }
-    for rel in isec.rels(file) {
-        add(rel.r_sym());
-    }
-}
+// Keep the edges of consecutive candidates together. A block is
+// large enough to amortize allocation and small enough to distribute
+// the work of hashing the candidates across cores.
+const BLOCK_SIZE: usize = 64;
 
+// The candidate edges of one block in CSR form. The edges of its
+// ith candidate are values[indices[i]..indices[i + 1]].
 struct Edges {
     values: Vec<u32>,
     indices: Vec<u32>,
 }
 
-// Build a graph, treating every function as a vertex and every function call
-// as an edge. See the description at the top for a more detailed formulation.
-// We use u32 indices here to improve cache locality.
-//
-// Relocations in a section's FDEs are edges too, because compute_digest
-// does not hash the identity of a relocation target accepted by
-// edge_target, and every such target must be represented as an edge to
-// remain distinguishable. In particular, an FDE's reference to an LSDA is an
-// edge; without it, two identical functions whose exception tables catch
-// different types would be folded into one.
-fn gather_edges<E: Target>(ctx: &Context<E>, sections: &[SectionRef]) -> Edges {
-    let _t = ctx.timer("gather_edges");
-
-    // Count the number of outgoing edges for each vertex and turn the
-    // counts into starting indices with a prefix sum. The extra entry at
-    // the end makes indices[i + 1] valid for every vertex, so that
-    // vertex i's edges are indices[i] to indices[i + 1].
-    let mut indices = vec![0u32; sections.len() + 1];
-    indices[..sections.len()]
-        .par_iter_mut()
-        .zip(sections)
-        .for_each(|(count, &r)| for_each_edge::<E>(ctx, r, |_| *count += 1));
-    let mut sum = 0u32;
-    for count in &mut indices {
-        let next = sum.checked_add(*count).expect("too many ICF edges");
-        *count = sum;
-        sum = next;
-    }
-
-    let mut values = vec![0; *indices.last().unwrap() as usize];
-    // Split at vertex boundaries so each task owns a disjoint slice of
-    // the edge array.
-    rayon::iter::split((0..sections.len(), values.as_mut_slice()), |(range, out)| {
-        if range.len() <= 1 {
-            return ((range, out), None);
-        }
-        let mid = range.start + range.len() / 2;
-        let (left, right) = out.split_at_mut((indices[mid] - indices[range.start]) as usize);
-        ((range.start..mid, left), Some((mid..range.end, right)))
-    })
-    .for_each(|(range, out)| {
-        let base = indices[range.start] as usize;
-        let mut i = 0;
-        for vertex in range {
-            for_each_edge::<E>(ctx, sections[vertex], |edge| {
-                out[i] = edge;
-                i += 1;
-            });
-            debug_assert_eq!(base + i, indices[vertex + 1] as usize);
-        }
-    });
-
-    Edges { values, indices }
+// Gather candidate edges while hashing the relocations so each
+// target is looked up just once. The propagation rounds use the
+// blocks directly, without copying the edges into a single array.
+fn compute_digests<E: Target>(
+    ctx: &Context<E>,
+    key: &[u8; 16],
+    candidates: &[SectionRef],
+) -> (Vec<Digest>, Vec<Edges>) {
+    let mut digests = vec![Digest::default(); candidates.len()];
+    let edges = digests
+        .par_chunks_mut(BLOCK_SIZE)
+        .zip(candidates.par_chunks(BLOCK_SIZE))
+        .map(|(block, ids)| {
+            let mut values = Vec::new();
+            let mut indices = Vec::with_capacity(ids.len() + 1);
+            indices.push(0);
+            for (digest, &id) in block.iter_mut().zip(ids) {
+                *digest = compute_digest(ctx, key, id, &mut values);
+                indices.push(u32::try_from(values.len()).expect("too many ICF edges"));
+            }
+            Edges { values, indices }
+        })
+        .collect();
+    (digests, edges)
 }
 
-// Compute the next-round digest of each vertex by hashing its current
-// digest and the current digests of the vertices it refers to. A
-// vertex's digest after the nth round is therefore a hash of its
-// unfolding into a tree of depth n.
-fn propagate(key: &[u8; 16], cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &Edges) {
-    next.par_iter_mut().enumerate().for_each(|(i, out)| {
-        let mut h = SipHash13_128::new(key);
-        cur[i].update(&mut h);
-        let begin = edges.indices[i] as usize;
-        let end = edges.indices[i + 1] as usize;
-        for &j in &edges.values[begin..end] {
-            cur[j as usize].update(&mut h);
-        }
-        *out = finish_digest(h);
-    });
+// Hash the current digest of each vertex and those of the vertices
+// it refers to. For a vertex without outgoing edges, compute_digest
+// already included all of its references.
+fn propagate(key: &[u8; 16], cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &[Edges]) {
+    next.par_chunks_mut(BLOCK_SIZE).zip(cur.par_chunks(BLOCK_SIZE)).zip(edges).for_each(
+        |((out, block), edges)| {
+            for (i, digest) in out.iter_mut().enumerate() {
+                let begin = edges.indices[i] as usize;
+                let end = edges.indices[i + 1] as usize;
+                if begin == end {
+                    *digest = block[i];
+                    continue;
+                }
+                let mut h = SipHash13_128::new(key);
+                block[i].update(&mut h);
+                for &j in &edges.values[begin..end] {
+                    cur[j as usize].update(&mut h);
+                }
+                *digest = finish_digest(h);
+            }
+        },
+    );
     std::mem::swap(cur, next);
 }
 
@@ -655,12 +635,10 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
     let sections = gather_sections(ctx);
 
     // `digests` holds the current digest of each vertex.
-    let mut digests: Vec<Digest> = {
+    let (mut digests, edges) = {
         let _t = ctx.timer("compute_digests");
-        sections.par_iter().map(|&r| compute_digest(ctx, &key, r)).collect()
+        compute_digests(ctx, &key, &sections)
     };
-
-    let edges = gather_edges(ctx, &sections);
 
     // The digest map is used to count the number of distinct digests in
     // the loop below. As a side effect, it elects a leader for each
@@ -674,11 +652,8 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
     // the rounds hash ever-deeper trees, so once two consecutive rounds
     // yield the same count, the partition of sections into equivalence
     // classes has stopped changing and will remain unchanged for further
-    // iterations (proof omitted for brevity). Note that individual
-    // digests never settle, since propagate rehashes each vertex's
-    // previous digest every round. That doesn't matter because sections
-    // in the same class change their digests in lockstep, keeping the
-    // partition intact.
+    // iterations. Digests of vertices with outgoing edges keep changing,
+    // but those of sections in the same class change in lockstep.
     {
         let _t = ctx.timer("propagate");
         let mut num_classes = usize::MAX;

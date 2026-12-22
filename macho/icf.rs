@@ -477,7 +477,7 @@ fn hash_dwarf_cfi<E: Target>(ctx: &Context<E>, h: &mut SipHash13_128, fde: &FdeR
 /// Keep the edges of consecutive candidates together. A block is
 /// large enough to amortize allocation and small enough to distribute
 /// the work of hashing the candidates across cores.
-const BLOCK_SIZE: usize = 256;
+const BLOCK_SIZE: usize = 64;
 
 /// The candidate edges of one block in CSR form. The edges of its
 /// ith candidate are values[indices[i]..indices[i + 1]].
