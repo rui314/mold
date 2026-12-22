@@ -1,16 +1,14 @@
 //! PE32+ image headers and the optional checksum of the whole file.
 
-use mold_common::endian::{read_ul16, write_ul16, write_ul32};
+use mold_common::endian::{read_ul16, write_ul32};
 use mold_common::fatal;
 use rayon::prelude::*;
 
 use crate::cmdline::Args;
 use crate::coff::*;
 
-// The DOS executable is followed by the PE signature, the COFF file
-// header, the optional header (mandatory for images) and the section
-// headers, in that order.
-const PE: usize = 128;
+// The PE signature immediately follows the 64-byte DOS header.
+const PE: usize = 64;
 const COFF: usize = PE + 4;
 const OPTIONAL: usize = COFF + size_of::<FileHeader>();
 const SECTIONS: usize = OPTIONAL + size_of::<OptionalHeader>();
@@ -73,7 +71,12 @@ pub struct Headers {
 impl Headers {
     pub fn write(&self, args: &Args, sections: &[SectionHeader], buf: &mut [u8]) {
         let buf = &mut buf[..header_size(sections.len()) as usize];
-        write_dos_stub(&mut buf[..PE]);
+
+        // We don't emit a DOS program. Windows uses the MZ signature
+        // and e_lfanew to locate the PE header.
+        buf[..PE].fill(0);
+        buf[..2].copy_from_slice(b"MZ");
+        write_ul32(&mut buf[60..], PE as u32); // e_lfanew
         buf[PE..COFF].copy_from_slice(b"PE\0\0");
 
         let mut flags = IMAGE_FILE_EXECUTABLE_IMAGE;
@@ -185,25 +188,6 @@ fn dll_characteristics(args: &Args) -> u16 {
     flags
 }
 
-fn write_dos_stub(buf: &mut [u8]) {
-    // DOS loads the 64 bytes after the header at CS:0. Print a message
-    // with int 21h/09h and exit with status 1 using int 21h/4ch.
-    const PROGRAM: &[u8] = b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21\
-        This program requires Windows.\r\n$";
-    buf.fill(0);
-    buf[..2].copy_from_slice(b"MZ");
-    write_ul16(&mut buf[2..], PE as u16); // bytes in the last page
-    write_ul16(&mut buf[4..], 1); // pages
-    write_ul16(&mut buf[8..], 4); // header size in paragraphs
-    write_ul16(&mut buf[10..], 16); // reserve a 256-byte stack
-    write_ul16(&mut buf[12..], 0xffff); // maximum extra paragraphs
-    write_ul16(&mut buf[14..], 4); // SS
-    write_ul16(&mut buf[16..], 256); // SP
-    write_ul16(&mut buf[24..], 64); // relocation table offset
-    write_ul32(&mut buf[60..], PE as u32); // e_lfanew
-    buf[64..64 + PROGRAM.len()].copy_from_slice(PROGRAM);
-}
-
 /// /release requests the one's-complement sum of the little-endian
 /// words of the image (excluding the checksum itself), plus the length.
 pub fn write_checksum(buf: &mut [u8]) {
@@ -277,6 +261,7 @@ mod tests {
         let mut buf = [0xcc; 1024];
         headers.write(&args, &sections, &mut buf);
         assert_eq!(&buf[..2], b"MZ");
+        assert_eq!(read_ul32(&buf[60..]), 64);
         let pe = &buf[read_ul32(&buf[60..]) as usize..];
         assert_eq!(&pe[..4], b"PE\0\0");
         assert_eq!(read_ul16(&pe[4..]), IMAGE_FILE_MACHINE_AMD64);
@@ -300,7 +285,7 @@ mod tests {
         assert_eq!(read_ul32(&opt[124..]), 40);
         assert_eq!(&opt[360..400], sections[3].as_bytes());
         let end = header_size(sections.len()) as usize;
-        assert_eq!(end, 552);
+        assert_eq!(end, 488);
         assert!(buf[end..].iter().all(|&b| b == 0xcc));
     }
 
