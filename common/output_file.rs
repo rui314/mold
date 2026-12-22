@@ -282,10 +282,15 @@ impl OutputFile {
             .unwrap_or(Path::new("."));
         let mut name = std::ffi::OsString::from(".");
         name.push(path.file_name().unwrap_or_default());
-        // A second open must never truncate an existing mapping, even
-        // if two paths refer to the same destination.
+        name.push(format!(".{}", std::process::id()));
+        // Keep the usual .name.pid in diagnostics for the first output.
+        // Subsequent opens need distinct names even for the same path
+        // so that they cannot truncate a file that is already mapped.
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        name.push(format!(".{}.{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        if n != 0 {
+            name.push(format!("-{n}"));
+        }
         let tmp = dir.join(name);
 
         if !mmap {
@@ -606,12 +611,16 @@ mod tests {
         #[cfg(not(windows))]
         assert!(!output_buffer_contains(x) && output_buffer_contains(y));
         let third = OutputFile::open(&c, 4, 0o600, false, true);
+        let another = OutputFile::open(&c, 1, 0o600, false, true);
         let tmp_b = second.tmp_path.clone().unwrap();
         let tmp_c = third.tmp_path.clone().unwrap();
-        assert!(tmp_b.exists() && tmp_c.exists());
+        let tmp_other = another.tmp_path.clone().unwrap();
+        assert_ne!(tmp_c, tmp_other);
+        assert_eq!(std::fs::metadata(&tmp_c).unwrap().len(), 4);
+        assert!(tmp_b.exists() && tmp_other.exists());
         cleanup();
-        drop((second, third));
-        assert!(!tmp_b.exists() && !tmp_c.exists());
+        drop((second, third, another));
+        assert!(!tmp_b.exists() && !tmp_c.exists() && !tmp_other.exists());
         assert_eq!(std::fs::read(a).unwrap(), b"done");
         assert_eq!(std::fs::read(b).unwrap(), b"old");
         assert!(!c.exists());
