@@ -21,6 +21,16 @@ pub(crate) unsafe fn madvise_hugepage(data: *mut u8, size: usize) {
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 pub(crate) unsafe fn madvise_hugepage(_data: *mut u8, _size: usize) {}
 
+/// Advise the kernel before filling a large vector in parallel. The
+/// allocation can include uninitialized spare capacity. Avoid advising
+/// boundary pages that may also contain unrelated allocations.
+pub fn madvise_hugepage_for_vec<T>(values: &Vec<T>) {
+    let data = values.as_ptr().cast::<u8>();
+    let size = values.capacity() * size_of::<T>();
+    // SAFETY: the vector owns the allocation covering its full capacity.
+    unsafe { madvise_hugepage_interior(data, size) };
+}
+
 /// Requests transparent huge pages for the whole pages strictly inside an
 /// allocation, leaving possible allocator metadata in its boundary pages
 /// untouched.
@@ -29,7 +39,7 @@ pub(crate) unsafe fn madvise_hugepage(_data: *mut u8, _size: usize) {}
 ///
 /// `data..data + size` must describe a live allocation.
 #[cfg(any(target_os = "android", target_os = "linux"))]
-pub unsafe fn madvise_hugepage_interior(data: *const u8, size: usize) {
+unsafe fn madvise_hugepage_interior(data: *const u8, size: usize) {
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if size == 0 || page_size <= 0 {
         return;
@@ -58,7 +68,7 @@ pub unsafe fn madvise_hugepage_interior(data: *const u8, size: usize) {
 ///
 /// Kept identical to the supported-target signature.
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
-pub unsafe fn madvise_hugepage_interior(_data: *const u8, _size: usize) {}
+unsafe fn madvise_hugepage_interior(_data: *const u8, _size: usize) {}
 
 /// Leaks a value for the rest of the process's lifetime.
 ///

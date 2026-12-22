@@ -2,6 +2,7 @@
 
 use mold_common::error;
 use mold_common::parallel::{SyncUnsafeCell, atomic_or};
+use mold_common::symbol_map::{NUM_SHARDS, ShardMap, hash_key, shard_of};
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -825,85 +826,13 @@ impl Default for SymbolAux {
 /// of names with the shards processed in parallel.
 #[derive(Debug)]
 pub struct SymbolTable {
-    shards: Vec<ShardMap>,
+    shards: Vec<ShardMap<SymbolId>>,
     pub syms: Vec<Symbol>,
     /// The symbols' synthetic-slot indices, for only those that take a
     /// slot (see Symbol::aux), grown by aux_mut - mold's sparse
     /// SymbolAux side table.
     aux: Vec<SymbolAux>,
 }
-
-pub const NUM_SHARDS: usize = 64;
-
-/// The hash of a symbol table key, which the sharded table and its
-/// callers share. Computed once per name, at staging time when
-/// possible.
-pub fn hash_key(key: &[u8]) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(key)
-}
-
-fn shard_of(hash: u64) -> usize {
-    (hash % NUM_SHARDS as u64) as usize
-}
-
-/// A map key that hashes by its precomputed hash and compares by the
-/// name, as in mold.
-#[derive(Clone, Copy, Debug)]
-struct Key {
-    hash: u64,
-    key: &'static [u8],
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && self.key == other.key
-    }
-}
-impl Eq for Key {}
-
-impl std::hash::Hash for Key {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-/// A key for lookups, which needn't outlive the lookup (mold's Query).
-struct Query<'a> {
-    hash: u64,
-    key: &'a [u8],
-}
-
-impl std::hash::Hash for Query<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-impl hashbrown::Equivalent<Key> for Query<'_> {
-    fn equivalent(&self, key: &Key) -> bool {
-        self.hash == key.hash && self.key == key.key
-    }
-}
-
-#[derive(Default)]
-struct ShardHasher(u64);
-
-impl std::hash::Hasher for ShardHasher {
-    fn finish(&self) -> u64 {
-        // The low bits already selected the shard and are constant
-        // within it. As in ELF, fold in the next bits to spread keys
-        // across buckets and keep the high bits for hashbrown's tags.
-        self.0 ^ (self.0 >> NUM_SHARDS.trailing_zeros())
-    }
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("keys hash by their precomputed hash")
-    }
-    fn write_u64(&mut self, hash: u64) {
-        self.0 = hash;
-    }
-}
-
-type ShardMap = hashbrown::HashMap<Key, SymbolId, std::hash::BuildHasherDefault<ShardHasher>>;
 
 impl Default for SymbolTable {
     fn default() -> Self {
@@ -919,16 +848,16 @@ impl SymbolTable {
     /// Returns the symbol for a global name, creating it if needed.
     pub fn intern(&mut self, name: &'static [u8]) -> SymbolId {
         let hash = hash_key(name);
-        *self.shards[shard_of(hash)].entry(Key { hash, key: name }).or_insert_with(|| {
+        self.shards[shard_of(hash)].intern(hash, name, || {
             self.syms.push(Symbol::new(name));
-            (self.syms.len() - 1) as u32
+            (name, (self.syms.len() - 1) as u32)
         })
     }
 
     /// Returns the symbol for a global name if it exists.
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
         let hash = hash_key(name);
-        self.shards[shard_of(hash)].get(&Query { hash, key: name }).copied()
+        self.shards[shard_of(hash)].get(hash, name)
     }
 
     /// Creates an anonymous slot for a file-local symbol.
@@ -982,7 +911,7 @@ impl SymbolTable {
         // Provisional ids start at first in every shard, so they are
         // distinct from all ids assigned before this batch.
         let first = self.syms.len();
-        let new_keys: Vec<Vec<Key>> = self
+        let new_keys: Vec<Vec<_>> = self
             .shards
             .par_iter_mut()
             .zip(&mut bins)
@@ -990,10 +919,9 @@ impl SymbolTable {
                 let mut keys = Vec::new();
                 for (i, id) in bin.iter_mut().flatten() {
                     let (name, hash) = batch[*i as usize];
-                    let key = Key { key: name, hash };
-                    *id = *shard.entry(key).or_insert_with(|| {
-                        keys.push(key);
-                        (first + keys.len() - 1) as u32
+                    *id = shard.intern(hash, name, || {
+                        keys.push((name, hash));
+                        (name, (first + keys.len() - 1) as u32)
                     });
                 }
                 keys
@@ -1028,12 +956,12 @@ impl SymbolTable {
                         *id += offset;
                     }
                 } else {
-                    for key in &keys {
-                        *shard.get_mut(key).unwrap() += offset;
+                    for &(name, hash) in &keys {
+                        *shard.get_mut(hash, name).unwrap() += offset;
                     }
                 }
-                for (key, slot) in keys.into_iter().zip(range) {
-                    slot.write(Symbol::new(key.key));
+                for ((name, _), slot) in keys.into_iter().zip(range) {
+                    slot.write(Symbol::new(name));
                 }
                 for (i, id) in bin.into_iter().flatten() {
                     let id = if id < first as u32 { id } else { id + offset };
@@ -1081,23 +1009,6 @@ impl std::ops::IndexMut<usize> for SymbolTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::hash::Hasher;
-
-    #[test]
-    fn shard_hash_distributes_buckets_and_lookup_tags() {
-        let mut buckets = std::collections::HashSet::new();
-        let mut tags = std::collections::HashSet::new();
-        for i in 0..128 {
-            let hash = (i << 57) | (i * NUM_SHARDS as u64 + 1);
-            assert_eq!(shard_of(hash), 1);
-            let mut hasher = ShardHasher::default();
-            hasher.write_u64(hash);
-            buckets.insert(hasher.finish() & 63);
-            tags.insert(hasher.finish() >> 57);
-        }
-        assert_eq!(buckets.len(), 64);
-        assert_eq!(tags.len(), 128);
-    }
 
     #[test]
     fn gather_preserves_existing_ids_and_interns_duplicates() {

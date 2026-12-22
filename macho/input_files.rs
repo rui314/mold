@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mold_common::bytes::display;
+use mold_common::symbol_map::hash_key;
 use mold_common::{error, fatal, warn};
 use portable_atomic::AtomicU64;
 use rayon::prelude::*;
@@ -1938,7 +1939,7 @@ impl StagedObject {
             if msym.is_stab() || !msym.is_extern() {
                 self.local_names.push(name);
             } else {
-                self.globals.push((name, crate::symbol::hash_key(name)));
+                self.globals.push((name, hash_key(name)));
             }
             if msym.ty() == N_INDR && !msym.is_stab() {
                 let target = string_at(strtab, msym.value.get() as usize);

@@ -5,7 +5,6 @@
 //! [`SymbolTable`], and are referred to by [`SymbolId`].
 
 use std::fmt;
-use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut, Range};
 use std::ptr::NonNull;
@@ -15,11 +14,11 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 // required, matching C++ mold's default atomic wrapper.
 
 use bstr::BStr;
-use hashbrown::{Equivalent, HashMap};
 use mold_common::demangle::{demangle_cpp, demangle_rust};
 use mold_common::error::demangle_enabled;
-use mold_common::hyperloglog::HyperLogLog;
+use mold_common::mem::madvise_hugepage_for_vec;
 use mold_common::parallel::SyncUnsafeCell;
+use mold_common::symbol_map::{NUM_SHARDS, ShardMap, hash_key, shard_of};
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -1209,99 +1208,12 @@ pub fn name_len(key: &[u8]) -> usize {
     memchr::memchr(b'@', key).unwrap_or(key.len())
 }
 
-/// A map key with its precomputed hash.
-///
-/// Keeping the key outside [`Symbol`] means symbols not stored in the map do
-/// not pay for it. Recording a key already computed its hash, so retaining it
-/// avoids scanning the string again during insertion.
-#[derive(Clone, Copy, Debug)]
-struct Key {
-    hash: u64,
-    key: &'static [u8],
-}
-
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
-        self.hash == other.hash && self.key == other.key
-    }
-}
-
-impl Eq for Key {}
-
-impl Hash for Key {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-/// A key for lookups, which needn't outlive the lookup.
-struct Query<'a> {
-    hash: u64,
-    key: &'a [u8],
-}
-
-impl Hash for Query<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u64(self.hash);
-    }
-}
-
-impl Equivalent<Key> for Query<'_> {
-    fn equivalent(&self, key: &Key) -> bool {
-        self.hash == key.hash && self.key == key.key
-    }
-}
-
-/// Reuses a key's precomputed hash for a shard-local table.
-#[derive(Default)]
-struct ShardHasher(u64);
-
-impl Hasher for ShardHasher {
-    fn finish(&self) -> u64 {
-        table_hash(self.0)
-    }
-
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("keys hash by their precomputed hash")
-    }
-
-    fn write_u64(&mut self, hash: u64) {
-        self.0 = hash;
-    }
-}
-
-type ShardMap = HashMap<Key, SymbolId, BuildHasherDefault<ShardHasher>>;
-
-const NUM_SHARDS: usize = 64;
-
-/// The hash of a symbol table key, which the sharded table and its bins
-/// share.
-pub fn hash_key(key: &[u8]) -> u64 {
-    xxhash_rust::xxh3::xxh3_64(key)
-}
-
-fn shard_of(hash: u64) -> usize {
-    (hash % NUM_SHARDS as u64) as usize
-}
-
-// The low bits selected the shard, so they are constant within it.
-// Mix in higher bits for hash table buckets and HyperLogLog registers.
-// A plain right shift would lose the high bits used for lookup tags.
-fn table_hash(hash: u64) -> u64 {
-    hash ^ (hash >> NUM_SHARDS.trailing_zeros())
-}
-
-fn estimate_num_symbols(hashes: impl Iterator<Item = u64>) -> usize {
-    let mut sketch = HyperLogLog::default();
-    sketch.extend(hashes.map(table_hash));
-    sketch.cardinality() as usize
-}
-
 /// A key recorded for interning and the slot that receives its symbol id.
 /// The slot's meaning is determined by the recorder.
 #[derive(Clone, Copy, Debug)]
 struct Pending<S> {
-    key: Key,
+    key: &'static [u8],
+    hash: u64,
     name_len: u32,
     slot: S,
 }
@@ -1334,11 +1246,7 @@ impl<S> Bins<S> {
     /// files' keys are hashed while the files are read.
     pub fn record_hashed(&mut self, key: &'static [u8], hash: u64, name_len: usize, slot: S) {
         debug_assert_eq!(hash, hash_key(key));
-        self.0[shard_of(hash)].push(Pending {
-            key: Key { hash, key },
-            name_len: name_len as u32,
-            slot,
-        });
+        self.0[shard_of(hash)].push(Pending { key, hash, name_len: name_len as u32, slot });
     }
 }
 
@@ -1398,17 +1306,6 @@ impl ParallelSymbolAllocator<'_> {
     }
 }
 
-/// Asks the operating system to back the interior pages of an allocation with
-/// transparent huge pages when that advice is available.
-fn madvise_hugepage<T>(values: &Vec<T>) {
-    let Some(byte_len) = values.capacity().checked_mul(size_of::<T>()) else {
-        return;
-    };
-    // SAFETY: the vector's allocation covers its capacity; the helper leaves
-    // its possibly shared boundary pages untouched.
-    unsafe { mold_common::mem::madvise_hugepage_interior(values.as_ptr().cast(), byte_len) };
-}
-
 /// The vector of all symbols, and the index of global ones by name.
 ///
 /// The index is built in two phases. The parallel first phase records keys and
@@ -1428,7 +1325,7 @@ pub struct SymbolTable {
     symbols: Vec<Symbol>,
     locks: Vec<AtomicU8>,
     aux: Vec<SymbolAux>,
-    shards: Vec<ShardMap>,
+    shards: Vec<ShardMap<SymbolId>>,
 
     /// The ranges of named symbols owned by each map shard. The other
     /// symbols are files' local symbols.
@@ -1509,32 +1406,26 @@ impl SymbolTable {
     /// key may carry a version suffix (`foo@VER`), which is not part of
     /// the symbol's name.
     pub fn intern(&mut self, key: &'static [u8]) -> SymbolId {
-        self.intern_with_name(key, &key[..name_len(key)])
+        self.intern_key(key, || key)
     }
 
     /// Returns the global symbol for `key`, copying it into permanent storage
     /// only if the key is new.
     pub fn get_or_intern(&mut self, key: &[u8]) -> SymbolId {
-        if let Some(id) = self.lookup(key) {
-            return id;
-        }
-        self.intern(mold_common::mem::leak_bytes(key.to_vec()))
+        self.intern_key(key, || mold_common::mem::leak_bytes(key.to_vec()))
     }
 
-    /// Interns `key` for a symbol named `name`, a prefix of the key.
-    pub fn intern_with_name(&mut self, key: &'static [u8], name: &'static [u8]) -> SymbolId {
-        debug_assert!(key.starts_with(name));
+    fn intern_key(&mut self, key: &[u8], store: impl FnOnce() -> &'static [u8]) -> SymbolId {
         let hash = hash_key(key);
-        let shard_idx = shard_of(hash);
-        let shard = &mut self.shards[shard_idx];
-        if let Some(&id) = shard.get(&Key { hash, key }) {
-            return id;
-        }
-        let id = SymbolId(self.symbols.len() as u32);
-        self.symbols.push(Symbol::new(BStr::new(name)));
-        shard.insert(Key { hash, key }, id);
-        Self::note_globals(&mut self.globals[shard_idx], id.0..id.0 + 1);
-        id
+        let shard = shard_of(hash);
+        self.shards[shard].intern(hash, key, || {
+            let key = store();
+            let name = &key[..name_len(key)];
+            let id = SymbolId(self.symbols.len() as u32);
+            self.symbols.push(Symbol::new(BStr::new(name)));
+            Self::note_globals(&mut self.globals[shard], id.0..id.0 + 1);
+            (key, id)
+        })
     }
 
     /// Records a range of globals owned by one shard.
@@ -1616,7 +1507,7 @@ impl SymbolTable {
 
     pub fn lookup(&self, key: &[u8]) -> Option<SymbolId> {
         let hash = hash_key(key);
-        self.shards[shard_of(hash)].get(&Query { hash, key }).copied()
+        self.shards[shard_of(hash)].get(hash, key)
     }
 
     /// Interns the keys recorded in `bins` all at once and hands each slot
@@ -1636,27 +1527,21 @@ impl SymbolTable {
         let old_capacity = self.symbols.capacity();
         self.symbols.reserve(count.saturating_add(additional_capacity));
         if self.symbols.capacity() != old_capacity {
-            madvise_hugepage(&self.symbols);
+            madvise_hugepage_for_vec(&self.symbols);
         }
         let slots = SyncUnsafeCell::from_mut(self.symbols.spare_capacity_mut());
         let next = AtomicUsize::new(0);
 
         self.shards.par_iter_mut().zip(&mut self.globals).enumerate().for_each(
             |(i, (shard, globals))| {
-                // Most names occur in many files, so reserve for the
-                // estimated number of distinct names rather than for all
-                // occurrences. An oversized table spreads its entries over
-                // many more pages, all of which have to be faulted in.
                 let pending = bins.iter().flat_map(|bin| &bin.0[i]);
-                let count: usize = bins.iter().map(|bin| bin.0[i].len()).sum();
-                let estimate = estimate_num_symbols(pending.clone().map(|p| p.key.hash));
-                // HyperLogLog already overestimates by about 10%.
-                shard.reserve(count.min(estimate));
+                let count = bins.iter().map(|bin| bin.0[i].len()).sum();
+                shard.reserve(count, pending.clone().map(|p| p.hash));
 
                 let mut block = &mut [][..];
                 let mut index = 0;
                 for (j, p) in pending.enumerate() {
-                    let id = *shard.entry(p.key).or_insert_with(|| {
+                    let id = shard.intern(p.hash, p.key, || {
                         if block.is_empty() {
                             let n = BLOCK_SIZE.min(count - j);
                             let start = next.fetch_add(n, Ordering::Relaxed);
@@ -1670,9 +1555,9 @@ impl SymbolTable {
                         }
                         let id = SymbolId(index as u32);
                         index += 1;
-                        let name = BStr::new(&p.key.key[..p.name_len as usize]);
+                        let name = BStr::new(&p.key[..p.name_len as usize]);
                         block.split_off_first_mut().unwrap().write(Symbol::new(name));
-                        id
+                        (p.key, id)
                     });
                     assign(p.slot, id);
                 }
@@ -1725,7 +1610,7 @@ impl SymbolTable {
         let old_capacity = self.symbols.capacity();
         self.symbols.reserve(n);
         if self.symbols.capacity() != old_capacity {
-            madvise_hugepage(&self.symbols);
+            madvise_hugepage_for_vec(&self.symbols);
         }
         let ptr = self.symbols.as_mut_ptr();
         // SAFETY: `first` is the initialized length and reserve made room for
@@ -1753,7 +1638,7 @@ impl SymbolTable {
         let old_capacity = self.symbols.capacity();
         self.symbols.reserve(maximum);
         if self.symbols.capacity() != old_capacity {
-            madvise_hugepage(&self.symbols);
+            madvise_hugepage_for_vec(&self.symbols);
         }
 
         let allocator = ParallelSymbolAllocator {
@@ -1930,34 +1815,18 @@ mod tests {
     }
 
     #[test]
-    fn estimate_distinct_names_in_one_shard() {
-        // Multiplying by an odd constant leaves the low six bits
-        // identical and limits the estimate to about 1650 names.
-        let hashes =
-            (0u64..50_000).map(|i| hash_key(&i.to_le_bytes()) << NUM_SHARDS.trailing_zeros());
-        let estimate = estimate_num_symbols(hashes);
-        assert!((45_000..65_000).contains(&estimate), "estimate {estimate}");
-    }
-
-    #[test]
-    fn shard_hash_distributes_buckets_and_lookup_tags() {
-        for shard in 0..NUM_SHARDS as u64 {
-            let mut buckets = std::collections::HashSet::new();
-            for i in 0..64 {
-                let mut hasher = ShardHasher::default();
-                hasher.write_u64(i * NUM_SHARDS as u64 + shard);
-                buckets.insert(hasher.finish() & 63);
-            }
-            assert_eq!(buckets.len(), 64);
-
-            let mut tags = std::collections::HashSet::new();
-            for i in 0..128 {
-                let mut hasher = ShardHasher::default();
-                hasher.write_u64((i << 57) | shard);
-                tags.insert(hasher.finish() >> 57);
-            }
-            assert_eq!(tags.len(), 128);
-        }
+    fn versioned_keys_keep_their_own_ids() {
+        let mut table = SymbolTable::new();
+        let mut key = *b"foo@V1";
+        let a = table.get_or_intern(&key);
+        key[5] = b'2';
+        let b = table.get_or_intern(&key);
+        assert_ne!(a, b);
+        assert_eq!(table.intern(b"foo@V1"), a);
+        assert_eq!(table.lookup(b"foo@V2"), Some(b));
+        assert_eq!(table[a].name(), BStr::new(b"foo"));
+        assert_eq!(table[b].name(), BStr::new(b"foo"));
+        assert_eq!(table.global_ids().count(), 2);
     }
 
     #[test]

@@ -21,6 +21,7 @@ use mold_common::mem::leak_bytes;
 use mold_common::parallel::SyncUnsafeCell;
 use mold_common::path::path_clean;
 use mold_common::perf::Counter;
+use mold_common::symbol_map::hash_key;
 use mold_common::{error, fatal, out, warn};
 use rayon::prelude::*;
 
@@ -35,7 +36,7 @@ use crate::input_sections::{
 };
 use crate::symbol::{
     Bins, NEEDS_CANONICAL, NEEDS_PLT, Origin, OriginValue, ParallelSymbolAllocator, Symbol,
-    SymbolEditor, SymbolId, SymbolSlot, SymbolTable, hash_key,
+    SymbolEditor, SymbolId, SymbolSlot, SymbolTable,
 };
 use bstr::BStr;
 
