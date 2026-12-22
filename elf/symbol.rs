@@ -1329,10 +1329,7 @@ struct ShardHasher(u64);
 
 impl Hasher for ShardHasher {
     fn finish(&self) -> u64 {
-        // The low bits already selected the shard and are constant within it.
-        // Fold in the remaining bits for bucket placement. A plain right
-        // shift would erase entropy from hashbrown's high-bit lookup tags.
-        self.0 ^ (self.0 >> NUM_SHARDS.trailing_zeros())
+        table_hash(self.0)
     }
 
     fn write(&mut self, _: &[u8]) {
@@ -1356,6 +1353,19 @@ pub fn hash_key(key: &[u8]) -> u64 {
 
 fn shard_of(hash: u64) -> usize {
     (hash % NUM_SHARDS as u64) as usize
+}
+
+// The low bits selected the shard, so they are constant within it.
+// Mix in higher bits for hash table buckets and HyperLogLog registers.
+// A plain right shift would lose the high bits used for lookup tags.
+fn table_hash(hash: u64) -> u64 {
+    hash ^ (hash >> NUM_SHARDS.trailing_zeros())
+}
+
+fn estimate_num_symbols(hashes: impl Iterator<Item = u64>) -> usize {
+    let mut sketch = HyperLogLog::default();
+    sketch.extend(hashes.map(table_hash));
+    sketch.cardinality() as usize
 }
 
 /// A key recorded for interning and the slot that receives its symbol id.
@@ -1661,17 +1671,12 @@ impl SymbolTable {
                 // Most names occur in many files, so reserve for the
                 // estimated number of distinct names rather than for all
                 // occurrences. An oversized table spreads its entries over
-                // many more pages, all of which have to be faulted in. The
-                // low hash bits are the same within a shard, so mix the
-                // hash before giving it to HyperLogLog, which picks a
-                // register by the low bits.
-                let mut sketch = HyperLogLog::default();
-                for p in bins.iter().flat_map(|bin| &bin.0[i]) {
-                    sketch.insert(p.key.hash.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                }
-                let estimate = sketch.cardinality() as usize;
+                // many more pages, all of which have to be faulted in.
+                let hashes = bins.iter().flat_map(|bin| &bin.0[i]).map(|p| p.key.hash);
+                let estimate = estimate_num_symbols(hashes);
                 let count: usize = bins.iter().map(|bin| bin.0[i].len()).sum();
-                shard.reserve(count.min(estimate + estimate / 8));
+                // HyperLogLog already overestimates by about 10%.
+                shard.reserve(count.min(estimate));
                 let mut blocks: Vec<(usize, usize)> = Vec::new();
                 for p in bins.iter().flat_map(|bin| &bin.0[i]) {
                     let id = match shard.entry(p.key) {
@@ -1926,6 +1931,16 @@ mod tests {
         table.allocate_aux(&[vec![a, b], vec![old, c]]);
         assert_eq!(table.aux.len(), 4);
         assert_eq!(table[old].got_idx(&table), Some(17));
+    }
+
+    #[test]
+    fn estimate_distinct_names_in_one_shard() {
+        // Multiplying by an odd constant leaves the low six bits
+        // identical and limits the estimate to about 1650 names.
+        let hashes =
+            (0u64..50_000).map(|i| hash_key(&i.to_le_bytes()) << NUM_SHARDS.trailing_zeros());
+        let estimate = estimate_num_symbols(hashes);
+        assert!((45_000..65_000).contains(&estimate), "estimate {estimate}");
     }
 
     #[test]
