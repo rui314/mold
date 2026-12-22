@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use mold_common::mapped_file::MappedFile;
 use mold_common::perf::Timers;
+use mold_common::symbol_map::Bins;
 use mold_common::worker_local::WorkerLocal;
 
 use crate::arch::Target;
@@ -46,7 +47,7 @@ use crate::input_sections::{
     FragmentRef, InputSection, InputSectionId, SectionFragment, SectionRef,
 };
 use crate::linker_script::{DynamicPattern, Provide, VersionPattern};
-use crate::symbol::{Bins, Symbol, SymbolChunkId, SymbolId, SymbolSlot, SymbolTable};
+use crate::symbol::{Symbol, SymbolChunkId, SymbolId, SymbolSlot, SymbolTable};
 
 // Keep immutable and mutable chunk lookups in the same static match.
 macro_rules! chunk_header {

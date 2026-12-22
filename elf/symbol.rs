@@ -18,7 +18,7 @@ use mold_common::demangle::{demangle_cpp, demangle_rust};
 use mold_common::error::demangle_enabled;
 use mold_common::mem::madvise_hugepage_for_vec;
 use mold_common::parallel::SyncUnsafeCell;
-use mold_common::symbol_map::{NUM_SHARDS, ShardMap, hash_key, shard_of};
+use mold_common::symbol_map::{Bins, SymbolMap};
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -490,6 +490,12 @@ symbol_bits! {
     is_retained, set_retained: RETAINED;
 }
 
+impl Default for Symbol {
+    fn default() -> Self {
+        Self::new(BStr::new(b""))
+    }
+}
+
 impl Symbol {
     #[inline]
     pub fn new(name: &'static BStr) -> Self {
@@ -538,7 +544,14 @@ impl Symbol {
 
     /// Records the lowest file priority while symbols are unresolved.
     #[inline]
-    pub(crate) fn record_comdat_owner(&self, priority: u32) {
+    pub(crate) fn record_comdat_owner(&self, priority: u32, is_lto_output: bool) {
+        // A group claimed by an IR file belongs to the LTO result. LLVM
+        // keeps the group in its output. GCC emits its contents without
+        // a group, so no file owns it.
+        if self.comdat_claimed_by_ir() && !is_lto_output {
+            return;
+        }
+
         // Write only if the priority is lower, keeping the cache line shared.
         if priority < self.sym_idx.load(Ordering::Relaxed) {
             self.sym_idx.fetch_min(priority, Ordering::Relaxed);
@@ -1208,59 +1221,16 @@ pub fn name_len(key: &[u8]) -> usize {
     memchr::memchr(b'@', key).unwrap_or(key.len())
 }
 
-/// A key recorded for interning and the slot that receives its symbol id.
-/// The slot's meaning is determined by the recorder.
-#[derive(Clone, Copy, Debug)]
-struct Pending<S> {
-    key: &'static [u8],
-    hash: u64,
-    name_len: u32,
-    slot: S,
-}
-
-/// The keys recorded by one task for interning, grouped by shard.
-#[derive(Debug)]
-pub struct Bins<S = (u32, u32)>(Vec<Vec<Pending<S>>>);
-
-impl<S> Default for Bins<S> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<S> Bins<S> {
-    pub fn new() -> Self {
-        Self((0..NUM_SHARDS).map(|_| Vec::new()).collect())
-    }
-
-    /// Records `key` and the slot that receives its symbol id.
-    ///
-    /// The symbol is named by the first `name_len` bytes of `key`. Callers
-    /// adding many keys retain one task-local [`Bins`] value, avoiding repeated
-    /// thread-local lookups that would cost more than recording an entry.
-    pub fn record(&mut self, key: &'static [u8], name_len: usize, slot: S) {
-        self.record_hashed(key, hash_key(key), name_len, slot);
-    }
-
-    /// Records a key whose hash was computed along with the key, as the
-    /// files' keys are hashed while the files are read.
-    pub fn record_hashed(&mut self, key: &'static [u8], hash: u64, name_len: usize, slot: S) {
-        debug_assert_eq!(hash, hash_key(key));
-        self.0[shard_of(hash)].push(Pending { key, hash, name_len: name_len as u32, slot });
-    }
-}
-
 /// A stable slot in an input file that receives an interned symbol id.
 ///
 /// Files allocate their complete symbol-id arrays before recording keys and
 /// keep them alive until `gather`.
-#[derive(Clone, Copy, Debug)]
-pub struct SymbolSlot(NonNull<SymbolId>);
+#[derive(Debug)]
+pub(crate) struct SymbolSlot(NonNull<SymbolId>);
 
 // SAFETY: each slot is recorded exactly once and written by the one shard
 // that owns its key. The owner file remains alive until gathering finishes.
 unsafe impl Send for SymbolSlot {}
-unsafe impl Sync for SymbolSlot {}
 
 impl SymbolSlot {
     #[inline]
@@ -1308,28 +1278,16 @@ impl ParallelSymbolAllocator<'_> {
 
 /// The vector of all symbols, and the index of global ones by name.
 ///
-/// The index is built in two phases. The parallel first phase records keys and
-/// stable slots that need their symbols. [`SymbolTable::gather`] then
-/// deduplicates the keys, finds or creates one symbol for each key, and hands
-/// its id to every recorded slot. The slots must remain stable until gathering
-/// finishes, and bulk construction reserves the vector before exposing slots.
-///
-/// Keys whose hashes fall into different shards never interact. Each shard is
-/// processed by exactly one thread during `gather`, so no synchronization is
-/// needed and each key is hashed only once, when recorded.
-///
-/// [`SymbolTable::intern`] handles keys that arrive outside the two-phase
-/// pattern, one at a time.
+/// The name index fills input slots in parallel. File-local symbols
+/// occupy the same vector but have no entry in the name index.
 #[derive(Debug)]
 pub struct SymbolTable {
     symbols: Vec<Symbol>,
     locks: Vec<AtomicU8>,
     aux: Vec<SymbolAux>,
-    shards: Vec<ShardMap<SymbolId>>,
-
-    /// The ranges of named symbols owned by each map shard. The other
-    /// symbols are files' local symbols.
-    globals: Vec<Vec<Range<u32>>>,
+    /// Each shard keeps the ranges of named symbols it owns. The
+    /// intervening slots are local symbols or unused block tails.
+    names: SymbolMap<SymbolId, Vec<Range<u32>>>,
 }
 
 /// Keep the locks outside the symbols. Other workers may read the
@@ -1394,10 +1352,9 @@ impl SymbolTable {
             symbols: Vec::new(),
             locks: Vec::new(),
             aux: Vec::new(),
-            shards: (0..NUM_SHARDS).map(|_| ShardMap::default()).collect(),
-            globals: (0..NUM_SHARDS).map(|_| Vec::new()).collect(),
+            names: SymbolMap::default(),
         };
-        let placeholder = table.add(Symbol::new(BStr::new(b"")));
+        let placeholder = table.add(Symbol::default());
         debug_assert_eq!(placeholder, SymbolId::DISCARDED_COMDAT);
         table
     }
@@ -1416,24 +1373,21 @@ impl SymbolTable {
     }
 
     fn intern_key(&mut self, key: &[u8], store: impl FnOnce() -> &'static [u8]) -> SymbolId {
-        let hash = hash_key(key);
-        let shard = shard_of(hash);
-        self.shards[shard].intern(hash, key, || {
-            let key = store();
-            let name = &key[..name_len(key)];
-            let id = SymbolId(self.symbols.len() as u32);
-            self.symbols.push(Symbol::new(BStr::new(name)));
-            Self::note_globals(&mut self.globals[shard], id.0..id.0 + 1);
-            (key, id)
-        })
+        self.names.intern(&mut self.symbols, key, store, Self::new_global)
     }
 
-    /// Records a range of globals owned by one shard.
-    fn note_globals(globals: &mut Vec<Range<u32>>, range: Range<u32>) {
+    fn new_global(
+        globals: &mut Vec<Range<u32>>,
+        index: usize,
+        key: &'static [u8],
+    ) -> (SymbolId, Symbol) {
+        let i = index as u32;
         match globals.last_mut() {
-            Some(last) if last.end == range.start => last.end = range.end,
-            _ => globals.push(range),
+            Some(last) if last.end == i => last.end += 1,
+            _ => globals.push(i..i + 1),
         }
+        let name = &key[..name_len(key)];
+        (SymbolId(i), Symbol::new(BStr::new(name)))
     }
 
     /// Returns the auxiliary record for `id`, allocating it in the side
@@ -1506,85 +1460,23 @@ impl SymbolTable {
     }
 
     pub fn lookup(&self, key: &[u8]) -> Option<SymbolId> {
-        let hash = hash_key(key);
-        self.shards[shard_of(hash)].get(hash, key)
+        self.names.lookup(key)
     }
 
-    /// Interns the keys recorded in `bins` all at once and hands each slot
-    /// its symbol through `assign`.
-    pub fn gather<S: Copy + Send + Sync>(
-        &mut self,
-        bins: &[Bins<S>],
-        additional_capacity: usize,
-        assign: impl Fn(S, SymbolId) + Sync,
-    ) {
-        // Each shard claims blocks of up to 256 symbols from the shared
-        // vector. Even if every name is new, we need at most one slot per
-        // input name.
-        const BLOCK_SIZE: usize = 256;
-        let count: usize = bins.iter().flat_map(|bin| &bin.0).map(Vec::len).sum();
-        let first = self.symbols.len();
-        let old_capacity = self.symbols.capacity();
-        self.symbols.reserve(count.saturating_add(additional_capacity));
-        if self.symbols.capacity() != old_capacity {
-            madvise_hugepage_for_vec(&self.symbols);
-        }
-        let slots = SyncUnsafeCell::from_mut(self.symbols.spare_capacity_mut());
-        let next = AtomicUsize::new(0);
-
-        self.shards.par_iter_mut().zip(&mut self.globals).enumerate().for_each(
-            |(i, (shard, globals))| {
-                let pending = bins.iter().flat_map(|bin| &bin.0[i]);
-                let count = bins.iter().map(|bin| bin.0[i].len()).sum();
-                shard.reserve(count, pending.clone().map(|p| p.hash));
-
-                let mut block = &mut [][..];
-                let mut index = 0;
-                for (j, p) in pending.enumerate() {
-                    let id = shard.intern(p.hash, p.key, || {
-                        if block.is_empty() {
-                            let n = BLOCK_SIZE.min(count - j);
-                            let start = next.fetch_add(n, Ordering::Relaxed);
-                            index = first + start;
-                            assert!(index + n < u32::MAX as usize);
-                            Self::note_globals(globals, index as u32..(index + n) as u32);
-                            // SAFETY: the atomic counter gives this worker
-                            // exclusive ownership of the entire block.
-                            block =
-                                unsafe { SyncUnsafeCell::as_mut_slice(&slots[start..start + n]) };
-                        }
-                        let id = SymbolId(index as u32);
-                        index += 1;
-                        let name = BStr::new(&p.key[..p.name_len as usize]);
-                        block.split_off_first_mut().unwrap().write(Symbol::new(name));
-                        (p.key, id)
-                    });
-                    assign(p.slot, id);
-                }
-
-                // Only the last block can have an unused tail. Initialize
-                // those slots but leave them out of global symbol scans.
-                if !block.is_empty() {
-                    globals.last_mut().unwrap().end = index as u32;
-                }
-                for slot in block {
-                    slot.write(Symbol::new(BStr::new(b"")));
-                }
-            },
+    pub(crate) fn gather_symbol_slots(&mut self, bins: Vec<Bins<SymbolSlot>>, additional: usize) {
+        self.names.gather(
+            &mut self.symbols,
+            bins,
+            additional,
+            Self::new_global,
+            SymbolSlot::assign,
         );
-
-        // SAFETY: the workers have joined and initialized every element
-        // of every allocated block, including each unused tail.
-        unsafe { self.symbols.set_len(first + next.load(Ordering::Relaxed)) };
     }
 
-    /// Gathers keys recorded against stable input-file symbol slots.
-    pub(crate) fn gather_symbol_slots(
-        &mut self,
-        bins: &[Bins<SymbolSlot>],
-        additional_capacity: usize,
-    ) {
-        self.gather(bins, additional_capacity, SymbolSlot::assign);
+    /// Interns the keys recorded in the bins and writes each ID to its slot.
+    pub fn gather(&mut self, bins: Vec<Bins<&mut SymbolId>>, additional: usize) {
+        self.names
+            .gather(&mut self.symbols, bins, additional, Self::new_global, |slot, id| *slot = id);
     }
 
     /// Adds a symbol that is not indexed by name, such as a local symbol.
@@ -1672,13 +1564,13 @@ impl SymbolTable {
 
     /// The ids of all named (global) symbols.
     pub fn global_ids(&self) -> impl Iterator<Item = SymbolId> + '_ {
-        self.globals.iter().flatten().flat_map(|range| range.clone().map(SymbolId))
+        self.names.data().iter().flatten().flat_map(|range| range.clone().map(SymbolId))
     }
 
     /// Applies `f` to all named symbols in parallel, one task per map shard.
     pub fn par_for_each_global_mut(&mut self, f: impl Fn(&mut Symbol) + Send + Sync) {
         let symbols = SyncUnsafeCell::from_mut(&mut self.symbols);
-        self.globals.par_iter().for_each(|ranges| {
+        self.names.data().par_iter().for_each(|ranges| {
             for range in ranges {
                 let block = &symbols[range.start as usize..range.end as usize];
                 // SAFETY: every global range belongs to exactly one shard,
@@ -1706,7 +1598,8 @@ impl SymbolTable {
         &self,
         predicate: impl Fn(&Symbol) -> bool + Send + Sync,
     ) -> Vec<SymbolId> {
-        self.globals
+        self.names
+            .data()
             .par_iter()
             .flat_map_iter(|ranges| {
                 ranges.iter().flat_map(|range| {
@@ -1758,7 +1651,7 @@ mod tests {
         let shared = &symbol;
         std::thread::scope(|scope| {
             for priority in [9, 3, 7, 3, 5] {
-                scope.spawn(move || shared.record_comdat_owner(priority));
+                scope.spawn(move || shared.record_comdat_owner(priority, false));
             }
         });
         assert_eq!(symbol.sym_idx(), 3);
@@ -1795,23 +1688,47 @@ mod tests {
     fn gather_excludes_unused_slots_and_local_symbols() {
         let mut table = SymbolTable::new();
         let first = table.len();
+        let mut foo = SymbolId::NONE;
+        let mut other = SymbolId::NONE;
         let mut bin = Bins::new();
-        bin.record(b"foo", 3, ());
-        bin.record(b"foo", 3, ());
-        table.gather(&[bin], 0, |_, _| {});
+        bin.record(b"foo", &mut foo);
+        bin.record(b"foo", &mut other);
+        table.gather(vec![bin], 0);
         assert!(table.len() <= first + 2);
-        let foo = table.lookup(b"foo").unwrap();
+        assert_eq!(foo, other);
+        assert_eq!(table.lookup(b"foo"), Some(foo));
 
         table.add(Symbol::new(BStr::new(b"local")));
+        let mut bar = SymbolId::NONE;
         let mut bin = Bins::new();
-        bin.record(b"foo", 3, ());
-        bin.record(b"bar", 3, ());
-        table.gather(&[bin], 0, |_, _| {});
-        assert_eq!(table.lookup(b"foo"), Some(foo));
-        let bar = table.lookup(b"bar").unwrap();
+        bin.record(b"foo", &mut other);
+        bin.record(b"bar", &mut bar);
+        table.gather(vec![bin], 0);
+        assert_eq!(foo, other);
+        assert_eq!(table.lookup(b"bar"), Some(bar));
         let mut globals: Vec<_> = table.global_ids().collect();
         globals.sort_unstable();
         assert_eq!(globals, [foo, bar]);
+    }
+
+    #[test]
+    fn gather_versioned_keys_into_distinct_slots() {
+        let mut table = SymbolTable::new();
+        let mut a = SymbolId::NONE;
+        let mut b = SymbolId::NONE;
+        let mut c = SymbolId::NONE;
+        let mut file1 = Bins::new();
+        file1.record(b"foo", &mut a);
+        file1.record(b"foo@V1", &mut b);
+        let mut file2 = Bins::new();
+        file2.record(b"foo@V1", &mut c);
+        table.gather(vec![file1, file2], 0);
+
+        assert_eq!(table.lookup(b"foo"), Some(a));
+        assert_eq!(table.lookup(b"foo@V1"), Some(b));
+        assert_ne!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(table[b].name(), BStr::new(b"foo"));
     }
 
     #[test]
