@@ -3,8 +3,11 @@
 The PE/COFF linker targets x86-64 Windows and the MSVC ABI. It is included
 in the default build. The executable name selects the driver. Use
 `mold-link.exe` or `link.exe` for linking and `mold-lib.exe` or `lib.exe`
-for creating libraries. In a Developer PowerShell with the x64 compiler
-and Windows SDK on the search path, run
+for creating libraries. The Windows ZIP includes `mold-link.exe` and
+`mold-lib.exe` in its `bin` directory.
+
+To build from source, open a Developer PowerShell with the x64 compiler
+and Windows SDK on the search path and run
 
 ```powershell
 cargo build --locked --release -p mold
