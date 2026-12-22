@@ -22,18 +22,17 @@
 //! Then, in a few rounds, each candidate's hash is recomputed with the
 //! previous round's hashes of what its relocations refer to, so that the
 //! hash comes to describe everything the function reaches. Candidates
-//! with equal final hashes are compared to make sure they really are
-//! identical, and each group is folded into its first member. This folds
-//! functions that call each other in a cycle, such as two instances of a
-//! mutually recursive sort, as a group. The macOS linker folds a function
+//! with equal final hashes fold into the first in input order. This
+//! folds functions that call each other in a cycle, such as two instances
+//! of a mutually recursive sort, as a group. The macOS linker folds a function
 //! only after the functions it calls have been found equal, so it leaves
 //! them apart; both are correct, and ours is cheaper to compute.
 
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use mold_common::notice;
 use mold_common::siphash::SipHash13_128;
+use mold_common::{fatal, notice};
 use portable_atomic::AtomicU64;
 use rayon::prelude::*;
 
@@ -53,8 +52,8 @@ enum Edge {
     Sym(usize),
 }
 
-/// A 128-bit digest. Ordered so equivalence classes group by sorting.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+/// A 128-bit digest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Digest {
     hi: u64,
     lo: u64,
@@ -374,10 +373,6 @@ fn edge_target<E: Target>(
     }
 }
 
-// A fixed key keeps the link reproducible; the digest is used only to
-// group, never emitted.
-const KEY: [u8; 16] = *b"mold-macho-icf!!";
-
 /// The base digest of a candidate: its bytes and the non-candidate
 /// parts of its edges, hashed with SipHash13-128 exactly as mold's
 /// compute_digest does (candidate edges are mixed in during the rounds
@@ -386,12 +381,13 @@ const KEY: [u8; 16] = *b"mold-macho-icf!!";
 /// differ only in attributes such as S_ATTR_NO_DEAD_STRIP.
 fn compute_digest<E: Target>(
     ctx: &Context<E>,
+    key: &[u8; 16],
     cand_index: &[usize],
     id: usize,
     edges: &mut Vec<u32>,
 ) -> Digest {
     let isec = &ctx.isecs[id];
-    let mut h = SipHash13_128::new(&KEY);
+    let mut h = SipHash13_128::new(key);
     h.update(&isec.size.to_ne_bytes());
     h.update(&isec.contents().len().to_ne_bytes());
     h.update(isec.contents());
@@ -495,6 +491,7 @@ struct Edges {
 /// blocks directly, without copying the edges into a single array.
 fn compute_digests<E: Target>(
     ctx: &Context<E>,
+    key: &[u8; 16],
     cand_index: &[usize],
     candidates: &[usize],
 ) -> (Vec<Digest>, Vec<Edges>) {
@@ -507,7 +504,7 @@ fn compute_digests<E: Target>(
             let mut indices = Vec::with_capacity(ids.len() + 1);
             indices.push(0);
             for (digest, &id) in block.iter_mut().zip(ids) {
-                *digest = compute_digest(ctx, cand_index, id, &mut values);
+                *digest = compute_digest(ctx, key, cand_index, id, &mut values);
                 indices.push(u32::try_from(values.len()).expect("too many ICF edges"));
             }
             Edges { values, indices }
@@ -519,7 +516,7 @@ fn compute_digests<E: Target>(
 /// Hash the current digest of each vertex and those of the vertices
 /// it refers to. A vertex without outgoing edges never needs another
 /// hash: compute_digest already included all of its references.
-fn propagate(cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &[Edges]) {
+fn propagate(key: &[u8; 16], cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &[Edges]) {
     next.par_chunks_mut(BLOCK_SIZE).zip(cur.par_chunks(BLOCK_SIZE)).zip(edges).for_each(
         |((out, block), edges)| {
             for (i, digest) in out.iter_mut().enumerate() {
@@ -529,7 +526,7 @@ fn propagate(cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &[Edges]) {
                     *digest = block[i];
                     continue;
                 }
-                let mut h = SipHash13_128::new(&KEY);
+                let mut h = SipHash13_128::new(key);
                 block[i].update(&mut h);
                 for &j in &edges.values[begin..end] {
                     cur[j as usize].update(&mut h);
@@ -604,7 +601,11 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
     t.stop();
 
     let mut t = ctx.timer("icf-rounds");
-    let (mut digests, edges) = compute_digests(ctx, &cand_index, &candidates);
+    // We use digests only for equality. Input order determines each
+    // class's leader, so the choice of key doesn't affect the output.
+    let mut key = [0u8; 16];
+    getrandom::fill(&mut key).unwrap_or_else(|err| fatal!("cannot get random bytes: {err}"));
+    let (mut digests, edges) = compute_digests(ctx, &key, &cand_index, &candidates);
 
     // Classes can only split. Stop if each function already has a
     // unique digest, or no function refers to another candidate.
@@ -618,9 +619,9 @@ pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
         // so propagate three times per count (mold's ratio).
         let mut scratch = vec![Digest::default(); digests.len()];
         loop {
-            propagate(&mut digests, &mut scratch, &edges);
-            propagate(&mut digests, &mut scratch, &edges);
-            propagate(&mut digests, &mut scratch, &edges);
+            propagate(&key, &mut digests, &mut scratch, &edges);
+            propagate(&key, &mut digests, &mut scratch, &edges);
+            propagate(&key, &mut digests, &mut scratch, &edges);
             let n = count_num_classes(&digests, &mut map);
             if n == candidates.len() {
                 return;

@@ -31,3 +31,11 @@ $CC --ld-path=$mold -o $t/chains $t/chains.o -Wl,-deduplicate
 $RUN $t/chains
 nm $t/chains > $t/nm
 [ "$(awk '/ _f8_/ {print $1}' $t/nm | sort -u | wc -l)" -eq 3 ]
+
+# A fresh ICF hash key and a different worker count must leave the
+# same functions at the same addresses.
+if is_mold; then
+  mv $t/chains $t/first
+  $CC --ld-path=$mold -o $t/chains $t/chains.o -Wl,-deduplicate,--threads=1
+  cmp $t/first $t/chains
+fi

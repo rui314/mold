@@ -473,6 +473,7 @@ dependencies = [
 name = "mold-macho"
 version = "3.0.0"
 dependencies = [
+ "getrandom",
  "hashbrown",
  "libc",
  "memchr",
