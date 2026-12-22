@@ -25,7 +25,7 @@ use mold_common::perf::Timer;
 use rayon::prelude::*;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::{IPI_HASH, Module, TPI_HASH, WriteBytes};
+use super::{IPI, IPI_HASH, Module, TPI, TPI_HASH, WriteBytes};
 use records::{LF_FUNC_ID, LF_MFUNC_ID, Space};
 use sources::Source;
 
@@ -39,11 +39,27 @@ const FIRST: u32 = 0x1000;
 const NOT_TRANSLATED: u32 = 7;
 
 pub(super) struct Types {
-    pub tpi: Vec<u8>,
-    pub ipi: Vec<u8>,
-    pub tpi_hash: Vec<u8>,
-    pub ipi_hash: Vec<u8>,
-    pub maps: Vec<TypeMap>,
+    table: Table,
+    tpi: Stream,
+    ipi: Stream,
+}
+
+impl Types {
+    pub fn set_sizes(&self, lengths: &mut [usize]) -> Result<(), String> {
+        (lengths[TPI], lengths[TPI_HASH as usize]) = self.tpi.sizes()?;
+        (lengths[IPI], lengths[IPI_HASH as usize]) = self.ipi.sizes()?;
+        Ok(())
+    }
+
+    pub fn write(self, streams: &mut [&mut [u8]]) -> Result<(), String> {
+        let [tpi, ipi, tpi_hash, ipi_hash] =
+            streams.get_disjoint_mut([TPI, IPI, TPI_HASH as usize, IPI_HASH as usize]).unwrap();
+        let (a, b) = rayon::join(
+            || self.tpi.write(&self.table, TPI_HASH, tpi, tpi_hash),
+            || self.ipi.write(&self.table, IPI_HASH, ipi, ipi_hash),
+        );
+        a.and(b)
+    }
 }
 
 /// In an object file one sequence numbers both types and IDs. A PDB
@@ -333,7 +349,7 @@ impl Stream {
         Ok(stream)
     }
 
-    fn write(&self, table: &Table, hash_stream: u16) -> Result<(Vec<u8>, Vec<u8>), String> {
+    fn sizes(&self) -> Result<(usize, usize), String> {
         let size = self.size.checked_add(HEADER as u32).ok_or("type stream is too large")?;
         let hash_bytes = self.records.len() as u32 * 4;
         let hash_size = hash_bytes
@@ -342,6 +358,17 @@ impl Stream {
         if size as usize > isize::MAX as usize || hash_size as usize > isize::MAX as usize {
             return Err("type stream is too large for this host".into());
         }
+        Ok((size as usize, hash_size as usize))
+    }
+
+    fn write(
+        &self,
+        table: &Table,
+        hash_stream: u16,
+        data: &mut [u8],
+        hashes: &mut [u8],
+    ) -> Result<(), String> {
+        let hash_bytes = self.records.len() as u32 * 4;
         let mut header = Vec::with_capacity(HEADER);
         header.u32(20040203); // PdbTpiV80
         header.u32(HEADER as u32);
@@ -356,16 +383,11 @@ impl Stream {
         header.u32(hash_bytes);
         header.u32(hash_bytes);
         header.u32(self.index_offsets.len() as u32);
-        header.u32(hash_size);
+        header.u32(hashes.len() as u32);
         header.u32(0); // No hash adjustments.
 
-        // A type stream can occupy several GiB. Ask the allocator for
-        // zeroed pages up front so that the parallel copy can first-touch
-        // the pages instead of serially clearing the whole stream.
-        let mut data = vec![0; size as usize];
         data[..HEADER].copy_from_slice(&header);
 
-        let mut hashes = vec![0; hash_size as usize];
         let (keys, offsets) = hashes.split_at_mut(hash_bytes as usize);
         offsets.copy_from_slice(&self.index_offsets);
         let blocks = split_at_offsets(&mut data[HEADER..], &self.batches);
@@ -385,12 +407,15 @@ impl Stream {
                     *key = (hash % NUM_BUCKETS).to_le_bytes();
                 }
                 Ok(())
-            })?;
-        Ok((data, hashes))
+            })
     }
 }
 
-pub(super) fn merge(modules: &[Module<'_>], output: &Path, timer: &Timer) -> Result<Types, String> {
+pub(super) fn merge(
+    modules: &[Module<'_>],
+    output: &Path,
+    timer: &Timer,
+) -> Result<(Types, Vec<TypeMap>), String> {
     let t = timer.child("intern_types");
     let interner = Interner::new();
     let (sources, module_sources) = sources::load(modules, output, &interner)?;
@@ -401,17 +426,14 @@ pub(super) fn merge(modules: &[Module<'_>], output: &Path, timer: &Timer) -> Res
     let (types, ids) = assign_indices(&sources, &table)?;
     drop(t);
 
-    // Once indices are fixed, the per-file maps and both output
-    // streams can resolve their references independently.
-    let _t = timer.child("write_type_streams");
-    let (source_maps, (tpi, ipi)) = rayon::join(
+    // The symbol merger needs final indices now. Keep the original
+    // records for the stream writers until the output is mapped.
+    let _t = timer.child("resolve_type_maps");
+    let (source_maps, functions) = rayon::join(
         || sources.into_par_iter().map(|s| s.finish(&table)).collect::<Vec<_>>(),
-        || rayon::join(|| types.write(&table, TPI_HASH), || ids.write(&table, IPI_HASH)),
+        || ids.records.par_iter().map(|&id| table.function_type(id)).collect::<Vec<_>>(),
     );
-    let (tpi, tpi_hash) = tpi?;
-    let (ipi, ipi_hash) = ipi?;
-    let functions =
-        Arc::new(ids.records.par_iter().map(|&id| table.function_type(id)).collect::<Vec<_>>());
+    let functions = Arc::new(functions);
     // Symbol records use local indices. Give each module its source's
     // translation table, including the shared PCH prefix if present.
     let maps = module_sources
@@ -425,7 +447,7 @@ pub(super) fn merge(modules: &[Module<'_>], output: &Path, timer: &Timer) -> Res
             }
         })
         .collect();
-    Ok(Types { tpi, ipi, tpi_hash, ipi_hash, maps })
+    Ok((Types { table, tpi: types, ipi: ids }, maps))
 }
 
 #[cfg(test)]
@@ -433,9 +455,23 @@ mod tests {
     use super::*;
     use records::{LF_ENDPRECOMP, LF_PRECOMP};
 
-    fn merge(modules: &[Module<'_>]) -> Result<Types, String> {
+    struct Merged {
+        tpi: Vec<u8>,
+        ipi: Vec<u8>,
+        tpi_hash: Vec<u8>,
+        ipi_hash: Vec<u8>,
+        maps: Vec<TypeMap>,
+    }
+
+    fn merge(modules: &[Module<'_>]) -> Result<Merged, String> {
         let timer = mold_common::perf::Timers::disabled().start("pdb_types");
-        super::merge(modules, Path::new("test.pdb"), &timer)
+        let (types, maps) = super::merge(modules, Path::new("test.pdb"), &timer)?;
+        let mut sizes = [0; IPI_HASH as usize + 1];
+        types.set_sizes(&mut sizes)?;
+        let mut streams = sizes.map(|n| vec![0; n]);
+        types.write(&mut streams.each_mut().map(Vec::as_mut_slice))?;
+        let [_, _, tpi, _, ipi, tpi_hash, ipi_hash] = streams;
+        Ok(Merged { tpi, ipi, tpi_hash, ipi_hash, maps })
     }
 
     fn module(data: &[u8]) -> Module<'_> {

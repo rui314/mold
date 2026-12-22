@@ -229,7 +229,7 @@ pub fn build<'a>(
             gsi::publics(pdb.publics)
         },
     );
-    let types = types?;
+    let (types, maps) = types?;
     let (psi, publics) = publics?;
 
     let cwd = std::env::current_dir().ok();
@@ -238,7 +238,7 @@ pub fn build<'a>(
     let mut data = pdb
         .modules
         .par_iter()
-        .zip(types.maps)
+        .zip(maps)
         .enumerate()
         .map(|(i, (module, map))| {
             // S_PROCREF uses a one-based module number. Unlike a stream
@@ -257,10 +257,6 @@ pub fn build<'a>(
         return Err("too many PDB module streams".into());
     }
     let mut streams = vec![Vec::new(); count];
-    streams[TPI] = types.tpi;
-    streams[IPI] = types.ipi;
-    streams[TPI_HASH as usize] = types.tpi_hash;
-    streams[IPI_HASH as usize] = types.ipi_hash;
     streams[PUBLICS as usize] = psi;
     streams[SECTIONS as usize] = pdb.section_headers.to_vec();
 
@@ -283,6 +279,7 @@ pub fn build<'a>(
     names::add_streams(&mut streams, &mut data, pdb.natvis)?;
 
     let mut lengths: Vec<_> = streams.iter().map(Vec::len).collect();
+    types.set_sizes(&mut lengths)?;
     lengths[SYMBOLS as usize] = records.size();
     for (len, module) in
         lengths[MODULES as usize..count].iter_mut().zip(data.iter().filter(|m| dbi::has_stream(m)))
@@ -290,7 +287,7 @@ pub fn build<'a>(
         *len = module.stream.len();
     }
     let layout = msf::layout(&lengths, pdb.page_size)?;
-    Ok(Output { layout, streams, records, modules: data })
+    Ok(Output { layout, streams, types, records, modules: data })
 }
 
 /// Small streams are already serialized. The public and global symbol
@@ -299,6 +296,7 @@ pub fn build<'a>(
 pub struct Output<'a> {
     layout: msf::Layout,
     streams: Vec<Vec<u8>>,
+    types: types::Types,
     records: gsi::Records<'a>,
     modules: Vec<symbols::ModuleData>,
 }
@@ -309,8 +307,12 @@ impl Output<'_> {
     }
 
     pub fn write(self, out: &mut [u8], image: &[u8], timer: &Timer) -> Result<[u8; 16], String> {
-        let Self { layout, mut streams, records, modules } = self;
+        let Self { layout, mut streams, types, records, modules } = self;
         let mut buffers = layout.streams(out);
+
+        let t = timer.child("write_type_streams");
+        types.write(&mut buffers)?;
+        drop(t);
 
         let t = timer.child("write_symbols");
         records.write(&modules, buffers[SYMBOLS as usize]);
