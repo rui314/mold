@@ -5,6 +5,7 @@
 use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::fatal;
+use mold_common::layout::{GROUP_SIZE, Group, group_offsets};
 use mold_common::parallel::for_each_range_mut;
 use rayon::prelude::*;
 
@@ -224,44 +225,24 @@ fn assign_offsets(members: &mut [Member]) -> u32 {
         offset
     }
 
-    const BLOCK: usize = 4096;
-    if members.len() <= BLOCK {
+    if members.len() <= GROUP_SIZE {
         return place(members, 0);
     }
 
-    // Each block maps its initial offset x to align_to(x + head, align)
-    // + tail. When the alignment increases, round the tail up to the old
-    // alignment before moving it inside the new alignment operation. This
-    // is exact because each larger alignment is a multiple of the smaller.
-    let blocks: Vec<_> = members
-        .par_chunks(BLOCK)
-        .map(|block| {
-            let (mut head, mut align, mut tail) = (0, 1, 0);
-            for m in block {
-                if m.align > align {
-                    head = add(head, align_to(tail, align));
-                    align = m.align;
-                    tail = m.size;
-                } else {
-                    tail = add(align_to(tail, m.align), m.size);
-                }
-            }
-            (head, align, tail)
-        })
-        .collect();
-    let mut offset = 0;
-    let starts: Vec<_> = blocks
-        .into_iter()
-        .map(|(head, align, tail)| {
-            let start = offset;
-            offset = add(align_to(add(offset, head), align), tail);
-            start
-        })
-        .collect();
-    members.par_chunks_mut(BLOCK).zip(starts).for_each(|(block, start)| {
-        place(block, start);
+    // PE members store their offsets directly, so the placement pass
+    // needs a mutable slice of each group.
+    let (starts, size) = group_offsets(members, |members| {
+        let mut group = Group::default();
+        for m in members {
+            group.append(m.size as u64, m.align as u64, 0);
+        }
+        group
     });
-    offset
+    let size = u32::try_from(size).unwrap_or_else(|_| too_large());
+    members.par_chunks_mut(GROUP_SIZE).zip(starts).for_each(|(block, start)| {
+        place(block, start as u32);
+    });
+    size
 }
 
 // A large C++ link has millions of sections but few distinct names.
@@ -621,7 +602,7 @@ mod tests {
         // A table straddling a block boundary, followed by a member
         // with a stronger alignment in the second block.
         section.push(piece, 4, 4, RDATA);
-        for _ in 0..5000 {
+        for _ in 0..GROUP_SIZE + 1 {
             section.push(piece, 12, 4, RDATA);
         }
         for i in 0..30000 {

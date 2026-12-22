@@ -40,18 +40,14 @@ impl Group {
     }
 }
 
-/// Summarize groups in parallel, compute their starting offsets in order,
-/// then place the members of each group independently.
-pub fn assign_offsets<T: Sync>(
+pub const GROUP_SIZE: usize = 10000;
+
+/// Summarize groups in parallel, then compute their starting offsets
+/// in order. The final offset is the total size.
+pub fn group_offsets<T: Sync>(
     members: &[T],
     summarize: impl Fn(&[T]) -> Group + Send + Sync,
-    place: impl Fn(&[T], u64) -> u64 + Sync,
-) -> u64 {
-    const GROUP_SIZE: usize = 10000;
-    if members.len() <= GROUP_SIZE {
-        return place(members, 0);
-    }
-
+) -> (Vec<u64>, u64) {
     let groups: Vec<_> = members.par_chunks(GROUP_SIZE).map(summarize).collect();
     let mut off = 0;
     let starts: Vec<_> = groups
@@ -62,6 +58,20 @@ pub fn assign_offsets<T: Sync>(
             start
         })
         .collect();
+    (starts, off)
+}
+
+/// Lay out a list of member IDs. The caller records the offsets in
+/// the corresponding input sections.
+pub fn assign_offsets<T: Sync>(
+    members: &[T],
+    summarize: impl Fn(&[T]) -> Group + Send + Sync,
+    place: impl Fn(&[T], u64) -> u64 + Sync,
+) -> u64 {
+    if members.len() <= GROUP_SIZE {
+        return place(members, 0);
+    }
+    let (starts, off) = group_offsets(members, summarize);
     members.par_chunks(GROUP_SIZE).zip(starts).for_each(|(m, start)| {
         place(m, start);
     });
