@@ -90,31 +90,54 @@ impl<'a> Names<'a> {
         })
     }
 
+    fn into_table(self) -> StringTable {
+        StringTable { data: self.data, count: self.offsets.len() }
+    }
+
+    // The small DBI table has only the PDB file name.
     pub(super) fn finish(self) -> Vec<u8> {
-        let n = self.offsets.len();
-        let mut slots = vec![0; 2 * n + 1];
+        let table = self.into_table();
+        let mut out = vec![0; table.size()];
+        table.write(&mut out);
+        out
+    }
+}
+
+// Once all string offsets have been assigned, only the strings themselves
+// are needed. Build the on-disk hash table in place in the zero-filled MSF.
+struct StringTable {
+    data: Vec<u8>,
+    count: usize,
+}
+
+impl StringTable {
+    fn size(&self) -> usize {
+        20 + self.data.len() + 4 * (2 * self.count + 1)
+    }
+
+    fn write(self, out: &mut [u8]) {
+        write_ul32(out, 0xeffe_effe);
+        write_ul32(&mut out[4..], 1); // hash version
+        write_ul32(&mut out[8..], self.data.len() as u32);
+        let (strings, rest) = out[12..].split_at_mut(self.data.len());
+        strings.copy_from_slice(&self.data);
+
+        let capacity = 2 * self.count + 1;
+        write_ul32(rest, capacity as u32);
+        let (buckets, end) = rest[4..].split_at_mut(4 * capacity);
+        write_ul32(end, self.count as u32);
+        let (slots, _) = buckets.as_chunks_mut::<4>();
+
         // Insert in string table order, so collisions are deterministic.
-        let mut off = 1;
-        for name in self.data[1..].split(|&b| b == 0).take(n) {
-            let mut i = hash_string_v1(name) as usize % slots.len();
-            while slots[i] != 0 {
-                i = (i + 1) % slots.len();
+        let mut off = 1u32;
+        for name in self.data[1..].split(|&b| b == 0).take(self.count) {
+            let mut i = hash_string_v1(name) as usize % capacity;
+            while slots[i] != [0; 4] {
+                i = (i + 1) % capacity;
             }
-            slots[i] = off;
+            slots[i] = off.to_le_bytes();
             off += name.len() as u32 + 1;
         }
-
-        let mut out = Vec::with_capacity(20 + self.data.len() + 4 * slots.len());
-        out.u32(0xeffe_effe);
-        out.u32(1); // hash version
-        out.u32(self.data.len() as u32);
-        out.extend_from_slice(&self.data);
-        out.u32(slots.len() as u32);
-        for slot in slots {
-            out.u32(slot);
-        }
-        out.u32(n as u32);
-        out
     }
 }
 
@@ -122,13 +145,14 @@ impl<'a> Names<'a> {
 // and an entry in /src/headerblock. The latter uses indices into /names.
 const SOURCE_VERSION: u32 = 19980827;
 
-fn add_sources<'a>(
-    streams: &mut Vec<Vec<u8>>,
+fn sources<'a>(
+    first: usize,
     paths: &'a [PathBuf],
     normalized: &'a [Vec<u8>],
     names: &mut Names<'a>,
     named: &mut Vec<(Vec<u8>, u32)>,
-) -> Result<(), String> {
+) -> Result<Vec<Vec<u8>>, String> {
+    let mut streams = Vec::new();
     let empty = names.insert(b"");
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
@@ -159,7 +183,7 @@ fn add_sources<'a>(
 
         let mut name = b"/src/files/".to_vec();
         name.extend_from_slice(key);
-        named.push((name, streams.len() as u32));
+        named.push((name, (first + streams.len()) as u32));
         streams.push(data);
     }
     if !entries.is_empty() {
@@ -168,17 +192,26 @@ fn add_sources<'a>(
         let size = u32::try_from(header.len()).map_err(|_| "too many Natvis files")?;
         write_ul32(&mut header, SOURCE_VERSION);
         write_ul32(&mut header[4..], size);
-        named.push((b"/src/headerblock".to_vec(), streams.len() as u32));
+        named.push((b"/src/headerblock".to_vec(), (first + streams.len()) as u32));
         streams.push(header);
     }
-    Ok(())
+    Ok(streams)
 }
 
-pub(super) fn add_streams(
-    streams: &mut Vec<Vec<u8>>,
+// Stream numbers for the embedded files and /src/headerblock follow
+// the module streams. Keep the original Natvis bytes used for the CRCs.
+pub(super) struct NamedStreams {
+    info: Vec<u8>,
+    names: StringTable,
+    first_source: usize,
+    sources: Vec<Vec<u8>>,
+}
+
+pub(super) fn build(
+    first_source: usize,
     modules: &mut [ModuleData],
     natvis: &[PathBuf],
-) -> Result<(), String> {
+) -> Result<NamedStreams, String> {
     let mut named =
         vec![(b"/LinkInfo".to_vec(), LINK_INFO.into()), (b"/names".to_vec(), NAMES.into())];
     let normalized: Vec<_> = natvis
@@ -192,13 +225,28 @@ pub(super) fn add_streams(
         })
         .collect();
     let mut names = Names::new();
-    add_sources(streams, natvis, &normalized, &mut names, &mut named)?;
+    let sources = sources(first_source, natvis, &normalized, &mut names, &mut named)?;
     for module in modules {
         module.fix_strings(&mut names);
     }
-    streams[NAMES as usize] = names.finish();
-    streams[INFO] = info(&named);
-    Ok(())
+    Ok(NamedStreams { info: info(&named), names: names.into_table(), first_source, sources })
+}
+
+impl NamedStreams {
+    pub(super) fn add_sizes(&self, lengths: &mut Vec<usize>) {
+        debug_assert_eq!(lengths.len(), self.first_source);
+        lengths[INFO] = self.info.len();
+        lengths[NAMES as usize] = self.names.size();
+        lengths.extend(self.sources.iter().map(Vec::len));
+    }
+
+    pub(super) fn write(self, streams: &mut [&mut [u8]]) {
+        streams[INFO].copy_from_slice(&self.info);
+        self.names.write(streams[NAMES as usize]);
+        for (dst, data) in streams[self.first_source..].iter_mut().zip(self.sources) {
+            dst.copy_from_slice(&data);
+        }
+    }
 }
 
 #[cfg(test)]

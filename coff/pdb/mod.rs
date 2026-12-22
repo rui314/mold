@@ -259,8 +259,6 @@ where
     if count > u16::MAX as usize {
         return Err("too many PDB module streams".into());
     }
-    let mut streams = vec![Vec::new(); count];
-    streams[SECTIONS as usize] = pdb.section_headers.to_vec();
 
     // All output indices use input order, independent of worker count.
     let (dbi, gsi) = rayon::join(
@@ -277,9 +275,10 @@ where
     let (gsi, records) = gsi?;
 
     let _t = timer.child("pdb_names");
-    names::add_streams(&mut streams, &mut data, pdb.natvis)?;
-
-    let mut lengths: Vec<_> = streams.iter().map(Vec::len).collect();
+    let names = names::build(count, &mut data, pdb.natvis)?;
+    let mut lengths = vec![0; count];
+    names.add_sizes(&mut lengths);
+    lengths[SECTIONS as usize] = pdb.section_headers.len();
     types.set_sizes(&mut lengths)?;
     lengths[DBI] = dbi.size();
     lengths[GLOBALS as usize] = gsi.size();
@@ -292,7 +291,19 @@ where
     }
     let layout = msf::layout(&lengths, pdb.page_size)?;
     let maps = pdb.modules.into_iter().map(|m| m.name).zip(maps).collect();
-    Ok(Output { layout, streams, types, dbi, gsi, psi, records, modules: data, maps, read_symbols })
+    Ok(Output {
+        layout,
+        names,
+        section_headers: pdb.section_headers,
+        types,
+        dbi,
+        gsi,
+        psi,
+        records,
+        modules: data,
+        maps,
+        read_symbols,
+    })
 }
 
 /// The layout assigns a contiguous destination to every stream. Retain
@@ -300,7 +311,8 @@ where
 /// is mapped. Stream writers do not need to know the MSF page numbers.
 pub struct Output<'a, F> {
     layout: msf::Layout,
-    streams: Vec<Vec<u8>>,
+    names: names::NamedStreams,
+    section_headers: &'a [u8],
     types: types::Types,
     dbi: dbi::Dbi,
     gsi: gsi::Gsi,
@@ -320,8 +332,19 @@ where
     }
 
     pub fn write(self, out: &mut [u8], image: &[u8], timer: &Timer) -> Result<[u8; 16], String> {
-        let Self { layout, streams, types, dbi, gsi, psi, records, modules, maps, read_symbols } =
-            self;
+        let Self {
+            layout,
+            names,
+            section_headers,
+            types,
+            dbi,
+            gsi,
+            psi,
+            records,
+            modules,
+            maps,
+            read_symbols,
+        } = self;
         let mut buffers = layout.streams(out);
 
         let t = timer.child("write_type_streams");
@@ -363,16 +386,9 @@ where
         drop(maps);
         drop(t);
 
-        let t = timer.child("copy_streams");
-        buffers.par_iter_mut().zip_eq(streams).for_each(|(dst, src)| {
-            if src.len() >= 4 << 20 {
-                dst.par_chunks_mut(256 << 10)
-                    .zip_eq(src.par_chunks(256 << 10))
-                    .for_each(|(out, bytes)| out.copy_from_slice(bytes));
-            } else if !src.is_empty() {
-                dst.copy_from_slice(&src);
-            }
-        });
+        let t = timer.child("write_names");
+        buffers[SECTIONS as usize].copy_from_slice(section_headers);
+        names.write(&mut buffers);
         drop(t);
 
         let t = timer.child("pdb_guid");

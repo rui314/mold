@@ -700,8 +700,6 @@ mod tests {
 
     #[test]
     fn file_static_and_checksum_refer_to_the_global_string_table() {
-        use super::super::{MODULES, NAMES, names};
-
         let mut syms = Vec::new();
         syms.u16(14);
         syms.u16(S_FILESTATIC);
@@ -715,14 +713,14 @@ mod tests {
             section(STRING_TABLE, b"\0skip\0src.c\0"),
         ];
         let root = Some(Path::new(r"Z:\src"));
-        let data = plan(&input, 1, &TypeMap::default(), root).unwrap();
+        let mut data = plan(&input, 1, &TypeMap::default(), root).unwrap();
         assert_eq!(data.files().collect::<Vec<_>>(), [br"Z:\src\src.c"]);
 
-        let mut streams = vec![Vec::new(); MODULES as usize];
-        let mut modules = [data];
-        names::add_streams(&mut streams, &mut modules, &[]).unwrap();
-        let names = &streams[NAMES as usize][12..];
-        let stream = emit(&modules[0], &input).unwrap();
+        let mut names = Names::new();
+        data.fix_strings(&mut names);
+        let strings = names.finish();
+        let names = &strings[12..];
+        let stream = emit(&data, &input).unwrap();
         let lookup = |i| string(names, read_ul32(&stream[i..]) as usize).unwrap();
         assert_eq!(lookup(12), b"src.c");
         assert_eq!(lookup(28), br"Z:\src\src.c");
