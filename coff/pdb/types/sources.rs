@@ -3,30 +3,51 @@
 //! A compiler PDB may be shared by many objects. Open a candidate once
 //! and give all objects that chose it the same type index map.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use bstr::ByteSlice;
 use hashbrown::HashMap;
 use mold_common::bytes::display;
-use mold_common::endian::{read_ul16, read_ul32, write_ul16};
+use mold_common::endian::{read_ul16, read_ul32};
+use mold_common::icf::{Digest, finish_digest};
+use mold_common::siphash::SipHash13_128;
 use mold_common::warn;
 use rayon::prelude::*;
 
 use super::super::msf::read_stream;
 use super::records::{self, LF_ENDPRECOMP, LF_PRECOMP, LF_TYPESERVER2};
-use super::{FIRST, Indices, Interner, Module, NOT_TRANSLATED, Table};
+use super::{FIRST, Indices, Module, NOT_TRANSLATED, Record, copy_record};
 use crate::cmdline::repro;
 
-/// The intermediate map of one source. Most compilers emit types in
-/// dependency order. When they do not, remember the topological order
-/// used while interning to assign PDB indices in that same order.
+// Each file has a local type graph. A PCH's records are in a separate
+// graph shared by all its users. Keep the original bytes for the output
+// pass so we do not copy every occurrence of every type.
 #[derive(Default)]
-pub(super) struct Source {
-    indices: Indices,
-    order: Option<Vec<usize>>,
-    prefix: Option<usize>,
+pub(super) struct Source<'a> {
+    pub indices: Indices,
+    pub prefix: Option<usize>,
     end_pch: Option<(u32, usize)>,
+    pub digests: Vec<Digest>,
+    offsets: Vec<u32>,
+    pub start: u32,
+    pub input: Input<'a>,
+}
+
+#[derive(Default)]
+pub(super) struct Input<'a> {
+    data: Cow<'a, [u8]>,
+    ids: Vec<u8>,
+    first_id: Option<usize>,
+}
+
+impl Input<'_> {
+    pub fn data(&self, record: Record) -> &[u8] {
+        let bytes = if record.from_ipi { &self.ids[..] } else { &self.data[..] };
+        let bytes = &bytes[record.offset as usize..];
+        &bytes[..read_ul16(bytes) as usize + 2]
+    }
 }
 
 fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
@@ -42,30 +63,25 @@ fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
     Ok(record)
 }
 
-impl Source {
-    // Visit the records in dependency order. LF_ENDPRECOMP consumes
-    // a slot but has no corresponding record in the type table.
-    pub(super) fn records(&self) -> impl Iterator<Item = u32> + '_ {
-        let slots = &self.indices.slots;
-        let ids = match &self.order {
-            Some(order) => rayon::iter::Either::Left(order.iter().map(|&i| slots[i])),
-            None => rayon::iter::Either::Right(slots.iter().copied()),
-        };
-        ids.filter(|&id| id >= FIRST)
-    }
-
-    pub(super) fn finish(self, table: &Table) -> (Arc<Indices>, Option<usize>) {
-        let mut indices = self.indices;
-        for id in &mut indices.slots {
-            if *id >= FIRST {
-                *id = table.index(*id);
-            }
+impl Source<'_> {
+    pub fn record(&self, file: usize, i: usize) -> Record {
+        Record {
+            file: file as u16,
+            from_ipi: self.input.first_id.is_some_and(|n| i >= n),
+            offset: self.offsets[i],
         }
-        (Arc::new(indices), self.prefix)
     }
 
-    fn read(&mut self, mut bytes: &[u8], prefix: &[u32], table: &Interner) -> Result<(), String> {
-        let mut buf = Vec::new();
+    fn read(
+        &mut self,
+        mut bytes: &[u8],
+        header: usize,
+        pch: Option<&Source<'_>>,
+        key: &[u8; 16],
+    ) -> Result<(), String> {
+        let prefix = pch.map_or(&[][..], |s| &s.indices.slots[..self.indices.prefix_len]);
+        let end = header + bytes.len();
+        let mut scratch = Vec::new();
         // Usually a record only refers backwards, so both collections
         // stay empty. For a forward reference, defer the original bytes
         // under one unresolved index. Retry the record once that index
@@ -76,6 +92,7 @@ impl Source {
         // starts after the indices supplied by its precompiled header.
         let base = self.indices.first_id.unwrap_or(0);
         while !bytes.is_empty() {
+            let offset = (end - bytes.len()) as u32;
             let rec = next_record(&mut bytes)?;
             let slot = self.indices.slots.len();
             if read_ul16(&rec[2..]) == LF_ENDPRECOMP {
@@ -88,24 +105,33 @@ impl Source {
             }
             self.indices.slots.push(0);
 
-            let mut next = Some((slot, rec));
-            while let Some((slot, rec)) = next {
-                // PDB records must be aligned even if the input object
-                // omitted the final LF_PAD3, LF_PAD2, LF_PAD1 sequence.
+            let mut next = Some((slot, offset, rec));
+            while let Some((slot, offset, rec)) = next {
                 let len = rec.len().next_multiple_of(4);
-                buf.clear();
-                buf.extend_from_slice(rec);
-                for pad in (1..=len - rec.len()).rev() {
-                    buf.push(0xf0 + pad as u8);
+                if scratch.len() < len {
+                    scratch.resize(len, 0);
                 }
-                write_ul16(&mut buf, (len - 2) as u16);
+                let buf = &mut scratch[..len];
+                copy_record(buf, rec);
 
+                // References to non-primitive types contribute their full
+                // digest in field order. Mark the field in the record too,
+                // so the argument lists (0,T) and (T,0) stay distinct.
                 let mut missing = None;
-                let ok = records::remap(&mut buf, |index, space| {
-                    self.indices.lookup(prefix, index, space).unwrap_or_else(|| {
+                let mut hash = SipHash13_128::new(key);
+                hash.update_u64(len as u64);
+                let ok = records::remap(buf, |index, space| {
+                    let Some(child) = self.indices.lookup(prefix, index, space) else {
                         missing = Some(index & 0x7fff_ffff);
-                        0
-                    })
+                        return 0;
+                    };
+                    if child < FIRST {
+                        return child;
+                    }
+                    let i = ((index & 0x7fff_ffff) - FIRST) as usize;
+                    let source = if i < prefix.len() { pch.unwrap() } else { &*self };
+                    source.digests[(child - FIRST) as usize].update(&mut hash);
+                    FIRST
                 });
                 if ok.is_none() {
                     return Err(format!(
@@ -114,13 +140,12 @@ impl Source {
                     ));
                 }
                 if let Some(index) = missing {
-                    self.order.get_or_insert_with(|| (0..slot).collect());
-                    waiting.entry(index).or_default().push((slot, rec));
+                    waiting.entry(index).or_default().push((slot, offset, rec));
                 } else {
-                    self.indices.slots[slot] = table.insert(&buf)?;
-                    if let Some(order) = &mut self.order {
-                        order.push(slot);
-                    }
+                    hash.update(buf);
+                    self.indices.slots[slot] = FIRST + self.digests.len() as u32;
+                    self.digests.push(finish_digest(hash));
+                    self.offsets.push(offset);
                     if !waiting.is_empty() {
                         let index = FIRST + (slot - base + prefix.len()) as u32;
                         if let Some(dependents) = waiting.remove(&index) {
@@ -137,7 +162,7 @@ impl Source {
         Ok(())
     }
 
-    fn read_stream(&mut self, data: &[u8], table: &Interner) -> Result<(), String> {
+    fn read_stream(&mut self, data: &[u8], key: &[u8; 16]) -> Result<(), String> {
         if data.len() < 20 || read_ul32(&data[8..]) != FIRST {
             return Err("invalid type stream header".into());
         }
@@ -147,7 +172,7 @@ impl Source {
         let records =
             data.get(header..).and_then(|s| s.get(..bytes)).ok_or("truncated type stream")?;
         let first = self.indices.slots.len();
-        self.read(records, &[], table)?;
+        self.read(records, header, None, key)?;
         if end.checked_sub(FIRST) != Some((self.indices.slots.len() - first) as u32) {
             return Err("type stream record count mismatch".into());
         }
@@ -265,17 +290,19 @@ impl<'a> Server<'a> {
         Err(error.unwrap_or_else(|| format!("{} not found", display(self.name))))
     }
 
-    fn load(data: &[u8], table: &Interner) -> Result<Source, String> {
+    fn load(data: &[u8], key: &[u8; 16]) -> Result<Source<'static>, String> {
         let mut source = Source::default();
-        // The MSF reader gathers pages into a contiguous buffer.
-        // Release the TPI copy before loading the IPI stream.
-        source.read_stream(&read_stream(data, 2)?, table)?;
+        let tpi = read_stream(data, 2)?;
+        source.read_stream(&tpi, key)?;
+        source.input.data = Cow::Owned(tpi);
         source.indices.first_id = Some(source.indices.slots.len());
+        source.input.first_id = Some(source.digests.len());
         // Some older compiler PDBs have only a type stream.
         if let Ok(ipi) = read_stream(data, 4)
             && !ipi.is_empty()
         {
-            source.read_stream(&ipi, table)?;
+            source.read_stream(&ipi, key)?;
+            source.input.ids = ipi;
         }
         Ok(source)
     }
@@ -296,11 +323,11 @@ struct Precomp<'a> {
 /// Return one source per type stream and a source index per module.
 /// PCH consumers are placed after their producers regardless of the
 /// command-line order. This also allows them to share the PCH map.
-pub(super) fn load(
-    modules: &[Module<'_>],
+pub(super) fn load<'a>(
+    modules: &[Module<'a>],
     output: &Path,
-    table: &Interner,
-) -> Result<(Vec<Source>, Vec<usize>), String> {
+    key: &[u8; 16],
+) -> Result<(Vec<Source<'a>>, Vec<usize>), String> {
     let mut jobs = Vec::<(usize, Job<'_>)>::new();
     let mut module_sources = vec![0; modules.len()];
     let mut requests = HashMap::<_, usize>::new();
@@ -392,17 +419,18 @@ pub(super) fn load(
 
     let mut sources = jobs
         .into_par_iter()
-        .map(|(i, job)| -> Result<Source, String> {
+        .map(|(i, job)| -> Result<Source<'a>, String> {
             let name = display(modules[i].name);
             match job {
                 Job::Object(records) => {
                     let mut source = Source::default();
-                    source.read(records, &[], table).map_err(|e| format!("{name}: {e}"))?;
+                    source.read(records, 0, None, key).map_err(|e| format!("{name}: {e}"))?;
+                    source.input.data = Cow::Borrowed(records);
                     Ok(source)
                 }
                 Job::Server(id) => match resolved[id] {
                     None => Ok(Source::default()),
-                    Some((_, data)) => Ok(Server::load(data, table).unwrap_or_else(|e| {
+                    Some((_, data)) => Ok(Server::load(data, key).unwrap_or_else(|e| {
                         warn!("{name}: unable to load type server PDB: {e}");
                         Source::default()
                     })),
@@ -423,7 +451,7 @@ pub(super) fn load(
         }
         let extra = users
             .into_par_iter()
-            .map(|user| -> Result<Source, String> {
+            .map(|user| -> Result<Source<'a>, String> {
                 let name = display(modules[user.module].name);
                 let Some(&i) = headers.get(&(user.signature, user.count)) else {
                     warn!(
@@ -434,8 +462,10 @@ pub(super) fn load(
                 };
                 let mut source = Source { prefix: Some(i), ..Default::default() };
                 source.indices.prefix_len = user.count;
-                let prefix = &sources[i].indices.slots[..user.count];
-                source.read(user.records, prefix, table).map_err(|e| format!("{name}: {e}"))?;
+                source
+                    .read(user.records, 0, Some(&sources[i]), key)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                source.input.data = Cow::Borrowed(user.records);
                 Ok(source)
             })
             .collect::<Result<Vec<_>, _>>()?;

@@ -313,7 +313,7 @@ pub struct Output<'a> {
     layout: msf::Layout,
     names: names::NamedStreams,
     section_headers: &'a [u8],
-    types: types::Types,
+    types: types::Types<'a>,
     dbi: dbi::Dbi,
     gsi: gsi::Gsi,
     psi: gsi::Psi,

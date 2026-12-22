@@ -2,28 +2,23 @@
 //! indices for references between records. The same pointer type in two
 //! files need not have the same bytes, as the pointee's index may differ.
 //!
-//! 1. Intern each file's types in dependency order, in parallel across
-//!    files. Replace each reference by the pointee's ID in a shared
-//!    table. Once references have been replaced, equal types have equal
-//!    bytes, so even a hash collision cannot conflate distinct types.
-//! 2. Find the first file that mentions each type. Collect the types
-//!    owned by each file in dependency order and concatenate the lists
-//!    in file order. A type's position in its stream gives its final
-//!    index, regardless of which thread inserted it.
-//! 3. Copy the unique records and replace the temporary IDs with final
-//!    indices in parallel. The PDB numbers types (TPI) and items such as
-//!    function IDs and source locations (IPI) separately.
+//! Each file is a DAG, even when the source language has recursive types.
+//! A forward declaration is its own CodeView record. Compute digests in
+//! dependency order, then group them in parallel as in ICF. Pick the
+//! earliest occurrence in input order, with PCH producers before their
+//! users and dependencies before their users within each file. A type
+//! picked this way can only refer to a type that was picked earlier.
+//! As in ICF, we assume that identical 128-bit digests identify equal
+//! records. Neither the hash key nor insertion order affects numbering.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use hashbrown::{HashTable, hash_table::Entry};
-use mold_common::endian::{read_ul16, read_ul32};
+use mold_common::endian::{read_ul16, read_ul32, write_ul16};
+use mold_common::icf;
 use mold_common::output_file::split_at_offsets;
 use mold_common::perf::Timer;
 use rayon::prelude::*;
-use xxhash_rust::xxh3::xxh3_64;
 
 use super::{IPI, IPI_HASH, Module, TPI, TPI_HASH, WriteBytes};
 use records::{LF_FUNC_ID, LF_MFUNC_ID, Space};
@@ -38,13 +33,25 @@ pub(super) use records::numeric_size;
 const FIRST: u32 = 0x1000;
 const NOT_TRANSLATED: u32 = 7;
 
-pub(super) struct Types {
-    table: Table,
+// Hash and emit the same aligned bytes even if a .debug$T stream
+// omitted the LF_PAD3, LF_PAD2, LF_PAD1 sequence.
+fn copy_record(dst: &mut [u8], src: &[u8]) {
+    dst[..src.len()].copy_from_slice(src);
+    if src.len() != dst.len() {
+        for (i, byte) in dst[src.len()..].iter_mut().rev().enumerate() {
+            *byte = 0xf1 + i as u8;
+        }
+        write_ul16(dst, (dst.len() - 2) as u16);
+    }
+}
+
+pub(super) struct Types<'a> {
+    table: Table<'a>,
     tpi: Stream,
     ipi: Stream,
 }
 
-impl Types {
+impl Types<'_> {
     pub fn set_sizes(&self, lengths: &mut [usize]) -> Result<(), String> {
         (lengths[TPI], lengths[TPI_HASH as usize]) = self.tpi.sizes()?;
         (lengths[IPI], lengths[IPI_HASH as usize]) = self.ipi.sizes()?;
@@ -130,175 +137,121 @@ impl TypeMap {
     }
 }
 
-// Interner keys are variable-sized, aligned CodeView records packed in
-// one buffer per shard. Each hash table slot holds only a record number.
-const SHARDS: usize = 1024;
-
-#[derive(Default)]
-struct Shard {
-    table: HashTable<u32>,
-    records: Vec<Record>,
-    bytes: Vec<u8>,
-}
-
-// Retain the CodeView record prefix beside the offset so assigning a
-// type index in input order does not have to touch the variable data.
+#[derive(Clone, Copy)]
 struct Record {
+    file: u16,
+    from_ipi: bool,
     offset: u32,
-    len: u16, // Excludes the length field itself.
-    kind: u16,
-    // First the earliest source containing the record, then the final
-    // TPI or IPI index. Each parallel pass finishes before the next one.
-    index: AtomicU32,
 }
 
-impl Record {
-    fn size(&self) -> u32 {
-        u32::from(self.len) + 2
-    }
-
-    fn data<'a>(&self, bytes: &'a [u8]) -> &'a [u8] {
-        &bytes[self.offset as usize..][..self.size() as usize]
-    }
+struct Table<'a> {
+    inputs: Vec<sources::Input<'a>>,
+    maps: Vec<TypeMap>,
 }
 
-impl Shard {
-    fn insert(&mut self, hash: u64, bytes: &[u8]) -> Result<u32, String> {
-        let get = |n: u32| self.records[n as usize].data(&self.bytes);
-        match self.table.entry(hash, |&n| get(n) == bytes, |&n| xxh3_64(get(n))) {
-            Entry::Occupied(entry) => Ok(*entry.get()),
-            Entry::Vacant(entry) => {
-                let n = self.records.len();
-                if n >= ((u32::MAX - FIRST) as usize) / SHARDS
-                    || self.bytes.len() > u32::MAX as usize - bytes.len()
-                {
-                    return Err("too many CodeView types".into());
-                }
-                self.records.push(Record {
-                    offset: self.bytes.len() as u32,
-                    len: read_ul16(bytes),
-                    kind: read_ul16(&bytes[2..]),
-                    index: AtomicU32::new(u32::MAX),
-                });
-                self.bytes.extend_from_slice(bytes);
-                entry.insert(n as u32);
-                Ok(n as u32)
-            }
-        }
-    }
-}
-
-// Each insertion holds one lock, even when the record refers to types
-// in other shards. Keep independently updated locks off the same line.
-#[derive(Default)]
-#[repr(align(128))]
-struct LockedShard(Mutex<Shard>);
-
-struct Interner {
-    shards: Vec<LockedShard>,
-}
-
-impl Interner {
-    fn new() -> Self {
-        Self { shards: (0..SHARDS).map(|_| LockedShard::default()).collect() }
+impl Table<'_> {
+    fn data(&self, r: Record) -> &[u8] {
+        self.inputs[r.file as usize].data(r)
     }
 
-    fn insert(&self, data: &[u8]) -> Result<u32, String> {
-        let hash = xxh3_64(data);
-        // HashTable uses the low bits for probing and the high bits
-        // for tags. Choose the shard from the middle of the hash.
-        let shard = (hash >> 32) as usize % SHARDS;
-        let n = self.shards[shard].0.lock().unwrap().insert(hash, data)?;
-        // Both passes use the same record walker. Leave [0, FIRST)
-        // available for primitive types, and pack (slot, shard) in the
-        // remaining indices so references still fit in four bytes.
-        Ok(FIRST + n * SHARDS as u32 + shard as u32)
-    }
-
-    fn finish(self) -> Table {
-        // Once references are IDs, all subsequent accesses are by slot.
-        // Release the hash tables before allocating the output streams.
-        let shards = self
-            .shards
-            .into_iter()
-            .map(|LockedShard(entry)| {
-                let mut shard = entry.into_inner().unwrap();
-                shard.table = HashTable::new();
-                shard
-            })
-            .collect();
-        Table(shards)
-    }
-}
-
-struct Table(Vec<Shard>);
-
-impl Table {
-    fn slot(temp: u32) -> (usize, usize) {
-        let id = (temp - FIRST) as usize;
-        (id % SHARDS, id / SHARDS)
-    }
-
-    fn data(&self, temp: u32) -> &[u8] {
-        let (shard, slot) = Self::slot(temp);
-        let shard = &self.0[shard];
-        shard.records[slot].data(&shard.bytes)
-    }
-
-    fn record(&self, temp: u32) -> &Record {
-        let (shard, slot) = Self::slot(temp);
-        &self.0[shard].records[slot]
-    }
-
-    fn index(&self, temp: u32) -> u32 {
-        self.record(temp).index.load(Relaxed)
-    }
-
-    fn function_type(&self, temp: u32) -> u32 {
-        let (shard, slot) = Self::slot(temp);
-        let shard = &self.0[shard];
-        let record = &shard.records[slot];
-        if !matches!(record.kind, LF_FUNC_ID | LF_MFUNC_ID) {
+    fn function_type(&self, r: Record) -> u32 {
+        let record = self.data(r);
+        if !matches!(read_ul16(&record[2..]), LF_FUNC_ID | LF_MFUNC_ID) {
             return NOT_TRANSLATED;
         }
-        let ty = read_ul32(&record.data(&shard.bytes)[8..]);
-        if ty >= FIRST { self.index(ty) } else { ty }
+        self.maps[r.file as usize].ty(read_ul32(&record[8..]))
     }
 }
 
-fn assign_indices(sources: &[Source], table: &Table) -> Result<(Stream, Stream), String> {
-    // Only successfully loaded sources participate. A compiler PDB
-    // can fail after interning some of its types. A PCH always comes
-    // before its users in this list.
-    sources.par_iter().enumerate().for_each(|(i, source)| {
-        for id in source.records() {
-            let owner = &table.record(id).index;
-            if owner.load(Relaxed) > i as u32 {
-                owner.fetch_min(i as u32, Relaxed);
+fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<Record>), String> {
+    let t = timer.child("group_types");
+    let count: usize = sources.iter().map(|s| s.digests.len()).sum();
+    // Both a vertex ID and a hash slot number must fit in 32 bits.
+    // DigestMap allocates at most two slots per input record.
+    if count > u32::MAX as usize / 2 {
+        return Err("too many input types".into());
+    }
+
+    // A flat vertex ID preserves source order. Give each source a
+    // page-aligned range so we can look up a digest in constant time
+    // without copying the file arrays into a second, flat array. With
+    // at most 65535 modules the gaps fit easily in the remaining space.
+    const PAGE: usize = 256;
+    let mut next = 0;
+    for source in sources.iter_mut() {
+        source.start = next;
+        next += source.digests.len().next_multiple_of(PAGE) as u32;
+    }
+    let pages: Vec<_> = sources.iter().flat_map(|s| s.digests.chunks(PAGE)).collect();
+    let groups = icf::DigestMap::new(count);
+    let digest_at = |i: u32| pages[i as usize / PAGE][i as usize % PAGE];
+    let slots: Vec<Vec<u32>> = sources
+        .par_iter()
+        .map(|s| {
+            s.digests
+                .iter()
+                .enumerate()
+                .map(|(j, &digest)| {
+                    let id = s.start + j as u32;
+                    groups.insert(digest, id, digest_at, |i| i).0 as u32
+                })
+                .collect()
+        })
+        .collect();
+    let groups = groups.finish();
+    drop(pages);
+    drop(t);
+
+    // Both streams use consecutive indices starting at FIRST. Keep the
+    // winners in input order in each stream, regardless of insertion order.
+    let t = timer.child("assign_type_indices");
+    let (types, ids): (Vec<_>, Vec<_>) = sources
+        .par_iter_mut()
+        .zip(&slots)
+        .enumerate()
+        .flat_map_iter(|(i, (s, slots))| {
+            s.digests = vec![];
+            let groups = &groups;
+            slots.iter().enumerate().filter_map(move |(j, &slot)| {
+                if groups.get(slot as usize) != s.start + j as u32 {
+                    return None;
+                }
+                let record = s.record(i, j);
+                let is_id = records::is_id(read_ul16(&s.input.data(record)[2..]));
+                Some((record, slot, is_id))
+            })
+        })
+        .partition_map(|(record, slot, is_id)| {
+            use rayon::iter::Either::{Left, Right};
+            if is_id { Right((record, slot)) } else { Left((record, slot)) }
+        });
+
+    // Each group now has exactly one owner. Reuse the hash table
+    // slots to map the local indices to final TPI and IPI indices.
+    let assign = |winners: Vec<(Record, u32)>| {
+        winners
+            .into_par_iter()
+            .enumerate()
+            .map(|(i, (r, slot))| {
+                groups.set(slot as usize, FIRST + i as u32);
+                r
+            })
+            .collect::<Vec<_>>()
+    };
+    let pair = rayon::join(|| assign(types), || assign(ids));
+    drop(t);
+
+    let _t = timer.child("resolve_type_maps");
+    sources.par_iter_mut().zip(slots).for_each(|(s, slots)| {
+        for id in &mut s.indices.slots {
+            if *id >= FIRST {
+                let slot = slots[(*id - FIRST) as usize];
+                *id = groups.get(slot as usize);
             }
         }
     });
-
-    // Only the owner can select a record. Walk each source in order
-    // and clear the owner on the first occurrence so duplicates within
-    // the same source are skipped too.
-    let (types, ids): (Vec<_>, Vec<_>) = sources
-        .par_iter()
-        .enumerate()
-        .flat_map_iter(|(i, source)| {
-            source.records().filter(move |&id| {
-                let owner = &table.record(id).index;
-                if owner.load(Relaxed) != i as u32 {
-                    return false;
-                }
-                owner.store(u32::MAX, Relaxed);
-                true
-            })
-        })
-        .partition(|&id| !records::is_id(table.record(id).kind));
-
-    let (types, ids) = rayon::join(|| Stream::new(table, types), || Stream::new(table, ids));
-    Ok((types?, ids?))
+    drop(groups);
+    Ok(pair)
 }
 
 /// Each index, in order, names a record in the table. The secondary
@@ -306,8 +259,7 @@ fn assign_indices(sources: &[Source], table: &Table) -> Result<(Stream, Stream),
 /// some type indices to byte offsets.
 #[derive(Default)]
 struct Stream {
-    // Temporary record IDs in final PDB order.
-    records: Vec<u32>,
+    records: Vec<Record>,
     size: u32,
     index_offsets: Vec<u8>,
     // Output byte offset of every BATCH_SIZE-th record, relative to
@@ -320,18 +272,9 @@ const HEADER: usize = 56;
 const NUM_BUCKETS: u32 = 0x3ffff;
 
 impl Stream {
-    fn new(table: &Table, records: Vec<u32>) -> Result<Self, String> {
-        // Do the random accesses to the type table in parallel. Only
-        // the prefix sum over the packed array of lengths is serial.
-        let sizes: Vec<_> = records
-            .par_iter()
-            .enumerate()
-            .map(|(i, &id)| {
-                let record = table.record(id);
-                record.index.store(FIRST + i as u32, Relaxed);
-                record.size()
-            })
-            .collect();
+    fn new(table: &Table<'_>, records: Vec<Record>) -> Result<Self, String> {
+        let sizes: Vec<_> =
+            records.par_iter().map(|&id| table.data(id).len().next_multiple_of(4) as u32).collect();
         let mut stream = Stream { records, ..Default::default() };
         let mut last_page = u32::MAX;
         for (i, len) in sizes.into_iter().enumerate() {
@@ -363,7 +306,7 @@ impl Stream {
 
     fn write(
         &self,
-        table: &Table,
+        table: &Table<'_>,
         hash_stream: u16,
         data: &mut [u8],
         hashes: &mut [u8],
@@ -396,13 +339,16 @@ impl Stream {
             .zip(blocks)
             .zip(keys.par_chunks_mut(BATCH_SIZE * 4))
             .try_for_each(|((ids, mut dst), keys)| -> Result<(), String> {
-                for (&temp, key) in ids.iter().zip(keys.as_chunks_mut::<4>().0) {
-                    let src = table.data(temp);
-                    let (record, rest) = dst.split_at_mut(src.len());
+                for (&id, key) in ids.iter().zip(keys.as_chunks_mut::<4>().0) {
+                    let src = table.data(id);
+                    let len = src.len().next_multiple_of(4);
+                    let (record, rest) = dst.split_at_mut(len);
                     dst = rest;
-                    record.copy_from_slice(src);
-                    // Every record passed the same walker before interning.
-                    records::remap(record, |n, _| table.index(n)).unwrap();
+                    copy_record(record, src);
+                    let map = &table.maps[id.file as usize];
+                    // We already walked every field while hashing the record.
+                    records::remap(record, |n, space| map.lookup(n, space))
+                        .expect("validated CodeView record");
                     let hash = records::hash(record).ok_or("malformed CodeView type record")?;
                     *key = (hash % NUM_BUCKETS).to_le_bytes();
                 }
@@ -411,43 +357,41 @@ impl Stream {
     }
 }
 
-pub(super) fn merge(
-    modules: &[Module<'_>],
+pub(super) fn merge<'a>(
+    modules: &[Module<'a>],
     output: &Path,
     timer: &Timer,
-) -> Result<(Types, Vec<TypeMap>), String> {
-    let t = timer.child("intern_types");
-    let interner = Interner::new();
-    let (sources, module_sources) = sources::load(modules, output, &interner)?;
-    let table = interner.finish();
+) -> Result<(Types<'a>, Vec<TypeMap>), String> {
+    let t = timer.child("hash_types");
+    let (mut sources, module_sources) = sources::load(modules, output, &icf::new_key())?;
     drop(t);
-
-    let t = timer.child("assign_type_indices");
-    let (types, ids) = assign_indices(&sources, &table)?;
-    drop(t);
-
-    // The symbol merger needs final indices now. Keep the original
-    // records for the stream writers until the output is mapped.
-    let _t = timer.child("resolve_type_maps");
-    let (source_maps, functions) = rayon::join(
-        || sources.into_par_iter().map(|s| s.finish(&table)).collect::<Vec<_>>(),
-        || ids.records.par_iter().map(|&id| table.function_type(id)).collect::<Vec<_>>(),
-    );
-    let functions = Arc::new(functions);
-    // Symbol records use local indices. Give each module its source's
-    // translation table, including the shared PCH prefix if present.
-    let maps = module_sources
-        .into_iter()
-        .map(|i| {
-            let (indices, prefix) = &source_maps[i];
-            TypeMap {
-                indices: indices.clone(),
-                prefix: prefix.map(|j| source_maps[j].0.clone()),
-                functions: functions.clone(),
-            }
+    let (types, ids) = group(&mut sources, timer)?;
+    let _t = timer.child("layout_types");
+    let (inputs, source_maps): (Vec<_>, Vec<_>) =
+        sources.into_par_iter().map(|s| (s.input, (Arc::new(s.indices), s.prefix))).unzip();
+    let no_functions = Arc::new(Vec::new());
+    let maps = source_maps
+        .iter()
+        .map(|(indices, prefix)| TypeMap {
+            indices: indices.clone(),
+            prefix: prefix.map(|i| source_maps[i].0.clone()),
+            functions: no_functions.clone(),
         })
         .collect();
-    Ok((Types { table, tpi: types, ipi: ids }, maps))
+    let table = Table { inputs, maps };
+    let (tpi, (ipi, functions)) = rayon::join(
+        || Stream::new(&table, types),
+        || {
+            let functions =
+                Arc::new(ids.par_iter().map(|&r| table.function_type(r)).collect::<Vec<_>>());
+            (Stream::new(&table, ids), functions)
+        },
+    );
+    let maps = module_sources
+        .into_iter()
+        .map(|i| TypeMap { functions: functions.clone(), ..table.maps[i].clone() })
+        .collect();
+    Ok((Types { table, tpi: tpi?, ipi: ipi? }, maps))
 }
 
 #[cfg(test)]
@@ -592,6 +536,50 @@ mod tests {
         assert_eq!(pdb.maps[0].ty(FIRST), FIRST + 1);
         assert_eq!(pdb.maps[0].ty(FIRST + 1), FIRST);
         assert_eq!(&pdb.tpi[HEADER..], &types()[4..28]);
+    }
+
+    #[test]
+    fn reference_positions_are_significant() {
+        // The list of child digests is the same but the arguments
+        // reference a pointer type in different positions.
+        let mut data = 4u32.to_le_bytes().to_vec();
+        record(&mut data, 0x1002, &[0x74, 0x1000c]);
+        record(&mut data, 0x1201, &[2, FIRST, 0]);
+        record(&mut data, 0x1201, &[2, 0, FIRST]);
+        record(&mut data, 0x1201, &[2, FIRST, 0]);
+        let pdb = merge(&[module(&data)]).unwrap();
+        let map = &pdb.maps[0];
+        assert_ne!(map.ty(FIRST + 1), map.ty(FIRST + 2));
+        assert_eq!(map.ty(FIRST + 1), map.ty(FIRST + 3));
+    }
+
+    #[test]
+    fn shared_forward_reference() {
+        // Two procedures depend on the same argument list. When it is
+        // seen, the most recently deferred procedure is emitted first.
+        let mut a = 4u32.to_le_bytes().to_vec();
+        record(&mut a, 0x1008, &[0x74, 0x10000, FIRST + 2]);
+        record(&mut a, 0x1008, &[0x75, 0x10000, FIRST + 2]);
+        record(&mut a, 0x1201, &[1, 0x74]);
+        record(&mut a, 0x1002, &[FIRST, 0x1000c]);
+
+        // The same records in a different order and a third set where
+        // only the argument type differs, two edges below the pointer.
+        let make = |arg| {
+            let mut b = 4u32.to_le_bytes().to_vec();
+            record(&mut b, 0x1201, &[1, arg]);
+            record(&mut b, 0x1008, &[0x74, 0x10000, FIRST]);
+            record(&mut b, 0x1002, &[FIRST + 1, 0x1000c]);
+            record(&mut b, 0x1008, &[0x75, 0x10000, FIRST]);
+            b
+        };
+        let b = make(0x74);
+        let c = make(0x75);
+        let pdb = merge(&[module(&a), module(&b), module(&c)]).unwrap();
+        let indices = |i: usize| [0, 1, 2, 3].map(|n| pdb.maps[i].ty(FIRST + n) - FIRST);
+        assert_eq!(indices(0), [2, 1, 0, 3]);
+        assert_eq!(indices(1), [0, 2, 3, 1]);
+        assert_eq!(indices(2), [4, 5, 6, 7]);
     }
 
     #[test]
