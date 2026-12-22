@@ -11,6 +11,7 @@ use mold_common::bytes::{display, os_str, split_once};
 use mold_common::fatal;
 use mold_common::mapped_file::read_contents;
 use mold_common::mem::leak_bytes;
+use mold_common::symbol_map::Bins;
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -18,7 +19,7 @@ use crate::cmdline::{Args, repro};
 use crate::coff::*;
 use crate::input_sections::{InputSection, SectionMap};
 use crate::lto;
-use crate::symbol::{Global, Kind, ParsedSymbol, SymbolId};
+use crate::symbol::{Definition, Global, Kind, NamedSymbol, SymbolId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct FileId(pub u32);
@@ -156,30 +157,14 @@ pub struct InputFile {
 impl InputFile {
     #[cfg(test)]
     pub fn parse<E: Target>(input: Input, whole: bool) -> Result<Self, String> {
-        let (file, _) = Self::parse_symbols::<E>(input, whole)?.expect("expected an object file");
+        let mut file = Self::parse_headers(input, whole)?.expect("expected an object file");
+        file.register_global_symbols::<E>(FileId(0), &mut Bins::new())?;
         Ok(file)
     }
 
-    pub fn parse_symbols<E: Target>(
-        input: Input,
-        whole_archive: bool,
-    ) -> Result<Option<(Self, Vec<ParsedSymbol>)>, String> {
-        let mut names = Vec::new();
-        let mut file = Self {
-            input,
-            kind: FileKind::Resource,
-            alive: input.archive.is_none(),
-            replaced: false,
-            features: 0,
-            num_common_symbols: 0,
-            directives: &[],
-            globals: vec![],
-            symbols: vec![],
-            section_map: SectionMap::default(),
-            sections: vec![],
-        };
-
-        match get_file_type(input.data) {
+    pub fn parse_headers(input: Input, whole_archive: bool) -> Result<Option<Self>, String> {
+        let mut directives: &[u8] = &[];
+        let kind = match get_file_type(input.data) {
             FileType::Object => {
                 let obj = CoffObject::parse_headers(input.data)?;
                 // Ordinary objects usually start with .text. Rule them
@@ -191,62 +176,120 @@ impl InputFile {
                     && obj.sections.iter().any(|s| &s.name == b".rsrc$01")
                 {
                     obj.symbols.check_aux_records()?;
-                    file.kind = FileKind::ResourceObject(obj);
+                    FileKind::ResourceObject(obj)
                 } else {
-                    file.kind = FileKind::Object(obj);
                     for hdr in obj.sections {
                         if &hdr.name == b".drectve" {
-                            file.directives = obj.section_data(hdr)?;
+                            directives = obj.section_data(hdr)?;
                         }
                     }
-                    file.read_symbols(obj, &mut names)?;
-                    if let Some((name, symbol)) = Self::import_table_symbol(obj, &names) {
-                        // The descriptor's relocations refer to pieces of
-                        // .idata that short imports don't actually contain.
-                        // Resolve its name to our synthesized table instead.
-                        file.kind = FileKind::ImportTable(obj.machine, symbol);
-                        names.clear();
-                        file.symbols.clear();
-                        names.push(ParsedSymbol::new(name, 0, Kind::Import(false)));
-                    }
+                    FileKind::Object(obj)
                 }
             }
-            FileType::Import => {
-                let imp = ImportObject::parse(input.data)?;
-                file.kind = FileKind::Import(imp);
-                let name = leak_bytes([b"__imp_".as_slice(), imp.name].concat());
-                names.push(ParsedSymbol::new(name, 0, Kind::Import(false)));
-                if matches!(imp.ty, IMPORT_CODE | IMPORT_CONST) {
-                    names.push(ParsedSymbol::new(imp.name, 1, Kind::Import(imp.ty == IMPORT_CODE)));
-                }
-            }
-            FileType::Bitcode => {
-                let (triple, module) = lto::parse_lazy(&input.to_string(), input.data)?;
-                file.kind = FileKind::Bitcode(triple);
-                file.directives = module.directives;
-                names = module.symbols;
-            }
-            FileType::Resource => (),
+            FileType::Import => FileKind::Import(ImportObject::parse(input.data)?),
+            // The target triple comes from the bitcode symbol table.
+            FileType::Bitcode => FileKind::Bitcode(&[]),
+            FileType::Resource => FileKind::Resource,
             // Members for other tools cannot satisfy references.
             // Diagnose them only for explicit inputs and /wholearchive.
             _ if input.archive.is_some() && !whole_archive => return Ok(None),
             _ => return Err("unknown file type (expected a COFF object or archive)".into()),
+        };
+
+        Ok(Some(Self {
+            input,
+            kind,
+            alive: input.archive.is_none() || whole_archive,
+            replaced: false,
+            features: 0,
+            num_common_symbols: 0,
+            directives,
+            globals: vec![],
+            symbols: vec![],
+            section_map: SectionMap::default(),
+            sections: vec![],
+        }))
+    }
+
+    /// Collect the private weak references that need their own slots
+    /// after the public names have been interned.
+    pub fn register_global_symbols<'a, E: Target>(
+        &'a mut self,
+        id: FileId,
+        bins: &mut Bins<&'a mut SymbolId>,
+    ) -> Result<Vec<Definition>, String> {
+        let mut names = Vec::new();
+        match self.kind {
+            FileKind::Object(obj) => {
+                // An import library contains ordinary COFF objects as well
+                // as short imports. Identify them before registering any
+                // names, since only the descriptor's definition survives.
+                self.read_symbols(obj)?;
+                if let Some((name, symbol)) = Self::import_table_symbol(obj, &self.globals) {
+                    self.kind = FileKind::ImportTable(obj.machine, symbol);
+                    self.globals.clear();
+                    self.symbols.clear();
+                    names.push(NamedSymbol { name, kind: Kind::Import(false) });
+                }
+            }
+            FileKind::Import(imp) => {
+                let name = leak_bytes([b"__imp_".as_slice(), imp.name].concat());
+                names.push(NamedSymbol { name, kind: Kind::Import(false) });
+                if matches!(imp.ty, IMPORT_CODE | IMPORT_CONST) {
+                    names.push(NamedSymbol {
+                        name: imp.name,
+                        kind: Kind::Import(imp.ty == IMPORT_CODE),
+                    });
+                }
+            }
+            FileKind::Bitcode(_) => {
+                let (triple, module) = lto::parse_lazy(&self.input.to_string(), self.input.data)?;
+                self.kind = FileKind::Bitcode(triple);
+                self.directives = module.directives;
+                names = module.symbols;
+            }
+            FileKind::Resource | FileKind::ResourceObject(_) => (),
+            FileKind::ImportTable(..) => unreachable!(),
         }
 
         // /wholearchive extracts ordinary objects even from a library
         // that also contains imports. A direct call may still resolve
-        // locally, so defer the imports and build the DLL's tables from
-        // just the symbols we end up importing.
-        if !file.alive && whole_archive && !file.is_import_member() {
-            file.alive = true;
+        // locally, so defer imports until we know which ones we need.
+        if self.is_import_member() && self.input.archive.is_some() {
+            self.alive = false;
         }
-
-        // Merely reading a member's symbol table doesn't put the member
-        // in the link. A library may contain objects for other machines.
-        if file.alive {
-            file.check_machine::<E>()?;
+        // A library may contain objects for other machines.
+        if self.alive {
+            self.check_machine::<E>()?;
         }
-        Ok(Some((file, names)))
+        let mut weak = Vec::new();
+        if let Some(obj) = self.object() {
+            // The globals are in raw symbol order. Skip local and
+            // auxiliary records between consecutive global names.
+            let mut ids = self.symbols.iter_mut();
+            let mut next = 0;
+            for (j, global) in self.globals.iter().enumerate() {
+                let raw = global.raw;
+                let slot = ids.nth((raw - next) as usize).unwrap();
+                next = raw + 1;
+                let name = obj.symbols.get(raw as usize).unwrap().name()?;
+                bins.record(name, slot);
+                if let Kind::Weak(_, search) = global.kind
+                    && search != IMAGE_WEAK_EXTERN_SEARCH_ALIAS
+                {
+                    weak.push(Definition { file: id, index: j as u32 });
+                }
+            }
+        } else {
+            // Imports and bitcode have consecutive indices.
+            self.symbols.resize(names.len(), SymbolId::AUX);
+            self.globals.reserve_exact(names.len());
+            for (i, (sym, slot)) in names.into_iter().zip(&mut self.symbols).enumerate() {
+                self.globals.push(Global { raw: i as u32, kind: sym.kind });
+                bins.record(sym.name, slot);
+            }
+        }
+        Ok(weak)
     }
 
     pub fn global_symbols(&self) -> impl Iterator<Item = (SymbolId, Kind)> + '_ {
@@ -263,29 +306,31 @@ impl InputFile {
 
     fn import_table_symbol(
         obj: CoffObject<'static>,
-        names: &[ParsedSymbol],
+        globals: &[Global],
     ) -> Option<(&'static [u8], ImportTableSymbol)> {
         // An import library has a descriptor and two terminators, each
         // defining a single external symbol in an .idata subsection.
-        let mut defs = names.iter().filter(|g| g.kind.is_definition());
+        let mut defs = globals.iter().filter(|g| g.kind.is_definition());
         let g = defs.next()?;
         let Kind::Defined(index, 0) = g.kind else { return None };
+        if defs.next().is_some() {
+            return None;
+        }
+        let name = obj.symbols.get(g.raw as usize)?.name().ok()?;
         let symbol = match &obj.sections[index as usize].name {
-            b".idata$2" if g.name.starts_with(b"__IMPORT_DESCRIPTOR_") => {
+            b".idata$2" if name.starts_with(b"__IMPORT_DESCRIPTOR_") => {
                 let hdr = obj.sections.iter().find(|s| &s.name == b".idata$6")?;
                 let (dll, _) = split_once(obj.section_data(hdr).ok()?, 0)?;
                 ImportTableSymbol::Descriptor(dll)
             }
-            b".idata$3" if g.name == b"__NULL_IMPORT_DESCRIPTOR" => {
-                ImportTableSymbol::NullDescriptor
-            }
+            b".idata$3" if name == b"__NULL_IMPORT_DESCRIPTOR" => ImportTableSymbol::NullDescriptor,
             b".idata$5" => {
-                let stem = g.name.strip_prefix(b"\x7f")?.strip_suffix(b"_NULL_THUNK_DATA")?;
+                let stem = name.strip_prefix(b"\x7f")?.strip_suffix(b"_NULL_THUNK_DATA")?;
                 ImportTableSymbol::NullThunk(stem)
             }
             _ => return None,
         };
-        defs.next().is_none().then_some((g.name, symbol))
+        Some((name, symbol))
     }
 
     fn machine(&self) -> u16 {
@@ -316,11 +361,7 @@ impl InputFile {
         Err(format!("incompatible machine type {:#x}, expected {:#x}", self.machine(), E::MACHINE))
     }
 
-    fn read_symbols(
-        &mut self,
-        obj: CoffObject<'static>,
-        names: &mut Vec<ParsedSymbol>,
-    ) -> Result<(), String> {
+    fn read_symbols(&mut self, obj: CoffObject<'static>) -> Result<(), String> {
         self.symbols = vec![SymbolId::AUX; obj.symbols.len()];
         for (i, sym) in obj.symbols.iter() {
             sym.check_aux(i)?;
@@ -365,7 +406,7 @@ impl InputFile {
                 }
                 _ => continue,
             };
-            names.push(ParsedSymbol::new(sym.name()?, i as u32, kind));
+            self.globals.push(Global { raw: i as u32, kind });
         }
         Ok(())
     }

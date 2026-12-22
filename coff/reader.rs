@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 
 use hashbrown::{HashMap, HashSet};
 use mold_common::fatal;
+use mold_common::symbol_map::Bins;
+use mold_common::worker_local::WorkerLocal;
 use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::cmdline::{Args, repro};
 use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
-use crate::input_files::{Input, InputFile};
+use crate::input_files::{FileId, Input, InputFile};
 
 fn library_name(path: &Path) -> PathBuf {
     if path.extension().is_none() { path.with_extension("lib") } else { path.to_owned() }
@@ -239,16 +241,31 @@ pub fn parse_inputs<E: Target>(
     jobs: impl ParallelIterator<Item = (Input, bool)>,
 ) {
     let first = ctx.files.len();
-    // Keep temporary names separate from the file metadata that
-    // survives registration. Rayon extends both vectors in input order.
-    let mut batch = (std::mem::take(&mut ctx.files), Vec::new());
-    batch.par_extend(jobs.filter_map(|(input, whole)| {
-        InputFile::parse_symbols::<E>(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
+    // Give each file a stable slot in input order before borrowing the
+    // destinations for its symbol IDs.
+    ctx.files.par_extend(jobs.filter_map(|(input, whole)| {
+        InputFile::parse_headers(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
     }));
-    let (files, names) = batch;
-    ctx.files = files;
-    let _t = ctx.timer("gather_symbols");
-    ctx.symbols.gather(&mut ctx.files, first, names);
+    if first == ctx.files.len() {
+        return;
+    }
+
+    // As in ELF, borrow each input slot until the name table fills it.
+    let _t = ctx.timers.start("gather_symbols");
+    let bins = WorkerLocal::new(Bins::new);
+    let weak: Vec<_> = ctx.files[first..]
+        .par_iter_mut()
+        .enumerate()
+        .flat_map_iter(|(i, file)| {
+            let input = file.input;
+            let id = FileId((first + i) as u32);
+            file.register_global_symbols::<E>(id, &mut bins.get())
+                .unwrap_or_else(|err| fatal!("{input}: {err}"))
+        })
+        .collect();
+
+    ctx.symbols.gather(bins.into_values().collect(), weak.len());
+    ctx.symbols.add_weak_references(&mut ctx.files, weak);
 }
 
 #[cfg(test)]
@@ -352,10 +369,10 @@ mod tests {
         assert!(InputFile::parse::<X86_64>(member.input, true).is_err());
 
         let note = Input { name: b"note.txt", data: b"text", ..member.input };
-        assert!(InputFile::parse_symbols::<X86_64>(note, false).unwrap().is_none());
-        assert!(InputFile::parse_symbols::<X86_64>(note, true).is_err());
+        assert!(InputFile::parse_headers(note, false).unwrap().is_none());
+        assert!(InputFile::parse_headers(note, true).is_err());
         let standalone = Input { archive: None, ..note };
-        assert!(InputFile::parse_symbols::<X86_64>(standalone, false).is_err());
+        assert!(InputFile::parse_headers(standalone, false).is_err());
         std::fs::remove_file(path).unwrap();
     }
 }

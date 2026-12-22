@@ -20,4 +20,3 @@ memchr = "2.8.3"
 mold-common.workspace = true
 portable-atomic = "1"
 rayon = "1"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }

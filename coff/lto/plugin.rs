@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use super::Module;
 use crate::cmdline::Args;
 use crate::input_files::InputFile;
-use crate::symbol::{Kind, ParsedSymbol, SymbolTable};
+use crate::symbol::{Kind, NamedSymbol, SymbolTable};
 
 type Handle = *mut c_void;
 const LTO_CODEGEN_PIC_MODEL_DYNAMIC: u32 = 1;
@@ -340,7 +340,7 @@ pub(super) fn read(path: &str, data: &[u8]) -> Result<(&'static [u8], Module), S
                 };
                 let name = CStr::from_ptr((p.lto_module_get_symbol_name)(m, i));
                 let name = leak_bytes(name.to_bytes().to_vec());
-                symbols.push(ParsedSymbol::new(name, symbols.len() as u32, kind));
+                symbols.push(NamedSymbol { name, kind });
             }
             let opts = (p.lto_module_get_linkeropts)(m);
             let directives: &[u8] = if opts.is_null() {

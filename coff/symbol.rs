@@ -3,33 +3,19 @@
 //! then files compete for ownership of their symbols in parallel.
 
 use std::ops::{Index, IndexMut};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use hashbrown::{HashMap, HashTable};
+use hashbrown::HashMap;
 use mold_common::bytes::{display, split_once};
 use mold_common::error;
-use mold_common::hyperloglog::HyperLogLog;
-use mold_common::mem::{leak_bytes, madvise_hugepage_for_vec};
+use mold_common::mem::leak_bytes;
 use mold_common::parallel::SyncUnsafeCell;
+use mold_common::symbol_map::{Bins, SymbolMap};
 use rayon::prelude::*;
-use xxhash_rust::xxh3::xxh3_64;
 
 use crate::arch::Address;
-use crate::coff::IMAGE_WEAK_EXTERN_SEARCH_ALIAS;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::SectionId;
-
-const NUM_SHARDS: usize = 64;
-
-fn shard_of(hash: u64) -> usize {
-    hash as usize % NUM_SHARDS
-}
-
-// As in ELF, fold in higher bits for bucket placement. The low bits
-// have already selected the shard and are the same for all its keys.
-fn table_hash(hash: u64) -> u64 {
-    hash ^ (hash >> NUM_SHARDS.trailing_zeros())
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct SymbolId(u32);
@@ -89,19 +75,10 @@ impl Kind {
     }
 }
 
-/// The names of an input are needed only until interning.
-pub struct ParsedSymbol {
-    // Hash the name while parsing it, when its bytes are still in cache.
-    hash: u64,
+/// Imports and LLVM bitcode supply a dense list of names and bindings.
+pub struct NamedSymbol {
     pub name: &'static [u8],
-    pub raw: u32,
     pub kind: Kind,
-}
-
-impl ParsedSymbol {
-    pub fn new(name: &'static [u8], raw: u32, kind: Kind) -> Self {
-        Self { name, hash: xxh3_64(name), raw, kind }
-    }
 }
 
 /// A file's view of one global. The ID lives in the file's symbol
@@ -159,6 +136,12 @@ enum Binding {
     Unused,
 }
 
+impl Default for Symbol {
+    fn default() -> Self {
+        Self { binding: Binding::Unused, ..Self::new(b"") }
+    }
+}
+
 impl Symbol {
     fn new(name: &'static [u8]) -> Self {
         Self {
@@ -194,45 +177,6 @@ impl Symbol {
             first.input,
             second.input
         );
-    }
-}
-
-// Store the key with the ID so interning a repeated name doesn't
-// need to fetch a Symbol before it can compare the names.
-struct Entry {
-    hash: u64,
-    name: &'static [u8],
-    id: SymbolId,
-}
-
-#[derive(Default)]
-struct Shard {
-    table: HashTable<Entry>,
-    imports: Vec<SymbolId>,
-}
-
-impl Shard {
-    fn intern(
-        &mut self,
-        hash: u64,
-        name: &[u8],
-        add: impl FnOnce() -> (&'static [u8], SymbolId),
-    ) -> SymbolId {
-        self.table
-            .entry(
-                table_hash(hash),
-                |ent| ent.hash == hash && ent.name == name,
-                |ent| table_hash(ent.hash),
-            )
-            .or_insert_with(|| {
-                let (name, id) = add();
-                if name.starts_with(b"__imp_") {
-                    self.imports.push(id);
-                }
-                Entry { hash, name, id }
-            })
-            .get()
-            .id
     }
 }
 
@@ -293,46 +237,43 @@ impl MangledNames {
 
 pub struct SymbolTable {
     symbols: Vec<Symbol>,
-    shards: Vec<Shard>,
+    // Each shard also lists any new __imp_ symbols for resolve_fallbacks.
+    names: SymbolMap<SymbolId, Vec<SymbolId>>,
     weak_references: Vec<(SymbolId, Definition)>,
     locks: Vec<AtomicBool>,
-}
-
-struct Slot<'a> {
-    name: &'static [u8],
-    hash: u64,
-    target: &'a mut SymbolId,
 }
 
 impl SymbolTable {
     pub fn new() -> Self {
         Self {
             symbols: Vec::new(),
-            shards: (0..NUM_SHARDS).map(|_| Shard::default()).collect(),
+            names: SymbolMap::default(),
             weak_references: Vec::new(),
             locks: Vec::new(),
         }
     }
 
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
-        let hash = xxh3_64(name);
-        self.shards[shard_of(hash)]
-            .table
-            .find(table_hash(hash), |ent| ent.hash == hash && ent.name == name)
-            .map(|ent| ent.id)
+        self.names.lookup(name)
     }
 
     pub fn intern(&mut self, name: &[u8]) -> SymbolId {
         // Directive strings need a persistent copy only if this is the
         // first occurrence of the name. Object names already live in
         // mapped input files and can be used in place.
-        let hash = xxh3_64(name);
-        self.shards[shard_of(hash)].intern(hash, name, || {
-            let name = leak_bytes(name.to_vec());
-            let id = SymbolId::new(self.symbols.len());
-            self.symbols.push(Symbol::new(name));
-            (name, id)
-        })
+        self.names.intern(&mut self.symbols, name, || leak_bytes(name.to_vec()), Self::new_global)
+    }
+
+    fn new_global(
+        imports: &mut Vec<SymbolId>,
+        index: usize,
+        name: &'static [u8],
+    ) -> (SymbolId, Symbol) {
+        let id = SymbolId::new(index);
+        if name.starts_with(b"__imp_") {
+            imports.push(id);
+        }
+        (id, Symbol::new(name))
     }
 
     pub fn par_iter(&self) -> impl ParallelIterator<Item = &Symbol> {
@@ -342,69 +283,10 @@ impl SymbolTable {
     // Report each new import pointer once, including names that came
     // from directives instead of symbol tables.
     pub fn take_imports(&mut self) -> impl Iterator<Item = SymbolId> + '_ {
-        self.shards.iter_mut().flat_map(|shard| shard.imports.drain(..))
+        self.names.data_mut().iter_mut().flat_map(|imports| imports.drain(..))
     }
 
-    /// Keep the raw symbol numbers for relocations. Since global symbols
-    /// arrive in raw index order, each slot borrows a disjoint destination,
-    /// even in the presence of local and auxiliary records.
-    pub fn gather(
-        &mut self,
-        files: &mut [InputFile],
-        first: usize,
-        parsed: Vec<Vec<ParsedSymbol>>,
-    ) {
-        if first == files.len() {
-            return;
-        }
-        let batches: Vec<_> = files[first..]
-            .par_iter_mut()
-            .zip_eq(parsed)
-            .enumerate()
-            .with_min_len(64)
-            .fold(
-                || {
-                    let bins: Vec<Vec<Slot>> = (0..NUM_SHARDS).map(|_| Vec::new()).collect();
-                    (bins, Vec::new())
-                },
-                |(mut bins, mut weak), (i, (file, names))| {
-                    // Imports and bitcode have consecutive indices.
-                    if file.symbols.is_empty() {
-                        file.symbols = vec![SymbolId::AUX; names.len()];
-                    }
-                    file.globals.reserve_exact(names.len());
-                    let mut ids = file.symbols.iter_mut();
-                    let mut next = 0;
-                    for (j, sym) in names.into_iter().enumerate() {
-                        let ParsedSymbol { name, raw, hash, kind } = sym;
-                        let target = ids.nth((raw - next) as usize).unwrap();
-                        next = raw + 1;
-                        file.globals.push(Global { raw, kind });
-                        if let Kind::Weak(_, search) = kind
-                            && search != IMAGE_WEAK_EXTERN_SEARCH_ALIAS
-                        {
-                            weak.push(Definition {
-                                file: FileId((first + i) as u32),
-                                index: j as u32,
-                            });
-                        }
-                        bins[shard_of(hash)].push(Slot { name, hash, target });
-                    }
-                    (bins, weak)
-                },
-            )
-            .collect();
-
-        let mut weak = Vec::new();
-        let mut bins: Vec<_> = (0..NUM_SHARDS).map(|_| Vec::with_capacity(batches.len())).collect();
-        for (bins2, refs) in batches {
-            weak.extend(refs);
-            for (dest, src) in bins.iter_mut().zip(bins2) {
-                dest.push(src);
-            }
-        }
-        self.intern_slots(bins, weak.len());
-
+    pub fn add_weak_references(&mut self, files: &mut [InputFile], weak: Vec<Definition>) {
         // SEARCH_ALIAS is a definition. Other weak externals each need
         // their own fallback, even when they share a public spelling.
         for def in weak {
@@ -421,55 +303,9 @@ impl SymbolTable {
         }
     }
 
-    fn intern_slots(&mut self, bins: Vec<Vec<Vec<Slot>>>, additional: usize) {
-        // Like ELF, allocate symbols from a shared vector in 256-slot
-        // blocks. A shard never needs more slots than it has names left.
-        const BLOCK_SIZE: usize = 256;
-        let count: usize = bins.iter().flatten().map(Vec::len).sum();
-        let first = self.symbols.len();
-        let capacity = self.symbols.capacity();
-        self.symbols.reserve(count + additional);
-        if self.symbols.capacity() != capacity {
-            madvise_hugepage_for_vec(&self.symbols);
-        }
-        let slots = SyncUnsafeCell::from_mut(self.symbols.spare_capacity_mut());
-        let next = AtomicUsize::new(0);
-        self.shards.par_iter_mut().zip(bins).for_each(|(shard, bins)| {
-            let count: usize = bins.iter().map(Vec::len).sum();
-            let mut sketch = HyperLogLog::default();
-            for slot in bins.iter().flatten() {
-                sketch.insert(table_hash(slot.hash));
-            }
-            let estimate = sketch.cardinality() as usize;
-            shard.table.reserve(count.min(estimate + estimate / 8), |ent| table_hash(ent.hash));
-
-            let mut block = &mut [][..];
-            let mut index = 0;
-            for (i, slot) in bins.into_iter().flatten().enumerate() {
-                *slot.target = shard.intern(slot.hash, slot.name, || {
-                    if block.is_empty() {
-                        let n = BLOCK_SIZE.min(count - i);
-                        let start = next.fetch_add(n, Ordering::Relaxed);
-                        index = first + start;
-                        // SAFETY: the atomic counter gives this worker
-                        // exclusive ownership of the entire block.
-                        block = unsafe { SyncUnsafeCell::as_mut_slice(&slots[start..start + n]) };
-                    }
-                    let id = SymbolId::new(index);
-                    index += 1;
-                    block.split_off_first_mut().unwrap().write(Symbol::new(slot.name));
-                    (slot.name, id)
-                });
-            }
-
-            // Only the last block of each shard can have an unused tail.
-            for slot in block {
-                slot.write(Symbol { binding: Binding::Unused, ..Symbol::new(b"") });
-            }
-        });
-        // SAFETY: the workers have joined and initialized every element
-        // of every allocated block, including each unused tail.
-        unsafe { self.symbols.set_len(first + next.load(Ordering::Relaxed)) };
+    pub fn gather(&mut self, bins: Vec<Bins<&mut SymbolId>>, additional: usize) {
+        self.names
+            .gather(&mut self.symbols, bins, additional, Self::new_global, |slot, id| *slot = id);
     }
 
     pub fn bind_weak_references(&mut self, bind: impl Fn(SymbolId, &Symbol, Definition) -> Origin) {
@@ -565,7 +401,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gather_preserves_input_order() {
+    fn gather_keeps_ids_across_input_batches() {
         use crate::arch::X86_64;
         use crate::coff::*;
         use crate::context::Context;
@@ -716,39 +552,5 @@ mod tests {
         assert_eq!(ctx.symbols[first].weak_target(), Some(a));
         assert_eq!(ctx.symbols[second].weak_target(), Some(a));
         assert_eq!(ctx.symbols.par_iter().filter(|s| s.name == b"weakname").count(), 1);
-    }
-
-    #[test]
-    fn a_hash_match_still_checks_the_name() {
-        let mut shard = Shard::default();
-        let hash = xxh3_64(b"first");
-        let first = shard.intern(hash, b"first", || (b"first", SymbolId::new(0)));
-        let second = shard.intern(hash, b"other", || (b"other", SymbolId::new(1)));
-        assert_ne!(first, second);
-        assert_eq!(shard.intern(hash, b"first", || unreachable!()), first);
-        assert_eq!(shard.intern(hash, b"other", || unreachable!()), second);
-    }
-
-    #[test]
-    fn shard_hash_distributes_buckets_and_lookup_tags() {
-        // Within a shard, every name would probe the same first bucket
-        // in a table of this size if we used the original hash verbatim.
-        for shard in 0..NUM_SHARDS as u64 {
-            let mut buckets = [false; NUM_SHARDS];
-            for i in 0..NUM_SHARDS as u64 {
-                let hash = table_hash(i * NUM_SHARDS as u64 + shard);
-                buckets[hash as usize % NUM_SHARDS] = true;
-            }
-            assert!(buckets.into_iter().all(|used| used));
-
-            // hashbrown uses the top seven bits of a usize as a tag.
-            let shift = usize::BITS - 7;
-            let mut tags = [false; 128];
-            for i in 0..128 {
-                let hash = table_hash((i << (usize::BITS - 7)) | shard);
-                tags[(hash as usize) >> shift] = true;
-            }
-            assert!(tags.into_iter().all(|used| used));
-        }
     }
 }

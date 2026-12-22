@@ -174,11 +174,12 @@ cargo test --locked -p mold --test integration -- cdb
 Like the ELF linker, the COFF driver runs a sequence of parallel passes.
 Input order breaks ties independently of the order in which workers finish.
 
-* Read the symbol tables of objects and archive members in parallel.
-  Partition global names by hash and intern each partition independently.
-  The resulting IDs index a single vector of symbols. Each file keeps
-  the IDs in input order so relocations can use the original COFF symbol
-  numbers. Local symbols stay in the input files.
+* Read the headers of objects and archive members in parallel. Once
+  the files are in place, each worker records global names with the
+  input slots that need their IDs. The name index shared with ELF and
+  Mach-O interns each hash partition independently and fills the slots
+  directly. The IDs index a single vector of symbols. Relocations use
+  the original COFF symbol numbers. Locals stay in the input files.
 * Resolve definitions in parallel by file. A lock per symbol protects
   the choice of definition. As archive extraction proceeds, consider
   definitions from newly loaded files and newly selected members.

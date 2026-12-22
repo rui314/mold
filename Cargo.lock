@@ -305,7 +305,6 @@ dependencies = [
  "mold-common",
  "portable-atomic",
  "rayon",
- "xxhash-rust",
 ]
 
 [[package]]

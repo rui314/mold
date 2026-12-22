@@ -26,10 +26,10 @@ use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
 use crate::input_files::Input;
 use crate::reader;
-use crate::symbol::{Kind, Origin, ParsedSymbol, SymbolId};
+use crate::symbol::{Kind, NamedSymbol, Origin, SymbolId};
 
 pub struct Module {
-    pub symbols: Vec<ParsedSymbol>,
+    pub symbols: Vec<NamedSymbol>,
     pub directives: &'static [u8],
 }
 
