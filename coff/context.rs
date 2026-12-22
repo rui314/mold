@@ -222,6 +222,21 @@ impl<E: Target> Context<E> {
         self.symbols.lookup(name).and_then(|id| self.symbol_addr(id))
     }
 
+    // Base relocation collection and CodeView segment references only
+    // need the section number. Do not compute a local symbol's address.
+    pub fn symbol_section(&self, file: FileId, raw: u32) -> Option<u16> {
+        let obj = &self.files[file.index()];
+        let id = obj.symbols[raw as usize];
+        if id.is_global() {
+            return self.symbol_addr(id).map(|addr| addr.section);
+        }
+        match obj.local_origin(file, raw) {
+            Origin::Section(sec, _) => self.section(sec).output_section(),
+            Origin::Absolute(_) => Some(0),
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn address(&self, file: FileId, raw: u32) -> Option<Address> {
         let obj = &self.files[file.index()];

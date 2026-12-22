@@ -118,10 +118,14 @@ impl InputSection {
         self.replacement.store(id.encode(), Relaxed);
     }
 
-    pub fn addr(&self) -> Option<Address> {
+    pub fn output_section(&self) -> Option<u16> {
         let section = self.output_section.load(Relaxed);
-        (section != 0).then(|| Address {
-            section,
+        (section != 0).then_some(section)
+    }
+
+    pub fn addr(&self) -> Option<Address> {
+        Some(Address {
+            section: self.output_section()?,
             offset: self.offset.load(Relaxed),
             rva: self.rva.load(Relaxed),
         })

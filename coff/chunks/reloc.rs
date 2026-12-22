@@ -25,8 +25,8 @@ pub fn collect<E: Target>(ctx: &Context<E>, layout: &Layout, delay: &DelayImport
                     Piece::Input(id) => {
                         for r in ctx.section(id).relocs {
                             if let Some(ty) = E::base_reloc(r.ty.get())
-                                && let Some(target) = ctx.address(id.file, r.symbol.get())
-                                && target.section != 0
+                                && let Some(section) = ctx.symbol_section(id.file, r.symbol.get())
+                                && section != 0
                             {
                                 v.push((add(rva, r.offset.get()), ty));
                             }
