@@ -18,167 +18,53 @@
 //! hides it, and any Swift function. The macOS linker folds those even if
 //! their addresses are taken or they are exported, and so do we.
 //!
-//! The algorithm is mold's. Each candidate gets a hash of its contents.
-//! Then, in a few rounds, each candidate's hash is recomputed with the
-//! previous round's hashes of what its relocations refer to, so that the
-//! hash comes to describe everything the function reaches. Candidates
-//! with equal final hashes fold into the first in input order. This
-//! folds functions that call each other in a cycle, such as two instances
-//! of a mutually recursive sort, as a group. The macOS linker folds a function
-//! only after the functions it calls have been found equal, so it leaves
-//! them apart; both are correct, and ours is cheaper to compute.
+//! The common ICF algorithm folds mutually recursive functions as
+//! a group. The macOS linker only folds a pair after folding their
+//! callees, so it leaves such cycles apart.
 
-use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use mold_common::icf::{self, Digest, Icf, finish_digest};
+use mold_common::notice;
 use mold_common::siphash::SipHash13_128;
-use mold_common::{fatal, notice};
-use portable_atomic::AtomicU64;
 use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::context::Context;
 use crate::input_files::{FileId, ObjectFile};
-use crate::input_sections::{FdeRecord, InputSection, Reloc, RelocTarget, subsec_name_rank};
+use crate::input_sections::{
+    FdeRecord, InputSection, InputSectionId, Reloc, RelocTarget, subsec_name_rank,
+};
 use crate::macho::*;
 
 /// A stable identifier for what a relocation edge points at.
-#[derive(Hash, PartialEq, Eq, Clone, Copy)]
+#[derive(PartialEq, Eq)]
 enum Edge {
     /// A candidate subsection, compared by its evolving hash.
-    Candidate(usize),
+    Candidate(u32),
     /// Anything else, compared by identity.
     Isec(usize, u64),
     Sym(usize),
 }
 
-/// A 128-bit digest.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Digest {
-    hi: u64,
-    lo: u64,
-}
-
-impl Digest {
-    #[inline]
-    fn update(self, hasher: &mut SipHash13_128) {
-        hasher.update_u64(self.hi);
-        hasher.update_u64(self.lo);
-    }
-
-    fn from_ne_bytes(bytes: [u8; 16]) -> Self {
-        Self {
-            hi: u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
-            lo: u64::from_ne_bytes(bytes[8..].try_into().unwrap()),
+// As in ELF, use the offset field for the candidate index while building
+// the graph, then for the leader's input section ID. Regular sections
+// have offset zero until layout. Synthetic sections placed by the linker
+// may already have an offset and are never candidates.
+impl InputSection {
+    fn icf_index(&self) -> Option<u32> {
+        if self.is_placed() {
+            return None;
         }
-    }
-}
-
-#[inline(always)]
-fn finish_digest(hasher: SipHash13_128) -> Digest {
-    let mut bytes = [0; 16];
-    hasher.finish(&mut bytes);
-    Digest::from_ne_bytes(bytes)
-}
-
-/// A lock-free digest -> leader map, ported from mold. It counts
-/// the distinct digests in a propagation round and, as a side effect,
-/// records the lowest-index candidate for each digest as its class
-/// leader - so counting classes and electing leaders is one pass, no
-/// sort. Slots are stamped with the round they were written in and the
-/// table is reused across rounds without clearing (a slot from an
-/// earlier round reads as vacant).
-struct DigestMap {
-    round: u64,
-    mask: usize,
-    slots: Vec<DigestSlot>,
-}
-
-#[derive(Default)]
-struct DigestSlot {
-    hi: AtomicU64,
-    lo: AtomicU64,
-    leader: AtomicU32,
-}
-
-impl DigestMap {
-    fn new(n: usize) -> Self {
-        let len = n.saturating_mul(2).next_power_of_two();
-        Self { round: 1, mask: len - 1, slots: (0..len).map(|_| DigestSlot::default()).collect() }
+        self.offset().checked_sub(1)
     }
 
-    fn next_round(&mut self) {
-        self.round += 1;
+    fn set_icf_index(&self, index: u32) {
+        self.set_offset(index + 1);
     }
 
-    /// Inserts (digest -> candidate), keeping the lowest candidate index
-    /// as the leader. Returns true if the digest was not already present
-    /// this round.
-    fn insert(&self, digest: Digest, cand: u32) -> bool {
-        const BUSY_BIT: u64 = 1 << 48;
-        let tag = digest.hi >> 16;
-        let value = (self.round << 49) | tag;
-        let mut i = digest.hi as usize & self.mask;
-        loop {
-            let slot = &self.slots[i];
-            let mut x = slot.hi.load(Ordering::Acquire);
-            while x >> 49 != self.round {
-                match slot.hi.compare_exchange_weak(
-                    x,
-                    value | BUSY_BIT,
-                    Ordering::Acquire,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => {
-                        slot.lo.store(digest.lo, Ordering::Relaxed);
-                        slot.leader.store(cand, Ordering::Relaxed);
-                        slot.hi.store(value, Ordering::Release);
-                        return true;
-                    }
-                    Err(actual) => x = actual,
-                }
-            }
-            if x & 0xffff_ffff_ffff != tag {
-                i = (i + 1) & self.mask;
-                continue;
-            }
-            while x & BUSY_BIT != 0 {
-                std::hint::spin_loop();
-                x = slot.hi.load(Ordering::Acquire);
-            }
-            if slot.lo.load(Ordering::Relaxed) != digest.lo {
-                i = (i + 1) & self.mask;
-                continue;
-            }
-            // Already present; keep the lowest candidate index as leader.
-            let mut cur = slot.leader.load(Ordering::Relaxed);
-            while cand < cur {
-                match slot.leader.compare_exchange_weak(
-                    cur,
-                    cand,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => cur = actual,
-                }
-            }
-            return false;
-        }
-    }
-
-    fn find(&self, digest: Digest) -> u32 {
-        let value = (self.round << 49) | (digest.hi >> 16);
-        let mut i = digest.hi as usize & self.mask;
-        loop {
-            let slot = &self.slots[i];
-            if slot.hi.load(Ordering::Relaxed) == value
-                && slot.lo.load(Ordering::Relaxed) == digest.lo
-            {
-                return slot.leader.load(Ordering::Relaxed);
-            }
-            i = (i + 1) & self.mask;
-        }
+    fn icf_leader(&self) -> InputSectionId {
+        self.icf_index().unwrap()
     }
 }
 
@@ -299,8 +185,8 @@ fn kept_sections<E: Target>(ctx: &Context<E>) -> Vec<bool> {
     kept
 }
 
-/// Candidates: the non-empty functions whose addresses no one can
-/// compare, but those -keep_duplicate names.
+/// Fold nonempty functions whose addresses are insignificant, unless
+/// -keep_duplicate or a DTrace probe requires a separate copy.
 fn is_eligible<E: Target>(
     ctx: &Context<E>,
     insignificant: &[bool],
@@ -309,43 +195,33 @@ fn is_eligible<E: Target>(
 ) -> bool {
     let isec = &ctx.isecs[id];
     is_text_function(ctx, isec)
+        && !isec.is_placed()
         && isec.size != 0
         && (insignificant[id] || !isec.is_address_taken())
         && !kept[id]
 }
 
-/// -verbose_deduplicate: ld-prime's summary of the functions folded
-/// away, out of every function of __TEXT,__text, given when it folds
-/// any. `total` is the functions' number and size before folding.
-fn report_folds<E: Target>(
-    ctx: &Context<E>,
-    candidates: &[usize],
-    leaders: &[u32],
-    total: (usize, u64),
-) {
-    let folded = || (0..leaders.len()).filter(|&i| leaders[i] as usize != i);
-    let count = folded().count();
+/// -verbose_deduplicate reports the savings relative to all functions
+/// in __TEXT,__text, including those ineligible for folding.
+fn report_folds<E: Target>(ctx: &Context<E>, candidates: &[InputSectionId]) {
+    let add = |(n, size): (usize, u64), isec: &InputSection| (n + 1, size + isec.size as u64);
+    let folded = candidates.iter().copied().filter(|&id| ctx.isecs[id].icf_leader() != id);
+    let (count, size) = folded.map(|id| &ctx.isecs[id]).fold((0, 0), add);
     if count == 0 {
         return;
     }
-    let size: u64 = folded().map(|i| ctx.isecs[candidates[i]].size as u64).sum();
-    let percent = size as f64 * 100.0 / total.1 as f64;
+    let functions = ctx.isecs.iter().filter(|isec| is_text_function(ctx, isec));
+    let (total, bytes) = functions.fold((0, 0), add);
+    let percent = size as f64 * 100.0 / bytes as f64;
     notice!(
-        "code deduplicated functions {count} (size: {size}) out of total {} (size: {}) ({percent:.2}% size reduction)",
-        total.0,
-        total.1
+        "code deduplicated functions {count} (size: {size}) out of total {total} (size: {bytes}) ({percent:.2}% size reduction)"
     );
 }
 
 /// What relocation `rel` of object `obj` points at, and its addend. A
 /// symbol's offset into a candidate moves into the addend, so that
 /// references to the same place in equal candidates compare equal.
-fn edge_target<E: Target>(
-    ctx: &Context<E>,
-    cand_index: &[usize],
-    obj: usize,
-    rel: &Reloc,
-) -> (Edge, i64) {
+fn edge_target<E: Target>(ctx: &Context<E>, obj: usize, rel: &Reloc) -> (Edge, i64) {
     match rel.target() {
         RelocTarget::Sym(idx) => {
             let sym_id = ctx.objs[obj].symbols[idx as usize];
@@ -356,8 +232,8 @@ fn edge_target<E: Target>(
                 && !sym.binds_at_runtime(ctx)
             {
                 let isec = ctx.isecs.resolve(isec as usize);
-                if cand_index[isec] != usize::MAX {
-                    return (Edge::Candidate(cand_index[isec]), rel.addend + sym.value as i64);
+                if let Some(index) = ctx.isecs[isec].icf_index() {
+                    return (Edge::Candidate(index), rel.addend + sym.value as i64);
                 }
                 return (Edge::Isec(isec, sym.value), rel.addend);
             }
@@ -365,89 +241,85 @@ fn edge_target<E: Target>(
         }
         RelocTarget::Section(isec) => {
             let isec = ctx.isecs.resolve(isec as usize);
-            if cand_index[isec] != usize::MAX {
-                return (Edge::Candidate(cand_index[isec]), rel.addend);
+            if let Some(index) = ctx.isecs[isec].icf_index() {
+                return (Edge::Candidate(index), rel.addend);
             }
             (Edge::Isec(isec, 0), rel.addend)
         }
     }
 }
 
-/// The base digest of a candidate: its bytes and the non-candidate
-/// parts of its edges, hashed with SipHash13-128 exactly as mold's
-/// compute_digest does (candidate edges are mixed in during the rounds
-/// instead). Every candidate is in __TEXT,__text, so unlike mold's the
-/// section flags are left out: ld-prime folds functions whose sections
-/// differ only in attributes such as S_ATTR_NO_DEAD_STRIP.
-fn compute_digest<E: Target>(
-    ctx: &Context<E>,
-    key: &[u8; 16],
-    cand_index: &[usize],
-    id: usize,
-    edges: &mut Vec<u32>,
-) -> Digest {
-    let isec = &ctx.isecs[id];
-    let mut h = SipHash13_128::new(key);
-    h.update(&isec.size.to_ne_bytes());
-    h.update(&isec.contents().len().to_ne_bytes());
-    h.update(isec.contents());
-    for rel in isec.rels(&ctx.objs[isec.file as usize]) {
-        h.update(&rel.offset.to_ne_bytes());
-        h.update(&rel.ty.to_ne_bytes());
-        h.update(&[rel.size, rel.is_pcrel as u8, rel.is_subtracted as u8]);
-        let (edge, addend) = edge_target(ctx, cand_index, isec.file as usize, rel);
-        h.update(&addend.to_ne_bytes());
-        // A candidate edge contributes nothing to the base; the
-        // rounds fold in the target's evolving digest.
-        match edge {
-            Edge::Candidate(i) => {
-                h.update(b"c");
-                edges.push(i as u32);
-            }
-            Edge::Isec(i, v) => {
-                h.update(b"i");
-                h.update(&i.to_ne_bytes());
-                h.update(&v.to_ne_bytes());
-            }
-            Edge::Sym(s) => {
-                h.update(b"s");
-                h.update(&s.to_ne_bytes());
+impl<E: Target> Icf for Context<E> {
+    type Section = InputSectionId;
+
+    fn leader_key(&self, id: InputSectionId) -> impl Ord {
+        id
+    }
+
+    fn set_leader(&self, id: InputSectionId, leader: InputSectionId) {
+        self.isecs[id].set_icf_index(leader);
+    }
+
+    // All candidates are in __TEXT,__text. Like ld-prime, fold functions
+    // whose sections differ only in attributes such as S_ATTR_NO_DEAD_STRIP.
+    fn compute_digest(&self, key: &[u8; 16], id: InputSectionId, edges: &mut Vec<u32>) -> Digest {
+        let isec = &self.isecs[id];
+        let mut h = SipHash13_128::new(key);
+        h.update(&isec.size.to_ne_bytes());
+        h.update(&isec.contents().len().to_ne_bytes());
+        h.update(isec.contents());
+        for rel in isec.rels(&self.objs[isec.file as usize]) {
+            h.update(&rel.offset.to_ne_bytes());
+            h.update(&rel.ty.to_ne_bytes());
+            h.update(&[rel.size, rel.is_pcrel as u8, rel.is_subtracted as u8]);
+            let (edge, addend) = edge_target(self, isec.file as usize, rel);
+            h.update(&addend.to_ne_bytes());
+            match edge {
+                Edge::Candidate(i) => {
+                    h.update(b"c");
+                    edges.push(i);
+                }
+                Edge::Isec(i, v) => {
+                    h.update(b"i");
+                    h.update(&i.to_ne_bytes());
+                    h.update(&v.to_ne_bytes());
+                }
+                Edge::Sym(s) => {
+                    h.update(b"s");
+                    h.update(&s.to_ne_bytes());
+                }
             }
         }
-    }
-    // A function's unwind information is part of its identity, as mold
-    // hashes a section's CIEs and FDEs: two functions fold only if they
-    // are unwound alike, by records at the same offsets with the same
-    // length, compact encoding, personality, LSDA and DWARF CFI, so that
-    // the survivor's describes every caller's frames. (ld-prime compares
-    // only the personality and the LSDA, and folds a function that has
-    // unwind information into one that has none.) A record with an FDE
-    // is in DWARF mode whether its object said so or the linker made it.
-    let recs = isec.unwind_offset as usize..(isec.unwind_offset + isec.nunwind) as usize;
-    h.update(&isec.nunwind.to_ne_bytes());
-    for rec in &ctx.unwind_records[recs] {
-        let encoding = if rec.fde().is_some() { E::UNWIND_MODE_DWARF } else { rec.encoding };
-        h.update(&rec.input_offset.to_ne_bytes());
-        h.update(&rec.code_len.to_ne_bytes());
-        h.update(&encoding.to_ne_bytes());
-        let personality = rec.function_personality(ctx);
-        h.update(&personality.map_or(u64::MAX, |p| p as u64).to_ne_bytes());
-        let (lsda, off) = rec
-            .function_lsda(ctx)
-            .map_or((usize::MAX, 0), |(lsda, off)| (ctx.isecs.resolve(lsda), off));
-        h.update(&lsda.to_ne_bytes());
-        h.update(&off.to_ne_bytes());
-        if let Some(fde) = rec.fde() {
-            hash_dwarf_cfi(ctx, &mut h, &ctx.fdes[fde]);
+
+        // The surviving function's unwind info must describe every copy.
+        // A record with an FDE uses DWARF mode whether it came from the
+        // input that way or the linker converted it.
+        let recs = isec.unwind_offset as usize..(isec.unwind_offset + isec.nunwind) as usize;
+        h.update(&isec.nunwind.to_ne_bytes());
+        for rec in &self.unwind_records[recs] {
+            let encoding = if rec.fde().is_some() { E::UNWIND_MODE_DWARF } else { rec.encoding };
+            h.update(&rec.input_offset.to_ne_bytes());
+            h.update(&rec.code_len.to_ne_bytes());
+            h.update(&encoding.to_ne_bytes());
+            let personality = rec.function_personality(self);
+            h.update(&personality.map_or(u64::MAX, |p| p as u64).to_ne_bytes());
+            let (lsda, off) = rec
+                .function_lsda(self)
+                .map_or((usize::MAX, 0), |(lsda, off)| (self.isecs.resolve(lsda), off));
+            h.update(&lsda.to_ne_bytes());
+            h.update(&off.to_ne_bytes());
+            if let Some(fde) = rec.fde() {
+                hash_dwarf_cfi(self, &mut h, &self.fdes[fde]);
+            }
         }
+        finish_digest(h)
     }
-    finish_digest(h)
 }
 
 /// Hashes the CIE and the FDE that unwind a function in DWARF mode, with
 /// the fields that depend on where the records or their targets are -
 /// the CIE pointer, the function's address and the personality and LSDA
-/// pointers, which compute_digest hashes as targets - zeroed. Like mold,
+/// pointers, which compute_digest hashes as targets - zeroed. Like ELF,
 /// it leaves out the length and the trailing DW_CFA_nops, which pad a
 /// record to the section's alignment without meaning anything.
 fn hash_dwarf_cfi<E: Target>(ctx: &Context<E>, h: &mut SipHash13_128, fde: &FdeRecord) {
@@ -474,191 +346,67 @@ fn hash_dwarf_cfi<E: Target>(ctx: &Context<E>, h: &mut SipHash13_128, fde: &FdeR
     hash_record(h, &buf[4..]);
 }
 
-/// Keep the edges of consecutive candidates together. A block is
-/// large enough to amortize allocation and small enough to distribute
-/// the work of hashing the candidates across cores.
-const BLOCK_SIZE: usize = 64;
-
-/// The candidate edges of one block in CSR form. The edges of its
-/// ith candidate are values[indices[i]..indices[i + 1]].
-struct Edges {
-    values: Vec<u32>,
-    indices: Vec<u32>,
-}
-
-/// Gather candidate edges while hashing the relocations so each
-/// target is looked up just once. The propagation rounds use the
-/// blocks directly, without copying the edges into a single array.
-fn compute_digests<E: Target>(
-    ctx: &Context<E>,
-    key: &[u8; 16],
-    cand_index: &[usize],
-    candidates: &[usize],
-) -> (Vec<Digest>, Vec<Edges>) {
-    let mut digests = vec![Digest::default(); candidates.len()];
-    let edges = digests
-        .par_chunks_mut(BLOCK_SIZE)
-        .zip(candidates.par_chunks(BLOCK_SIZE))
-        .map(|(block, ids)| {
-            let mut values = Vec::new();
-            let mut indices = Vec::with_capacity(ids.len() + 1);
-            indices.push(0);
-            for (digest, &id) in block.iter_mut().zip(ids) {
-                *digest = compute_digest(ctx, key, cand_index, id, &mut values);
-                indices.push(u32::try_from(values.len()).expect("too many ICF edges"));
-            }
-            Edges { values, indices }
-        })
-        .collect();
-    (digests, edges)
-}
-
-/// Hash the current digest of each vertex and those of the vertices
-/// it refers to. A vertex without outgoing edges never needs another
-/// hash: compute_digest already included all of its references.
-fn propagate(key: &[u8; 16], cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &[Edges]) {
-    next.par_chunks_mut(BLOCK_SIZE).zip(cur.par_chunks(BLOCK_SIZE)).zip(edges).for_each(
-        |((out, block), edges)| {
-            for (i, digest) in out.iter_mut().enumerate() {
-                let begin = edges.indices[i] as usize;
-                let end = edges.indices[i + 1] as usize;
-                if begin == end {
-                    *digest = block[i];
-                    continue;
-                }
-                let mut h = SipHash13_128::new(key);
-                block[i].update(&mut h);
-                for &j in &edges.values[begin..end] {
-                    cur[j as usize].update(&mut h);
-                }
-                *digest = finish_digest(h);
-            }
-        },
-    );
-    std::mem::swap(cur, next);
-}
-
-/// Counts the distinct digests, electing each one's leader (its lowest
-/// candidate index) as a side effect.
-fn count_num_classes(digests: &[Digest], map: &mut DigestMap) -> usize {
-    map.next_round();
-    (0..digests.len()).into_par_iter().map(|i| map.insert(digests[i], i as u32) as usize).sum()
-}
-
-/// Debug builds re-verify that each candidate is byte-for-byte equal to
-/// its leader.
+// Check the actual bytes and relocations before redirecting any
+// references. At this point edge_target returns the leader's ID for
+// every candidate, so calls to two folded functions compare equal.
 #[cfg(debug_assertions)]
-fn verify_leaders<E: Target>(
-    ctx: &Context<E>,
-    cand_index: &[usize],
-    candidates: &[usize],
-    leaders: &[u32],
-) {
-    // Two members may reference different candidates of one class: those
-    // were folded together, so an edge names the class's leader.
-    let edge = |obj: usize, r: &Reloc| match edge_target(ctx, cand_index, obj, r) {
-        (Edge::Candidate(c), addend) => (Edge::Candidate(leaders[c] as usize), addend),
-        e => e,
-    };
-    let equal = |a: usize, b: usize| -> bool {
+fn verify_leaders<E: Target>(ctx: &Context<E>, candidates: &[InputSectionId]) {
+    for &a in candidates {
+        let b = ctx.isecs[a].icf_leader();
+        if a == b {
+            continue;
+        }
         let (x, y) = (&ctx.isecs[a], &ctx.isecs[b]);
         let (xr, yr) = (x.rels(&ctx.objs[x.file as usize]), y.rels(&ctx.objs[y.file as usize]));
-        x.contents() == y.contents()
-            && xr.len() == yr.len()
-            && xr.iter().zip(yr).all(|(r, s)| {
-                r.offset == s.offset
-                    && r.ty == s.ty
-                    && r.size == s.size
-                    && r.is_pcrel == s.is_pcrel
-                    && edge(x.file as usize, r) == edge(y.file as usize, s)
-            })
-    };
-    for (i, &l) in leaders.iter().enumerate() {
-        debug_assert!(equal(candidates[i], candidates[l as usize]));
+        debug_assert_eq!(x.contents(), y.contents());
+        debug_assert_eq!(xr.len(), yr.len());
+        debug_assert!(xr.iter().zip(yr).all(|(r, s)| {
+            r.offset == s.offset
+                && r.ty == s.ty
+                && r.size == s.size
+                && r.is_pcrel == s.is_pcrel
+                && r.is_subtracted == s.is_subtracted
+                && edge_target(ctx, x.file as usize, r) == edge_target(ctx, y.file as usize, s)
+        }));
     }
+}
+
+fn gather_sections<E: Target>(ctx: &Context<E>) -> Vec<InputSectionId> {
+    let _t = ctx.timer("gather_sections");
+    let insignificant = insignificant_sections(ctx);
+    let kept = kept_sections(ctx);
+    let candidates: Vec<_> = (0..ctx.isecs.len())
+        .into_par_iter()
+        .filter(|&i| is_eligible(ctx, &insignificant, &kept, i))
+        .map(|i| i as InputSectionId)
+        .collect();
+    candidates.par_iter().enumerate().for_each(|(i, &id)| {
+        debug_assert_eq!(ctx.isecs[id].offset(), 0);
+        ctx.isecs[id].set_icf_index(i as u32);
+    });
+    candidates
 }
 
 pub fn icf_sections<E: Target>(ctx: &mut Context<E>) {
-    let _t_all = ctx.timer("icf");
-    let mut t = ctx.timer("icf-prep");
-    let insignificant = insignificant_sections(ctx);
-    let kept = kept_sections(ctx);
-    let candidates: Vec<usize> = (0..ctx.isecs.len())
-        .into_par_iter()
-        .filter(|&i| is_eligible(ctx, &insignificant, &kept, i))
-        .collect();
-    if candidates.len() < 2 {
-        return;
-    }
-    let mut cand_index = vec![usize::MAX; ctx.isecs.len()];
-    for (i, &id) in candidates.iter().enumerate() {
-        cand_index[id] = i;
-    }
-    let functions = ctx.args.verbose_deduplicate.then(|| {
-        let functions = ctx.isecs.iter().filter(|isec| is_text_function(ctx, isec));
-        functions.fold((0, 0), |(n, size), isec| (n + 1, size + isec.size as u64))
-    });
-    t.stop();
-
-    let mut t = ctx.timer("icf-rounds");
-    // We use digests only for equality. Input order determines each
-    // class's leader, so the choice of key doesn't affect the output.
-    let mut key = [0u8; 16];
-    getrandom::fill(&mut key).unwrap_or_else(|err| fatal!("cannot get random bytes: {err}"));
-    let (mut digests, edges) = compute_digests(ctx, &key, &cand_index, &candidates);
-
-    // Classes can only split. Stop if each function already has a
-    // unique digest, or no function refers to another candidate.
-    let mut map = DigestMap::new(candidates.len());
-    let mut num_classes = count_num_classes(&digests, &mut map);
-    if num_classes == candidates.len() {
-        return;
-    }
-    if edges.iter().any(|block| !block.values.is_empty()) {
-        // Counting the classes costs about as much as a propagation,
-        // so propagate three times per count (mold's ratio).
-        let mut scratch = vec![Digest::default(); digests.len()];
-        loop {
-            propagate(&key, &mut digests, &mut scratch, &edges);
-            propagate(&key, &mut digests, &mut scratch, &edges);
-            propagate(&key, &mut digests, &mut scratch, &edges);
-            let n = count_num_classes(&digests, &mut map);
-            if n == candidates.len() {
-                return;
-            }
-            if n == num_classes {
-                break;
-            }
-            num_classes = n;
-        }
-    }
-    t.stop();
-
-    let _t = ctx.timer("icf-fold");
-
-    // The final counting round elected a leader for every digest; look
-    // each candidate's leader up. The converged 128-bit digests are the
-    // equivalence classes, folded directly, as mold does.
-    let leaders: Vec<u32> = digests.par_iter().map(|&digest| map.find(digest)).collect();
+    let _t = ctx.timer("icf");
+    let candidates = gather_sections(ctx);
+    icf::find_leaders(ctx, &ctx.timers, &candidates);
 
     #[cfg(debug_assertions)]
-    verify_leaders(ctx, &cand_index, &candidates, &leaders);
-    if let Some(total) = functions {
-        report_folds(ctx, &candidates, &leaders, total);
+    verify_leaders(ctx, &candidates);
+    if ctx.args.verbose_deduplicate {
+        report_folds(ctx, &candidates);
     }
 
-    // Fold members onto leaders and give each leader the strongest
-    // alignment among its members (mold's update_alignment): the leader
-    // is laid out for every folded reference.
-    for (i, &l) in leaders.iter().enumerate() {
-        let l = l as usize;
-        if l != i {
-            let member = candidates[i];
-            let leader = candidates[l];
-            ctx.isecs[member].replacement = leader as u32;
-            let a = ctx.isecs[member].p2align;
-            ctx.isecs[leader].p2align = ctx.isecs[leader].p2align.max(a);
-            ctx.isecs[member].set_icf_removed();
+    let _t = ctx.timer("sweep");
+    for id in candidates {
+        let leader = ctx.isecs[id].icf_leader();
+        ctx.isecs[id].set_offset(0);
+        if id != leader {
+            ctx.isecs[id].replacement = leader;
+            let align = ctx.isecs[id].p2align;
+            ctx.isecs[leader].p2align = ctx.isecs[leader].p2align.max(align);
+            ctx.isecs[id].set_icf_removed();
         }
     }
 }
