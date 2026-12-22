@@ -202,16 +202,16 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
     }
 }
 
-/// Build a complete PDB. For module i, read_symbols(i) returns its live
+/// Plan a complete PDB. For module i, read_symbols(i) returns its live
 /// .debug$S sections in object order with CodeView relocations applied.
 /// These copies can total many GiB on a large C++ link. Delaying each
 /// copy until its consumer runs bounds their lifetime to a single module.
-pub fn build(
+pub fn build<'a>(
     path: &Path,
-    pdb: Input<'_>,
+    pdb: Input<'a>,
     read_symbols: impl Fn(usize) -> Vec<Vec<u8>> + Sync,
     timer: &Timer,
-) -> Result<Output, String> {
+) -> Result<Output<'a>, String> {
     if !pdb.section_headers.len().is_multiple_of(size_of::<SectionHeader>()) {
         return Err("invalid section table in PDB".into());
     }
@@ -278,65 +278,97 @@ pub fn build(
     streams[DBI] = dbi?;
     let (gsi, records) = gsi?;
     streams[GLOBALS as usize] = gsi;
-    streams[SYMBOLS as usize] = records;
 
     let _t = timer.child("pdb_names");
     names::add_streams(&mut streams, &mut data, pdb.natvis)?;
 
-    for (out, module) in
-        streams[MODULES as usize..count].iter_mut().zip(data.into_iter().filter(dbi::has_stream))
+    let mut lengths: Vec<_> = streams.iter().map(Vec::len).collect();
+    lengths[SYMBOLS as usize] = records.size();
+    for (len, module) in
+        lengths[MODULES as usize..count].iter_mut().zip(data.iter().filter(|m| dbi::has_stream(m)))
     {
-        *out = module.stream;
+        *len = module.stream.len();
     }
-    let layout = msf::plan(&streams, pdb.page_size)?;
-    Ok(Output { path: path.to_owned(), layout, streams })
+    let layout = msf::layout(&lengths, pdb.page_size)?;
+    Ok(Output { layout, streams, records, modules: data })
 }
 
-/// The PE header needs the PDB's GUID before its checksum can be
-/// computed. Keep the streams in memory until the PE file is closed,
-/// as only one temporary OutputFile can be active at a time.
-pub struct Output {
-    path: PathBuf,
+/// Small streams are already serialized. The public and global symbol
+/// records share one large stream whose offsets have been assigned but
+/// whose contents still reference the input names and module records.
+pub struct Output<'a> {
     layout: msf::Layout,
     streams: Vec<Vec<u8>>,
+    records: gsi::Records<'a>,
+    modules: Vec<symbols::ModuleData>,
 }
 
-impl Output {
-    /// A debugger uses the GUID and age to decide whether it can reuse a
-    /// cached PDB. The image alone does not identify a PDB. Changing just
-    /// the line numbers, the compiler PDB or a NatVis file can leave the
-    /// code and data unchanged. Use the finished streams so we include
-    /// exactly the debug data we will write, even for external inputs.
-    pub fn set_guid(&mut self, image: &[u8]) -> [u8; 16] {
-        // The page size, stream lengths and contents determine the entire
-        // MSF file, including the directory and padding. Hash fixed-size
-        // chunks in parallel like the ELF build ID, combining them in file
-        // order so the result is independent of the number of threads.
-        let mut hash = blake3::Hasher::new();
-        hash.update(&(self.layout.page_size as u32).to_le_bytes());
-        hash.update(&(self.streams.len() as u32).to_le_bytes());
-        let mut chunks = Vec::new();
-        for data in std::iter::once(image).chain(self.streams.iter().map(Vec::as_slice)) {
-            hash.update(&(data.len() as u64).to_le_bytes());
-            chunks.extend(data.chunks(4 << 20));
-        }
-        // The large streams come first, followed by thousands of small
-        // modules. Let other workers steal individual 4 MiB chunks, or
-        // one task can end up hashing most of the bytes.
-        let hashes: Vec<_> = chunks
-            .into_par_iter()
-            .with_max_len(1)
-            .map(|data| *blake3::hash(data).as_bytes())
-            .collect();
-        hash.update(hashes.as_flattened());
-        let guid = hash.finalize().as_bytes()[..16].try_into().unwrap();
-        names::set_guid(&mut self.streams[INFO], &guid);
-        guid
+impl Output<'_> {
+    pub fn file_size(&self) -> u64 {
+        self.layout.file_size()
     }
 
-    pub fn write(self, timer: &Timer) {
-        msf::write(&self.path, self.streams, self.layout, timer);
+    pub fn write(self, out: &mut [u8], image: &[u8], timer: &Timer) -> Result<[u8; 16], String> {
+        let Self { layout, mut streams, records, modules } = self;
+        let mut buffers = layout.streams(out);
+
+        let t = timer.child("write_symbols");
+        records.write(&modules, buffers[SYMBOLS as usize]);
+        drop(t);
+
+        let t = timer.child("copy_streams");
+        for (dst, module) in
+            streams[MODULES as usize..].iter_mut().zip(modules.into_iter().filter(dbi::has_stream))
+        {
+            *dst = module.stream;
+        }
+        buffers.par_iter_mut().zip_eq(streams).for_each(|(dst, src)| {
+            if src.len() >= 4 << 20 {
+                dst.par_chunks_mut(256 << 10)
+                    .zip_eq(src.par_chunks(256 << 10))
+                    .for_each(|(out, bytes)| out.copy_from_slice(bytes));
+            } else if !src.is_empty() {
+                dst.copy_from_slice(&src);
+            }
+        });
+        drop(t);
+
+        let t = timer.child("pdb_guid");
+        let guid = set_guid(image, &mut buffers, layout.page_size);
+        drop(t);
+        let _t = timer.child("finish_msf");
+        layout.finish(out);
+        Ok(guid)
     }
+}
+
+/// A debugger uses the GUID and age to decide whether it can reuse a
+/// cached PDB. The image alone does not identify a PDB. Changing just
+/// the line numbers, the compiler PDB or a NatVis file can leave the
+/// code and data unchanged. Use the finished streams so we include
+/// exactly the debug data we will write, even for external inputs.
+fn set_guid(image: &[u8], streams: &mut [&mut [u8]], page_size: usize) -> [u8; 16] {
+    // The page size, stream lengths and contents determine the entire
+    // MSF file, including the directory and padding. Hash fixed-size
+    // chunks in parallel like the ELF build ID, combining them in file
+    // order so the result is independent of the number of threads.
+    let mut hash = blake3::Hasher::new();
+    hash.update(&(page_size as u32).to_le_bytes());
+    hash.update(&(streams.len() as u32).to_le_bytes());
+    let mut chunks = Vec::new();
+    for data in std::iter::once(image).chain(streams.iter().map(|v| &**v)) {
+        hash.update(&(data.len() as u64).to_le_bytes());
+        chunks.extend(data.chunks(4 << 20));
+    }
+    // The large streams come first, followed by thousands of small
+    // modules. Let other workers steal individual 4 MiB chunks, or
+    // one task can end up hashing most of the bytes.
+    let hashes: Vec<_> =
+        chunks.into_par_iter().with_max_len(1).map(|data| *blake3::hash(data).as_bytes()).collect();
+    hash.update(hashes.as_flattened());
+    let guid = hash.finalize().as_bytes()[..16].try_into().unwrap();
+    names::set_guid(streams[INFO], &guid);
+    guid
 }
 
 #[cfg(test)]
@@ -390,15 +422,18 @@ mod tests {
             ],
         };
         let timer = mold_common::perf::Timers::disabled().start("prepare_pdb");
-        let mut output = build(Path::new("test.pdb"), pdb, |_| vec![], &timer).unwrap();
-        let guid = output.set_guid(b"image");
-        let streams = output.streams;
+        let output = build(Path::new("test.pdb"), pdb, |_| vec![], &timer).unwrap();
+        let mut bytes = vec![0; output.file_size() as usize];
+        let guid = output.write(&mut bytes, b"image", &timer).unwrap();
+        let stream = |n| msf::read_stream(&bytes, n).unwrap();
         // Only the synthetic linker module has its own symbol stream.
-        assert_eq!(streams.len(), MODULES as usize + 1);
-        assert_eq!(&streams[INFO][4..8], &guid[..4]);
-        assert_eq!(&streams[INFO][12..28], &guid);
-        assert_eq!(streams[SECTIONS as usize], header.as_bytes());
-        let dbi = &streams[3];
+        assert!(!stream(MODULES.into()).is_empty());
+        assert!(msf::read_stream(&bytes, u32::from(MODULES) + 1).is_err());
+        let info = stream(INFO as u32);
+        assert_eq!(&info[4..8], &guid[..4]);
+        assert_eq!(&info[12..28], &guid);
+        assert_eq!(stream(SECTIONS.into()), header.as_bytes());
+        let dbi = stream(DBI as u32);
         let start = 64 + read_ul32(&dbi[24..]) as usize;
         assert_eq!(read_ul32(&dbi[28..]), 4 + 2 * 28);
         for (i, (offset, size, module)) in [(0, 16, 2), (16, 32, 0)].into_iter().enumerate() {

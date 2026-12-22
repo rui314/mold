@@ -422,11 +422,13 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &Image) {
     image.write_sections(ctx, bytes);
     image.write_headers(ctx, bytes);
     error::checkpoint();
-    let pdb = debug::prepare_pdb(ctx, &image.layout, bytes);
+    drop(t_copy);
+
+    let pdb = debug::write_pdb(ctx, &image.layout, bytes);
     if ctx.args.checksum {
+        let _t = ctx.timer("checksum");
         headers::write_checksum(bytes);
     }
-    drop(t_copy);
 
     let t_close = ctx.timer("close_file");
     file.close();
@@ -434,8 +436,8 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &Image) {
 
     write_import_library(&ctx.args, &image.exports);
     if let Some(pdb) = pdb {
-        let t = ctx.timer("write_pdb");
-        pdb.write(&t);
+        let _t = ctx.timer("close_pdb");
+        pdb.close();
     }
     write_map(ctx, &image.layout).unwrap_or_else(|e| fatal!("cannot write map file: {e}"));
 }

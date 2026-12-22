@@ -2,6 +2,7 @@
 //! Type 20 carries the extended DLL characteristics (/cetcompat).
 use mold_common::bytes::write_cstr;
 use mold_common::endian::write_ul32;
+use mold_common::output_file::OutputFile;
 use rayon::prelude::*;
 
 use crate::arch::Target;
@@ -97,11 +98,11 @@ fn module(id: FileId, file: &InputFile) -> Option<(Module<'static>, Vec<SectionI
     Some((module, symbols))
 }
 
-pub fn prepare_pdb<E: Target>(
+pub fn write_pdb<E: Target>(
     ctx: &Context<E>,
     layout: &Layout,
     image: &mut [u8],
-) -> Option<pdb::Output> {
+) -> Option<OutputFile> {
     let path = ctx.args.pdb.as_deref()?;
     let timer = ctx.timer("prepare_pdb");
     let inputs = timer.child("pdb_inputs");
@@ -155,17 +156,23 @@ pub fn prepare_pdb<E: Target>(
         publics,
         modules,
     };
-    let mut output = pdb::build(path, input, read_symbols, &timer)
+    let pdb = pdb::build(path, input, read_symbols, &timer)
         .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
+    drop(timer);
 
-    // Hash both files with zero GUIDs, then fill the same GUID into the
-    // PDB info stream and the PE CodeView record before the PE checksum.
-    let _t = timer.child("pdb_guid");
+    let timer = ctx.timer("write_pdb");
+    let t = timer.child("open_file");
+    let mut output = OutputFile::open(path, pdb.file_size(), 0o666, false, true);
+    drop(t);
+    // Both mappings remain open while hashing the PE and logical PDB
+    // streams. Install their shared GUID before computing the PE checksum.
     let offset = layout.location(ChunkId::Debug).file_offset
         + directory_size(&ctx.args)
         + 4 * u32::from(ctx.args.cet_compat)
         + 4;
-    let guid = output.set_guid(image);
+    let guid = pdb
+        .write(output.buf(), image, &timer)
+        .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
     image[offset as usize..][..16].copy_from_slice(&guid);
     Some(output)
 }

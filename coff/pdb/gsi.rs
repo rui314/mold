@@ -168,10 +168,20 @@ pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Vec<u8>, Publics<'_>
     Ok((psi, Publics { symbols: syms, batches, size: total }))
 }
 
-pub(super) fn globals(
+// The shared symbol stream starts with the public records. Offsets for
+// the remaining records are relative to the end of that prefix. Keep
+// just the layout so the modules can still have their strings fixed up.
+pub(super) struct Records<'a> {
+    publics: Publics<'a>,
+    offsets: Vec<u64>,
+    keep: Vec<Vec<bool>>,
+    size: u32,
+}
+
+pub(super) fn globals<'a>(
     modules: &[ModuleData],
-    publics: Publics<'_>,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
+    publics: Publics<'a>,
+) -> Result<(Vec<u8>, Records<'a>), String> {
     // Assign offsets in input order. Remember which UDTs and constants
     // survived deduplication so each module can write independently.
     let mut entries = Vec::new();
@@ -200,12 +210,22 @@ pub(super) fn globals(
     }
     drop(seen);
 
-    let mut records = vec![0; size as usize];
-    let write = || {
-        let (pubs, rest) = records.split_at_mut(publics.size as usize);
+    Ok((hash_table(entries), Records { publics, offsets, keep, size }))
+}
+
+impl Records<'_> {
+    pub(super) fn size(&self) -> usize {
+        self.size as usize
+    }
+
+    /// Write the records into a zero-filled stream in module order.
+    pub(super) fn write(self, modules: &[ModuleData], dst: &mut [u8]) {
+        debug_assert_eq!(dst.len(), self.size());
+        debug_assert_eq!(modules.len(), self.keep.len());
+        let (pubs, rest) = dst.split_at_mut(self.publics.size as usize);
         let write_globals = || {
-            let blocks = split_at_offsets(rest, &offsets);
-            modules.par_iter().zip(keep).zip(blocks).for_each(|((module, flags), mut dst)| {
+            let blocks = split_at_offsets(rest, &self.offsets);
+            modules.par_iter().zip(self.keep).zip(blocks).for_each(|((module, flags), mut dst)| {
                 for ((name, record), live) in module.globals().zip(flags) {
                     if live {
                         let (out, tail) = dst.split_at_mut(record.size(name));
@@ -216,10 +236,8 @@ pub(super) fn globals(
                 debug_assert!(dst.is_empty());
             });
         };
-        rayon::join(|| publics.write(pubs), write_globals);
-    };
-    let (hash, _) = rayon::join(|| hash_table(entries), write);
-    Ok((hash, records))
+        rayon::join(|| self.publics.write(pubs), write_globals);
+    }
 }
 
 #[cfg(test)]
@@ -247,7 +265,7 @@ mod tests {
         ];
         let (psi, pubs) = publics(syms).unwrap();
         let (_, records) = globals(&[], pubs).unwrap();
-        assert_eq!(records.len(), 48);
+        assert_eq!(records.size(), 48);
         let indices = &psi[28 + read_ul32(&psi) as usize..];
         assert_eq!(
             indices.as_chunks::<4>().0.iter().map(|s| read_ul32(s)).collect::<Vec<_>>(),
@@ -264,7 +282,9 @@ mod tests {
             .collect();
         syms.push(Public { name: &long, section: 2, offset: 3, function: false });
         let (_, pubs) = publics(syms).unwrap();
-        let (_, records) = globals(&[], pubs).unwrap();
+        let (_, plan) = globals(&[], pubs).unwrap();
+        let mut records = vec![0; plan.size()];
+        plan.write(&[], &mut records);
         let (first, last) = records.split_at(20 * 1024);
         for (i, record) in first.as_chunks::<20>().0.iter().enumerate() {
             assert_eq!(read_ul32(&record[8..]), i as u32);

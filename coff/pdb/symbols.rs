@@ -600,7 +600,9 @@ mod tests {
         let (_, publics) = gsi::publics(vec![public]).unwrap();
         let other = merge(&input, 9, &TypeMap::default(), None).unwrap();
         let modules = [data, ModuleData::default(), other];
-        let (hash, records) = gsi::globals(&modules, publics).unwrap();
+        let (hash, plan) = gsi::globals(&modules, publics).unwrap();
+        let mut records = vec![0; plan.size()];
+        plan.write(&modules, &mut records);
         assert_eq!(records.len(), 128);
         assert_eq!(&records[16..64], &syms[..48]);
         assert_eq!(&records[80..112], &syms[..32]);

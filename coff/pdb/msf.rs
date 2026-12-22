@@ -14,12 +14,7 @@
 //! can be much larger. A PDB with 4096-byte pages can grow to almost 4 GiB,
 //! and doubling the page size doubles that limit, up to 32 GiB.
 
-use std::path::Path;
-
 use mold_common::endian::{read_ul32, write_ul32};
-use mold_common::output_file::OutputFile;
-use mold_common::perf::Timer;
-use rayon::prelude::*;
 
 use super::WriteBytes;
 
@@ -161,36 +156,6 @@ impl Layout {
     }
 }
 
-// Existing callers supply fully materialized streams. Direct writers
-// can instead call layout() with their planned sizes.
-pub(super) fn plan(streams: &[Vec<u8>], requested: Option<u32>) -> Result<Layout, String> {
-    let lengths: Vec<_> = streams.iter().map(Vec::len).collect();
-    layout(&lengths, requested)
-}
-
-pub(super) fn write(path: &Path, streams: Vec<Vec<u8>>, layout: Layout, timer: &Timer) {
-    let t = timer.child("open_file");
-    let mut output = OutputFile::open(path, layout.file_size(), 0o666, false, true);
-    drop(t);
-
-    let t = timer.child("copy_streams");
-    let out = output.buf();
-    layout.streams(out).into_par_iter().zip_eq(streams).for_each(|(dst, src)| {
-        if src.len() < 4 << 20 {
-            dst.copy_from_slice(&src);
-        } else {
-            dst.par_chunks_mut(256 << 10)
-                .zip_eq(src.par_chunks(256 << 10))
-                .for_each(|(out, bytes)| out.copy_from_slice(bytes));
-        }
-    });
-    layout.finish(out);
-    drop(t);
-
-    let _t = timer.child("close_file");
-    output.close();
-}
-
 /// Extracts a stream from an external type server PDB. Unlike our own
 /// output, its stream and directory pages need not be in file order.
 pub(super) fn read_stream(data: &[u8], index: u32) -> Result<Vec<u8>, String> {
@@ -255,7 +220,8 @@ mod tests {
     use super::*;
 
     fn encode(streams: &[Vec<u8>], page_size: usize) -> Vec<u8> {
-        let layout = plan(streams, Some(page_size as u32)).unwrap();
+        let lengths = streams.iter().map(Vec::len).collect::<Vec<_>>();
+        let layout = layout(&lengths, Some(page_size as u32)).unwrap();
         let mut bytes = vec![0; layout.file_size() as usize];
         for (dst, src) in layout.streams(&mut bytes).into_iter().zip(streams) {
             dst.copy_from_slice(src);
