@@ -329,15 +329,14 @@ impl SymbolTable {
         self.shards[hash as usize % SHARDS].intern(hash, name, |s| leak_bytes(s.to_vec()))
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (SymbolId, &Symbol)> {
-        self.shards.iter().enumerate().flat_map(|(s, shard)| {
-            shard
-                .symbols
-                .iter()
-                .enumerate()
-                .filter(|(_, sym)| sym.weak_target().is_none())
-                .map(move |(i, sym)| (SymbolId::new(s, i), sym))
-        })
+    // Both the PDB and the map file sort the public symbols after
+    // collection. Visit the shards in parallel and skip the private
+    // entries that represent weak references to a public name.
+    pub fn par_iter(&self) -> impl ParallelIterator<Item = &Symbol> {
+        self.shards
+            .par_iter()
+            .flat_map_iter(|shard| shard.symbols.iter())
+            .filter(|sym| sym.weak_target().is_none())
     }
 
     // Report each new import pointer once, including names that came

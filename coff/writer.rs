@@ -383,8 +383,8 @@ fn write_map<E: Target>(ctx: &Context<E>, layout: &Layout) -> std::io::Result<()
     )?;
     let mut syms: Vec<_> = ctx
         .symbols
-        .iter()
-        .filter_map(|(_, s)| {
+        .par_iter()
+        .filter_map(|s| {
             let addr = s.addr?;
             let def = s.owner()?;
             (addr.section != 0).then_some((addr.rva, s.name, def.file, addr))

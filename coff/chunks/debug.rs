@@ -112,8 +112,8 @@ pub fn prepare_pdb<E: Target>(
     }
     let publics = ctx
         .symbols
-        .iter()
-        .filter_map(|(_, sym)| {
+        .par_iter()
+        .filter_map(|sym| {
             let addr = sym.addr?;
             if !addr.has_section() {
                 return None;
