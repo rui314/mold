@@ -14,9 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 use hashbrown::HashMap;
-use rayon::prelude::*;
 
-use mold_common::archive_file::members;
+use mold_common::archive_file::Member;
 use mold_common::bytes::os_str;
 use mold_common::error::strerror;
 use mold_common::fatal;
@@ -164,36 +163,20 @@ impl MappedFile {
         path.into()
     }
 
-    /// A regular archive already contains its members. A thin archive
-    /// can name thousands of external files. Open them in parallel,
-    /// keeping the archive's order for diagnostics and symbol resolution.
-    pub fn members(&'static self) -> impl Iterator<Item = (&'static [u8], &'static Self)> {
-        let entries = members(&self.name, self.data());
+    /// Open a thin member in the task that parses it. Defer errors to
+    /// the reader so it reports the first missing member in input order.
+    pub fn open_member(&'static self, entry: Member) -> Result<&'static Self, String> {
+        let name = self.member_name(entry.name);
         let parent = Some(self);
-        if !self.data.starts_with(b"!<thin>\n") {
-            return rayon::iter::Either::Left(entries.map(move |entry| {
-                let name = self.member_name(entry.name);
-                let mf =
-                    Self { name, data: entry.data, parent, thin_member: None, mtime: entry.date };
-                (entry.name, leak(mf))
-            }));
-        }
-
-        let names: Vec<_> = entries.map(|e| e.name).collect();
-        let files: Vec<_> = names
-            .into_par_iter()
-            .map(|name| {
-                let path = self.name.with_file_name(os_str(name));
-                let file = Self::try_open(&path)
-                    .map_err(|e| format!("cannot open {}: {}", path.display(), strerror(&e)));
-                (name, file)
-            })
-            .collect();
-        rayon::iter::Either::Right(files.into_iter().map(move |(entry, file)| {
-            let file = file.unwrap_or_else(|msg| fatal!("{msg}"));
-            let name = self.member_name(entry);
-            (entry, leak(Self { name, parent, thin_member: Some(file), ..*file }))
-        }))
+        let member = if self.data.starts_with(b"!<thin>\n") {
+            let path = self.name.with_file_name(os_str(entry.name));
+            let file = Self::try_open(&path)
+                .map_err(|e| format!("cannot open {}: {}", path.display(), strerror(&e)))?;
+            Self { name, parent, thin_member: Some(file), ..*file }
+        } else {
+            Self { name, data: entry.data, parent, thin_member: None, mtime: entry.date }
+        };
+        Ok(leak(member))
     }
 
     /// A file the linker made in memory, under the name of the input it

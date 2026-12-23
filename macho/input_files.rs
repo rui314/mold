@@ -1546,16 +1546,14 @@ impl KeptFdes {
     }
 }
 
-/// Parses one object file without touching any linker state.
-/// `relocatable` is set for a -r link.
+/// Parses one object without touching linker state. The reader assigns
+/// priorities in input order after the workers have joined.
 pub fn stage_object<E: Target>(
     mf: &'static MappedFile,
-    alive: bool,
-    hidden: bool,
-    priority: u32,
-    relocatable: bool,
-    kept_fdes: KeptFdes,
+    args: &crate::cmdline::Args,
 ) -> StagedObject {
+    let relocatable = args.relocatable;
+    let kept_fdes = KeptFdes::of(args);
     let data = mf.data();
     let hdr = MachHeader::parse(data);
 
@@ -1593,9 +1591,9 @@ pub fn stage_object<E: Target>(
 
     let mut obj = StagedObject {
         mf,
-        alive,
-        hidden,
-        priority,
+        alive: true,
+        hidden: false,
+        priority: 0,
         sect_hdrs,
         linker_options: cmds.linker_options,
         platform_versions: cmds.platform_versions,
@@ -1966,7 +1964,7 @@ impl StagedObject {
     /// archive members the link doesn't use included: it drops each
     /// __LD section it doesn't know, and aligns the constants of a
     /// __DATA,__cfstring to a pointer whatever the section says.
-    /// Staging runs in parallel, so reader::load_pending asks each
+    /// Staging runs in parallel, so reader::load_objects asks each
     /// object for the diagnostics after it, in input order.
     pub fn warn_about_sections(&self) {
         for (i, hdr) in self.sect_hdrs.iter().enumerate() {
@@ -2970,15 +2968,8 @@ fn parse_cie_augmentation(data: &[u8], file_name: &Path) -> (u8, Option<u8>, Opt
 /// nobody references by symbol (iTerm2's libiTerm2SharedARC.a members
 /// exported from the app's debug dylib) is only linked by this rule.
 /// An __objc_imageinfo alone does not qualify.
-pub fn has_objc_sections(mf: &MappedFile) -> bool {
-    let data = mf.data();
-    if data.len() < size_of::<MachHeader>() {
-        return false;
-    }
-    if MachHeader::parse(data).magic.get() != MH_MAGIC_64 {
-        return false;
-    }
-    section_headers(data).any(|sect| {
+pub fn has_objc_sections(sections: &[MachSection]) -> bool {
+    sections.iter().any(|sect| {
         matches!(
             sect.sectname(),
             b"__objc_classlist" | b"__objc_catlist" | b"__objc_nlclslist" | b"__objc_nlcatlist"

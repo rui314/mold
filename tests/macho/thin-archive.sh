@@ -50,10 +50,13 @@ mv $t/extra.o $t/away.o
 not $CC --ld-path=$mold -o $t/exe $t/main.o $t/lib.a 2> $t/log
 grep -q "cannot open .*/$t/extra.o" $t/log
 
-# Report the first missing member in archive order.
+# Report missing members in command line and archive order.
 mv $t/obj/answer.o $t/away2.o
-not $CC --ld-path=$mold -o $t/exe $t/main.o $t/lib.a 2> $t/log
+cp $t/lib.a $t/obj/second.a
+not $CC --ld-path=$mold -o $t/exe $t/main.o $t/lib.a $t/obj/second.a 2> $t/log
 grep -Fq "cannot open $t/obj/answer.o" $t/log
+not $CC --ld-path=$mold -o $t/exe $t/main.o $t/obj/second.a $t/lib.a 2> $t/log
+grep -Fq "cannot open $t/obj/obj/answer.o" $t/log
 
 # Both external members must be available when replaying the archive.
 tar -C $t -xf $t/forced.repro.tar
