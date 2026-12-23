@@ -21,10 +21,10 @@ Test-ExitCode 42
 $image = [IO.File]::ReadAllBytes('test.exe')
 $pe = [BitConverter]::ToInt32($image, 0x3c)
 if ([BitConverter]::ToUInt32($image, $pe + 8) -ne 0) { throw 'unexpected PE timestamp' }
-$exe = (Get-FileHash test.exe).Hash
-$pdb = (Get-FileHash test.pdb).Hash
-Remove-Item test.exe, test.pdb
+Move-Item test.exe first.exe
+Move-Item test.pdb first.pdb
+
 New-TestExe main.obj a.lib /threads:4 /debug
 Test-ExitCode 42
-if ($exe -ne (Get-FileHash test.exe).Hash) { throw 'nondeterministic EXE' }
-if ($pdb -ne (Get-FileHash test.pdb).Hash) { throw 'nondeterministic PDB' }
+Invoke-TestTool fc.exe /b first.exe test.exe
+Invoke-TestTool fc.exe /b first.pdb test.pdb

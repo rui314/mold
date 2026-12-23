@@ -24,7 +24,9 @@ function New-DebugImage([string] $Label, [string] $SourceRoot, [int] $Threads) {
 }
 
 $first = New-DebugImage 'visual-one' 'C:\src' 1
-$pdb = (Get-FileHash test.pdb).Hash
+Move-Item test.exe first.exe
+Move-Item test.pdb first.pdb
+
 $second = New-DebugImage 'visual-two' 'C:\src' 1
 if ($first -eq $second) { throw 'NatVis changes must change the PDB GUID' }
 $third = New-DebugImage 'visual-one' 'D:\src' 1
@@ -35,8 +37,7 @@ if ($first -eq $third) { throw 'source path changes must change the PDB GUID' }
 $obj = [IO.File]::ReadAllBytes('point.obj')
 $obj[4] = $obj[4] -bxor 1
 [IO.File]::WriteAllBytes('point.obj', $obj)
-$last = New-DebugImage 'visual-one' 'C:\src' 4
-if ($first -ne $last -or $pdb -ne (Get-FileHash test.pdb).Hash) {
-    throw 'PDB changed despite identical debug information'
-}
+New-DebugImage 'visual-one' 'C:\src' 4 | Out-Null
+Invoke-TestTool fc.exe /b first.exe test.exe
+Invoke-TestTool fc.exe /b first.pdb test.pdb
 Test-ExitCode 42

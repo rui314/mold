@@ -9,7 +9,7 @@ New-Item -ItemType Directory 'source files', 'build dir' | Out-Null
 $env:LINK = '/subsystem:console /map:"build dir\test.map"'
 $env:_LINK_ = '/out:"build dir\my app.exe"'
 Invoke-Mold '@outer.rsp'
-$hash = (Get-FileHash 'build dir\my app.exe').Hash
+Move-Item 'build dir\my app.exe' first.exe
 Invoke-TestTool tar.exe -xf 'build dir\my app.exe.repro.tar'
 Remove-Item 'source files', 'build dir', outer.rsp -Recurse -Force
 
@@ -20,6 +20,6 @@ Set-Location 'my app.exe.repro'
 if ((Get-Content version.txt) -notmatch '^mold ') { throw 'missing linker version' }
 Invoke-Mold '@response.txt'
 Test-ExitCode 42 '.\my app.exe'
-if ($hash -ne (Get-FileHash 'my app.exe').Hash) { throw 'different executable' }
+Invoke-TestTool fc.exe /b ..\first.exe 'my app.exe'
 if (!(Test-Path test.map)) { throw 'missing map' }
 if (Test-Path '*.repro.tar') { throw 'replay created another archive' }

@@ -17,9 +17,10 @@ Invoke-TestTool lib.exe /nologo /out:package\sample.lib main.obj sum.obj
 
 New-TestExe package\sample.lib /debug:full /wx
 Test-ExitCode 42
-$pdb = (Get-FileHash test.pdb).Hash
-Remove-Item test.exe, test.pdb
+Move-Item test.exe first.exe
+Move-Item test.pdb first.pdb
+
 Move-Item build\types.pdb package
 'incomplete' | Set-Content -Encoding ASCII build\types.pdb
 New-TestExe package\sample.lib /debug:full /wx
-if ((Get-FileHash test.pdb).Hash -ne $pdb) { throw 'failed to use the PDB next to the library' }
+Invoke-TestTool fc.exe /b first.pdb test.pdb

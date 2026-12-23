@@ -8,10 +8,10 @@ $flags = @('-C', 'linker-flavor=msvc', '-C', "linker=$env:mold", '-C', 'debuginf
 
 Invoke-TestTool rustc @flags main.rs -o test.exe
 Test-ExitCode 42
-$exe = (Get-FileHash test.exe).Hash
-$pdb = (Get-FileHash test.pdb).Hash
-Remove-Item test.exe, test.pdb
+Move-Item test.exe first.exe
+Move-Item test.pdb first.pdb
+
 Invoke-TestTool rustc @flags main.rs -o test.exe
 Test-ExitCode 42
-if ($pdb -ne (Get-FileHash test.pdb).Hash) { throw 'empty module changed PDB' }
-if ($exe -ne (Get-FileHash test.exe).Hash) { throw 'empty module changed EXE' }
+Invoke-TestTool fc.exe /b first.pdb test.pdb
+Invoke-TestTool fc.exe /b first.exe test.exe

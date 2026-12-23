@@ -8,9 +8,7 @@ Skip-IfToolMissing clang.exe
 'int add(int); int start(void) { return add(40); }' | Set-Content -Encoding ASCII main.c
 foreach ($mode in 'full', 'thin') {
     Invoke-TestTool clang.exe --driver-mode=cl /nologo /GS- /Zl /Z7 /O2 /c "/clang:-flto=$mode" main.c add.c
-    $expected = @{}
     foreach ($n in 1, 4, 2) {
-        if (Test-Path test.exe) { Remove-Item test.exe, test.pdb, test.map }
         $flags = @('/debug', '/map:test.map', "/threads:$n", "/opt:lldltojobs=$n")
         if ($mode -eq 'thin' -and $n -ne 1) { $flags += '/lldltocache:cache' }
         New-TestExe main.obj add.obj @flags
@@ -18,10 +16,12 @@ foreach ($mode in 'full', 'thin') {
         if ($mode -eq 'thin' -and $n -eq 4 -and !(Get-ChildItem -File cache/llvmcache-*)) {
             throw 'ThinLTO did not populate the cache'
         }
-        foreach ($file in 'test.exe', 'test.pdb', 'test.map') {
-            $hash = (Get-FileHash $file).Hash
-            if ($n -eq 1) { $expected[$file] = $hash }
-            if ($hash -ne $expected[$file]) { throw "$mode LTO changed $file with $n threads" }
+        New-Item -ItemType Directory "$mode-$n" | Out-Null
+        Move-Item test.exe, test.pdb, test.map "$mode-$n"
+        if ($n -ne 1) {
+            foreach ($file in 'test.exe', 'test.pdb', 'test.map') {
+                Invoke-TestTool fc.exe /b "$mode-1\$file" "$mode-$n\$file"
+            }
         }
     }
 }

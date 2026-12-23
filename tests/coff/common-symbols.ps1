@@ -36,10 +36,10 @@ int start(void) {
 
 New-TestExe a.obj b.obj main.obj /opt:ref /debug /threads:1
 Test-ExitCode 42
-$hash = (Get-FileHash test.exe, test.pdb).Hash -join ' '
-Remove-Item test.exe, test.pdb
+Move-Item test.exe first.exe
+Move-Item test.pdb first.pdb
+
 New-TestExe a.obj b.obj main.obj /opt:ref /debug /threads:8
 Test-ExitCode 42
-if (((Get-FileHash test.exe, test.pdb).Hash -join ' ') -ne $hash) {
-    throw 'common symbol layout changed with the number of workers'
-}
+Invoke-TestTool fc.exe /b first.exe test.exe
+Invoke-TestTool fc.exe /b first.pdb test.pdb
