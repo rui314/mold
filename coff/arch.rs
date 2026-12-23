@@ -32,9 +32,22 @@ pub trait Target: Copy + Send + Sync + 'static {
     const MACHINE: u16;
     const SECTION_RELOCATION: u16;
     const IMPORT_THUNK_SIZE: u32;
+    const DELAY_THUNK_SIZE: u32;
+    const DELAY_STUB_SIZE: u32;
+    const DELAY_UNWIND: &'static [u8];
+    const RUNTIME_FUNCTION_SIZE: usize;
     const PADDING: u8;
 
     fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32);
+
+    // On the first call, a function thunk jumps to its DLL's tail thunk,
+    // which jumps to the one shared stub that calls __delayLoadHelper2.
+    fn write_delay_thunk(buf: &mut [u8], rva: u32, slot: u32, tail: u32);
+    fn write_delay_tail(buf: &mut [u8], rva: u32, desc: u32, stub: u32);
+    fn write_delay_stub(buf: &mut [u8], rva: u32, helper: u32);
+    fn write_delay_pdata(buf: &mut [u8], start: u32, unwind: u32);
+    fn sort_pdata(buf: &mut [u8]);
+
     fn base_reloc(ty: u16) -> Option<u16>;
     fn relocate(
         ctx: &Context<Self>,

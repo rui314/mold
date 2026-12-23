@@ -99,15 +99,10 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
             (rsrc.hdr.virtual_address.get(), rsrc.hdr.virtual_size.get());
     }
 
-    // The x64 unwinder binary-searches the runtime function table.
     if ctx.pdata.size != 0 {
         let loc = ctx.pdata;
         let records = &mut image[loc.file_offset as usize..][..loc.size as usize];
-        let (entries, tail) = records.as_chunks_mut::<12>();
-        if !tail.is_empty() {
-            fatal!("invalid .pdata size: {}", loc.size);
-        }
-        entries.par_sort_by_key(|entry| read_ul32(entry));
+        E::sort_pdata(records);
         dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = (loc.addr.rva, loc.size);
     }
     // The runtime provides the TLS directory and the load configuration

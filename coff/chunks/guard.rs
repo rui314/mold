@@ -123,7 +123,7 @@ impl GuardTables {
         // resolver thunk. The IAT entries already contain symbol IDs.
         let [fids, iat, ..] = &mut entries;
         if !iat.is_empty() {
-            for (id, offset) in ctx.delay_imports.loaders() {
+            for (id, offset) in ctx.delay_imports.loaders::<E>() {
                 if iat.binary_search(&Entry::Import(id)).is_ok() {
                     fids.push(Entry::DelayThunk(offset));
                 }
@@ -498,7 +498,7 @@ mod tests {
         let mut ctx = fixture();
         let FileKind::Import(imp) = ctx.files[1].kind else { unreachable!() };
         let f = crate::chunks::imports::Import::test(&mut ctx.symbols, imp, false);
-        ctx.delay_imports = DelayImports::new(&[f], false);
+        ctx.delay_imports = DelayImports::new::<X86_64>(&[f], false);
         ctx.guard = GuardTables::collect(&ctx);
         assert_eq!(ctx.files[0].sections[1].alignment(), 16);
         assert_eq!(ctx.guard.size(), 24);

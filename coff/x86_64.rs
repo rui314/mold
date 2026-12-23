@@ -1,6 +1,8 @@
 //! AMD64 COFF relocations and import thunks.
 
 use mold_common::endian::*;
+use mold_common::fatal;
+use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
 use crate::coff::*;
@@ -13,12 +15,49 @@ impl Target for X86_64 {
     const MACHINE: u16 = IMAGE_FILE_MACHINE_AMD64;
     const SECTION_RELOCATION: u16 = IMAGE_REL_AMD64_SECTION;
     const IMPORT_THUNK_SIZE: u32 = 6;
+    const DELAY_THUNK_SIZE: u32 = 16;
+    const DELAY_STUB_SIZE: u32 = STUB.len() as u32;
+    // UNWIND_INFO version 1, prologue of seven bytes, UWOP_ALLOC_LARGE(168).
+    const DELAY_UNWIND: &'static [u8] = &[1, 7, 2, 0, 7, 1, 21, 0];
+    const RUNTIME_FUNCTION_SIZE: usize = 12;
     const PADDING: u8 = 0xcc;
 
     fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
         // jmp *disp32(%rip)
         buf[..2].copy_from_slice(&[0xff, 0x25]);
         write_ul32(&mut buf[2..], iat_rva.wrapping_sub(thunk_rva + 6));
+    }
+
+    fn write_delay_thunk(buf: &mut [u8], rva: u32, slot: u32, tail: u32) {
+        // The per-function thunk puts &IAT[i] in r11.
+        write_leaf(buf, rva, 0x1d, slot, tail);
+    }
+
+    fn write_delay_tail(buf: &mut [u8], rva: u32, desc: u32, stub: u32) {
+        // The per-DLL thunk puts the descriptor in r10.
+        write_leaf(buf, rva, 0x15, desc, stub);
+    }
+
+    fn write_delay_stub(buf: &mut [u8], rva: u32, helper: u32) {
+        buf[..STUB.len()].copy_from_slice(STUB);
+        buf[STUB.len()..].fill(Self::PADDING);
+        // The displacement in the call to __delayLoadHelper2 starts at byte 70.
+        rel32(buf, 70, rva, helper);
+    }
+
+    fn write_delay_pdata(buf: &mut [u8], start: u32, unwind: u32) {
+        write_ul32(buf, start);
+        write_ul32(&mut buf[4..], start + Self::DELAY_STUB_SIZE);
+        write_ul32(&mut buf[8..], unwind);
+    }
+
+    // The unwinder binary-searches RUNTIME_FUNCTION records by BeginAddress.
+    fn sort_pdata(buf: &mut [u8]) {
+        let (entries, tail) = buf.as_chunks_mut::<{ Self::RUNTIME_FUNCTION_SIZE }>();
+        if !tail.is_empty() {
+            fatal!("invalid .pdata size: {}", buf.len());
+        }
+        entries.par_sort_by_key(|entry| read_ul32(entry));
     }
 
     fn base_reloc(ty: u16) -> Option<u16> {
@@ -99,6 +138,59 @@ impl Target for X86_64 {
         Ok(())
     }
 }
+
+fn rel32(buf: &mut [u8], off: u32, rva: u32, target: u32) {
+    let disp = i64::from(target) - i64::from(rva + off + 4);
+    let disp = i32::try_from(disp).unwrap_or_else(|_| fatal!("delay-load thunk out of range"));
+    write_il32(&mut buf[off as usize..], disp);
+}
+
+// R10 and R11 are volatile on Windows x64 and carry no arguments.
+// Both resolver thunks use the same two instructions. The ModR/M
+// byte selects R10 (0x15) or R11 (0x1d) as the destination of LEA.
+fn write_leaf(buf: &mut [u8], rva: u32, modrm: u8, addr: u32, next: u32) {
+    // lea r10/r11, [rip + disp32]
+    // jmp rel32
+    buf[..3].copy_from_slice(&[0x4c, 0x8d, modrm]);
+    rel32(buf, 3, rva, addr);
+    buf[7] = 0xe9;
+    rel32(buf, 8, rva, next);
+    buf[12..X86_64::DELAY_THUNK_SIZE as usize].fill(X86_64::PADDING);
+}
+
+// All DLLs can use the same stub and the same RUNTIME_FUNCTION record.
+// Save integer and vector arguments (including xmm4 and xmm5 for
+// __vectorcall), reserve 32 bytes of shadow space and align the stack
+// for the call to __delayLoadHelper2. It returns the callee in rax.
+#[rustfmt::skip]
+const STUB: &[u8] = &[
+    0x48, 0x81, 0xec, 0xa8, 0, 0, 0,   // sub rsp, 168
+    0x48, 0x89, 0x4c, 0x24, 0x20,       // mov [rsp+32], rcx
+    0x48, 0x89, 0x54, 0x24, 0x28,       // mov [rsp+40], rdx
+    0x4c, 0x89, 0x44, 0x24, 0x30,       // mov [rsp+48], r8
+    0x4c, 0x89, 0x4c, 0x24, 0x38,       // mov [rsp+56], r9
+    0x0f, 0x29, 0x44, 0x24, 0x40,       // movaps [rsp+64], xmm0
+    0x0f, 0x29, 0x4c, 0x24, 0x50,       // movaps [rsp+80], xmm1
+    0x0f, 0x29, 0x54, 0x24, 0x60,       // movaps [rsp+96], xmm2
+    0x0f, 0x29, 0x5c, 0x24, 0x70,       // movaps [rsp+112], xmm3
+    0x0f, 0x29, 0xa4, 0x24, 0x80, 0, 0, 0, // movaps [rsp+128], xmm4
+    0x0f, 0x29, 0xac, 0x24, 0x90, 0, 0, 0, // movaps [rsp+144], xmm5
+    0x4c, 0x89, 0xd1,                   // mov rcx, r10
+    0x4c, 0x89, 0xda,                   // mov rdx, r11
+    0xe8, 0, 0, 0, 0,                   // call __delayLoadHelper2
+    0x0f, 0x28, 0xac, 0x24, 0x90, 0, 0, 0, // movaps xmm5, [rsp+144]
+    0x0f, 0x28, 0xa4, 0x24, 0x80, 0, 0, 0, // movaps xmm4, [rsp+128]
+    0x0f, 0x28, 0x5c, 0x24, 0x70,       // movaps xmm3, [rsp+112]
+    0x0f, 0x28, 0x54, 0x24, 0x60,       // movaps xmm2, [rsp+96]
+    0x0f, 0x28, 0x4c, 0x24, 0x50,       // movaps xmm1, [rsp+80]
+    0x0f, 0x28, 0x44, 0x24, 0x40,       // movaps xmm0, [rsp+64]
+    0x4c, 0x8b, 0x4c, 0x24, 0x38,       // mov r9, [rsp+56]
+    0x4c, 0x8b, 0x44, 0x24, 0x30,       // mov r8, [rsp+48]
+    0x48, 0x8b, 0x54, 0x24, 0x28,       // mov rdx, [rsp+40]
+    0x48, 0x8b, 0x4c, 0x24, 0x20,       // mov rcx, [rsp+32]
+    0x48, 0x81, 0xc4, 0xa8, 0, 0, 0,   // add rsp, 168
+    0x48, 0xff, 0xe0,                   // jmp rax
+];
 
 #[cfg(test)]
 mod tests {

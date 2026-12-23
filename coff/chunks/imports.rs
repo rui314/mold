@@ -77,7 +77,7 @@ impl Imports {
             }
         }
         let mut imports = Imports::new(&regular, &table_symbols);
-        let mut delay = DelayImports::new(&delays, ctx.args.delay_unload);
+        let mut delay = DelayImports::new::<E>(&delays, ctx.args.delay_unload);
         if ctx.args.guard_cf {
             imports.align_thunks();
             delay.align_thunks();

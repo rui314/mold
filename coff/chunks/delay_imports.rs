@@ -10,19 +10,17 @@
 //! the helper, restores the arguments and jumps to the returned address.
 //!
 //! ```text
-//!     foo -> [__imp_foo] -> resolver for foo    (r11 = &__imp_foo)
-//!                            -> resolver for DLL (r10 = &descriptor)
+//!     foo -> [__imp_foo] -> resolver for foo
+//!                            -> resolver for DLL
 //!                                -> shared stub -> real foo
 //! ```
 //!
 //! Only the stub modifies the stack. Sharing it across all functions
 //! and DLLs lets us describe the entire sequence with one unwind record.
 
-use mold_common::endian::{write_il32, write_ul32, write_ul64};
-use mold_common::fatal;
+use mold_common::endian::{write_ul32, write_ul64};
 
 use crate::arch::{Address, Target};
-use crate::coff::IMAGE_FILE_MACHINE_AMD64;
 use crate::context::Context;
 use crate::symbol::{SymbolId, SymbolTable};
 
@@ -43,7 +41,7 @@ pub struct DelayImports {
 }
 
 impl DelayImports {
-    pub(super) fn new(files: &[Import], unload: bool) -> Self {
+    pub(super) fn new<E: Target>(files: &[Import], unload: bool) -> Self {
         if files.is_empty() {
             return Self::default();
         }
@@ -54,7 +52,7 @@ impl DelayImports {
         // delay-load helper copies this original IAT over the live one,
         // so the next call starts at the resolver again.
         let unwind = u64::from(tables.size).next_multiple_of(8);
-        let mut size = unwind + UNWIND.len() as u64;
+        let mut size = unwind + E::DELAY_UNWIND.len() as u64;
         let mut unload_offset = 0;
         if unload {
             unload_offset = checked_size(size);
@@ -83,21 +81,24 @@ impl DelayImports {
         (0, self.tables.directory_size)
     }
 
-    pub fn pdata_size(&self) -> u32 {
-        if self.size == 0 { 0 } else { 12 }
+    pub fn pdata_size<E: Target>(&self) -> u32 {
+        if self.size == 0 { 0 } else { E::RUNTIME_FUNCTION_SIZE as u32 }
     }
 
-    /// Each non-null IAT entry maps to a 16-byte leaf thunk. The null
-    /// slot following a DLL's entries maps to that DLL's own leaf thunk.
-    /// Thus an IAT byte offset of N gives a thunk byte offset of 2*N,
-    /// and the shared stub starts at twice the size of the IAT.
-    fn stub(&self) -> u32 {
-        checked_size(2 * u64::from(self.tables.table_size))
+    /// Each IAT entry has one resolver thunk. The null entry at the end
+    /// of each DLL's list corresponds to the thunk for that DLL.
+    fn resolver_offset<E: Target>(slot: u32) -> u32 {
+        checked_size(u64::from(slot / 8) * u64::from(E::DELAY_THUNK_SIZE))
+    }
+
+    fn stub<E: Target>(&self) -> u32 {
+        Self::resolver_offset::<E>(self.tables.table_size)
     }
 
     /// Direct calls land in this final array of jumps through the IAT.
-    fn call_thunks(&self) -> u32 {
-        checked_size((u64::from(self.stub()) + STUB.len() as u64).next_multiple_of(16))
+    fn call_thunks<E: Target>(&self) -> u32 {
+        let end = u64::from(self.stub::<E>()) + u64::from(E::DELAY_STUB_SIZE);
+        checked_size(end.next_multiple_of(16))
     }
 
     pub(super) fn align_thunks(&mut self) {
@@ -106,15 +107,15 @@ impl DelayImports {
 
     /// Before the first call each IAT slot points to a resolver thunk.
     /// CFG needs these targets for address-taken imports in .giats$y.
-    pub fn loaders(&self) -> impl Iterator<Item = (SymbolId, u32)> + '_ {
-        self.tables.slots().map(|(slot, import)| (import.iat, 2 * slot))
+    pub fn loaders<E: Target>(&self) -> impl Iterator<Item = (SymbolId, u32)> + '_ {
+        self.tables.slots().map(|(slot, import)| (import.iat, Self::resolver_offset::<E>(slot)))
     }
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
         if self.size == 0 {
             return 0;
         }
-        checked_size(u64::from(self.call_thunks()) + u64::from(self.tables.thunk_size::<E>()))
+        checked_size(u64::from(self.call_thunks::<E>()) + u64::from(self.tables.thunk_size::<E>()))
     }
 
     pub fn assign_addresses<E: Target>(
@@ -124,7 +125,7 @@ impl DelayImports {
         text: Address,
     ) {
         if self.size != 0 {
-            self.tables.assign_addresses::<E>(symbols, data, text.plus(self.call_thunks()));
+            self.tables.assign_addresses::<E>(symbols, data, text.plus(self.call_thunks::<E>()));
         }
     }
 
@@ -146,7 +147,10 @@ impl DelayImports {
     fn write_iat<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) {
         let base = ctx.image_base + u64::from(ctx.chunk_rva(ChunkId::DelayThunks));
         for slot in self.tables.dlls.iter().flat_map(Dll::slots) {
-            write_ul64(&mut buf[slot as usize..], base + 2 * u64::from(slot));
+            write_ul64(
+                &mut buf[slot as usize..],
+                base + u64::from(Self::resolver_offset::<E>(slot)),
+            );
         }
     }
 
@@ -175,117 +179,55 @@ impl DelayImports {
         }
         buf[t.size as usize..self.size as usize].fill(0);
         let u = self.unwind as usize;
-        buf[u..u + UNWIND.len()].copy_from_slice(UNWIND);
+        buf[u..u + E::DELAY_UNWIND.len()].copy_from_slice(E::DELAY_UNWIND);
         if self.unload != 0 {
             self.write_iat(ctx, &mut buf[self.unload as usize..]);
         }
     }
 
     pub fn write_data<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) {
-        debug_assert_eq!(E::MACHINE, IMAGE_FILE_MACHINE_AMD64);
         buf[..self.data_size as usize].fill(0);
         self.write_iat(ctx, buf);
     }
 
     pub fn write_thunks<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) {
-        debug_assert_eq!(E::MACHINE, IMAGE_FILE_MACHINE_AMD64);
         if self.size == 0 {
             return;
         }
-        let stub = self.stub();
+        let stub = self.stub::<E>();
         let mut desc = ctx.chunk_rva(ChunkId::Delay);
         let text = ctx.chunk_rva(ChunkId::DelayThunks);
         let data = ctx.chunk_rva(ChunkId::DelayIat);
         for dll in &self.tables.dlls {
-            let tail = 2 * dll.terminator();
+            let tail = Self::resolver_offset::<E>(dll.terminator());
             for slot in dll.slots() {
-                // The per-function thunk puts &IAT[i] in r11.
-                let off = 2 * slot;
-                write_leaf(&mut buf[off as usize..], text + off, 0x1d, data + slot, text + tail);
+                let off = Self::resolver_offset::<E>(slot);
+                E::write_delay_thunk(
+                    &mut buf[off as usize..],
+                    text + off,
+                    data + slot,
+                    text + tail,
+                );
             }
-            // The per-DLL thunk puts the descriptor in r10.
-            write_leaf(&mut buf[tail as usize..], text + tail, 0x15, desc, text + stub);
+            E::write_delay_tail(&mut buf[tail as usize..], text + tail, desc, text + stub);
             desc += DESCRIPTOR_SIZE;
         }
 
-        let call_thunks = self.call_thunks();
-        let code = &mut buf[stub as usize..call_thunks as usize];
-        code[..STUB.len()].copy_from_slice(STUB);
-        code[STUB.len()..].fill(0xcc);
-        // The shared stub has a single call, with its four-byte
-        // displacement starting at byte 70.
+        let call_thunks = self.call_thunks::<E>();
         let helper = ctx.delay_helper.and_then(|id| ctx.symbol_addr(id)).map_or(0, |a| a.rva);
-        rel32(code, 70, text + stub, helper);
+        E::write_delay_stub(&mut buf[stub as usize..call_thunks as usize], text + stub, helper);
         self.tables.write_thunks::<E>(&mut buf[call_thunks as usize..], text + call_thunks, data);
     }
 
     pub fn write_pdata<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) {
-        debug_assert_eq!(E::MACHINE, IMAGE_FILE_MACHINE_AMD64);
         if self.size == 0 {
             return;
         }
-        let start = ctx.chunk_rva(ChunkId::DelayThunks) + self.stub();
-        write_ul32(buf, start);
-        write_ul32(&mut buf[4..], start + STUB.len() as u32);
-        write_ul32(&mut buf[8..], ctx.chunk_rva(ChunkId::Delay) + self.unwind);
+        let start = ctx.chunk_rva(ChunkId::DelayThunks) + self.stub::<E>();
+        let unwind = ctx.chunk_rva(ChunkId::Delay) + self.unwind;
+        E::write_delay_pdata(buf, start, unwind);
     }
 }
-
-fn rel32(buf: &mut [u8], off: u32, rva: u32, target: u32) {
-    let disp = i64::from(target) - i64::from(rva + off + 4);
-    let disp = i32::try_from(disp).unwrap_or_else(|_| fatal!("delay-load thunk out of range"));
-    write_il32(&mut buf[off as usize..], disp);
-}
-
-// R10 and R11 are volatile on Windows x64 and carry no arguments.
-// Both resolver thunks use the same two instructions. The ModR/M
-// byte selects R10 (0x15) or R11 (0x1d) as the destination of LEA.
-fn write_leaf(buf: &mut [u8], rva: u32, modrm: u8, addr: u32, next: u32) {
-    // lea r10/r11, [rip + disp32]
-    // jmp rel32
-    buf[..3].copy_from_slice(&[0x4c, 0x8d, modrm]);
-    rel32(buf, 3, rva, addr);
-    buf[7] = 0xe9;
-    rel32(buf, 8, rva, next);
-    buf[12..16].fill(0xcc);
-}
-
-// All DLLs can use the same stub and the same RUNTIME_FUNCTION record.
-// Save integer and vector arguments (including xmm4 and xmm5 for
-// __vectorcall), reserve 32 bytes of shadow space and align the stack
-// for the call to __delayLoadHelper2. It returns the callee in rax.
-#[rustfmt::skip]
-const STUB: &[u8] = &[
-    0x48, 0x81, 0xec, 0xa8, 0, 0, 0,   // sub rsp, 168
-    0x48, 0x89, 0x4c, 0x24, 0x20,       // mov [rsp+32], rcx
-    0x48, 0x89, 0x54, 0x24, 0x28,       // mov [rsp+40], rdx
-    0x4c, 0x89, 0x44, 0x24, 0x30,       // mov [rsp+48], r8
-    0x4c, 0x89, 0x4c, 0x24, 0x38,       // mov [rsp+56], r9
-    0x0f, 0x29, 0x44, 0x24, 0x40,       // movaps [rsp+64], xmm0
-    0x0f, 0x29, 0x4c, 0x24, 0x50,       // movaps [rsp+80], xmm1
-    0x0f, 0x29, 0x54, 0x24, 0x60,       // movaps [rsp+96], xmm2
-    0x0f, 0x29, 0x5c, 0x24, 0x70,       // movaps [rsp+112], xmm3
-    0x0f, 0x29, 0xa4, 0x24, 0x80, 0, 0, 0, // movaps [rsp+128], xmm4
-    0x0f, 0x29, 0xac, 0x24, 0x90, 0, 0, 0, // movaps [rsp+144], xmm5
-    0x4c, 0x89, 0xd1,                   // mov rcx, r10
-    0x4c, 0x89, 0xda,                   // mov rdx, r11
-    0xe8, 0, 0, 0, 0,                   // call __delayLoadHelper2
-    0x0f, 0x28, 0xac, 0x24, 0x90, 0, 0, 0, // movaps xmm5, [rsp+144]
-    0x0f, 0x28, 0xa4, 0x24, 0x80, 0, 0, 0, // movaps xmm4, [rsp+128]
-    0x0f, 0x28, 0x5c, 0x24, 0x70,       // movaps xmm3, [rsp+112]
-    0x0f, 0x28, 0x54, 0x24, 0x60,       // movaps xmm2, [rsp+96]
-    0x0f, 0x28, 0x4c, 0x24, 0x50,       // movaps xmm1, [rsp+80]
-    0x0f, 0x28, 0x44, 0x24, 0x40,       // movaps xmm0, [rsp+64]
-    0x4c, 0x8b, 0x4c, 0x24, 0x38,       // mov r9, [rsp+56]
-    0x4c, 0x8b, 0x44, 0x24, 0x30,       // mov r8, [rsp+48]
-    0x48, 0x8b, 0x54, 0x24, 0x28,       // mov rdx, [rsp+40]
-    0x48, 0x8b, 0x4c, 0x24, 0x20,       // mov rcx, [rsp+32]
-    0x48, 0x81, 0xc4, 0xa8, 0, 0, 0,   // add rsp, 168
-    0x48, 0xff, 0xe0,                   // jmp rax
-];
-
-// UNWIND_INFO version 1, prologue of seven bytes, UWOP_ALLOC_LARGE(168).
-const UNWIND: &[u8] = &[1, 7, 2, 0, 7, 1, 21, 0];
 
 #[cfg(test)]
 mod tests {
@@ -317,12 +259,12 @@ mod tests {
         let f = Import::test(&mut ctx.symbols, test_import(b"foo.dll", b"f", 0), false);
         let g = Import::test(&mut ctx.symbols, test_import(b"foo.dll", b"g", 0), true);
         let h = Import::test(&mut ctx.symbols, test_import(b"bar.dll", b"h", 0), false);
-        let d = DelayImports::new(&[g, h, f], true);
+        let d = DelayImports::new::<X86_64>(&[g, h, f], true);
         d.assign_addresses::<X86_64>(&mut ctx.symbols, Address::default(), Address::default());
         let mut ro = vec![0xff; d.size() as usize];
         let mut data = vec![0xff; d.data_size() as usize];
         let mut text = vec![0xff; d.thunk_size::<X86_64>() as usize];
-        let mut pdata = vec![0xff; d.pdata_size() as usize];
+        let mut pdata = vec![0xff; d.pdata_size::<X86_64>() as usize];
         d.write(&ctx, &mut ro);
         d.write_data(&ctx, &mut data);
         d.write_thunks(&ctx, &mut text);
@@ -360,7 +302,7 @@ mod tests {
             (TEXT + off + 4).wrapping_add_signed(disp)
         };
         let stub = read_ul32(&pdata) - TEXT;
-        let mut loaders = d.loaders();
+        let mut loaders = d.loaders::<X86_64>();
         for (import, slot, desc, tail) in [(f, 0, 0, 32), (g, 8, 0, 32), (h, 24, 32, 64)] {
             let id = import.iat;
             assert_eq!(ctx.symbols[id].addr.unwrap().offset, slot);
@@ -376,16 +318,16 @@ mod tests {
         assert_eq!(target(stub + 70), HELPER);
         let g_id = ctx.symbols.lookup(b"g").unwrap();
         assert_eq!(target(ctx.symbols[g_id].addr.unwrap().offset + 2), DATA + 8);
-        assert_eq!(read_ul32(&pdata[4..]), TEXT + stub + STUB.len() as u32);
+        assert_eq!(read_ul32(&pdata[4..]), TEXT + stub + X86_64::DELAY_STUB_SIZE);
         let unwind = (read_ul32(&pdata[8..]) - RO) as usize;
-        assert_eq!(&ro[unwind..unwind + 8], UNWIND);
+        assert_eq!(&ro[unwind..unwind + 8], X86_64::DELAY_UNWIND);
     }
 
     #[test]
     fn no_unload_table() {
         let mut ctx = fixture();
         let f = Import::test(&mut ctx.symbols, test_import(b"foo.dll", b"f", 0), false);
-        let d = DelayImports::new(&[f], false);
+        let d = DelayImports::new::<X86_64>(&[f], false);
         let mut ro = vec![0xff; d.size() as usize];
         d.write(&ctx, &mut ro);
         assert_eq!(read_ul32(&ro[24..]), 0);
