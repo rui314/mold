@@ -6,9 +6,10 @@ use mold_common::output_file::OutputFile;
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
+use crate::chunks::headers;
 use crate::chunks::output_section::{ChunkId, Location};
 use crate::cmdline::Args;
-use crate::coff::{FileRecord, Reloc, SectionHeader};
+use crate::coff::Reloc;
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::SectionId;
@@ -105,11 +106,6 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<Output
     let path = ctx.args.pdb.as_deref()?;
     let timer = ctx.timer("prepare_pdb");
     let inputs = timer.child("pdb_inputs");
-    let mut section_headers =
-        Vec::with_capacity(ctx.output_sections.len() * size_of::<SectionHeader>());
-    for section in &ctx.output_sections {
-        section_headers.extend_from_slice(section.hdr.as_bytes());
-    }
     let publics = ctx
         .symbols
         .par_iter()
@@ -140,7 +136,7 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<Output
         machine: E::MACHINE,
         page_size: ctx.args.pdb_page_size,
         source_path: ctx.args.pdb_source_path.as_deref(),
-        section_headers: &section_headers,
+        section_headers: headers::section_headers(image, ctx.output_sections.len()),
         natvis: &ctx.args.natvis,
         publics,
         modules,

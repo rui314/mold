@@ -16,19 +16,19 @@
 use std::io::{BufWriter, Write};
 
 use mold_common::bytes::display;
-use mold_common::endian::{read_ul32, write_ul32, write_ul64};
+use mold_common::endian::write_ul64;
 use mold_common::output_file::{OutputFile, split_ranges};
-use mold_common::{error, fatal, warn};
+use mold_common::{error, fatal};
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
 use crate::chunks::debug;
 use crate::chunks::guard::GuardTables;
-use crate::chunks::headers::{self, Headers};
+use crate::chunks::headers;
 use crate::chunks::imports::Imports;
 use crate::chunks::output_section::{ChunkId, Piece};
 use crate::cmdline::Args;
-use crate::coff::*;
+use crate::coff::IMAGE_SCN_CNT_CODE;
 use crate::context::Context;
 use crate::exports::Exports;
 use crate::input_files::FileKind;
@@ -147,122 +147,6 @@ fn write_sections<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
     });
 }
 
-fn write_headers<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
-    let mut dirs = [(0, 0); 16];
-    // Directories can cover just part of a chunk. In particular
-    // the import directory and IAT are both in the imports chunk,
-    // and the debug directory precedes its variable-length records.
-    let mut directory = |idx: usize, chunk: ChunkId, sub: Option<(u32, u32)>| {
-        let loc = ctx.chunk_location(chunk);
-        let (off, len) = sub.unwrap_or((0, loc.size));
-        if len != 0 {
-            dirs[idx] = (loc.addr.rva + off, len);
-        }
-    };
-    directory(IMAGE_DIRECTORY_ENTRY_EXPORT, ChunkId::Exports, None);
-    directory(IMAGE_DIRECTORY_ENTRY_IMPORT, ChunkId::Imports, Some(ctx.imports.directory()));
-    directory(IMAGE_DIRECTORY_ENTRY_RESOURCE, ChunkId::Resources, None);
-    directory(IMAGE_DIRECTORY_ENTRY_BASERELOC, ChunkId::Reloc, None);
-    directory(
-        IMAGE_DIRECTORY_ENTRY_DEBUG,
-        ChunkId::Debug,
-        Some((0, debug::directory_size(&ctx.args))),
-    );
-    directory(IMAGE_DIRECTORY_ENTRY_IAT, ChunkId::Imports, Some(ctx.imports.iat()));
-    directory(
-        IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,
-        ChunkId::Delay,
-        Some(ctx.delay_imports.directory()),
-    );
-    if dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE].1 == 0
-        && let Some(rsrc) = ctx.output_sections.iter().find(|s| s.name == b".rsrc")
-    {
-        dirs[IMAGE_DIRECTORY_ENTRY_RESOURCE] =
-            (rsrc.hdr.virtual_address.get(), rsrc.hdr.virtual_size.get());
-    }
-
-    // The x64 unwinder binary-searches the runtime function table.
-    if ctx.pdata.size != 0 {
-        let loc = ctx.pdata;
-        let records = &mut image[loc.file_offset as usize..][..loc.size as usize];
-        let (entries, tail) = records.as_chunks_mut::<12>();
-        if !tail.is_empty() {
-            fatal!("invalid .pdata size: {}", loc.size);
-        }
-        entries.par_sort_by_key(|entry| read_ul32(entry));
-        dirs[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = (loc.addr.rva, loc.size);
-    }
-    // The runtime provides the TLS directory and the load configuration
-    // as ordinary data. Now that their relocations have been applied
-    // we can inspect their contents and publish their addresses.
-    if let Some(addr) = ctx.symbol_addr(ctx.syms.tls_used) {
-        let tls = at_address(ctx, image, addr, 40, "_tls_used");
-        if ctx.tls_alignment > 1 {
-            let align = (ctx.tls_alignment.trailing_zeros() + 1) << 20;
-            let other = read_ul32(&tls[36..]) & !IMAGE_SCN_ALIGN_MASK;
-            write_ul32(&mut tls[36..], other | align);
-        }
-        dirs[IMAGE_DIRECTORY_ENTRY_TLS] = (addr.rva, 40);
-    }
-    let config = &ctx.symbols[ctx.canonical(ctx.syms.load_config)];
-    if let Some(addr) = config.addr {
-        // The CRT supplies the whole directory in one contribution.
-        // Neither adjacent sections nor file alignment padding belong
-        // to it, even if both are in the same output section.
-        let Origin::Section(id, off) = config.origin else {
-            fatal!("invalid location of _load_config_used");
-        };
-        let sec = ctx.section(id);
-        let available = sec.data.len().saturating_sub(off as usize);
-        if available < 4 {
-            fatal!("_load_config_used is missing its size field");
-        }
-        let data = at_address(ctx, image, addr, available, "_load_config_used");
-        let len = read_ul32(data);
-        if len as usize > available {
-            fatal!("invalid _load_config_used size: {len}");
-        }
-        GuardTables::check_load_config(ctx, sec.alignment(), off, &data[..len as usize]);
-        dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (addr.rva, len);
-    } else if ctx.args.guard_cf {
-        warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
-    }
-    let entry = ctx.entry.map_or(0, |id| {
-        ctx.symbol_addr(id)
-            .unwrap_or_else(|| fatal!("undefined entry point: {}", ctx.symbols[id]))
-            .rva
-    });
-    let headers = Headers {
-        machine: E::MACHINE,
-        image_base: ctx.image_base,
-        entry,
-        subsystem: ctx.args.subsystem.unwrap(),
-        image_size: ctx.image_size,
-        headers_size: ctx.headers_size,
-        directories: dirs,
-    };
-    headers.write(&ctx.args, &ctx.output_sections.iter().map(|o| o.hdr).collect::<Vec<_>>(), image);
-}
-
-fn at_address<'a, E: Target>(
-    ctx: &Context<E>,
-    buf: &'a mut [u8],
-    addr: Address,
-    min_size: usize,
-    name: &str,
-) -> &'a mut [u8] {
-    if let Some(sec) = ctx.output_sections.get(addr.section.wrapping_sub(1) as usize) {
-        let hdr = sec.hdr;
-        if let Some(size) = hdr.size.get().checked_sub(addr.offset)
-            && size as usize >= min_size
-        {
-            let offset = hdr.data_offset.get() + addr.offset;
-            return &mut buf[offset as usize..][..size as usize];
-        }
-    }
-    fatal!("invalid location of {name}");
-}
-
 fn write_map<E: Target>(ctx: &Context<E>) -> std::io::Result<()> {
     let Some(path) = &ctx.args.map else { return Ok(()) };
     let mut out = BufWriter::new(std::fs::File::create(path)?);
@@ -320,7 +204,7 @@ pub fn write<E: Target>(ctx: &Context<E>) {
     let t_copy = ctx.timer("copy");
     let bytes = file.buf();
     write_sections(ctx, bytes);
-    write_headers(ctx, bytes);
+    headers::write(ctx, bytes);
     error::checkpoint();
     drop(t_copy);
 
