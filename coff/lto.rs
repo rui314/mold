@@ -418,6 +418,10 @@ fn producer_version(data: &'static [u8]) -> Option<u32> {
     std::str::from_utf8(version.split(|&b| b == b'.').next()?).ok()?.parse().ok()
 }
 
+/// Reading the table directly avoids decoding IR for unused archive
+/// members. It also gives us the sizes of COMMON symbols, which the
+/// libLTO C API omits. ThinLTO needs the largest size across all inputs.
+///
 /// Versions 3 and 4 of llvm/Object/IRSymtab.h have the same header and
 /// symbol layout. Version 4 widened CommonSize in the "uncommon" record.
 fn read_symtab(data: &'static [u8]) -> Option<(&'static [u8], Module)> {
