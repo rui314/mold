@@ -116,6 +116,8 @@ Options:
   --export-dynamic-symbol     Put symbols matching glob in the dynamic symbol table
   --export-dynamic-symbol-list=FILE
                               Read a list of dynamic symbols
+  --fat-lto-objects           Use bitcode in LLVM FAT LTO objects
+    --no-fat-lto-objects      Use machine code in LLVM FAT LTO objects
   --fatal-warnings            Treat warnings as errors
     --no-fatal-warnings       Do not treat warnings as errors (default)
   --fini SYMBOL               Call SYMBOL at unload-time

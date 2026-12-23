@@ -637,6 +637,14 @@ point symbol in a script.
 * `--export-dynamic-symbol-list`=_file_:
   Read a list of dynamic symbols from _file_.
 
+* `--fat-lto-objects`, `--no-fat-lto-objects`:
+  An object file that Clang creates with `-ffat-lto-objects` contains both
+  LLVM bitcode and machine code. `--fat-lto-objects` tells `mold` to use the
+  bitcode for link-time optimization, and `--no-fat-lto-objects` to use the
+  machine code. By default, `mold` uses the bitcode if LLVM's LTO plugin is
+  given by `--plugin`, as GNU ld does. These options have no effect on FAT LTO
+  objects created by GCC.
+
 * `--fatal-warnings`, `--no-fatal-warnings`:
   Treat warnings as errors.
 
