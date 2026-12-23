@@ -7,7 +7,7 @@
 awk 'BEGIN {
   for (i = 1; i <= 10002; i++) {
     printf ".section .init_array.%d,\"aw\",@init_array\n", i + 1000
-    print i == 10002 ? ".p2align 4" : ".p2align 3"
+    print (i == 10002 ? ".p2align 4" : ".p2align 3")
     print ".quad inc"
     if (i == 1)
       print ".quad inc"
