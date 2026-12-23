@@ -194,22 +194,13 @@ pub fn dll_stem(name: &[u8]) -> &[u8] {
 
 impl<'a> ImportObject<'a> {
     pub fn parse(data: &'a [u8]) -> Result<Self, String> {
-        let Some((header, strings)) = data.split_at_checked(size_of::<ImportHeader>()) else {
-            return Err("truncated import header".into());
-        };
-        let hdr = record_from_bytes::<ImportHeader>(header);
-        if !header.starts_with(ANON_OBJECT) || hdr.version.get() != 0 {
-            return Err("invalid short import header".into());
-        }
+        let (hdr, strings) = header::<ImportHeader>(data).ok_or("truncated import header")?;
         if hdr.size.get() as usize != strings.len() {
             return Err("invalid size of short import record".into());
         }
 
         let (name, rest) = split_once(strings, 0).ok_or("unterminated import name")?;
         let (dll, rest) = split_once(rest, 0).ok_or("unterminated DLL name")?;
-        if name.is_empty() || dll.is_empty() {
-            return Err("empty import or DLL name".into());
-        }
 
         let ty = hdr.type_info.get() & 3;
         if ty > IMPORT_CONST {
@@ -233,6 +224,7 @@ impl<'a> ImportObject<'a> {
             IMPORT_NAME_EXPORTAS => split_once(rest, 0).ok_or("missing export name")?.0,
             _ => return Err(format!("invalid import name type {name_type}")),
         };
+        // An empty name tells the IAT writer to use the hint as an ordinal.
         if import_name.is_empty() && name_type != IMPORT_ORDINAL {
             return Err("empty export name".into());
         }
@@ -274,30 +266,21 @@ impl<'a> CoffObject<'a> {
             if data.get(12..28) == Some(CL_GL) {
                 return Err("MSVC /GL object is not native COFF. Recompile without /GL".into());
             }
-            let Some(bytes) = data.get(..size_of::<BigObjHeader>()) else {
-                return Err("truncated BigObj header".into());
-            };
-            let hdr = record_from_bytes::<BigObjHeader>(bytes);
-            if hdr.class_id != BIGOBJ || hdr.version.get() < 2 {
-                return Err("invalid BigObj header".into());
-            }
+            let (hdr, _) = header::<BigObjHeader>(data).ok_or("truncated BigObj header")?;
             (
                 hdr.machine.get(),
                 hdr.timestamp.get(),
-                bytes.len(),
+                size_of::<BigObjHeader>(),
                 hdr.num_sections.get(),
                 hdr.symbol_offset.get(),
                 hdr.num_symbols.get(),
             )
         } else {
-            let Some(bytes) = data.get(..size_of::<FileHeader>()) else {
-                return Err("truncated COFF header".into());
-            };
-            let hdr = record_from_bytes::<FileHeader>(bytes);
+            let (hdr, _) = header::<FileHeader>(data).ok_or("truncated COFF header")?;
             (
                 hdr.machine.get(),
                 hdr.timestamp.get(),
-                bytes.len() + hdr.optional_header_size.get() as usize,
+                size_of::<FileHeader>() + hdr.optional_header_size.get() as usize,
                 u32::from(hdr.num_sections.get()),
                 hdr.symbol_offset.get(),
                 hdr.num_symbols.get(),
@@ -331,42 +314,34 @@ impl<'a> CoffObject<'a> {
     pub fn section_data(&self, sec: &SectionHeader) -> Result<&'a [u8], String> {
         let off = sec.data_offset.get() as usize;
         let size = sec.size.get() as usize;
-        if size == 0
-            || off == 0 && sec.characteristics.get() & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0
-        {
+        if off == 0 || size == 0 {
             return Ok(&[]);
         }
-        if off == 0 {
-            return Err("missing COFF section data".into());
-        }
         self.data
-            .get(off..)
-            .and_then(|s| s.get(..size))
+            .get(off..off.saturating_add(size))
             .ok_or_else(|| format!("section data out of bounds (offset {off:#x}, size {size:#x})"))
     }
 
     pub fn relocations(&self, sec: &SectionHeader) -> Result<&'a [Reloc], String> {
         let off = sec.reloc_offset.get() as usize;
         let n = sec.num_relocs.get();
-        if n != 0 && off == 0 {
-            return Err("missing COFF relocation table".into());
-        }
-        if sec.characteristics.get() & IMAGE_SCN_LNK_NRELOC_OVFL != 0 {
-            // The count in the first record includes that record itself.
-            if n != u16::MAX {
-                return Err("invalid COFF relocation overflow count".into());
-            }
-            let count = table::<Reloc>(self.data, off, 1, "relocation")?[0].offset.get();
-            if count <= u32::from(u16::MAX) {
-                return Err(format!("invalid COFF relocation overflow count {count}"));
-            }
-            return Ok(&table::<Reloc>(self.data, off, count, "relocation")?[1..]);
-        }
         if n == 0 {
             return Ok(&[]);
         }
+        if n == u16::MAX && sec.characteristics.get() & IMAGE_SCN_LNK_NRELOC_OVFL != 0 {
+            // The count in the first record includes that record itself.
+            let count = table::<Reloc>(self.data, off, 1, "relocation")?[0].offset.get();
+            return table(self.data, off, count, "relocation")?
+                .get(1..)
+                .ok_or_else(|| "missing relocation count".into());
+        }
         table(self.data, off, n.into(), "relocation")
     }
+}
+
+fn header<T: FileRecord>(data: &[u8]) -> Option<(&T, &[u8])> {
+    let (bytes, rest) = data.split_at_checked(size_of::<T>())?;
+    Some((record_from_bytes(bytes), rest))
 }
 
 fn table<'a, T: FileRecord>(
@@ -449,9 +424,6 @@ impl<'a> CoffSymbols<'a> {
         // zero for an empty table.
         let size = read_ul32(rest.get(..4).ok_or("missing COFF string table")?) as usize;
         let strings = rest.get(..size).ok_or("truncated COFF string table")?;
-        if size > 4 && strings[size - 1] != 0 {
-            return Err("unterminated COFF string table".into());
-        }
 
         Ok(Self { bytes, strings, stride })
     }
