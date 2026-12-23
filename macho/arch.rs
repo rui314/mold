@@ -286,6 +286,7 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
         hdr: &MachSection,
         contents: &[u8],
         rels: &[MachRel],
+        large_addends: &mut Vec<i64>,
     ) -> Vec<Reloc>;
 
     /// Scans the relocations of one emitted subsection and sets the
@@ -297,7 +298,7 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
     /// slide or bind: an 8-byte absolute address, not a term of a
     /// SUBTRACTOR pair's difference.
     fn is_absrel(rel: &Reloc) -> bool {
-        rel.ty == Self::RELOC_UNSIGNED && rel.size == 8 && !rel.is_pcrel && !rel.is_subtracted
+        rel.ty == Self::RELOC_UNSIGNED && rel.size == 8 && !rel.is_pcrel() && !rel.is_subtracted()
     }
 
     /// Applies the relocations of one input section to `buf`, its bytes

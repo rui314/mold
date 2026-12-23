@@ -69,7 +69,7 @@ pub fn construct<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                 && (ctx.symbols[id].binds_as_import(ctx)
                     || ctx.symbols[id].is_dtrace_pointer_target())
             {
-                binds.push((addr, id, rel.addend));
+                binds.push((addr, id, rel.addend(file)));
             }
         }
     }

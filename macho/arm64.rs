@@ -336,6 +336,7 @@ struct HintInsn<'a> {
 
 /// A hint's instructions, in their subsection's output bytes.
 struct Hint<'a> {
+    obj: &'a ObjectFile,
     buf: &'a mut [u8],
     insns: [HintInsn<'a>; 3],
     n: usize,
@@ -362,7 +363,9 @@ impl Hint<'_> {
         let (a, b) = (self.insns[0].rel, self.insns[1].rel);
         is_page_rel(a, got)
             && is_pageoff_rel(b, got)
-            && a.map(|r| (r.target, r.addend)) == b.map(|r| (r.target, r.addend))
+            && a.zip(b).is_some_and(|(r, s)| {
+                r.target() == s.target() && r.addend(self.obj) == s.addend(self.obj)
+            })
             && (self.n < 3 || self.insns[2].rel.is_none())
     }
 }
@@ -613,7 +616,7 @@ fn apply_hints(ctx: &Context<Arm64>, buf: &mut [u8]) {
             // no other object's hints name.
             let buf =
                 unsafe { std::slice::from_raw_parts_mut(bufp.0.add(range.start), range.len()) };
-            f(&mut Hint { buf, insns, n: addrs.len() });
+            f(&mut Hint { obj, buf, insns, n: addrs.len() });
         };
 
         // AdrpAdrp goes last (see loh_adrp_adrp). Save just those
@@ -1205,6 +1208,7 @@ impl Target for Arm64 {
         hdr: &MachSection,
         contents: &[u8],
         rels: &[MachRel],
+        large_addends: &mut Vec<i64>,
     ) -> Vec<Reloc> {
         let mut vec = Vec::with_capacity(rels.len());
         let mut i = 0;
@@ -1241,15 +1245,10 @@ impl Target for Arm64 {
                 section_target(file_name, sections, r, addend as u64)
             };
 
-            vec.push(Reloc {
-                offset,
-                ty: r.ty(),
-                size: 1 << r.p2size(),
-                is_pcrel: r.is_pcrel(),
-                is_subtracted,
-                target: target.pack(),
-                addend,
-            });
+            let mut rel =
+                Reloc::new(offset, r.ty(), 1 << r.p2size(), r.is_pcrel(), is_subtracted, target);
+            rel.set_addend(addend, large_addends);
+            vec.push(rel);
             i += 1;
         }
         vec
@@ -1324,7 +1323,7 @@ impl Target for Arm64 {
             let r = &rels[i];
             let loc = &mut buf[r.offset as usize..];
             let s = r.addr(ctx, file);
-            let a = r.addend;
+            let a = r.addend(file);
             let p = base + r.offset as u64;
 
             match r.ty {
@@ -1351,8 +1350,10 @@ impl Target for Arm64 {
                     // pair to materialize a relative address between two
                     // locations.
                     i += 1;
-                    let val =
-                        rels[i].addr(ctx, file).wrapping_add_signed(rels[i].addend).wrapping_sub(s);
+                    let val = rels[i]
+                        .addr(ctx, file)
+                        .wrapping_add_signed(rels[i].addend(file))
+                        .wrapping_sub(s);
                     if r.size == 4 {
                         write_ul32(loc, val as u32);
                     } else {

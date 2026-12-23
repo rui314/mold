@@ -396,7 +396,7 @@ fn scan_batch<E: Target>(
             let file = &ctx.objs[isec.file as usize];
             let offset = isec.offset() as u64;
             isec.rels(file).iter().filter_map(move |rel| {
-                if !rel.is_func_call::<E>() || rel.addend != 0 {
+                if !rel.is_func_call::<E>() || rel.addend(file) != 0 {
                     return None;
                 }
                 let sym = rel.sym(file)?;

@@ -1051,10 +1051,11 @@ fn initializers<E: Target>(ctx: &Context<E>) -> Vec<(&[u8], std::path::Display<'
                 RelocTarget::Sym(idx) => ctx.symbols[obj.symbols[idx as usize]].name(),
                 RelocTarget::Section(target) => {
                     let target = ctx.isecs.resolve(target as usize) as u32;
+                    let offset = rel.addend(obj) as u64;
                     obj.symbols
                         .iter()
                         .map(|&id| &ctx.symbols[id])
-                        .find(|s| s.input_section() == Some(target) && s.value == rel.addend as u64)
+                        .find(|s| s.input_section() == Some(target) && s.value == offset)
                         .map_or(&b""[..], |s| s.name())
                 }
             };
@@ -1116,9 +1117,10 @@ pub fn convert_init_offsets<E: Target>(ctx: &mut Context<E>) {
         for rel in initializer_relocs(ctx, i) {
             let func = match rel.target() {
                 RelocTarget::Sym(idx) => InitFunc::new(ctx, ctx.objs[obj].symbols[idx as usize]),
-                RelocTarget::Section(isec) => {
-                    InitFunc::Local(ctx.isecs.resolve(isec as usize), rel.addend as u64)
-                }
+                RelocTarget::Section(isec) => InitFunc::Local(
+                    ctx.isecs.resolve(isec as usize),
+                    rel.addend(&ctx.objs[obj]) as u64,
+                ),
             };
             ctx.init_offsets.init_funcs.push(func);
         }

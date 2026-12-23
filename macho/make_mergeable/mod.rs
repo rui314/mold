@@ -618,12 +618,13 @@ impl<'a, E: Target> Builder<'a, E> {
             return None;
         }
         let ctx = self.ctx;
+        let addend = r.addend(&ctx.objs[obj]);
         let (slot, off) = match r.target() {
             RelocTarget::Sym(idx) => {
                 let sym = &ctx.symbols[ctx.objs[obj].symbols[idx as usize]];
-                (sym.input_section()?, sym.value as i64 + r.addend)
+                (sym.input_section()?, sym.value as i64 + addend)
             }
-            RelocTarget::Section(slot) => (slot, r.addend),
+            RelocTarget::Section(slot) => (slot, addend),
         };
         let stand_in = ctx.isecs.resolve(slot as usize) as u32;
         self.stand_ins.contains_key(&stand_in).then_some((stand_in, off))
@@ -659,8 +660,8 @@ impl<'a, E: Target> Builder<'a, E> {
         let next = rels[i + 1..].iter().find(same);
         let prev = rels[..i].iter().rev().find(same);
         let (kind, scale, second) = match r.ty {
-            _ if off != 0 || r.is_subtracted => (0, 0, 0),
-            0 if r.size == 8 && !r.is_pcrel => (fk::PTR64_TO_GOT, 0, 0),
+            _ if off != 0 || r.is_subtracted() => (0, 0, 0),
+            0 if r.size == 8 && !r.is_pcrel() => (fk::PTR64_TO_GOT, 0, 0),
             ARM64_RELOC_PAGE21 if arm64 => match next {
                 Some(n) if n.ty == ARM64_RELOC_PAGEOFF12 && is_add_x(insn(n)) => {
                     match n.offset.checked_sub(r.offset).and_then(|d| u8::try_from(d / 4).ok()) {
@@ -696,15 +697,16 @@ impl<'a, E: Target> Builder<'a, E> {
 
     /// The entry a relocation refers to, and the offset there.
     fn reloc_target(&self, obj: usize, rel: &Reloc) -> (To, i64) {
+        let addend = rel.addend(&self.ctx.objs[obj]);
         match rel.target() {
             RelocTarget::Sym(idx) => {
                 let id = self.ctx.objs[obj].symbols[idx as usize];
-                self.other_got_slot(id, rel.addend).unwrap_or_else(|| self.sym_target(id))
+                self.other_got_slot(id, addend).unwrap_or_else(|| self.sym_target(id))
             }
             // The offset the relocation's addend has in the subsection
             // is the entry's if it is a record of it.
-            RelocTarget::Section(isec) => match self.isec_target_at(isec, rel.addend) {
-                Some((to, off)) => (to, off - rel.addend),
+            RelocTarget::Section(isec) => match self.isec_target_at(isec, addend) {
+                Some((to, off)) => (to, off - addend),
                 None => fatal!(
                     "{}: -make_mergeable: a relocation refers to a section with no entry",
                     self.ctx.objs[obj].mf.name.display()
@@ -760,7 +762,7 @@ impl<'a, E: Target> Builder<'a, E> {
                 continue;
             }
             let (target, off) = self.reloc_target(obj, r);
-            let addend = r.addend + off;
+            let addend = r.addend(file) + off;
             // UNSIGNED, which both targets number 0: a pointer, or a
             // thread-local variable's offset in the template.
             if r.ty == 0 {
@@ -779,7 +781,8 @@ impl<'a, E: Target> Builder<'a, E> {
             if r.ty == E::RELOC_SUBTRACTOR && i + 1 < rels.len() {
                 let (to, to_off) = self.reloc_target(obj, &rels[i + 1]);
                 let kind = if rels[i + 1].size == 8 { fk::DIFF64 } else { fk::DIFF32 };
-                let mut f = OutFixup::new(r.offset, to, kind, rels[i + 1].addend + to_off - off);
+                let mut f =
+                    OutFixup::new(r.offset, to, kind, rels[i + 1].addend(file) + to_off - off);
                 f.from = Some(target);
                 out.push(f);
                 i += 2;
@@ -930,7 +933,15 @@ impl<'a, E: Target> Builder<'a, E> {
         let hdr = &obj.sect_hdrs[sect];
         let data = obj.mf.data();
         let contents = &data[hdr.offset.get() as usize..][..hdr.size.get() as usize];
-        let rels = E::read_relocs(&obj.mf.name, &obj.sect_hdrs, hdr, contents, hdr.relocs(data));
+        let mut large_addends = Vec::new();
+        let rels = E::read_relocs(
+            &obj.mf.name,
+            &obj.sect_hdrs,
+            hdr,
+            contents,
+            hdr.relocs(data),
+            &mut large_addends,
+        );
         let mut out = Vec::new();
         for (k, bytes) in contents.as_chunks::<32>().0.iter().enumerate() {
             let start = (k * 32) as u32;
@@ -940,7 +951,10 @@ impl<'a, E: Target> Builder<'a, E> {
             entry.dds_if_refs_live = true;
             entry.content = Content::Pool(bytes);
             for r in rels.iter().filter(|r| (start..start + 32).contains(&r.offset)) {
-                let Some((to, addend)) = self.unwind_target(obj, r) else { continue };
+                let addend = r.addend_from(&large_addends);
+                let Some((to, addend)) = self.unwind_target(obj, r.target(), addend) else {
+                    continue;
+                };
                 let kind = if r.size == 4 { fk::PTR32 } else { fk::PTR64 };
                 entry.fixups.push(OutFixup::new(r.offset - start, to, kind, addend));
             }
@@ -956,25 +970,30 @@ impl<'a, E: Target> Builder<'a, E> {
     /// the addend there; none for a subsection of the object not kept
     /// as an entry of its own (dead, or folded into another, whose own
     /// record stays).
-    fn unwind_target(&self, obj: &ObjectFile, r: &Reloc) -> Option<(To, i64)> {
+    fn unwind_target(
+        &self,
+        obj: &ObjectFile,
+        target: RelocTarget,
+        addend: i64,
+    ) -> Option<(To, i64)> {
         let ctx = self.ctx;
         let local = |addr: u64| {
             let (isec, off) = obj.find_subsec(&ctx.isecs, addr)?;
             let entry = self.isec_entry.get(&(isec as u32))?;
             Some((*entry, off as i64))
         };
-        match r.target() {
+        match target {
             RelocTarget::Sym(idx) => {
                 let n = &obj.mach_syms[idx as usize];
                 if !n.is_stab() && n.ty() == N_SECT {
                     let (to, off) = local(n.value.get())?;
-                    return Some((to, off + r.addend));
+                    return Some((to, off + addend));
                 }
                 let (to, off) = self.sym_target(obj.symbols[idx as usize]);
-                Some((to, r.addend + off))
+                Some((to, addend + off))
             }
             RelocTarget::Section(s) => {
-                local(obj.sect_hdrs[s as usize].addr.get().wrapping_add_signed(r.addend))
+                local(obj.sect_hdrs[s as usize].addr.get().wrapping_add_signed(addend))
             }
         }
     }
@@ -1325,7 +1344,7 @@ fn arm64_fixup(data: &[u8], r: &Reloc, target: To, addend: i64) -> Option<OutFix
         }
         // A 32-bit reference to a GOT slot from data, relative to the
         // field (whose contents the assembler leaves to no use).
-        ARM64_RELOC_POINTER_TO_GOT if r.is_pcrel => PCREL32_TO_GOT,
+        ARM64_RELOC_POINTER_TO_GOT if r.is_pcrel() => PCREL32_TO_GOT,
         ARM64_RELOC_POINTER_TO_GOT => PTR64_TO_GOT,
         _ => return None,
     };

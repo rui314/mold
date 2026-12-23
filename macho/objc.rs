@@ -180,7 +180,7 @@ fn objc_pointer_reloc<E: Target>(ctx: &Context<E>, isec: u32, off: u64) -> Optio
     let k = rels[start..]
         .iter()
         .take_while(|r| r.offset as u64 == off)
-        .position(|r| r.size == 8 && !r.is_pcrel && !r.is_subtracted)?;
+        .position(|r| r.size == 8 && !r.is_pcrel() && !r.is_subtracted())?;
     Some((sec.file as usize, sec.rel_offset as usize + start + k))
 }
 
@@ -192,9 +192,10 @@ fn objc_pointer_at<E: Target>(ctx: &Context<E>, isec: u32, off: u64) -> Option<O
     if rel.ty != E::RELOC_UNSIGNED {
         return None;
     }
+    let addend = rel.addend(&ctx.objs[obj]);
     Some(match rel.target() {
-        RelocTarget::Sym(idx) => ObjcRef::Sym(ctx.objs[obj].symbols[idx as usize], rel.addend),
-        RelocTarget::Section(t) => ObjcRef::Isec(t, rel.addend as u64),
+        RelocTarget::Sym(idx) => ObjcRef::Sym(ctx.objs[obj].symbols[idx as usize], addend),
+        RelocTarget::Section(t) => ObjcRef::Isec(t, addend as u64),
     })
 }
 
@@ -347,16 +348,17 @@ enum RefKey {
 
 /// What relocation `rel` of object `obj` refers to (see RefTarget).
 fn ref_target<E: Target>(ctx: &Context<E>, obj: usize, rel: &Reloc) -> RefTarget {
+    let addend = rel.addend(&ctx.objs[obj]);
     match rel.target() {
-        RelocTarget::Section(t) => RefTarget::At(ctx.isecs.resolve(t as usize), rel.addend),
+        RelocTarget::Section(t) => RefTarget::At(ctx.isecs.resolve(t as usize), addend),
         RelocTarget::Sym(idx) => {
             let sym_id = ctx.objs[obj].symbols[idx as usize];
             let sym = &ctx.symbols[sym_id];
             match sym.input_section() {
                 Some(isec) => {
-                    RefTarget::At(ctx.isecs.resolve(isec as usize), sym.value as i64 + rel.addend)
+                    RefTarget::At(ctx.isecs.resolve(isec as usize), sym.value as i64 + addend)
                 }
-                None => RefTarget::Sym(sym_id, rel.addend),
+                None => RefTarget::Sym(sym_id, addend),
             }
         }
     }
@@ -375,13 +377,10 @@ fn ref_key<E: Target>(ctx: &Context<E>, i: usize) -> Option<RefKey> {
         return None;
     }
     let rels = isec.rels(&ctx.objs[obj]);
-    let plain_ptr = |rel: &Reloc| {
-        rel.ty == E::RELOC_UNSIGNED && rel.size == 8 && !rel.is_pcrel && !rel.is_subtracted
-    };
     match h.sectname() {
         b"__objc_selrefs" if h.section_type() != S_LITERAL_POINTERS => None,
         b"__objc_selrefs" => {
-            if isec.size != 8 || rels.len() != 1 || !plain_ptr(&rels[0]) {
+            if isec.size != 8 || rels.len() != 1 || !E::is_absrel(&rels[0]) {
                 return None;
             }
             Some(RefKey::Sel(ref_target(ctx, obj, &rels[0])))
@@ -392,7 +391,7 @@ fn ref_key<E: Target>(ctx: &Context<E>, i: usize) -> Option<RefKey> {
             Some(RefKey::Class(ctx.objs[obj].symbols[idx as usize]))
         }
         b"__objc_superrefs" | b"__objc_protorefs" => {
-            if isec.is_labeled() || isec.size != 8 || rels.len() != 1 || !plain_ptr(&rels[0]) {
+            if isec.is_labeled() || isec.size != 8 || rels.len() != 1 || !E::is_absrel(&rels[0]) {
                 return None;
             }
             let target = ref_target(ctx, obj, &rels[0]);
@@ -403,7 +402,7 @@ fn ref_key<E: Target>(ctx: &Context<E>, i: usize) -> Option<RefKey> {
             }
         }
         b"__cfstring" => {
-            if isec.size != 32 || !rels.iter().all(plain_ptr) {
+            if isec.size != 32 || !rels.iter().all(E::is_absrel) {
                 return None;
             }
             let mut targets: Vec<(u32, RefTarget)> =
@@ -629,15 +628,10 @@ fn folds_objc_classrefs<E: Target>(ctx: &Context<E>) -> bool {
 /// symbol fills, with no addend.
 fn pointer_target<E: Target>(ctx: &Context<E>, i: usize) -> Option<u32> {
     let isec = &ctx.isecs[i];
-    let [rel] = isec.rels(&ctx.objs[isec.file as usize]) else { return None };
+    let file = &ctx.objs[isec.file as usize];
+    let [rel] = isec.rels(file) else { return None };
     let RelocTarget::Sym(idx) = rel.target() else { return None };
-    let plain = rel.ty == E::RELOC_UNSIGNED
-        && ctx.isecs[i].size == 8
-        && rel.size == 8
-        && !rel.is_pcrel
-        && !rel.is_subtracted
-        && rel.addend == 0;
-    plain.then_some(idx)
+    (isec.size == 8 && E::is_absrel(rel) && rel.addend(file) == 0).then_some(idx)
 }
 
 /// An object's class reference slots that point at a symbol: slot
@@ -703,7 +697,7 @@ fn classref_uses<E: Target>(
                     }
                 }
             };
-            if rel.addend == 0
+            if rel.addend(obj) == 0
                 && let Some(&(_, class)) = slots.get(&slot)
             {
                 uses.push(ClassrefUse { isec: i, k: isec.rel_offset as usize + k, slot, class });
@@ -1623,16 +1617,18 @@ fn rewrite_ro<E: Target>(
 fn retarget_class_data<E: Target>(ctx: &mut Context<E>, cls: (u32, u64), ro: u32) {
     let (obj, k) = objc_pointer_reloc(ctx, cls.0, cls.1 + 32).unwrap();
     let rel = ctx.objs[obj].relocs[k];
+    let addend = rel.addend(&ctx.objs[obj]);
     let flags = match rel.target() {
         RelocTarget::Sym(idx) => {
             let id = ctx.objs[obj].symbols[idx as usize];
-            (ctx.symbols[id].value as i64 + rel.addend) & 3
+            (ctx.symbols[id].value as i64 + addend) & 3
         }
-        RelocTarget::Section(_) => rel.addend & 3,
+        RelocTarget::Section(_) => addend & 3,
     };
-    let rel = &mut ctx.objs[obj].relocs[k];
+    let file = &mut ctx.objs[obj];
+    let rel = &mut file.relocs[k];
     rel.set_target(RelocTarget::Section(ro));
-    rel.addend = flags;
+    rel.set_addend(flags, &mut file.large_addends);
 }
 
 /// Takes the merged categories out of the category lists: a list

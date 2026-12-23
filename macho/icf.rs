@@ -223,6 +223,7 @@ fn report_folds<E: Target>(ctx: &Context<E>, candidates: &[InputSectionId]) {
 /// symbol's offset into a candidate moves into the addend, so that
 /// references to the same place in equal candidates compare equal.
 fn edge_target<E: Target>(ctx: &Context<E>, obj: usize, rel: &Reloc) -> (Edge, i64) {
+    let addend = rel.addend(&ctx.objs[obj]);
     match rel.target() {
         RelocTarget::Sym(idx) => {
             let sym_id = ctx.objs[obj].symbols[idx as usize];
@@ -234,18 +235,18 @@ fn edge_target<E: Target>(ctx: &Context<E>, obj: usize, rel: &Reloc) -> (Edge, i
             {
                 let isec = ctx.isecs.resolve(isec as usize);
                 if let Some(index) = ctx.isecs[isec].icf_index() {
-                    return (Edge::Candidate(index), rel.addend + sym.value as i64);
+                    return (Edge::Candidate(index), addend + sym.value as i64);
                 }
-                return (Edge::Isec(isec, sym.value), rel.addend);
+                return (Edge::Isec(isec, sym.value), addend);
             }
-            (Edge::Sym(sym_id as usize), rel.addend)
+            (Edge::Sym(sym_id as usize), addend)
         }
         RelocTarget::Section(isec) => {
             let isec = ctx.isecs.resolve(isec as usize);
             if let Some(index) = ctx.isecs[isec].icf_index() {
-                return (Edge::Candidate(index), rel.addend);
+                return (Edge::Candidate(index), addend);
             }
-            (Edge::Isec(isec, 0), rel.addend)
+            (Edge::Isec(isec, 0), addend)
         }
     }
 }
@@ -276,7 +277,7 @@ impl<E: Target> Icf for Context<E> {
         for rel in isec.rels(&self.objs[isec.file as usize]) {
             h.update(&rel.offset.to_ne_bytes());
             h.update(&rel.ty.to_ne_bytes());
-            h.update(&[rel.size, rel.is_pcrel as u8, rel.is_subtracted as u8]);
+            h.update(&[rel.size, rel.is_pcrel() as u8, rel.is_subtracted() as u8]);
             let (edge, addend) = edge_target(self, isec.file as usize, rel);
             h.update(&addend.to_ne_bytes());
             match edge {
@@ -369,8 +370,8 @@ fn verify_leaders<E: Target>(ctx: &Context<E>, candidates: &[InputSectionId]) {
             r.offset == s.offset
                 && r.ty == s.ty
                 && r.size == s.size
-                && r.is_pcrel == s.is_pcrel
-                && r.is_subtracted == s.is_subtracted
+                && r.is_pcrel() == s.is_pcrel()
+                && r.is_subtracted() == s.is_subtracted()
                 && edge_target(ctx, x.file as usize, r) == edge_target(ctx, y.file as usize, s)
         }));
     }

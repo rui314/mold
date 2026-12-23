@@ -315,7 +315,7 @@ impl<'a, E: Target> Places<'a, E> {
     /// as ld64 takes it. None for a reference dyld binds.
     fn reloc_target(&self, isec: &InputSection, r: &Reloc, with_addend: bool) -> Option<Place> {
         let ctx = self.ctx;
-        let addend = if with_addend { r.addend } else { 0 };
+        let addend = if with_addend { r.addend(&ctx.objs[isec.file as usize]) } else { 0 };
         let id = match r.target() {
             RelocTarget::Section(idx) => {
                 let (n, off) = self.isec(idx as usize)?;

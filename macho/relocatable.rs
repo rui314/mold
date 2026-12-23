@@ -727,13 +727,12 @@ fn push_reloc<E: Target>(
         OutTarget::Sym(idx) => {
             // An explicit addend record precedes relocations whose
             // instruction can't hold one.
-            if rel.addend != 0 && E::relocatable_needs_addend(rel.ty) {
+            let addend = rel.addend(&ctx.objs[isec.file as usize]);
+            if addend != 0 && E::relocatable_needs_addend(rel.ty) {
                 out.push(MachRel {
                     offset: U32::new(offset),
                     bits: U32::new(
-                        (rel.addend as u32 & 0xff_ffff)
-                            | (2 << 25)
-                            | ((E::RELOC_ADDEND as u32) << 28),
+                        (addend as u32 & 0xff_ffff) | (2 << 25) | ((E::RELOC_ADDEND as u32) << 28),
                     ),
                 });
             }
@@ -744,7 +743,7 @@ fn push_reloc<E: Target>(
     out.push(MachRel {
         offset: U32::new(offset),
         bits: U32::new(
-            idx | ((rel.is_pcrel as u32) << 24)
+            idx | ((rel.is_pcrel() as u32) << 24)
                 | (rel.size.trailing_zeros() << 25)
                 | ((is_extern as u32) << 27)
                 | ((rel.ty as u32) << 28),
@@ -777,9 +776,10 @@ impl<'a, E: Target> RelocTargets<'a, E> {
     /// How the output refers to a relocation's target.
     fn out_target(&self, isec: &InputSection, rel: &Reloc) -> OutTarget {
         let ctx = self.ctx;
+        let file = &ctx.objs[isec.file as usize];
         match rel.target() {
             RelocTarget::Sym(idx) => {
-                let sym_id = ctx.objs[isec.file as usize].symbols[idx as usize];
+                let sym_id = file.symbols[idx as usize];
                 if let Some(i) = self.symtab.index_of(sym_id) {
                     return OutTarget::Sym(i);
                 }
@@ -787,10 +787,13 @@ impl<'a, E: Target> RelocTargets<'a, E> {
                 let Some(t) = sym.input_section() else {
                     fatal!("-r: cannot re-emit relocation against {}", display(sym.name()));
                 };
-                OutTarget::Section(ctx.isecs.resolve(t as usize), sym.value as i64 + rel.addend)
+                OutTarget::Section(
+                    ctx.isecs.resolve(t as usize),
+                    sym.value as i64 + rel.addend(file),
+                )
             }
             RelocTarget::Section(t) => {
-                OutTarget::Section(ctx.isecs.resolve(t as usize), rel.addend)
+                OutTarget::Section(ctx.isecs.resolve(t as usize), rel.addend(file))
             }
         }
     }
@@ -1027,13 +1030,13 @@ fn rewrite_field<E: Target>(
     };
     // The addend is negative for a target before its section's start.
     let target_addr = ctx.isecs[target].addr(ctx).wrapping_add_signed(addend);
-    if rel.ty == E::RELOC_UNSIGNED && !rel.is_pcrel {
+    if rel.ty == E::RELOC_UNSIGNED && !rel.is_pcrel() {
         match rel.size {
             8 => field[..8].copy_from_slice(&target_addr.to_le_bytes()),
             4 => field[..4].copy_from_slice(&(target_addr as u32).to_le_bytes()),
             _ => {}
         }
-    } else if rel.is_pcrel {
+    } else if rel.is_pcrel() {
         // Pcrel non-external fields embed target - (P + 4).
         let val =
             target_addr.wrapping_sub(here + 4).wrapping_sub(E::reloc_bias(rel.ty) as u64) as u32;

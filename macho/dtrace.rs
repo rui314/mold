@@ -251,23 +251,17 @@ fn add_dof_section<E: Target>(ctx: &mut Context<E>, name: &[u8], dof: Dof, sites
     };
     let (file, shndx) = add_synthetic_section(ctx, hdr);
     let id = ctx.isecs.len() as u32;
-    let relocs = &mut ctx.objs[file as usize].relocs;
-    let rel_offset = relocs.len() as u32;
+    let obj = &mut ctx.objs[file as usize];
+    let rel_offset = obj.relocs.len() as u32;
     for (&slot, site) in dof.slots.iter().zip(sites) {
-        let pair = |ty, target: RelocTarget, addend, is_subtracted| Reloc {
-            offset: slot,
-            ty,
-            size: 4,
-            is_pcrel: false,
-            is_subtracted,
-            target: target.pack(),
-            addend,
-        };
-        relocs.push(pair(E::RELOC_SUBTRACTOR, RelocTarget::Section(id), 0, false));
+        let from = RelocTarget::Section(id);
+        obj.relocs.push(Reloc::new(slot, E::RELOC_SUBTRACTOR, 4, false, false, from));
         let to = RelocTarget::Section(site.isec);
-        relocs.push(pair(E::RELOC_UNSIGNED, to, site.offset as i64, true));
+        let mut rel = Reloc::new(slot, E::RELOC_UNSIGNED, 4, false, true, to);
+        rel.set_addend(site.offset as i64, &mut obj.large_addends);
+        obj.relocs.push(rel);
     }
-    let nrels = relocs.len() as u32 - rel_offset;
+    let nrels = obj.relocs.len() as u32 - rel_offset;
     let bytes: &'static [u8] = Vec::leak(dof.bytes);
     ctx.isecs.push(InputSection {
         rel_offset,

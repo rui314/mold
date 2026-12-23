@@ -476,7 +476,7 @@ fn collect_fixups<E: Target>(ctx: &Context<E>) -> (Vec<Fixup>, Vec<(u32, u64)>) 
                             || ctx.symbols[id].binds_to_self(ctx)
                             || ctx.symbols[id].is_dtrace_pointer_target() =>
                     {
-                        Some((addr, Some(id), rel.addend as u64))
+                        Some((addr, Some(id), rel.addend(file) as u64))
                     }
                     _ if rel.refers_to_tls(ctx, file) => None,
                     _ => Some((addr, None, 0)),

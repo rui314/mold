@@ -533,6 +533,7 @@ impl Target for X86_64 {
         hdr: &MachSection,
         contents: &[u8],
         rels: &[MachRel],
+        large_addends: &mut Vec<i64>,
     ) -> Vec<Reloc> {
         let mut vec = Vec::with_capacity(rels.len());
 
@@ -563,15 +564,16 @@ impl Target for X86_64 {
                 section_target(file_name, sections, r, addend as u64)
             };
 
-            vec.push(Reloc {
-                offset: r.offset.get(),
-                ty: r.ty(),
-                size: 1 << r.p2size(),
-                is_pcrel: r.is_pcrel(),
+            let mut rel = Reloc::new(
+                r.offset.get(),
+                r.ty(),
+                1 << r.p2size(),
+                r.is_pcrel(),
                 is_subtracted,
-                target: target.pack(),
-                addend,
-            });
+                target,
+            );
+            rel.set_addend(addend, large_addends);
+            vec.push(rel);
         }
         vec
     }
@@ -686,7 +688,7 @@ impl Target for X86_64 {
             }
             let loc = &mut buf[r.offset as usize..];
             let s = r.addr(ctx, file);
-            let a = r.addend;
+            let a = r.addend(file);
             let p = base + r.offset as u64;
 
             match r.ty {
@@ -729,8 +731,10 @@ impl Target for X86_64 {
                 // The assembler pairs it with an UNSIGNED of its size.
                 X86_64_RELOC_SUBTRACTOR => {
                     i += 1;
-                    let val =
-                        rels[i].addr(ctx, file).wrapping_add_signed(rels[i].addend).wrapping_sub(s);
+                    let val = rels[i]
+                        .addr(ctx, file)
+                        .wrapping_add_signed(rels[i].addend(file))
+                        .wrapping_sub(s);
                     if r.size == 4 {
                         write_ul32(loc, val as u32);
                     } else {

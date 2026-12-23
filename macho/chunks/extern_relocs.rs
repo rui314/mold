@@ -73,7 +73,7 @@ pub fn construct<E: Target>(ctx: &mut Context<E>) {
             let Some(id) = rel.sym(file) else {
                 continue;
             };
-            if !binds(id) || rel.is_subtracted {
+            if !binds(id) || rel.is_subtracted() {
                 continue;
             }
             let pointer = E::is_absrel(rel);

@@ -73,7 +73,7 @@ impl InputSections {
 }
 
 /// What a relocation refers to.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RelocTarget {
     /// An index into the owning object's symbol list.
     Sym(u32),
@@ -87,61 +87,105 @@ pub enum RelocTarget {
 /// A relocation in a form independent of the raw Mach-O records: the
 /// addend is explicit, and the target is a symbol or a section.
 #[derive(Clone, Copy, Debug)]
-#[repr(C, packed(4))]
 pub struct Reloc {
     /// Offset within the containing section.
     pub offset: u32,
     pub ty: u8,
     /// Size in bytes of the relocated field.
     pub size: u8,
-    pub is_pcrel: bool,
-    /// True if the previous record is a SUBTRACTOR paired with this one.
-    pub is_subtracted: bool,
-    /// The target, packed into one word: a symbol or subsection index
-    /// in the low 31 bits, with `TARGET_SECTION` set for a subsection.
-    /// Read through `target()`, write through `set_target()` or
-    /// `RelocTarget::pack()`.
-    pub target: u32,
-    pub addend: i64,
+    flags: u8,
+    /// A symbol or subsection index, as selected by TARGET_SECTION.
+    target: u32,
+    /// A signed addend, or a u32 index into the object's large_addends.
+    addend: i32,
 }
 
-// We read ELF RELA entries directly from the mapping. For Mach-O we
-// store the result of folding ADDEND records, pairing SUBTRACTORs and
-// rebasing offsets to subsections. Aligning the 64-bit addend to 4
-// bytes saves 4 bytes per relocation, about 380 MiB on a Chromium
-// debug link.
-const _: () = assert!(std::mem::size_of::<Reloc>() == 20);
+// A Chromium debug link keeps about 100 million relocations in memory.
+// Inlining 32-bit addends saves four bytes per relocation over an i64.
+const _: () = assert!(std::mem::size_of::<Reloc>() == 16);
 
-const TARGET_SECTION: u32 = 1 << 31;
-
-impl RelocTarget {
-    #[inline]
-    pub fn pack(self) -> u32 {
-        match self {
-            Self::Sym(i) => {
-                debug_assert!(i & TARGET_SECTION == 0);
-                i
-            }
-            Self::Section(i) => {
-                debug_assert!(i & TARGET_SECTION == 0);
-                i | TARGET_SECTION
-            }
-        }
-    }
-}
+const PCREL: u8 = 1 << 0;
+const SUBTRACTED: u8 = 1 << 1;
+const TARGET_SECTION: u8 = 1 << 2;
+const LARGE_ADDEND: u8 = 1 << 3;
 
 impl Reloc {
+    pub fn new(
+        offset: u32,
+        ty: u8,
+        size: u8,
+        is_pcrel: bool,
+        is_subtracted: bool,
+        target: RelocTarget,
+    ) -> Self {
+        let mut rel = Self { offset, ty, size, flags: 0, target: 0, addend: 0 };
+        if is_pcrel {
+            rel.flags |= PCREL;
+        }
+        if is_subtracted {
+            rel.flags |= SUBTRACTED;
+        }
+        rel.set_target(target);
+        rel
+    }
+
+    pub fn is_pcrel(&self) -> bool {
+        self.flags & PCREL != 0
+    }
+
+    /// Whether the previous record is a SUBTRACTOR paired with this one.
+    pub fn is_subtracted(&self) -> bool {
+        self.flags & SUBTRACTED != 0
+    }
+
+    #[inline]
+    pub fn addend(&self, file: &ObjectFile) -> i64 {
+        self.addend_from(&file.large_addends)
+    }
+
+    #[inline]
+    pub fn addend_from(&self, large_addends: &[i64]) -> i64 {
+        if self.flags & LARGE_ADDEND == 0 {
+            self.addend as i64
+        } else {
+            large_addends[self.addend as u32 as usize]
+        }
+    }
+
+    #[inline]
+    pub fn set_addend(&mut self, value: i64, large_addends: &mut Vec<i64>) {
+        if let Ok(n) = i32::try_from(value) {
+            self.flags &= !LARGE_ADDEND;
+            self.addend = n;
+        } else {
+            self.flags |= LARGE_ADDEND;
+            self.addend =
+                u32::try_from(large_addends.len()).expect("too many large addends") as i32;
+            large_addends.push(value);
+        }
+    }
+
     #[inline]
     pub fn target(&self) -> RelocTarget {
-        if self.target & TARGET_SECTION != 0 {
-            RelocTarget::Section(self.target & !TARGET_SECTION)
+        if self.flags & TARGET_SECTION != 0 {
+            RelocTarget::Section(self.target)
         } else {
             RelocTarget::Sym(self.target)
         }
     }
+
     #[inline]
-    pub fn set_target(&mut self, t: RelocTarget) {
-        self.target = t.pack();
+    pub fn set_target(&mut self, target: RelocTarget) {
+        match target {
+            RelocTarget::Sym(i) => {
+                self.flags &= !TARGET_SECTION;
+                self.target = i;
+            }
+            RelocTarget::Section(i) => {
+                self.flags |= TARGET_SECTION;
+                self.target = i;
+            }
+        }
     }
 
     /// Whether the relocation is a branch: a direct call or jump.
@@ -861,4 +905,22 @@ impl FdeRecord {
         }
         pos + 1
     }
+}
+
+#[test]
+fn relocation_target_and_addend_are_independent() {
+    let mut large = Vec::new();
+    let mut rel = Reloc::new(0, 0, 8, false, true, RelocTarget::Sym(1));
+    rel.set_addend(i64::MIN, &mut large);
+    rel.set_target(RelocTarget::Section(0x8000_0001));
+    assert_eq!(rel.addend_from(&large), i64::MIN);
+    assert_eq!(rel.target(), RelocTarget::Section(0x8000_0001));
+
+    rel.set_addend(i32::MIN as i64, &mut large);
+    assert_eq!(rel.addend_from(&large), i32::MIN as i64);
+    assert_eq!(rel.target(), RelocTarget::Section(0x8000_0001));
+    assert_eq!(large, [i64::MIN]);
+    rel.set_target(RelocTarget::Sym(2));
+    assert_eq!(rel.target(), RelocTarget::Sym(2));
+    assert!(rel.is_subtracted());
 }

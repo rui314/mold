@@ -244,6 +244,7 @@ pub struct ObjectFile {
     /// This object's relocations, grouped by subsection; each
     /// subsection references a contiguous range (rel_offset/nrels).
     pub relocs: Vec<crate::input_sections::Reloc>,
+    pub large_addends: Vec<i64>,
     /// All of this object's subsections, sorted by input address.
     pub subsecs: Vec<crate::input_sections::InputSectionId>,
     /// The subsection each MachSym is defined in, or NONE (see
@@ -300,6 +301,7 @@ impl ObjectFile {
             subsections_via_symbols: true,
             sect_hdrs: std::borrow::Cow::Borrowed(&[]),
             relocs: Vec::new(),
+            large_addends: Vec::new(),
             subsecs: Vec::new(),
             sym_subsecs: Vec::new(),
             objc_image_info: None,
@@ -1305,6 +1307,7 @@ pub struct StagedObject {
     /// here.
     pub isecs: Vec<InputSection>,
     pub relocs: Vec<crate::input_sections::Reloc>,
+    pub large_addends: Vec<i64>,
     /// Indices into `isecs`, sorted by input address.
     pub subsecs: Vec<crate::input_sections::InputSectionId>,
     /// Each MachSym's subsection, an index into `isecs`, or NONE (see
@@ -1599,6 +1602,7 @@ pub fn stage_object<E: Target>(
         subsections_via_symbols: hdr.flags.get() & MH_SUBSECTIONS_VIA_SYMBOLS != 0,
         isecs: Vec::new(),
         relocs: Vec::new(),
+        large_addends: Vec::new(),
         subsecs: Vec::new(),
         sym_subsecs: Vec::new(),
         mach_syms,
@@ -1823,9 +1827,10 @@ impl StagedObject {
 
             for rel in &mut rels {
                 if let RelocTarget::Section(sect_pos) = rel.target() {
-                    let (isec, offset) = self.section_target(sect_pos, rel.addend, sect_isecs);
+                    let addend = rel.addend_from(&self.large_addends);
+                    let (isec, offset) = self.section_target(sect_pos, addend, sect_isecs);
                     rel.set_target(RelocTarget::Section(isec as u32));
-                    rel.addend = offset as i64;
+                    rel.set_addend(offset as i64, &mut self.large_addends);
                 }
             }
 
@@ -1847,11 +1852,18 @@ impl StagedObject {
     }
 
     /// Reads the relocations of section `i`.
-    fn read_section_relocs<E: Target>(&self, i: usize) -> Vec<crate::input_sections::Reloc> {
+    fn read_section_relocs<E: Target>(&mut self, i: usize) -> Vec<crate::input_sections::Reloc> {
         let sect = &self.sect_hdrs[i];
         let data = self.mf.data();
         let contents = &data[sect.offset.get() as usize..][..sect.size.get() as usize];
-        E::read_relocs(&self.mf.name, self.sect_hdrs, sect, contents, sect.relocs(data))
+        E::read_relocs(
+            &self.mf.name,
+            self.sect_hdrs,
+            sect,
+            contents,
+            sect.relocs(data),
+            &mut self.large_addends,
+        )
     }
 
     /// Fails the link on a relocation to a section the link drops for
@@ -2166,6 +2178,7 @@ impl StagedObject {
             subsections_via_symbols: self.subsections_via_symbols,
             sect_hdrs: std::borrow::Cow::Borrowed(self.sect_hdrs),
             relocs: self.relocs,
+            large_addends: self.large_addends,
             subsecs: self.subsecs,
             sym_subsecs: self.sym_subsecs,
             objc_image_info: self.objc_image_info,
@@ -2463,6 +2476,7 @@ impl StagedObject {
         for r in rels {
             let field = r.offset as usize % ENTRY_SIZE;
             let rec = &mut records[r.offset as usize / ENTRY_SIZE];
+            let addend = r.addend_from(&self.large_addends);
             // The address a pointer field refers to, and the section
             // (1-based, as MachSyms count) it is in. For an extern
             // reference the target is this object's own definition,
@@ -2471,11 +2485,11 @@ impl StagedObject {
                 RelocTarget::Sym(sym) => {
                     let msym = &self.mach_syms[sym as usize];
                     let sect_idx = if msym.ty() == N_SECT { msym.sect } else { 0 };
-                    (sect_idx, msym.value.get().wrapping_add_signed(r.addend))
+                    (sect_idx, msym.value.get().wrapping_add_signed(addend))
                 }
                 RelocTarget::Section(sect) => {
                     let addr = self.sect_hdrs[sect as usize].addr;
-                    (sect as u8 + 1, addr.get().wrapping_add_signed(r.addend))
+                    (sect as u8 + 1, addr.get().wrapping_add_signed(addend))
                 }
             };
 
