@@ -28,12 +28,12 @@ of supported options.
 ### MSBuild
 
 ```powershell
-msbuild app.vcxproj /p:LinkToolExe=mold-link.exe /p:LibToolExe=mold-lib.exe
+msbuild app.vcxproj /p:LinkToolExe=mold-link.exe /p:LibToolExe=mold-lib.exe /p:WholeProgramOptimization=false
 ```
 
 ### CMake
 
-With a Visual Studio generator, pass the same two MSBuild options after
+With a Visual Studio generator, pass the same MSBuild options after
 `cmake --build build --`. With Ninja or Makefiles, select the tools
 when configuring the build.
 
