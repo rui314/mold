@@ -39,6 +39,22 @@ jobs:
         name: ${{ matrix.target }}
         path: dist/mold-*.tar.gz
 
+  build-macos:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - run: ./.github/workflows/build-macos.sh
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: macos
+        path: dist/mold-*.tar.gz
+
   build-windows:
     runs-on: windows-latest
     permissions:
@@ -58,7 +74,7 @@ jobs:
         path: dist/mold-*.*
 
   publish:
-    needs: [build-linux, build-windows]
+    needs: [build-linux, build-macos, build-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
