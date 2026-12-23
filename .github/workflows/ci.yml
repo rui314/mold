@@ -1,11 +1,11 @@
-name: ELF CI
+name: CI
 
 on:
   push:
   pull_request:
 
 jobs:
-  test-all-targets:
+  test-elf:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -40,6 +40,59 @@ jobs:
       with:
         name: test-results-all-targets
         path: target/debug/mold-test/out/test
+
+  test-macho:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    concurrency:
+      group: ${{ github.workflow }}-macho-${{ github.ref }}
+      cancel-in-progress: true
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rosetta 2
+      run: |
+        if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+          sudo softwareupdate --install-rosetta --agree-to-license
+        fi
+    - name: Update Rust
+      run: rustup update --no-self-update stable && rustup default stable
+    - uses: Swatinem/rust-cache@v2
+    - run: cargo test --locked --lib
+    # The first lldb session in the simulator can take over a minute.
+    - run: cargo test --locked --test integration -- --timeout 120
+    # The harness reports only which tests failed; each test's log
+    # and its output directory are kept under the target directory.
+    - name: Upload test logs
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: test-logs
+        path: target/debug/mold-test/out/test/
+        if-no-files-found: ignore
+
+  test-coff:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo test --locked --lib
+    - name: test COFF with MSVC
+      run: |
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+        $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
+        Get-Command clang.exe, llvm-ar.exe -ErrorAction Stop | Out-Null
+        cargo test --locked --test integration -- --timeout 180
+    - name: archive COFF test results
+      uses: actions/upload-artifact@v7
+      if: failure()
+      with:
+        name: test-results-windows
+        path: target/debug/**/mold-test/out/test
 
   test-sanitizers:
     strategy:
