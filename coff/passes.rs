@@ -141,9 +141,7 @@ fn check_comdat(
         let (a, b) = if old < new { (a, b) } else { (b, a) };
         return Some(format!(
             "{}: conflicting COMDAT selection for {} in {}",
-            a.input,
-            display(sym.name),
-            b.input
+            a.input, sym, b.input
         ));
     }
     if !matches!(selection, IMAGE_COMDAT_SELECT_SAME_SIZE | IMAGE_COMDAT_SELECT_EXACT_MATCH) {
@@ -160,7 +158,7 @@ fn check_comdat(
         let name = a_obj.section_name(s).unwrap_or_else(|e| fatal!("{}: {e}", a.input));
         return Some(format!(
             "{}: COMDAT {} has different sizes in {} and {}",
-            display(sym.name),
+            sym,
             display(name),
             a.input,
             b.input
@@ -168,14 +166,8 @@ fn check_comdat(
     }
     let lhs = a_obj.section_data(s).unwrap_or_else(|e| fatal!("{}: {e}", a.input));
     let rhs = b_obj.section_data(t).unwrap_or_else(|e| fatal!("{}: {e}", b.input));
-    (s.size != t.size || lhs != rhs).then(|| {
-        format!(
-            "COMDAT {} has different contents in {} and {}",
-            display(sym.name),
-            a.input,
-            b.input
-        )
-    })
+    (s.size != t.size || lhs != rhs)
+        .then(|| format!("COMDAT {} has different contents in {} and {}", sym, a.input, b.input))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -256,7 +248,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
             if def.kind(files) != Kind::Absolute(0) {
                 error!(
                     "duplicate symbol: {}\n>>> defined in {}\n>>> defined by the linker",
-                    display(sym.name),
+                    sym,
                     files[def.file.index()].input
                 );
             }
@@ -794,7 +786,7 @@ fn mark_live_objects<E: Target>(
             })
     });
     if let Some(id) = error.or_else(|| cycle.into_inner().unwrap().map(|(_, id)| id)) {
-        fatal!("cyclic alias for {}", display(ctx.symbols[id].name));
+        fatal!("cyclic alias for {}", ctx.symbols[id]);
     }
 
     // Commit one priority at a time. Only selected members can
@@ -910,7 +902,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     let mut reported = HashSet::new();
     for id in ctx.resolution_roots() {
         if ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined && reported.insert(id) {
-            error!("undefined symbol: {}", display(ctx.symbols[id].name));
+            error!("undefined symbol: {}", ctx.symbols[id]);
         }
     }
     if ctx.args.verbose {

@@ -2,15 +2,18 @@
 //! Only the name index is sharded. Gather interns each shard independently,
 //! then files compete for ownership of their symbols in parallel.
 
+use std::fmt;
 use std::ops::{Index, IndexMut};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hashbrown::HashMap;
 use mold_common::bytes::{display, split_once};
+use mold_common::demangle::{demangle_cpp, demangle_rust};
 use mold_common::error;
 use mold_common::mem::leak_bytes;
 use mold_common::parallel::SyncUnsafeCell;
 use mold_common::symbol_map::{Bins, SymbolMap};
+use msvc_demangler::DemangleFlags;
 use rayon::prelude::*;
 
 use crate::arch::Address;
@@ -173,11 +176,43 @@ impl Symbol {
     pub fn report_duplicate(&self, first: &InputFile, second: &InputFile) {
         error!(
             "duplicate symbol: {}\n>>> defined in {}\n>>> defined in {}",
-            display(self.name),
-            first.input,
-            second.input
+            self, first.input, second.input
         );
     }
+}
+
+// Only diagnostics use this spelling. Lookups, exports and the PDB
+// need the exact name from the object file.
+impl fmt::Display for Symbol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = self.name.strip_prefix(b"__imp_").unwrap_or(self.name);
+        if error::demangle_enabled()
+            && let Some(s) = demangle(name)
+        {
+            if name != self.name {
+                f.write_str("__declspec(dllimport) ")?;
+            }
+            return f.write_str(&s);
+        }
+        f.write_str(&display(self.name))
+    }
+}
+
+fn demangle(name: &[u8]) -> Option<String> {
+    if name.starts_with(b"?") {
+        return msvc_demangler::demangle(std::str::from_utf8(name).ok()?, DemangleFlags::llvm())
+            .ok();
+    }
+
+    // The legacy Rust encoding is also a valid Itanium nested name.
+    // Try Rust first for a complete path, but leave C++ function
+    // signatures (which have a parameter list after the E) to C++.
+    if (name.starts_with(b"_R") || name.starts_with(b"_ZN") && name.ends_with(b"E"))
+        && let Some(s) = demangle_rust(name)
+    {
+        return Some(s);
+    }
+    demangle_cpp(name)
 }
 
 // Search for all requested C++ names in one parallel pass. Most links
@@ -399,6 +434,20 @@ impl IndexMut<SymbolId> for SymbolTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_names() {
+        for (name, expected) in [
+            ("?foo@@YAHH@Z", "int __cdecl foo(int)"),
+            ("__imp_?foo@@YAHH@Z", "__declspec(dllimport) int __cdecl foo(int)"),
+            ("_RNvC4demo7missing", "demo::missing"),
+            ("_ZN4demo7missing17h0123456789abcdefE", "demo::missing"),
+            ("_ZN4demo7missingEi", "demo::missing(int)"),
+            ("__imp_f", "__imp_f"),
+        ] {
+            assert_eq!(Symbol::new(name.as_bytes()).to_string(), expected);
+        }
+    }
 
     #[test]
     fn gather_keeps_ids_across_input_batches() {

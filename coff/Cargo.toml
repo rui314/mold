@@ -18,5 +18,6 @@ hashbrown = "0.17.1"
 libc.workspace = true
 memchr = "2.8.3"
 mold-common.workspace = true
+msvc-demangler = "0.11"
 portable-atomic = "1"
 rayon = "1"

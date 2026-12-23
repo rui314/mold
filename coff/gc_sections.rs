@@ -223,7 +223,7 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
         for (id, sec, offset) in undefined_references(ctx) {
             error!(
                 "undefined symbol: {}\n>>> referenced by {}({}+{offset:#x})",
-                display(ctx.symbols[id].name),
+                ctx.symbols[id],
                 ctx.files[sec.file.index()].input,
                 display(ctx.section(sec).name)
             );

@@ -208,8 +208,7 @@ impl<E: Target> Context<E> {
 
     #[inline]
     pub fn canonical(&self, id: SymbolId) -> SymbolId {
-        self.try_canonical(id)
-            .unwrap_or_else(|| fatal!("cyclic alias for {}", display(self.symbols[id].name)))
+        self.try_canonical(id).unwrap_or_else(|| fatal!("cyclic alias for {}", self.symbols[id]))
     }
 
     #[inline]

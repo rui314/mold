@@ -289,9 +289,7 @@ impl Image {
         }
         let entry = ctx.entry.map_or(0, |id| {
             ctx.symbol_addr(id)
-                .unwrap_or_else(|| {
-                    fatal!("undefined entry point: {}", display(ctx.symbols[id].name))
-                })
+                .unwrap_or_else(|| fatal!("undefined entry point: {}", ctx.symbols[id]))
                 .rva
         });
         let headers = Headers {
