@@ -1059,9 +1059,6 @@ impl Args {
             "opt" => opts.optimization(self, required(value)?)?,
             "profile" => opts.profile = true,
             "mllvm" => self.mllvm.push(required(value)?.to_owned()),
-            "lldltocachepolicy" => {
-                opts.warnings.push("ignoring unsupported /lldltocachepolicy".into())
-            }
             "threads" | "thread-count" => {
                 let n = sized_number(required(value)?)?;
                 if n == 0 {
@@ -1092,6 +1089,9 @@ impl Args {
             // Accepted compiler compatibility flags.
             "ignore" | "errorreport" | "safeseh" | "pdbcompress" | "novcfeature" | "tlbid"
             | "tlbout" => (),
+            "errorlimit" | "functionpadmin" | "lldltocachepolicy" | "mapinfo" | "swaprun" => {
+                opts.warnings.push(format!("ignoring unsupported /{key}"));
+            }
             "guard" => {
                 for flag in required(value)?.to_ascii_lowercase().split(',') {
                     match flag {
@@ -1511,6 +1511,10 @@ mod tests {
             "/opt:misspelled",
             "/manifest:embed,id=99999",
             "/merge:.reloc=.custom",
+            "/driver",
+            "/kernel",
+            "/force:unresolved",
+            "/dependentloadflag:0x800",
         ] {
             assert!(options(&["a.obj", bad]).is_err(), "{bad}");
         }
