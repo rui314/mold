@@ -393,6 +393,9 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &Image) {
     drop(t_copy);
 
     let pdb = debug::write_pdb(ctx, &image.layout, bytes);
+    // /WX can turn a PDB warning into an error. Check before replacing
+    // either the image or its matching PDB.
+    error::checkpoint();
     if ctx.args.checksum {
         let _t = ctx.timer("checksum");
         headers::write_checksum(bytes);

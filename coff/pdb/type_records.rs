@@ -131,7 +131,12 @@ fn patch(
     Some(())
 }
 
-fn fields(mut data: &mut [u8], map: &mut impl FnMut(u32, Space) -> u32) -> Option<()> {
+pub(super) enum Remap {
+    Complete,
+    Unknown(u16),
+}
+
+fn fields(mut data: &mut [u8], map: &mut impl FnMut(u32, Space) -> u32) -> Option<Remap> {
     while !data.is_empty() {
         let leaf = read_ul16(data.get(..2)?);
         let (mut size, named) = match leaf {
@@ -141,17 +146,20 @@ fn fields(mut data: &mut [u8], map: &mut impl FnMut(u32, Space) -> u32) -> Optio
                 (after_numeric(data, after_numeric(data, 12)?)?, false)
             }
             _ => {
-                patch(data, 4, 1, Space::Type, map)?;
-                match leaf {
+                let field = match leaf {
                     LF_BCLASS | LF_BINTERFACE => (after_numeric(data, 8)?, false),
                     LF_INDEX | LF_VFUNCTAB | LF_FRIENDCLS => (8, false),
                     LF_VFUNCOFF => (12, false),
                     LF_MEMBER => (after_numeric(data, 8)?, true),
-                    LF_ONEMETHOD => (method_size(read_ul16(&data[2..])), true),
+                    LF_ONEMETHOD => (method_size(read_ul16(data.get(2..4)?)), true),
                     LF_FRIENDFCN | LF_STMEMBER | LF_METHOD | LF_NESTTYPE | LF_NESTTYPEEX
                     | LF_MEMBERMODIFY => (8, true),
-                    _ => return None,
-                }
+                    // Fields have no length prefix. Leave the rest of
+                    // the list intact if we cannot find the next field.
+                    _ => return Some(Remap::Unknown(leaf)),
+                };
+                patch(data, 4, 1, Space::Type, map)?;
+                field
             }
         };
         if named {
@@ -161,12 +169,13 @@ fn fields(mut data: &mut [u8], map: &mut impl FnMut(u32, Space) -> u32) -> Optio
         // padded to a 4-byte boundary.
         data = data.get_mut(size.next_multiple_of(4)..)?;
     }
-    Some(())
+    Some(Remap::Complete)
 }
 
 /// Replace references in a single aligned record. Type servers have
 /// separate type and ID spaces. Object files number all records together.
-pub(super) fn remap(data: &mut [u8], mut map: impl FnMut(u32, Space) -> u32) -> Option<()> {
+/// Leave unknown records intact. Only malformed records return None.
+pub(super) fn remap(data: &mut [u8], mut map: impl FnMut(u32, Space) -> u32) -> Option<Remap> {
     use Space::*;
     let leaf = read_ul16(data.get(2..4)?);
     match leaf {
@@ -212,7 +221,7 @@ pub(super) fn remap(data: &mut [u8], mut map: impl FnMut(u32, Space) -> u32) -> 
         }
         LF_MODIFIER | LF_MODIFIER_EX | LF_BARRAY | LF_BITFIELD | LF_ALIAS | LF_DEFARG
         | LF_VECTOR | LF_MATRIX | LF_UDT_MOD_SRC_LINE => patch(data, 4, 1, Type, &mut map)?,
-        LF_FIELDLIST => fields(&mut data[4..], &mut map)?,
+        LF_FIELDLIST => return fields(&mut data[4..], &mut map),
         LF_METHODLIST => {
             let mut methods = &mut data[4..];
             while !methods.is_empty() {
@@ -221,9 +230,9 @@ pub(super) fn remap(data: &mut [u8], mut map: impl FnMut(u32, Space) -> u32) -> 
                 methods = methods.get_mut(size..)?;
             }
         }
-        _ => return None,
+        _ => return Some(Remap::Unknown(leaf)),
     }
-    Some(())
+    Some(Remap::Complete)
 }
 
 /// Named type definitions and source lines are looked up by name and

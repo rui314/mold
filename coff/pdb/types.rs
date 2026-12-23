@@ -17,8 +17,9 @@
 //! records. Neither the hash key nor insertion order affects numbering.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bstr::ByteSlice;
 use hashbrown::HashMap;
@@ -33,7 +34,7 @@ use rayon::prelude::*;
 
 use super::msf::read_stream;
 use super::type_records::{
-    self, FIRST, LF_ENDPRECOMP, LF_FUNC_ID, LF_MFUNC_ID, LF_PRECOMP, LF_TYPESERVER2, Space,
+    self, FIRST, LF_ENDPRECOMP, LF_FUNC_ID, LF_MFUNC_ID, LF_PRECOMP, LF_TYPESERVER2, Remap, Space,
 };
 use super::{IPI, IPI_HASH, Module, TPI, TPI_HASH, WriteBytes};
 use crate::repro;
@@ -264,10 +265,7 @@ impl Source<'_> {
                     FIRST
                 });
                 if ok.is_none() {
-                    return Err(format!(
-                        "unsupported or malformed CodeView type {:#x}",
-                        read_ul16(&rec[2..])
-                    ));
+                    return Err(format!("malformed CodeView type {:#x}", read_ul16(&rec[2..])));
                 }
                 if let Some(index) = missing {
                     waiting.entry(index).or_default().push((slot, offset, rec));
@@ -677,7 +675,8 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
                     return None;
                 }
                 let record = s.record(i, j);
-                let is_id = type_records::is_id(read_ul16(&s.input.data(record)[2..]));
+                let is_id =
+                    record.from_ipi || type_records::is_id(read_ul16(&s.input.data(record)[2..]));
                 Some((record, slot, is_id))
             })
         })
@@ -794,6 +793,7 @@ impl Stream {
         let (keys, offsets) = hashes.split_at_mut(hash_bytes as usize);
         offsets.copy_from_slice(&self.index_offsets);
         let blocks = split_at_offsets(&mut data[HEADER..], &self.batches);
+        let unknown = Mutex::new(BTreeSet::new());
         self.records
             .par_chunks(BATCH_SIZE)
             .zip(blocks)
@@ -806,15 +806,24 @@ impl Stream {
                     dst = rest;
                     copy_record(record, src);
                     let map = &table.maps[id.file as usize];
-                    // We already walked every field while hashing the record.
-                    type_records::remap(record, |n, space| map.lookup(n, space))
-                        .expect("validated CodeView record");
+                    // Hashing already validated the record. Report unknown
+                    // leaves only here, once per kind across all objects.
+                    if let Remap::Unknown(leaf) =
+                        type_records::remap(record, |n, space| map.lookup(n, space))
+                            .expect("validated CodeView record")
+                    {
+                        unknown.lock().unwrap().insert(leaf);
+                    }
                     let hash =
                         type_records::hash(record).ok_or("malformed CodeView type record")?;
                     *key = (hash % NUM_BUCKETS).to_le_bytes();
                 }
                 Ok(())
-            })
+            })?;
+        for leaf in unknown.into_inner().unwrap() {
+            warn!("unknown CodeView type {leaf:#x}, copying it without remapping type indices");
+        }
+        Ok(())
     }
 }
 
@@ -1057,6 +1066,23 @@ mod tests {
             assert_eq!(read_ul32(&offsets[i * 8..]), FIRST + slot);
             assert_eq!(read_ul32(&offsets[i * 8 + 4..]), slot * 12);
         }
+    }
+
+    #[test]
+    fn unknown_type_records() {
+        // The two pointer types merge. Only the known argument list's
+        // reference to the second pointer should be rewritten.
+        let mut obj = 4u32.to_le_bytes().to_vec();
+        record(&mut obj, 0x1002, &[0x74, 0x1000c]); // LF_POINTER
+        let start = obj.len();
+        record(&mut obj, 0x1002, &[0x74, 0x1000c]);
+        record(&mut obj, 0x7f01, &[FIRST + 1]);
+        record(&mut obj, 0x1203, &[0x7f02, FIRST + 1]); // LF_FIELDLIST
+        let mut expected = obj[start..].to_vec();
+        record(&mut obj, 0x1201, &[1, FIRST + 1]); // LF_ARGLIST
+        record(&mut expected, 0x1201, &[1, FIRST]);
+        let pdb = merge(&[module(&obj)]).unwrap();
+        assert_eq!(&pdb.tpi[HEADER..], expected);
     }
 
     #[test]
