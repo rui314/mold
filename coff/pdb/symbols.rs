@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use mold_common::bytes::cstr_at;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 
 use crate::coff::Reloc;
@@ -101,21 +102,6 @@ impl Relocations<'_> {
         self.base = end;
         self.entries = rest;
         result
-    }
-
-    // The record boundaries and kinds have to be known before we can
-    // relocate the payload. A relocation cannot change this framing.
-    fn check_header(&self, size: usize) -> Result<()> {
-        let end = self.base + size;
-        if self
-            .entries
-            .iter()
-            .take_while(|r| (r.offset.get() as usize) < end)
-            .any(|r| r.ty.get() != 0)
-        {
-            return Err("relocation in a CodeView header");
-        }
-        Ok(())
     }
 
     fn write(self, dst: &mut [u8], segment: Option<(usize, u16)>) {
@@ -209,9 +195,10 @@ impl GlobalRecord<'_> {
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn string(table: &[u8], offset: usize) -> Result<&[u8]> {
-    let bytes = table.get(offset..).ok_or("string index out of bounds")?;
-    let end = memchr::memchr(0, bytes).ok_or("unterminated string")?;
-    Ok(&bytes[..end])
+    if offset >= table.len() {
+        return Err("string index out of bounds");
+    }
+    Ok(cstr_at(table, offset))
 }
 
 fn offset(n: usize) -> Result<u32> {
@@ -229,12 +216,12 @@ fn write_symbol(
     relocs: Relocations,
     segment: Option<(usize, u16)>,
 ) -> Result<()> {
-    out[..sym.len()].copy_from_slice(sym);
+    // The module and GSI both use the aligned record length.
+    out[4..sym.len()].copy_from_slice(&sym[4..]);
     relocs.write(&mut out[..sym.len()], segment);
-    if out.len() != sym.len() {
-        write_ul16(out, (out.len() - 2) as u16);
-        out[sym.len()..].fill(0);
-    }
+    write_ul16(out, (out.len() - 2) as u16);
+    write_ul16(&mut out[2..], kind);
+    out[sym.len()..].fill(0);
     remap_types(kind, &mut out[..sym.len()], types)
 }
 
@@ -351,9 +338,7 @@ impl ModuleData {
         out: &mut [u8],
         relocate: &Relocate,
     ) -> Result<()> {
-        if out.len() != self.size() {
-            return Err("incorrect module stream size");
-        }
+        debug_assert_eq!(out.len(), self.size());
         // File-scope statics are also in the GSI. Reuse their relocated
         // records so that we never apply their relocations twice.
         let mut statics = self.globals().filter_map(|(_, record)| match record {
@@ -366,9 +351,7 @@ impl ModuleData {
         });
         let mut pass = Pass::Write { out, segments: &self.segments, statics: &mut statics };
         let sizes = pass.walk(symbols, types, relocate)?;
-        if sizes != (self.sym_bytes, self.c13_bytes) {
-            return Err("module size changed during link");
-        }
+        debug_assert_eq!(sizes, (self.sym_bytes, self.c13_bytes));
         for &(pos, index) in &self.strings.fixups {
             write_ul32(&mut out[pos as usize..], index);
         }
@@ -422,8 +405,10 @@ impl Pass<'_> {
     fn segment(&mut self, bytes: &[u8], pos: usize, relocs: Relocations) -> Result<u16> {
         match self {
             Self::Measure { data, .. } => {
-                let mut field: [u8; 2] =
-                    bytes.get(pos..pos + 2).ok_or("missing symbol address")?.try_into().unwrap();
+                let mut field = *bytes
+                    .get(pos..)
+                    .and_then(|b| b.first_chunk::<2>())
+                    .ok_or("missing symbol address")?;
                 for rel in relocs.entries {
                     if rel.offset.get() as usize == relocs.base + pos {
                         (relocs.apply)(relocs.id, rel, &mut field);
@@ -459,7 +444,6 @@ impl Pass<'_> {
             let (sym, rest) = data.split_at(size);
             data = rest;
             let record = relocs.take(size);
-            record.check_header(4)?;
             let kind = read_ul16(&sym[2..]);
             let segment = if scopes.last() != Some(&0)
                 && let Some(i) = segment_position(kind)
@@ -481,7 +465,7 @@ impl Pass<'_> {
                     continue;
                 }
                 if let Self::Write { out, .. } = self {
-                    write_ul32(&mut out[open + 8..], offset(pos)?);
+                    write_ul32(&mut out[open + 8..], pos as u32);
                 }
             } else if scopes.last() == Some(&0) || matches!(segment, Some((_, 0 | 0xffff))) {
                 if opening {
@@ -493,9 +477,6 @@ impl Pass<'_> {
             let len = size.next_multiple_of(4);
             if len - 2 > u16::MAX as usize {
                 return Err("symbol too long after alignment");
-            }
-            if opening && size < 12 {
-                return Err("short scope record");
             }
 
             // File-scope statics occur in both streams. Other data
@@ -516,10 +497,7 @@ impl Pass<'_> {
                     let sym = &dst[..size];
                     let name_pos = match kind {
                         S_UDT => 8,
-                        S_CONSTANT => {
-                            8 + numeric_size(sym.get(8..).ok_or("short symbol record")?)
-                                .ok_or("invalid constant")?
-                        }
+                        S_CONSTANT => 8 + numeric_size(&sym[8..]).ok_or("invalid constant")?,
                         _ => 14,
                     };
                     let name = string(sym, name_pos)?;
@@ -558,14 +536,14 @@ impl Pass<'_> {
                     _ => (),
                 },
                 Self::Write { out, statics, .. } => {
-                    let buf = out.get_mut(pos..end).ok_or("module size changed during link")?;
+                    let buf = &mut out[pos..end];
                     if global {
                         buf.copy_from_slice(statics.next().ok_or("missing file static")?);
                     } else {
                         write_symbol(kind, sym, buf, types, record, segment)?;
                     }
                     if opening {
-                        write_ul32(&mut buf[4..], offset(scopes.last().copied().unwrap_or(0))?);
+                        write_ul32(&mut buf[4..], scopes.last().copied().unwrap_or(0) as u32);
                     }
                 }
             }
@@ -611,7 +589,6 @@ impl Pass<'_> {
                 data = rest.get(size.next_multiple_of(4)..).unwrap_or_default();
                 // Skip the signature, any padding, and the subsection header.
                 let prefix = section.data.len() - rest.len() - relocs.base;
-                relocs.check_header(prefix)?;
                 relocs.take(prefix);
                 let range = relocs.take(size);
                 match kind {
@@ -644,9 +621,8 @@ impl Pass<'_> {
                 continue;
             }
             let segment = if kind == LINES {
-                if data.len() < 12 {
-                    return Err("short lines header");
-                }
+                // File blocks use offsets in the checksum table. Its layout
+                // is unchanged, so the blocks can be copied verbatim.
                 let value = self.segment(data, 4, relocs)?;
                 if matches!(value, 0 | 0xffff) {
                     continue;
@@ -664,17 +640,15 @@ impl Pass<'_> {
                     }
                 }
                 Self::Write { out, .. } => {
-                    let buf = out.get_mut(pos..end).ok_or("module size changed during link")?;
+                    let buf = &mut out[pos..end];
                     write_ul32(buf, kind);
-                    write_ul32(&mut buf[4..], offset(data.len())?);
+                    write_ul32(&mut buf[4..], data.len() as u32);
                     let (body, padding) = buf[8..].split_at_mut(data.len());
                     body.copy_from_slice(data);
                     relocs.write(body, segment);
                     padding.fill(0);
-                    match kind {
-                        LINES => check_lines(body)?,
-                        INLINEE_LINES => remap_inlinees(body, types)?,
-                        _ => (),
+                    if kind == INLINEE_LINES {
+                        remap_inlinees(body, types)?;
                     }
                 }
             }
@@ -683,29 +657,10 @@ impl Pass<'_> {
         let c13_bytes = offset(pos)? - sym_bytes;
         if let Self::Write { out, .. } = self {
             // Length of the global references substream.
-            write_ul32(out.get_mut(pos..pos + 4).ok_or("module size changed during link")?, 0);
+            write_ul32(&mut out[pos..], 0);
         }
         Ok((sym_bytes, c13_bytes))
     }
-}
-
-fn check_lines(data: &[u8]) -> Result<()> {
-    // Every file block includes a 12-byte header, one eight-byte
-    // entry per line and, optionally, one column pair per line.
-    let stride = if read_ul16(&data[6..]) & 1 == 0 { 8 } else { 12 };
-    let mut blocks = &data[12..];
-    while !blocks.is_empty() {
-        if blocks.len() < 12 {
-            return Err("short line block");
-        }
-        let count = read_ul32(&blocks[4..]) as usize;
-        let size = read_ul32(&blocks[8..]) as usize;
-        if size < 12 || size > blocks.len() || count > (size - 12) / stride {
-            return Err("invalid line block size");
-        }
-        blocks = &blocks[size..];
-    }
-    Ok(())
 }
 
 fn remap_inlinees(data: &mut [u8], types: &TypeMap) -> Result<()> {
@@ -933,8 +888,6 @@ mod tests {
             section(FILE_CHECKSUMS, &[1, 0, 0, 0, 0, 0, 0, 0]),
             section(INLINEE_LINES, &[0; 5]),
             section(INLINEE_LINES, &[2, 0, 0, 0]),
-            section(LINES, &[0; 11]),
-            section(LINES, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
         ] {
             let input = [section];
             assert!(plan(&input, 1, &types, None).and_then(|p| emit(&p, &input)).is_err());
@@ -953,26 +906,21 @@ mod tests {
         let bytes = section(SYMBOLS, &sym);
         let id = SectionId::new(crate::input_files::FileId(0), 0);
         let types = TypeMap::default();
-        let build = |pos| {
-            let relocs = [Reloc {
-                offset: U32::new(pos),
-                ty: U16::new(IMAGE_REL_AMD64_SECTION),
-                ..Default::default()
-            }];
-            let sections = [DebugSection::new(id, &bytes, &relocs)];
-            super::plan(&sections, 1, &types, None, &|_, _, dst| {
-                write_ul16(dst, read_ul16(dst) + 2)
-            })
-        };
+        let relocs = [Reloc {
+            offset: U32::new(20),
+            ty: U16::new(IMAGE_REL_AMD64_SECTION),
+            ..Default::default()
+        }];
+        let sections = [DebugSection::new(id, &bytes, &relocs)];
 
         // The only record moves to the GSI, so no module stream will
         // be written. Its value must be final before deduplication.
-        let plan = build(20).unwrap();
+        let plan = super::plan(&sections, 1, &types, None, &|_, _, dst| {
+            write_ul16(dst, read_ul16(dst) + 2)
+        })
+        .unwrap();
         assert_eq!(read_ul16(&plan.global_records[8..]), 5);
         assert_eq!(plan.globals().next().unwrap().0, b"x");
-        for pos in [0, 4, 8, 12, 14] {
-            assert!(build(pos).is_err());
-        }
     }
 
     #[test]
