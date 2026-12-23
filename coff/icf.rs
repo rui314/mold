@@ -79,14 +79,20 @@ fn compute_address_significance<E: Target>(ctx: &Context<E>) {
         }
     };
 
-    let visit_global = |id| visit(ctx.symbols[ctx.canonical(id)].origin);
+    // GC already checked every live relocation. An unused weak alias
+    // cycle has no target whose address needs to be protected.
+    let visit_global = |id| {
+        if let Some(target) = ctx.try_canonical(id) {
+            visit(ctx.symbols[target].origin);
+        }
+    };
 
     // Exports may be used in another image. The linker takes the
     // address of a local import's target even if no input object
     // mentions that symbol in its .llvm_addrsig table.
     let imports = ctx.local_imports.iter().map(|&(_, target)| target);
     for id in ctx.roots.iter().copied().chain(imports) {
-        visit_global(id);
+        visit(ctx.symbols[ctx.canonical(id)].origin);
     }
     ctx.par_objects().for_each(|(id, file)| {
         if file.sections.is_empty() {

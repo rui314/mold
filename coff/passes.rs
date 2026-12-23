@@ -307,7 +307,7 @@ fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
             // if g is also defined locally. Check all aliases before
             // installing any local pointers so the order cannot matter.
             if sym.owner().is_some()
-                || ctx.symbols[ctx.resolve_alias(id)?].origin != Origin::Undefined
+                || ctx.symbols[ctx.try_canonical(id)?].origin != Origin::Undefined
             {
                 return None;
             }
@@ -321,7 +321,7 @@ fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
             // .weak.f.default. Check the target, ignoring cycles in
             // unused archive members. Keep the reference to f so we
             // extract the member defining the alias as well.
-            let target = ctx.resolve_alias(other)?;
+            let target = ctx.try_canonical(other)?;
             match ctx.symbols[target].origin {
                 // An alias of an imported function needs a pointer to
                 // its thunk when no import record defines __imp_f.
@@ -708,6 +708,8 @@ fn visit_symbol<'s, E: Target>(
         // Stop at the first real owner. The target of an object alias
         // is another symbol in that object. Its search type determines
         // whether references() will request it from an archive.
+        // A later library can break a cycle. Diagnose it only if a
+        // live reference still reaches it after symbol resolution.
         let Some(target) = ctx.follow_aliases(id, |sym| match sym.origin {
             Origin::Alias(t) | Origin::LocalImport(t) if sym.owner().is_none() => Some(t),
             _ => None,
@@ -873,7 +875,6 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     select_definitions(ctx, Scope::Live);
     check_duplicate_symbols(ctx);
     resolve_fallbacks(ctx, &mut state);
-    ctx.symbols.flatten_aliases();
 
     for (i, plain) in state.undecorated {
         let id = state.exports[i].unwrap();
