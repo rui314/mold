@@ -9,9 +9,15 @@ use mold_common::perf::Timers;
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
+use crate::chunks::delay_imports::DelayImports;
+use crate::chunks::guard::GuardTables;
+use crate::chunks::imports::Imports;
+use crate::chunks::output_section::{ChunkId, Location, OutputSection};
 use crate::cmdline::Args;
+use crate::exports::Exports;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
+use crate::resources::Resources;
 use crate::symbol::{MangledNames, Origin, Symbol, SymbolId, SymbolTable};
 
 /// Symbols shared by symbol resolution, layout and the PE data directories.
@@ -41,7 +47,24 @@ pub struct Context<E: Target> {
     pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
     pub image_base: u64,
-    pub num_sections: u16,
+
+    // A PE section can contain many input sections and synthetic
+    // chunks. The data directories refer to the individual chunks.
+    pub output_sections: Vec<OutputSection>,
+    chunk_locations: [Location; ChunkId::Reloc as usize + 1],
+    pub headers_size: u32,
+    pub file_size: u32,
+    pub image_size: u32,
+    pub tls_alignment: u32,
+    pub pdata: Location,
+
+    pub imports: Imports,
+    pub delay_imports: DelayImports,
+    pub exports: Exports,
+    pub guard: GuardTables,
+    pub resources: Resources,
+    pub relocs: Vec<u8>,
+
     pub timers: Timers,
     target: PhantomData<E>,
 }
@@ -85,9 +108,33 @@ impl<E: Target> Context<E> {
             delay_helper: None,
             entry: None,
             image_base,
-            num_sections: 0,
+            output_sections: vec![],
+            chunk_locations: Default::default(),
+            headers_size: 0,
+            file_size: 0,
+            image_size: 0,
+            tls_alignment: 1,
+            pdata: Location::default(),
+            imports: Imports::default(),
+            delay_imports: DelayImports::default(),
+            exports: Exports::default(),
+            guard: GuardTables::default(),
+            resources: Resources::default(),
+            relocs: vec![],
             target: PhantomData,
         }
+    }
+
+    pub fn chunk_location(&self, id: ChunkId) -> Location {
+        self.chunk_locations[id as usize]
+    }
+
+    pub fn chunk_location_mut(&mut self, id: ChunkId) -> &mut Location {
+        &mut self.chunk_locations[id as usize]
+    }
+
+    pub fn chunk_rva(&self, id: ChunkId) -> u32 {
+        self.chunk_location(id).addr.rva
     }
 
     /// Starts a /time timer for a pass.

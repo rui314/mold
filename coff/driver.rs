@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use mold_common::{error, fatal};
 
 use crate::arch::Target;
+use crate::chunks::{output_section, reloc};
 use crate::cmdline::{Args, OutputKind};
 use crate::context::Context;
 use crate::reader::Reader;
@@ -93,13 +94,21 @@ fn link_image<E: Target>(ctx: &mut Context<E>) {
     if ctx.args.icf {
         icf::fold_identical_sections(ctx);
     }
-    // The writer releases the per-file symbol tables after gathering imports.
     if ctx.args.stats {
         passes::show_stats(ctx);
     }
-    let image = writer::layout(ctx);
+
+    writer::create_synthetic_sections(ctx);
+    // Imports and the guard tables are the last users of the per-file
+    // globals. Live objects still need their symbol IDs for relocations.
+    ctx.symbols.release_input_symbols(&mut ctx.files);
+    output_section::create_output_sections(ctx);
+    output_section::assign_addresses(ctx);
+    writer::assign_symbol_addresses(ctx);
+    ctx.relocs = reloc::collect(ctx);
+    output_section::add_relocs(ctx);
     error::checkpoint();
     drop(t_before_copy);
 
-    writer::write(ctx, &image);
+    writer::write(ctx);
 }

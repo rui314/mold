@@ -15,6 +15,7 @@ use crate::coff::*;
 
 const DIRECTORY_SIZE: usize = 40;
 
+#[derive(Default)]
 pub struct Exports {
     dll: Vec<u8>,
     timestamp: u32,

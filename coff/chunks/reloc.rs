@@ -5,18 +5,17 @@
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::chunks::delay_imports::DelayImports;
-use crate::chunks::output_section::{ChunkId, Layout, Piece, add};
+use crate::chunks::output_section::{ChunkId, Piece, add};
 use crate::coff::*;
 use crate::context::Context;
 
-pub fn collect<E: Target>(ctx: &Context<E>, layout: &Layout, delay: &DelayImports) -> Vec<u8> {
+pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     if ctx.args.fixed {
         return Vec::new();
     }
     let _t = ctx.timer("base_relocations");
-    let mut relocs: Vec<_> = layout
-        .sections
+    let mut relocs: Vec<_> = ctx
+        .output_sections
         .par_iter()
         .flat_map(|out| {
             out.members.par_iter().fold(Vec::new, |mut v, member| {
@@ -38,7 +37,7 @@ pub fn collect<E: Target>(ctx: &Context<E>, layout: &Layout, delay: &DelayImport
                         }
                     }
                     Piece::Synthetic(id @ (ChunkId::Delay | ChunkId::DelayIat)) => {
-                        for off in delay.base_relocs(id) {
+                        for off in ctx.delay_imports.base_relocs(id) {
                             v.push((rva + off, IMAGE_REL_BASED_DIR64));
                         }
                     }

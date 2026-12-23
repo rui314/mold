@@ -6,7 +6,7 @@ use mold_common::output_file::OutputFile;
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
-use crate::chunks::output_section::{ChunkId, Layout, Location};
+use crate::chunks::output_section::{ChunkId, Location};
 use crate::cmdline::Args;
 use crate::coff::{FileRecord, Reloc, SectionHeader};
 use crate::context::Context;
@@ -101,17 +101,13 @@ fn module(id: FileId, file: &InputFile) -> Option<Module<'static>> {
     Some(module)
 }
 
-pub fn write_pdb<E: Target>(
-    ctx: &Context<E>,
-    layout: &Layout,
-    image: &mut [u8],
-) -> Option<OutputFile> {
+pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<OutputFile> {
     let path = ctx.args.pdb.as_deref()?;
     let timer = ctx.timer("prepare_pdb");
     let inputs = timer.child("pdb_inputs");
     let mut section_headers =
-        Vec::with_capacity(layout.sections.len() * size_of::<SectionHeader>());
-    for section in &layout.sections {
+        Vec::with_capacity(ctx.output_sections.len() * size_of::<SectionHeader>());
+    for section in &ctx.output_sections {
         section_headers.extend_from_slice(section.hdr.as_bytes());
     }
     let publics = ctx
@@ -159,7 +155,7 @@ pub fn write_pdb<E: Target>(
     drop(t);
     // Both mappings remain open while hashing the PE and logical PDB
     // streams. Install their shared GUID before computing the PE checksum.
-    let offset = layout.location(ChunkId::Debug).file_offset
+    let offset = ctx.chunk_location(ChunkId::Debug).file_offset
         + directory_size(&ctx.args)
         + 4 * u32::from(ctx.args.cet_compat)
         + 4;

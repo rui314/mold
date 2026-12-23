@@ -72,7 +72,8 @@ impl Target for X86_64 {
                 // The DBI section map ends with a synthetic segment for
                 // absolute symbols, immediately after the PE sections.
                 let index = if !target.has_section() {
-                    ctx.num_sections.checked_add(1).ok_or("absolute section index out of range")?
+                    u16::try_from(ctx.output_sections.len() + 1)
+                        .map_err(|_| "absolute section index out of range")?
                 } else {
                     target.section
                 };
@@ -130,8 +131,12 @@ mod tests {
 
     #[test]
     fn absolute_segment() {
+        use crate::chunks::output_section::OutputSection;
+
         let mut ctx = Context::<X86_64>::new(Default::default());
-        ctx.num_sections = 3;
+        for name in [b".text".as_slice(), b".data", b".reloc"] {
+            ctx.output_sections.push(OutputSection::new(name));
+        }
         let mut buf = 7u32.to_le_bytes();
         let target = Address::absolute(0x1234);
         let ty = IMAGE_REL_AMD64_SECREL;
