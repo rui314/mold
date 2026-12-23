@@ -16,17 +16,15 @@
 use std::io::{BufWriter, Write};
 
 use mold_common::bytes::display;
-use mold_common::endian::write_ul64;
 use mold_common::output_file::{OutputFile, split_ranges};
 use mold_common::{error, fatal};
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
-use crate::chunks::debug;
+use crate::chunks::ChunkId;
 use crate::chunks::guard::GuardTables;
-use crate::chunks::headers;
 use crate::chunks::imports::Imports;
-use crate::chunks::output_section::{ChunkId, Piece};
+use crate::chunks::{debug, headers};
 use crate::cmdline::Args;
 use crate::coff::IMAGE_SCN_CNT_CODE;
 use crate::context::Context;
@@ -99,38 +97,6 @@ pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
     GuardTables::finalize(ctx);
 }
 
-fn write_piece<E: Target>(ctx: &Context<E>, piece: Piece, buf: &mut [u8]) {
-    use ChunkId as C;
-    let id = match piece {
-        Piece::Input(id) => return ctx.section(id).write_to(ctx, id.file, buf),
-        Piece::Synthetic(id) => id,
-    };
-    let loc = ctx.chunk_location(id);
-    let rva = loc.addr.rva;
-    match id {
-        C::LocalIat => {
-            for (&(_, target), slot) in ctx.local_imports.iter().zip(buf.chunks_mut(8)) {
-                let addr = ctx.symbol_addr(target).unwrap();
-                write_ul64(slot, ctx.image_base + u64::from(addr.rva));
-            }
-        }
-        C::Imports => ctx.imports.write(buf, rva),
-        C::Thunks => ctx.imports.write_thunks::<E>(buf, rva, ctx.chunk_rva(C::Imports)),
-        C::Delay => ctx.delay_imports.write(ctx, buf),
-        C::DelayIat => ctx.delay_imports.write_data(ctx, buf),
-        C::DelayThunks => ctx.delay_imports.write_thunks(ctx, buf),
-        C::DelayPdata => ctx.delay_imports.write_pdata(ctx, buf),
-        C::Exports => ctx
-            .exports
-            .write(buf, rva, |e| ctx.symbol_addr(e.symbol?).map(|a| a.rva))
-            .unwrap_or_else(|e| fatal!("{e}")),
-        C::Guard => ctx.guard.write(buf),
-        C::Debug => debug::write(&ctx.args, loc, buf),
-        C::Resources => ctx.resources.write(buf, rva),
-        C::Reloc => buf.copy_from_slice(&ctx.relocs),
-    }
-}
-
 fn write_sections<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
     let _t = ctx.timer("copy_chunks");
     let ranges: Vec<_> = ctx
@@ -142,9 +108,7 @@ fn write_sections<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
         })
         .collect();
     let sections = split_ranges(image, &ranges);
-    ctx.output_sections.par_iter().zip(sections).for_each(|(out, bytes)| {
-        out.write_to::<E>(bytes, |piece, buf| write_piece(ctx, piece, buf));
-    });
+    ctx.output_sections.par_iter().zip(sections).for_each(|(out, bytes)| out.write_to(ctx, bytes));
 }
 
 fn write_map<E: Target>(ctx: &Context<E>) -> std::io::Result<()> {

@@ -9,9 +9,12 @@ use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::output_file::OutputFile;
 use rayon::prelude::*;
 
+use crate::arch::Target;
 use crate::archive::Index;
+use crate::chunks::ChunkId;
 use crate::cmdline::Export;
 use crate::coff::*;
+use crate::context::Context;
 
 const DIRECTORY_SIZE: usize = 40;
 
@@ -112,12 +115,8 @@ impl Exports {
         self.size
     }
 
-    pub fn write(
-        &self,
-        buf: &mut [u8],
-        rva: u32,
-        symbol_rva: impl Fn(&Export) -> Option<u32>,
-    ) -> Result<(), String> {
+    pub fn write<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) -> Result<(), String> {
+        let rva = ctx.chunk_rva(ChunkId::Exports);
         if self.entries.is_empty() {
             return Ok(());
         }
@@ -153,9 +152,12 @@ impl Exports {
                 strings += write_cstr(&mut buf[strings..], dest.as_bytes());
                 addr
             } else {
-                symbol_rva(e).ok_or_else(|| {
-                    format!("undefined symbol: {} (exported as {})", e.target, e.name)
-                })?
+                let id = e.symbol.unwrap();
+                ctx.symbol_addr(id)
+                    .ok_or_else(|| {
+                        format!("undefined symbol: {} (exported as {})", ctx.symbols[id], e.name)
+                    })?
+                    .rva
             };
             write_ul32(&mut buf[addresses + usize::from(slot) * 4..], addr);
             if !e.noname {
@@ -379,6 +381,7 @@ fn descriptor_object(sections: &[Section<'_>], symbols: &[(&[u8], u16, u8)]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arch::{Address, X86_64};
     use mold_common::bytes::cstr_at;
     use mold_common::endian::{read_ub32, read_ul16, read_ul32};
 
@@ -386,26 +389,36 @@ mod tests {
         Export { name: name.into(), target: name.into(), ..Default::default() }
     }
 
+    fn define(ctx: &mut Context<X86_64>, mut e: Export, rva: u32) -> Export {
+        let id = ctx.symbols.intern(e.target.as_bytes());
+        ctx.symbols[id].addr = Some(Address { rva, ..Default::default() });
+        e.symbol = Some(id);
+        e
+    }
+
     #[test]
     fn export_directory() {
+        let mut ctx = Context::<X86_64>::new(Default::default());
+        let rva = 0x5000;
+        ctx.chunk_location_mut(ChunkId::Exports).addr.rva = rva;
         let entries = [
             Export { forward_to: Some("other.#1".into()), ..export("z") },
-            Export { noname: true, ordinal: Some(14), ..export("hidden") },
-            Export { private: true, ordinal: Some(9), ..export("private") },
-            Export { target: "real".into(), ..export("alias") },
+            define(
+                &mut ctx,
+                Export { noname: true, ordinal: Some(14), ..export("hidden") },
+                0x1020,
+            ),
+            define(
+                &mut ctx,
+                Export { private: true, ordinal: Some(9), ..export("private") },
+                0x1030,
+            ),
+            define(&mut ctx, Export { target: "real".into(), ..export("alias") }, 0x1010),
             export("private"),
         ];
         let exports = Exports::new(b"dir\\foo.dll", &entries, 123).unwrap();
         let mut buf = vec![0xcc; exports.size() as usize];
-        let rva = 0x5000;
-        exports
-            .write(&mut buf, rva, |e| match e.target.as_bytes() {
-                b"real" => Some(0x1010),
-                b"hidden" => Some(0x1020),
-                b"private" => Some(0x1030),
-                _ => None,
-            })
-            .unwrap();
+        exports.write(&ctx, &mut buf).unwrap();
 
         let word = |i| read_ul32(&buf[i..]);
         let offset = |i| (word(i) - rva) as usize;
@@ -461,10 +474,13 @@ mod tests {
 
     #[test]
     fn ordinal_only() {
+        let mut ctx = Context::<X86_64>::new(Default::default());
+        ctx.chunk_location_mut(ChunkId::Exports).addr.rva = 0x2000;
         let e = Export { noname: true, ordinal: Some(65535), ..export("last") };
+        let e = define(&mut ctx, e, 0x1000);
         let exports = Exports::new(b"ord.dll", &[e], 0).unwrap();
         let mut buf = vec![0xcc; exports.size() as usize];
-        exports.write(&mut buf, 0x2000, |_| Some(0x1000)).unwrap();
+        exports.write(&ctx, &mut buf).unwrap();
         assert_eq!(read_ul32(&buf[16..]), 65535);
         assert_eq!(read_ul32(&buf[20..]), 1);
         assert_eq!(read_ul32(&buf[24..]), 0);

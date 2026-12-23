@@ -10,8 +10,8 @@ use mold_common::parallel::for_each_range_mut;
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
-use crate::chunks::debug;
 use crate::chunks::headers::header_size;
+use crate::chunks::{self, ChunkId, Location, debug};
 use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;
@@ -30,29 +30,6 @@ const ATTRS: u32 = IMAGE_SCN_MEM_READ
     | IMAGE_SCN_MEM_NOT_CACHED
     | IMAGE_SCN_MEM_NOT_PAGED;
 pub(crate) const OUTPUT_FLAGS: u32 = CONTENTS | ATTRS;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChunkId {
-    LocalIat,
-    Imports,
-    Thunks,
-    Delay,
-    DelayIat,
-    DelayThunks,
-    DelayPdata,
-    Exports,
-    Guard,
-    Debug,
-    Resources,
-    Reloc,
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct Location {
-    pub addr: Address,
-    pub file_offset: u32,
-    pub size: u32,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Piece {
@@ -180,7 +157,7 @@ impl OutputSection {
         (&data[..len], bss.first().map(|m| m.offset))
     }
 
-    pub fn write_to<E: Target>(&self, buf: &mut [u8], write: impl Fn(Piece, &mut [u8]) + Sync) {
+    pub fn write_to<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) {
         let (members, bss) = self.file_members();
         // BSS may begin inside the file-aligned padding after code.
         // Those bytes must remain zero.
@@ -192,7 +169,10 @@ impl OutputSection {
             |_, m, slice| {
                 let (own, padding) = slice.split_at_mut(m.size as usize);
                 if !own.is_empty() {
-                    write(m.piece, own);
+                    match m.piece {
+                        Piece::Input(id) => ctx.section(id).write_to(ctx, id.file, own),
+                        Piece::Synthetic(id) => chunks::copy_buf(ctx, id, own),
+                    }
                 }
                 // /merge may put code and data in the same section.
                 if m.code {
@@ -569,26 +549,29 @@ mod tests {
     #[test]
     fn file_padding_stops_at_bss() {
         use crate::arch::X86_64;
+        use crate::chunks::imports::{Import, Imports, test_import};
 
-        let args = Args { file_align: 512, ..Args::default() };
+        let mut ctx = Context::<X86_64>::new(Args { file_align: 512, ..Args::default() });
+        let f = Import::test(&mut ctx.symbols, test_import(b"a.dll", b"f", 0), true);
+        ctx.imports = Imports::new(&[f], &[]);
         let piece = Piece::Synthetic(ChunkId::Thunks);
         let mut out = OutputSection::new(b".text");
         out.push(piece, 16, 16, IMAGE_SCN_CNT_UNINITIALIZED_DATA);
         out.push(piece, 6, 1, CODE);
-        out.compute_size(&args);
+        out.compute_size(&ctx.args);
         let mut buf = vec![0; out.hdr.size.get() as usize];
-        out.write_to::<X86_64>(&mut buf, |_, data| data.fill(1));
-        assert_eq!(&buf[..6], &[1; 6]);
+        out.write_to(&ctx, &mut buf);
+        assert_eq!(&buf[..2], &[0xff, 0x25]);
         assert_eq!(&buf[6..16], &[0xcc; 10]);
         assert_eq!(&buf[16..], &[0; 496]);
 
         let mut out = OutputSection::new(b".text");
         out.push(piece, 6, 1, CODE);
         out.push(piece, 0, 4096, CODE);
-        out.compute_size(&args);
+        out.compute_size(&ctx.args);
         assert_eq!(out.hdr.size.get(), 512);
         assert_eq!(out.hdr.virtual_size.get(), 4096);
-        out.write_to::<X86_64>(&mut buf, |_, data| data.fill(1));
+        out.write_to(&ctx, &mut buf);
         assert_eq!(&buf[6..], &[0xcc; 506]);
     }
 

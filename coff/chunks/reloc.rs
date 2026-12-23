@@ -5,7 +5,8 @@
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::chunks::output_section::{ChunkId, Piece, add};
+use crate::chunks::ChunkId;
+use crate::chunks::output_section::{Piece, add};
 use crate::coff::*;
 use crate::context::Context;
 

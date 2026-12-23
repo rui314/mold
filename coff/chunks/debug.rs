@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
 use crate::chunks::headers;
-use crate::chunks::output_section::{ChunkId, Location};
+use crate::chunks::{ChunkId, Location};
 use crate::cmdline::Args;
 use crate::coff::Reloc;
 use crate::context::Context;

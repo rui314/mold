@@ -24,7 +24,7 @@ use mold_common::endian::{read_ul32, read_ul64, write_ul32};
 use mold_common::{fatal, warn};
 use rayon::prelude::*;
 
-use super::output_section::ChunkId;
+use super::ChunkId;
 use crate::arch::{Address, Target};
 use crate::coff::IMAGE_SCN_MEM_EXECUTE;
 use crate::context::Context;

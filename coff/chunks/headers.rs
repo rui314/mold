@@ -6,9 +6,9 @@ use mold_common::{fatal, warn};
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
+use crate::chunks::ChunkId;
 use crate::chunks::debug;
 use crate::chunks::guard::GuardTables;
-use crate::chunks::output_section::ChunkId;
 use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;

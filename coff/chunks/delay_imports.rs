@@ -26,8 +26,8 @@ use crate::coff::IMAGE_FILE_MACHINE_AMD64;
 use crate::context::Context;
 use crate::symbol::{SymbolId, SymbolTable};
 
+use super::ChunkId;
 use super::imports::{Dll, Import, Tables, checked_size};
-use super::output_section::ChunkId;
 
 const DESCRIPTOR_SIZE: u32 = 32;
 
@@ -291,7 +291,7 @@ const UNWIND: &[u8] = &[1, 7, 2, 0, 7, 1, 21, 0];
 mod tests {
     use super::*;
     use crate::arch::X86_64;
-    use crate::coff::{IMPORT_CODE, IMPORT_NAME, ImportObject};
+    use crate::chunks::imports::test_import;
     use mold_common::bytes::cstr_at;
     use mold_common::endian::{read_il32, read_ul32, read_ul64};
 
@@ -311,24 +311,12 @@ mod tests {
         ctx
     }
 
-    fn import(dll: &'static [u8], name: &'static [u8]) -> ImportObject<'static> {
-        ImportObject {
-            machine: IMAGE_FILE_MACHINE_AMD64,
-            name,
-            dll,
-            import_name: name,
-            ty: IMPORT_CODE,
-            name_type: IMPORT_NAME,
-            hint: 0,
-        }
-    }
-
     #[test]
     fn load_thunks() {
         let mut ctx = fixture();
-        let f = Import::test(&mut ctx.symbols, import(b"foo.dll", b"f"), false);
-        let g = Import::test(&mut ctx.symbols, import(b"foo.dll", b"g"), true);
-        let h = Import::test(&mut ctx.symbols, import(b"bar.dll", b"h"), false);
+        let f = Import::test(&mut ctx.symbols, test_import(b"foo.dll", b"f", 0), false);
+        let g = Import::test(&mut ctx.symbols, test_import(b"foo.dll", b"g", 0), true);
+        let h = Import::test(&mut ctx.symbols, test_import(b"bar.dll", b"h", 0), false);
         let d = DelayImports::new(&[g, h, f], true);
         d.assign_addresses::<X86_64>(&mut ctx.symbols, Address::default(), Address::default());
         let mut ro = vec![0xff; d.size() as usize];
@@ -396,7 +384,7 @@ mod tests {
     #[test]
     fn no_unload_table() {
         let mut ctx = fixture();
-        let f = Import::test(&mut ctx.symbols, import(b"foo.dll", b"f"), false);
+        let f = Import::test(&mut ctx.symbols, test_import(b"foo.dll", b"f", 0), false);
         let d = DelayImports::new(&[f], false);
         let mut ro = vec![0xff; d.size() as usize];
         d.write(&ctx, &mut ro);

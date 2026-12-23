@@ -438,6 +438,23 @@ impl Tables {
 }
 
 #[cfg(test)]
+pub(super) fn test_import(
+    dll: &'static [u8],
+    name: &'static [u8],
+    hint: u16,
+) -> ImportObject<'static> {
+    ImportObject {
+        machine: crate::coff::IMAGE_FILE_MACHINE_AMD64,
+        name,
+        dll,
+        import_name: name,
+        ty: IMPORT_CODE,
+        name_type: crate::coff::IMPORT_NAME,
+        hint,
+    }
+}
+
+#[cfg(test)]
 impl Import {
     pub(super) fn test(
         symbols: &mut SymbolTable,
@@ -454,21 +471,9 @@ impl Import {
 mod tests {
     use super::*;
     use crate::arch::X86_64;
-    use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMPORT_DATA, IMPORT_NAME, IMPORT_ORDINAL};
+    use crate::coff::{IMPORT_DATA, IMPORT_ORDINAL};
     use mold_common::bytes::cstr_at;
     use mold_common::endian::{read_il32, read_ul16, read_ul32, read_ul64};
-
-    fn import(dll: &'static [u8], name: &'static [u8], hint: u16) -> ImportObject<'static> {
-        ImportObject {
-            machine: IMAGE_FILE_MACHINE_AMD64,
-            name,
-            dll,
-            import_name: name,
-            ty: IMPORT_CODE,
-            name_type: IMPORT_NAME,
-            hint,
-        }
-    }
 
     #[test]
     fn no_imports() {
@@ -506,8 +511,8 @@ mod tests {
     #[test]
     fn aligned_thunks() {
         let mut table = SymbolTable::new();
-        let f = Import::test(&mut table, import(b"a.dll", b"f", 0), true);
-        let g = Import::test(&mut table, import(b"a.dll", b"g", 0), true);
+        let f = Import::test(&mut table, test_import(b"a.dll", b"f", 0), true);
+        let g = Import::test(&mut table, test_import(b"a.dll", b"g", 0), true);
         let mut imports = Imports::new(&[f, g], &[]);
         imports.align_thunks();
         imports.assign_addresses::<X86_64>(&mut table, Address::default(), Address::default());
@@ -525,7 +530,7 @@ mod tests {
     fn constant_import() {
         // A constant import defines both f and __imp_f at the same slot.
         let mut table = SymbolTable::new();
-        let mut obj = import(b"a.dll", b"f", 0);
+        let mut obj = test_import(b"a.dll", b"f", 0);
         obj.ty = crate::coff::IMPORT_CONST;
         let f = Import::test(&mut table, obj, true);
         let imports = Imports::new(&[f], &[]);
@@ -538,12 +543,12 @@ mod tests {
 
     #[test]
     fn import_tables() {
-        let mut ordinal = import(b"z.dll", b"foo", 1024);
+        let mut ordinal = test_import(b"z.dll", b"foo", 1024);
         ordinal.name_type = IMPORT_ORDINAL;
         ordinal.import_name = b"";
-        let mut data = import(b"other.dll", b"bytes", 33);
+        let mut data = test_import(b"other.dll", b"bytes", 33);
         data.ty = IMPORT_DATA;
-        let mut alias = import(b"Z.DLL", b"alias", 7);
+        let mut alias = test_import(b"Z.DLL", b"alias", 7);
         alias.import_name = b"target";
         let mut table = SymbolTable::new();
         let alias = Import::test(&mut table, alias, false);
