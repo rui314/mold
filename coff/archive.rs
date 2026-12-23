@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use crate::cmdline::Args;
 use crate::coff::*;
 use crate::input_files::Input;
-use crate::{lto, reader};
+use crate::{lto, reader, repro};
 
 pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     let files: Vec<_> = args.inputs.par_iter().map(|p| reader::open(args, p, false)).collect();
@@ -44,7 +44,7 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     } else {
         args.output.clone()
     };
-    crate::cmdline::repro::start(args, &output, files.iter().copied());
+    repro::start(args, &output, files.iter().copied());
 
     // MSVC stores members in reverse command-line order. When several
     // objects define the same symbol, the first one stored wins.

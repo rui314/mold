@@ -17,6 +17,7 @@ pub(crate) mod lto;
 pub(crate) mod passes;
 pub(crate) mod pdb;
 pub(crate) mod reader;
+pub(crate) mod repro;
 pub(crate) mod resources;
 pub(crate) mod symbol;
 pub(crate) mod writer;

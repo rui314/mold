@@ -12,10 +12,11 @@ use mold_common::worker_local::WorkerLocal;
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::cmdline::{Args, repro};
+use crate::cmdline::Args;
 use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
 use crate::input_files::{FileId, Input, InputFile};
+use crate::repro;
 
 fn library_name(path: &Path) -> PathBuf {
     if path.extension().is_none() { path.with_extension("lib") } else { path.to_owned() }

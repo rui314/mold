@@ -1,20 +1,19 @@
 //! The link.exe command line and the linker options embedded in COFF
 //! objects. We use the Windows command line syntax even on a Unix host.
 
-mod def;
-pub(crate) mod repro;
-mod response;
-
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use hashbrown::{HashMap, HashSet};
-use mold_common::bytes::{display, os_str, split_once};
+use mold_common::bytes::{display, is_space, os_str, split_once};
 use mold_common::perf::Counter;
 use mold_common::{error, fatal, out, warn};
 
 use crate::coff::*;
+use crate::input_files::must_read;
+use crate::repro;
 use crate::symbol::SymbolId;
 
 const HELP: &str = "Usage: mold-link [options] file...
@@ -203,7 +202,7 @@ pub struct Args {
     pub perf: bool,
 }
 
-type Result<T> = std::result::Result<T, String>;
+type Result<T, E = String> = std::result::Result<T, E>;
 
 /// A /LINKREPRO response file uses relative Windows paths such as
 /// ".\one.obj". Make such files usable on a Unix host, too.
@@ -223,6 +222,149 @@ pub(crate) fn host_path(s: &[u8]) -> PathBuf {
         return PathBuf::from(os_str(&path));
     }
     PathBuf::from(os_str(s))
+}
+
+fn separator(c: u8) -> bool {
+    is_space(c) || c == 0
+}
+
+/// Response files, LINK, _LINK_ and .drectve all use Windows quoting
+/// rules. Unquoted arguments can borrow the input even when they contain
+/// backslashes, so most filenames and directives need no copying.
+fn split_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
+    std::iter::from_fn(move || {
+        let start = data.iter().position(|&c| !separator(c))?;
+        data = &data[start..];
+        let mut quoted = false;
+        let mut buf = Vec::new();
+        let mut begin = 0;
+        let mut i = 0;
+        while i < data.len() {
+            let c = data[i];
+            if c == b'"' {
+                // 2n backslashes followed by a quote represent n backslashes
+                // and a delimiter. The (2n+1)th escapes the quote instead.
+                let mut j = i;
+                while j > begin && data[j - 1] == b'\\' {
+                    j -= 1;
+                }
+                let n = i - j;
+                buf.extend_from_slice(&data[begin..j + n / 2]);
+                if n % 2 != 0 {
+                    buf.push(b'"');
+                } else if quoted && data.get(i + 1) == Some(&b'"') {
+                    buf.push(b'"');
+                    i += 1;
+                } else {
+                    quoted = !quoted;
+                }
+                begin = i + 1;
+            } else if !quoted && separator(c) {
+                break;
+            }
+            i += 1;
+        }
+        let (token, rest) = data.split_at(i);
+        data = rest;
+        if begin == 0 {
+            Some(Cow::Borrowed(token))
+        } else {
+            buf.extend_from_slice(&token[begin..]);
+            Some(Cow::Owned(buf))
+        }
+    })
+}
+
+// In a Windows response file a run of backslashes is literal except
+// before a quote. This includes the closing quote of the argument.
+pub(crate) fn append_argument(out: &mut Vec<u8>, arg: &[u8]) {
+    out.push(b'"');
+    let mut slashes = 0;
+    for &c in arg {
+        if c == b'"' {
+            out.extend(std::iter::repeat_n(b'\\', slashes + 1));
+        }
+        out.push(c);
+        slashes = if c == b'\\' { slashes + 1 } else { 0 };
+    }
+    out.extend(std::iter::repeat_n(b'\\', slashes));
+    out.extend_from_slice(b"\"\n");
+}
+
+/// MSVC tools can write UTF-16 text files. rustc uses UTF-16LE with
+/// a byte order mark when an MSVC command line no longer fits.
+fn decode_text(data: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
+    let little = data.starts_with(&[0xff, 0xfe]);
+    if !little && !data.starts_with(&[0xfe, 0xff]) {
+        return Ok(Cow::Borrowed(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data)));
+    }
+    let (words, tail) = data[2..].as_chunks::<2>();
+    if !tail.is_empty() {
+        return Err("odd number of bytes in UTF-16 input");
+    }
+    let units = words
+        .iter()
+        .map(|&bytes| if little { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) });
+    let text = char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| "invalid UTF-16 input")?;
+    Ok(Cow::Owned(text.into_bytes()))
+}
+
+fn expand_response_file(arg: &[u8], depth: usize, out: &mut Vec<OsString>) {
+    let Some(path) = arg.strip_prefix(b"@") else {
+        out.push(os_str(arg).to_owned());
+        return;
+    };
+    let path = host_path(path);
+    if depth >= 10 {
+        fatal!("{}: response file nesting too deep", path.display());
+    }
+    let buf =
+        decode_text(must_read(&path)).unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
+    let data = buf.strip_suffix(&[0]).unwrap_or(&buf);
+    if data.contains(&0) {
+        fatal!("{}: response file contains a NUL byte", path.display());
+    }
+    for token in split_args(data) {
+        expand_response_file(&token, depth + 1, out);
+    }
+}
+
+/// Expand command-line arguments in order. Do not open @files in directives.
+fn expand_args(argv: &[OsString], use_env: bool) -> (Vec<OsString>, bool) {
+    let mut args = Vec::with_capacity(argv.len());
+    for arg in argv {
+        expand_response_file(arg.as_encoded_bytes(), 0, &mut args);
+    }
+    // Both /lib and /lldignoreenv may come from a response file.
+    // The librarian still searches LIB but does not inherit linker
+    // options such as /out from LINK or _LINK_.
+    let mut librarian = false;
+    for arg in args.iter().take_while(|s| *s != "--") {
+        if let Some((name, None)) = option(arg) {
+            if name.eq_ignore_ascii_case(b"lldignoreenv") {
+                return (args, false);
+            }
+            librarian |= name.eq_ignore_ascii_case(b"lib");
+        }
+    }
+    if !use_env || librarian {
+        return (args, use_env);
+    }
+    if let Some(value) = std::env::var_os("LINK") {
+        let mut before = Vec::new();
+        for token in split_args(value.as_encoded_bytes()) {
+            expand_response_file(&token, 0, &mut before);
+        }
+        args.splice(..0, before);
+    }
+    if let Some(value) = std::env::var_os("_LINK_") {
+        for token in split_args(value.as_encoded_bytes()) {
+            expand_response_file(&token, 0, &mut args);
+        }
+    }
+    (args, true)
 }
 
 fn library(s: &str) -> String {
@@ -378,6 +520,161 @@ impl Export {
     }
 }
 
+fn read_def_file(path: &Path, args: &mut Args) -> Result<()> {
+    let data = must_read(path);
+    repro::record(path, data);
+    let bytes = decode_text(data).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|_| format!("{}: invalid UTF-8", path.display()))?;
+    parse_def(text, args).map_err(|e| format!("{}:{e}", path.display()))
+}
+
+// A .def file uses ';' for comments and treats '=' and ',' as
+// separate tokens, even without surrounding whitespace.
+fn tokenize_def_line(mut line: &str) -> Result<Vec<&str>> {
+    let mut words = Vec::new();
+    loop {
+        line = line.trim_start();
+        match line.as_bytes().first() {
+            None | Some(b';') => return Ok(words),
+            Some(b'"') => {
+                let (word, rest) = line[1..].split_once('"').ok_or("unterminated quoted name")?;
+                words.push(word);
+                line = rest;
+            }
+            Some(b'=' | b',') => {
+                words.push(&line[..1]);
+                line = &line[1..];
+            }
+            _ => {
+                let end = line.find([' ', '\t', ';', ',', '=', '"']).unwrap_or(line.len());
+                words.push(&line[..end]);
+                line = &line[end..];
+            }
+        }
+    }
+}
+
+fn parse_def(text: &str, args: &mut Args) -> Result<()> {
+    let mut in_exports = false;
+    for (i, line) in text.trim_end_matches('\0').lines().enumerate() {
+        let words = tokenize_def_line(line).map_err(|e| format!("{}: {e}", i + 1))?;
+        if words.is_empty() {
+            continue;
+        }
+        let quoted = line.trim_start().starts_with('"');
+        parse_def_line(&words, quoted, args, &mut in_exports)
+            .map_err(|e| format!("{}: {e}", i + 1))?;
+    }
+    Ok(())
+}
+
+fn parse_def_line(
+    words: &[&str],
+    quoted: bool,
+    args: &mut Args,
+    in_exports: &mut bool,
+) -> Result<()> {
+    let key = if quoted { "" } else { words[0] };
+    let rest = &words[1..];
+    match key {
+        "EXPORTS" => {
+            *in_exports = true;
+            parse_def_exports(rest, args)?;
+            return Ok(());
+        }
+        "LIBRARY" | "NAME" => {
+            let mut tail = rest;
+            if let [name, r @ ..] = rest
+                && *name != "BASE"
+            {
+                let mut path = PathBuf::from(*name);
+                if path.extension().is_none() {
+                    path.set_extension(if key == "LIBRARY" { "dll" } else { "exe" });
+                }
+                args.module_name = Some(path.to_string_lossy().into_owned());
+                if args.output.as_os_str().is_empty() {
+                    args.output = path;
+                }
+                tail = r;
+            }
+            match tail {
+                [] => (),
+                ["BASE", "=", addr] => args.image_base = Some(number(addr)?),
+                _ => return Err(format!("invalid {key} directive")),
+            }
+        }
+        "VERSION" => {
+            let [s] = rest else {
+                return Err("expected VERSION major[.minor]".into());
+            };
+            args.version = version(s)?;
+        }
+        "STACKSIZE" | "HEAPSIZE" => {
+            let size = if key == "STACKSIZE" { &mut args.stack } else { &mut args.heap };
+            match rest {
+                [reserve] => size.0 = number(reserve)?,
+                [reserve, ",", commit] => *size = (number(reserve)?, number(commit)?),
+                _ => return Err(format!("expected {key} reserve[,commit]")),
+            }
+        }
+        _ if *in_exports => return parse_def_exports(words, args),
+        _ => return Err(format!("unknown directive: {}", words[0])),
+    }
+    *in_exports = false;
+    Ok(())
+}
+
+fn parse_def_exports(mut words: &[&str], args: &mut Args) -> Result<()> {
+    while let [name, rest @ ..] = words {
+        if *name == "=" || *name == "," {
+            return Err("expected an export name".into());
+        }
+        let alias = match rest {
+            ["=", "=", ..] => return Err("unsupported export alias '=='".into()),
+            ["=", target, r @ ..] => {
+                words = r;
+                Some(*target)
+            }
+            ["="] => return Err(format!("missing alias for {name}")),
+            _ => {
+                words = rest;
+                None
+            }
+        };
+        let mut export = Export::new(name, alias)?;
+        while let [attr, r @ ..] = words {
+            match *attr {
+                "@" => {
+                    let Some((&n, tail)) = r.split_first() else {
+                        return Err(format!("missing ordinal for {name}"));
+                    };
+                    export.attribute(&format!("@{n}"))?;
+                    words = tail;
+                    continue;
+                }
+                "DATA" | "PRIVATE" | "CONSTANT" | "NONAME" => export.attribute(attr)?,
+                s if s.starts_with('@') && s.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => {
+                    export.attribute(s)?
+                }
+                "EXPORTAS" => {
+                    let Some((&name, tail)) = r.split_first() else {
+                        return Err("missing EXPORTAS name".into());
+                    };
+                    export.export_as(name)?;
+                    words = tail;
+                    break;
+                }
+                _ => break,
+            }
+            words = r;
+        }
+        export.check()?;
+        args.directives.exports.push(export);
+    }
+    Ok(())
+}
+
 fn required(value: Option<&str>) -> Result<&str> {
     value.filter(|v| !v.is_empty()).ok_or_else(|| "missing argument".into())
 }
@@ -484,8 +781,8 @@ pub fn parse_directives(
 ) -> Result<(Directives, Vec<String>)> {
     let mut d = Directives::default();
     let mut errors = Vec::new();
-    let bytes = response::decode(data).map_err(|err| format!("{filename}: .drectve: {err}"))?;
-    for token in response::words(&bytes) {
+    let bytes = decode_text(data).map_err(|err| format!("{filename}: .drectve: {err}"))?;
+    for token in split_args(&bytes) {
         if let Err(err) = directive(&token, &mut d, exports) {
             errors.push(format!("{filename}: {}: {err}", display(&token)));
         }
@@ -493,7 +790,7 @@ pub fn parse_directives(
     Ok((d, errors))
 }
 
-fn version_string() -> String {
+pub(crate) fn version_string() -> String {
     let version = env!("CARGO_PKG_VERSION");
     match mold_common::GIT_HASH {
         Some(hash) => format!("mold {version} ({hash}; compatible with link.exe)"),
@@ -511,7 +808,7 @@ fn show_help(show_options: bool) -> ! {
 
 /// The switch name is case-insensitive. The value following the first colon,
 /// which often contains a drive letter and another colon, is case-sensitive.
-fn option(arg: &OsStr) -> Option<(&[u8], Option<&[u8]>)> {
+pub(crate) fn option(arg: &OsStr) -> Option<(&[u8], Option<&[u8]>)> {
     let s = arg.as_encoded_bytes();
     let (&prefix, rest) = s.split_first()?;
     if !matches!(prefix, b'/' | b'-') || rest.is_empty() {
@@ -853,7 +1150,7 @@ impl Args {
                 });
                 self.output = name.with_extension("dll");
             }
-            def::read(&path, self)?;
+            read_def_file(&path, self)?;
             if self.inputs.is_empty() && !no_entry_dll {
                 return self.import_library(&path);
             }
@@ -970,7 +1267,7 @@ fn parse(argv: &[OsString], use_env: bool) -> Result<Args> {
     let mut args = Args::new();
     let mut opts = Overrides::default();
     let mut positional = false;
-    let (argv, use_env) = response::expand(argv, use_env);
+    let (argv, use_env) = expand_args(argv, use_env);
     for arg in &argv {
         if !positional {
             if arg == "--" {
@@ -1291,5 +1588,97 @@ mod tests {
             [Path::new("first.obj"), Path::new("foo 1.obj"), Path::new("end.obj")]
         );
         assert_eq!(a.output, Path::new("last.exe"));
+    }
+
+    fn split(s: &str) -> Vec<String> {
+        split_args(s.as_bytes()).map(|s| String::from_utf8(s.into_owned()).unwrap()).collect()
+    }
+
+    #[test]
+    fn windows_quotes() {
+        assert_eq!(
+            split(r#"/out:"my app.exe" "C:\src files\main.obj" "" test.lib"#),
+            ["/out:my app.exe", r"C:\src files\main.obj", "", "test.lib"]
+        );
+        assert_eq!(
+            split(r#"one"two "three "a""b" unclosed" xyz"#),
+            ["onetwo three", "a\"b", "unclosed xyz"]
+        );
+        assert_eq!(split("\t/foo:bar\n\r\n\0 xyz\t"), ["/foo:bar", "xyz"]);
+    }
+
+    #[test]
+    fn backslashes_before_quotes() {
+        assert_eq!(
+            split(r#""a\b" x\\y "foo\\" "x\\\"y" ab\"cd"#),
+            [r"a\b", r"x\\y", "foo\\", "x\\\"y", "ab\"cd"]
+        );
+    }
+
+    #[test]
+    fn unicode_response_files() {
+        let text = "/out:windows.exe 日本語.obj 𐀀.lib";
+        let le: Vec<u8> =
+            format!("\u{feff}{text}").encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<u8> =
+            format!("\u{feff}{text}").encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(&*decode_text(&le).unwrap(), text.as_bytes());
+        assert_eq!(&*decode_text(&be).unwrap(), text.as_bytes());
+        assert_eq!(&*decode_text(b"\xef\xbb\xbf/a").unwrap(), b"/a");
+        assert!(decode_text(&le[..le.len() - 1]).is_err());
+        assert!(decode_text(&[0xff, 0xfe, 0x00, 0xd8]).is_err());
+    }
+
+    #[test]
+    fn quoted_arguments() {
+        let mut out = Vec::new();
+        let args = ["", "foo bar", r"C:\foo bar\", r#"a"b\"c\\"d"#, "a\tb", "資料"];
+        for arg in args {
+            append_argument(&mut out, arg.as_bytes());
+        }
+        assert!(split_args(&out).eq(args.map(str::as_bytes)));
+    }
+
+    #[test]
+    fn module_definition() {
+        let text = r#"
+            LIBRARY "library name" BASE = 0x180000000
+            STACKSIZE 65536, 4096
+            HEAPSIZE 200000
+            VERSION 2.13
+            EXPORTS c_function @3 NONAME
+                "has;semicolon" = ?foo@@YAXXZ @ 4 PRIVATE ; embedded ';'
+                Alias=KERNEL32.Sleep Another=KERNEL32.#124
+                variable DATA
+                "NAME" CONSTANT
+        "#;
+        let mut a = Args::new();
+        parse_def(text, &mut a).unwrap();
+        assert_eq!(a.module_name.as_deref(), Some("library name.dll"));
+        assert_eq!(a.output, Path::new("library name.dll"));
+        assert_eq!(a.stack, (65536, 4096));
+        assert_eq!(a.heap, (200000, 4096));
+        assert_eq!(a.image_base, Some(0x180000000));
+        assert_eq!(a.version, (2, 13));
+        let e = &a.directives.exports;
+        assert_eq!(e.len(), 6);
+        assert_eq!(e[0].ordinal, Some(3));
+        assert!(e[0].noname);
+        assert_eq!(e[1].name, "has;semicolon");
+        assert_eq!(e[1].target, "?foo@@YAXXZ");
+        assert_eq!(e[1].ordinal, Some(4));
+        assert!(e[1].private);
+        assert_eq!(e[2].forward_to.as_deref(), Some("KERNEL32.Sleep"));
+        assert_eq!(e[3].forward_to.as_deref(), Some("KERNEL32.#124"));
+        assert!(e[4].data);
+        assert_eq!(e[5].name, "NAME");
+        assert!(e[5].constant);
+    }
+
+    #[test]
+    fn malformed_definition() {
+        for s in ["EXPORTS a =", "EXPORTS foo NONAME", "LIBRARY \"bad", "STACKSIZE 1,"] {
+            assert!(parse_def(s, &mut Args::new()).is_err(), "{s}");
+        }
     }
 }

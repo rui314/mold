@@ -19,7 +19,7 @@ use rayon::prelude::*;
 use super::super::msf::read_stream;
 use super::records::{self, LF_ENDPRECOMP, LF_PRECOMP, LF_TYPESERVER2};
 use super::{FIRST, Indices, Module, NOT_TRANSLATED, Record, copy_record};
-use crate::cmdline::repro;
+use crate::repro;
 
 // Each file has a local type graph. A PCH's records are in a separate
 // graph shared by all its users. Keep the original bytes for the output

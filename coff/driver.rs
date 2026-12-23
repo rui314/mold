@@ -8,7 +8,7 @@ use crate::arch::Target;
 use crate::cmdline::{Args, OutputKind};
 use crate::context::Context;
 use crate::reader::Reader;
-use crate::{archive, cmdline, gc_sections, icf, passes, writer};
+use crate::{archive, cmdline, gc_sections, icf, passes, repro, writer};
 
 fn thread_count(args: &Args) -> usize {
     // As in ELF, limit the default to 32 threads.
@@ -53,14 +53,14 @@ pub fn link<E: Target>(argv: Vec<OsString>) {
         OutputKind::ImportLibrary => {
             let _t = ctx.timer("write_import_library");
             let path = args.implib.as_ref().unwrap();
-            cmdline::repro::start(args, path, std::iter::empty());
+            repro::start(args, path, std::iter::empty());
             writer::exports(args)
                 .write_implib(path)
                 .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
         }
     }
     // Type server PDBs are opened while writing the output PDB.
-    cmdline::repro::flush();
+    repro::flush();
     error::checkpoint();
     mold_common::jobs::release_global_lock();
 

@@ -15,11 +15,11 @@ use mold_common::symbol_map::Bins;
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::cmdline::{Args, repro};
+use crate::cmdline::Args;
 use crate::coff::*;
 use crate::input_sections::{InputSection, SectionMap};
-use crate::lto;
 use crate::symbol::{Definition, Global, Kind, NamedSymbol, SymbolId};
+use crate::{lto, repro};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct FileId(pub u32);

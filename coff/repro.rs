@@ -14,7 +14,7 @@ use mold_common::fatal;
 use mold_common::path::clean_path;
 use mold_common::tar::TarWriter;
 
-use super::{Args, OutputKind, host_path, option, version_string};
+use crate::cmdline::{Args, OutputKind, append_argument, host_path, option, version_string};
 use crate::input_files::Input;
 
 struct Archive {
@@ -161,22 +161,6 @@ fn archive_path(root: &Path, path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-// In a Windows response file a run of backslashes is literal except
-// before a quote. This includes the closing quote of the argument.
-fn quote(out: &mut Vec<u8>, arg: &[u8]) {
-    out.push(b'"');
-    let mut slashes = 0;
-    for &c in arg {
-        if c == b'"' {
-            out.extend(std::iter::repeat_n(b'\\', slashes + 1));
-        }
-        out.push(c);
-        slashes = if c == b'\\' { slashes + 1 } else { 0 };
-    }
-    out.extend(std::iter::repeat_n(b'\\', slashes));
-    out.extend_from_slice(b"\"\n");
-}
-
 fn path_arg(out: &mut Vec<u8>, prefix: &[u8], path: &Path) {
     let mut arg = prefix.to_vec();
     let start = arg.len();
@@ -188,7 +172,7 @@ fn path_arg(out: &mut Vec<u8>, prefix: &[u8], path: &Path) {
             }
         }
     }
-    quote(out, &arg);
+    append_argument(out, &arg);
 }
 
 fn response(
@@ -242,7 +226,7 @@ fn response(
                 let name = path.file_name().unwrap_or_default();
                 path_arg(&mut out, prefix, Path::new(name));
             }
-            _ => quote(&mut out, arg.as_encoded_bytes()),
+            _ => append_argument(&mut out, arg.as_encoded_bytes()),
         }
     }
     assert!(inputs.next().is_none());
@@ -282,17 +266,6 @@ pub fn start(args: &Args, output: &Path, files: impl Iterator<Item = Input>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmdline::response::words;
-
-    #[test]
-    fn quoted_arguments() {
-        let mut out = Vec::new();
-        let args = ["", "foo bar", r"C:\foo bar\", r#"a"b\"c\\"d"#, "a\tb", "資料"];
-        for arg in args {
-            quote(&mut out, arg.as_bytes());
-        }
-        assert!(words(&out).eq(args.map(str::as_bytes)));
-    }
 
     #[test]
     fn windows_paths() {
