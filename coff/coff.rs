@@ -46,8 +46,10 @@ pub fn get_file_type(data: &[u8]) -> FileType {
     }
     if data.starts_with(ANON_OBJECT) {
         return match data.get(12..28) {
-            Some(BIGOBJ | CL_GL) => FileType::Object,
-            _ => FileType::Import,
+            Some(CL_GL) => FileType::Object,
+            Some(BIGOBJ) if read_ul16(&data[4..]) >= 2 => FileType::Object,
+            _ if data.get(4..6) == Some(&[0, 0]) => FileType::Import,
+            _ => FileType::Unknown,
         };
     }
     // Recognize other common machine types for a target mismatch diagnostic.
@@ -201,6 +203,9 @@ impl<'a> ImportObject<'a> {
 
         let (name, rest) = split_once(strings, 0).ok_or("unterminated import name")?;
         let (dll, rest) = split_once(rest, 0).ok_or("unterminated DLL name")?;
+        if name.is_empty() || dll.is_empty() {
+            return Err("empty import or DLL name".into());
+        }
 
         let ty = hdr.type_info.get() & 3;
         if ty > IMPORT_CONST {
@@ -314,8 +319,13 @@ impl<'a> CoffObject<'a> {
     pub fn section_data(&self, sec: &SectionHeader) -> Result<&'a [u8], String> {
         let off = sec.data_offset.get() as usize;
         let size = sec.size.get() as usize;
-        if off == 0 || size == 0 {
+        if size == 0
+            || off == 0 && sec.characteristics.get() & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0
+        {
             return Ok(&[]);
+        }
+        if off == 0 {
+            return Err("missing COFF section data".into());
         }
         self.data
             .get(off..off.saturating_add(size))
@@ -327,6 +337,9 @@ impl<'a> CoffObject<'a> {
         let n = sec.num_relocs.get();
         if n == 0 {
             return Ok(&[]);
+        }
+        if off == 0 {
+            return Err("missing COFF relocation table".into());
         }
         if n == u16::MAX && sec.characteristics.get() & IMAGE_SCN_LNK_NRELOC_OVFL != 0 {
             // The count in the first record includes that record itself.

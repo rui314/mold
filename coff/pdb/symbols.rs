@@ -13,7 +13,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use mold_common::bytes::cstr_at;
+use mold_common::bytes::split_once;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 
 use crate::coff::Reloc;
@@ -195,10 +195,9 @@ impl GlobalRecord<'_> {
 type Result<T> = std::result::Result<T, &'static str>;
 
 fn string(table: &[u8], offset: usize) -> Result<&[u8]> {
-    if offset >= table.len() {
-        return Err("string index out of bounds");
-    }
-    Ok(cstr_at(table, offset))
+    let bytes = table.get(offset..).ok_or("string index out of bounds")?;
+    let (name, _) = split_once(bytes, 0).ok_or("unterminated string")?;
+    Ok(name)
 }
 
 fn offset(n: usize) -> Result<u32> {
