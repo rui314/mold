@@ -46,6 +46,7 @@ mod gsi;
 mod msf;
 mod names;
 mod symbols;
+mod type_records;
 mod types;
 
 // MSF stream zero is reserved. PDB assigns fixed numbers only to streams

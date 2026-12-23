@@ -19,7 +19,8 @@ use crate::coff::Reloc;
 use crate::input_sections::SectionId;
 
 use super::names::Names;
-use super::types::{TypeMap, numeric_size};
+use super::type_records::numeric_size;
+use super::types::TypeMap;
 use super::{Relocate, append_path};
 
 const C13: u32 = 4;

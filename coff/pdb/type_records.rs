@@ -4,8 +4,10 @@
 
 use mold_common::endian::{read_ul16, read_ul32};
 
-use super::super::{hash_string_v1, jam_crc};
-use super::FIRST;
+use super::{hash_string_v1, jam_crc};
+
+/// Smaller indices encode primitive types directly.
+pub(super) const FIRST: u32 = 0x1000;
 
 const LF_VTSHAPE: u16 = 0x000a;
 const LF_LABEL: u16 = 0x000e;
@@ -72,7 +74,7 @@ pub(super) fn is_id(kind: u16) -> bool {
 
 /// Includes the leaf itself. Small nonnegative integers occupy a single
 /// word, and larger or signed values have a tag followed by a payload.
-pub(in super::super) fn numeric_size(data: &[u8]) -> Option<usize> {
+pub(super) fn numeric_size(data: &[u8]) -> Option<usize> {
     let len = match read_ul16(data.get(..2)?) {
         0..=0x7fff => 0,
         0x8000 => 1,
