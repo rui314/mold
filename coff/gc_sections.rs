@@ -3,8 +3,10 @@
 //! Keeping a function must also keep its unwind information, even though
 //! there is no relocation pointing from the code to the unwind data.
 
+use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::{error, fatal, notice};
 use rayon::prelude::*;
@@ -188,14 +190,43 @@ fn trace<E: Target>(ctx: &Context<E>) -> bool {
     missing.into_inner()
 }
 
+struct Undefined {
+    id: SymbolId,
+    references: Vec<(SectionId, u32)>,
+    omitted: usize,
+}
+
 // A symbol table entry doesn't tell us where the reference came from.
 // In particular, an earlier file may use the symbol only in dead code.
-// Revisit live relocations in input order to find a deterministic first
-// reference. Successful links pay nothing for this second pass.
+// Revisit live relocations in input order only after a failed link.
 #[cold]
-fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<(SymbolId, SectionId, u32)> {
-    let mut seen = hashbrown::HashSet::new();
-    let mut out = Vec::new();
+fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<Undefined> {
+    let mut indices = HashMap::new();
+    let mut errors = Vec::new();
+    let mut add = |target, site| {
+        let id = ctx.canonical(target);
+        if ctx.symbols[id].origin != Origin::Undefined {
+            return;
+        }
+        let i = *indices.entry(id).or_insert_with(|| {
+            errors.push(Undefined { id, references: Vec::new(), omitted: 0 });
+            errors.len() - 1
+        });
+        if let Some(site) = site {
+            let err = &mut errors[i];
+            if err.references.len() < 3 {
+                err.references.push(site);
+            } else {
+                err.omitted += 1;
+            }
+        }
+    };
+
+    // A name can be required by /entry, /include or /export even
+    // without any relocations. Report it once along with any callers.
+    for id in ctx.resolution_roots() {
+        add(id, None);
+    }
     for &file_id in &ctx.object_ids {
         let file = &ctx.files[file_id.index()];
         for (j, sec) in file.sections.iter().enumerate().filter(|(_, s)| s.is_output()) {
@@ -204,29 +235,34 @@ fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<(SymbolId, SectionId
                     continue;
                 }
                 let target = file.symbols[rel.symbol.get() as usize];
-                if !target.is_global() {
-                    continue;
-                }
-                let id = ctx.canonical(target);
-                if ctx.symbols[id].origin == Origin::Undefined && seen.insert(id) {
-                    out.push((id, SectionId::new(file_id, j), rel.offset.get()));
+                if target.is_global() {
+                    add(target, Some((SectionId::new(file_id, j), rel.offset.get())));
                 }
             }
         }
     }
-    out
+    errors
 }
 
 pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("gc_sections");
-    if trace(ctx) {
-        for (id, sec, offset) in undefined_references(ctx) {
-            error!(
-                "undefined symbol: {}\n>>> referenced by {}({}+{offset:#x})",
-                ctx.symbols[id],
-                ctx.files[sec.file.index()].input,
-                display(ctx.section(sec).name)
-            );
+    // The delay helper participates in archive resolution but is only
+    // reached by GC if a delayed import is live.
+    let missing_helper = ctx
+        .delay_helper
+        .is_some_and(|id| ctx.symbols[ctx.canonical(id)].origin == Origin::Undefined);
+    if trace(ctx) || missing_helper {
+        for err in undefined_references(ctx) {
+            let mut msg = format!("undefined symbol: {}", ctx.symbols[err.id]);
+            for (sec, offset) in err.references {
+                let input = ctx.files[sec.file.index()].input;
+                let name = display(ctx.section(sec).name);
+                write!(msg, "\n>>> referenced by {input}({name}+{offset:#x})").unwrap();
+            }
+            if err.omitted != 0 {
+                write!(msg, "\n>>> referenced {} more times", err.omitted).unwrap();
+            }
+            error!("{msg}");
         }
     }
     error::checkpoint();
@@ -362,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn first_live_reference() {
+    fn live_references() {
         for gc in [true, false] {
             let mut ctx = Context::<X86_64>::new(Default::default());
             ctx.args.gc = gc;
@@ -377,8 +413,13 @@ mod tests {
             ctx.roots.push(start);
             assert!(trace(&ctx));
             assert!(ctx.files[2].sections[0].is_live());
-            let first = SectionId::new(FileId(u32::from(gc)), 0);
-            assert_eq!(undefined_references(&ctx), [(target, first, 7)]);
+            let errors = undefined_references(&ctx);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].id, target);
+            let expected: Vec<_> =
+                (u32::from(gc)..3).map(|i| (SectionId::new(FileId(i), 0), 7)).collect();
+            assert_eq!(errors[0].references, expected);
+            assert_eq!(errors[0].omitted, 0);
         }
     }
 
