@@ -1807,11 +1807,19 @@ impl StagedObject {
         bare: &[bool],
         sect_isecs: &[std::ops::Range<usize>],
     ) {
-        let sect_hdrs = self.sect_hdrs;
-        for (i, sect) in sect_hdrs.iter().enumerate() {
-            if sect_isecs[i].is_empty() || sect.nreloc.get() == 0 {
-                continue;
-            }
+        let sections = self
+            .sect_hdrs
+            .iter()
+            .enumerate()
+            .filter(|(i, sect)| !sect_isecs[*i].is_empty() && sect.nreloc.get() != 0);
+
+        // Reserve once for the whole object. The input count is an
+        // upper bound because arm64 folds ADDEND into the next record.
+        let data = self.mf.data();
+        let n = sections.clone().map(|(_, sect)| sect.relocs(data).len()).sum();
+        self.relocs.reserve_exact(n);
+
+        for (i, sect) in sections {
             let mut rels = self.read_section_relocs::<E>(i);
             for rel in &rels {
                 self.check_reloc_target(rel, bare);
