@@ -224,12 +224,16 @@ pub(crate) fn host_path(s: &[u8]) -> PathBuf {
     PathBuf::from(os_str(s))
 }
 
+fn separator(c: u8) -> bool {
+    is_space(c) || c == 0
+}
+
 /// Response files, LINK, _LINK_ and .drectve all use Windows quoting
 /// rules. Unquoted arguments can borrow the input even when they contain
 /// backslashes, so most filenames and directives need no copying.
 fn split_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
     std::iter::from_fn(move || {
-        let start = data.iter().position(|&c| c != 0 && !is_space(c))?;
+        let start = data.iter().position(|&c| !separator(c))?;
         data = &data[start..];
         let mut quoted = false;
         let mut buf = Vec::new();
@@ -255,7 +259,7 @@ fn split_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
                     quoted = !quoted;
                 }
                 begin = i + 1;
-            } else if c == 0 || !quoted && is_space(c) {
+            } else if !quoted && separator(c) {
                 break;
             }
             i += 1;
@@ -750,6 +754,9 @@ fn directive(data: &[u8], d: &mut Directives, exports: &mut HashSet<String>) -> 
         return Err("expected a linker option".into());
     };
     let raw = std::str::from_utf8(option).map_err(|_| "invalid UTF-8 in directive")?;
+    if raw.contains('\0') {
+        return Err("NUL byte in directive".into());
+    }
     let (key, value) = raw.split_once(':').map_or((raw, None), |(k, v)| (k, Some(v)));
 
     // dllexport on an inline function can emit the same directive in
