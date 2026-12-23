@@ -29,12 +29,7 @@ fn visit_symbol<E: Target>(
     missing: &AtomicBool,
 ) -> Option<SectionId> {
     loop {
-        // An alias cycle in a weak external can be reached first by
-        // a relocation. Diagnose it in input order with undefined names.
-        let Some(target) = ctx.try_canonical(id) else {
-            missing.store(true, Relaxed);
-            return None;
-        };
+        let target = ctx.canonical(id);
         let sym = &ctx.symbols[target];
         if sym.referenced.load(Relaxed) {
             return None;
@@ -48,7 +43,7 @@ fn visit_symbol<E: Target>(
                 id = ctx.delay_helper.unwrap();
             }
             Origin::Section(sec, _) => return Some(sec),
-            Origin::Undefined => {
+            Origin::Undefined | Origin::Cyclic => {
                 missing.store(true, Relaxed);
                 return None;
             }
@@ -205,8 +200,10 @@ fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<Undefined> {
     let mut errors = Vec::new();
     let mut add = |target, site| {
         let id = ctx.canonical(target);
-        if ctx.symbols[id].origin != Origin::Undefined {
-            return;
+        match ctx.symbols[id].origin {
+            Origin::Cyclic => fatal!("cyclic alias for {}", ctx.symbols[id]),
+            Origin::Undefined => (),
+            _ => return,
         }
         let i = *indices.entry(id).or_insert_with(|| {
             errors.push(Undefined { id, references: Vec::new(), omitted: 0 });

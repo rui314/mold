@@ -3,8 +3,8 @@
 
 use std::marker::PhantomData;
 
+use hashbrown::HashSet;
 use mold_common::bytes::display;
-use mold_common::fatal;
 use mold_common::perf::Timers;
 use rayon::prelude::*;
 
@@ -170,33 +170,26 @@ impl<E: Target> Context<E> {
         &mut self.files[id.file.index()].sections[id.index as usize]
     }
 
-    // Archive extraction follows synthetic aliases up to the first real
-    // owner. Ordinary lookups follow aliases but stop at an import slot.
-    // Use Brent's cycle detection to allow long chains without allocating
-    // storage or traversing any link twice in an acyclic chain.
-    #[inline]
+    // A later archive member can override any link in an alias chain.
+    // Until resolution finishes, keep the original edges and stop at
+    // a cycle. Only live references to a cycle are errors.
     pub fn follow_aliases(
         &self,
-        mut id: SymbolId,
+        id: SymbolId,
         mut next: impl FnMut(&Symbol) -> Option<SymbolId>,
     ) -> Option<SymbolId> {
-        let mut checkpoint = id;
-        let mut steps = 0usize;
+        let Some(mut id) = next(&self.symbols[id]) else { return Some(id) };
+        let mut seen = HashSet::new();
         while let Some(other) = next(&self.symbols[id]) {
-            if other == checkpoint {
+            if !seen.insert(id) {
                 return None;
             }
             id = other;
-            steps += 1;
-            if steps.is_power_of_two() {
-                checkpoint = id;
-            }
         }
         Some(id)
     }
 
-    #[inline]
-    pub fn try_canonical(&self, id: SymbolId) -> Option<SymbolId> {
+    pub fn resolve_alias(&self, id: SymbolId) -> Option<SymbolId> {
         self.follow_aliases(id, |sym| match sym.origin {
             Origin::Alias(target) => Some(target),
             _ => None,
@@ -254,9 +247,13 @@ impl<E: Target> Context<E> {
         Ok(id)
     }
 
+    /// After symbol resolution every alias points directly to its definition.
     #[inline]
     pub fn canonical(&self, id: SymbolId) -> SymbolId {
-        self.try_canonical(id).unwrap_or_else(|| fatal!("cyclic alias for {}", self.symbols[id]))
+        match self.symbols[id].origin {
+            Origin::Alias(target) => target,
+            _ => id,
+        }
     }
 
     #[inline]

@@ -117,6 +117,7 @@ pub enum Origin {
     Import(FileId, bool),
     Bitcode,
     Alias(SymbolId),
+    Cyclic,
     LocalImport(SymbolId),
     Guard,
     ImageBase,
@@ -347,6 +348,36 @@ impl SymbolTable {
         for &(private, def) in &self.weak_references {
             let id = self.symbols[private.index()].weak_target().unwrap();
             self.symbols[private.index()].origin = bind(id, &self.symbols[id.index()], def);
+        }
+    }
+
+    // Only chains of two or more aliases need fixing. Mark each node
+    // while walking the path, then point every alias at its final target.
+    // If we reach a marked node, leave the whole path marked for GC.
+    pub fn flatten_aliases(&mut self) {
+        let chains: Vec<_> = self
+            .symbols
+            .par_iter()
+            .enumerate()
+            .filter_map(|(i, sym)| {
+                let Origin::Alias(next) = sym.origin else { return None };
+                matches!(self[next].origin, Origin::Alias(_)).then(|| SymbolId::new(i))
+            })
+            .collect();
+
+        let mut path = Vec::new();
+        for mut id in chains {
+            while let Origin::Alias(next) = self[id].origin {
+                self[id].origin = Origin::Cyclic;
+                path.push(id);
+                id = next;
+            }
+            if self[id].origin != Origin::Cyclic {
+                for &alias in &path {
+                    self[alias].origin = Origin::Alias(id);
+                }
+            }
+            path.clear();
         }
     }
 

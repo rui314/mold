@@ -8,7 +8,6 @@
 //! discarded COMDATs.
 
 use std::cmp::Reverse;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use hashbrown::{HashMap, HashSet};
@@ -308,7 +307,7 @@ fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
             // if g is also defined locally. Check all aliases before
             // installing any local pointers so the order cannot matter.
             if sym.owner().is_some()
-                || ctx.symbols[ctx.try_canonical(id)?].origin != Origin::Undefined
+                || ctx.symbols[ctx.resolve_alias(id)?].origin != Origin::Undefined
             {
                 return None;
             }
@@ -322,7 +321,7 @@ fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
             // .weak.f.default. Check the target, ignoring cycles in
             // unused archive members. Keep the reference to f so we
             // extract the member defining the alias as well.
-            let target = ctx.try_canonical(other)?;
+            let target = ctx.resolve_alias(other)?;
             match ctx.symbols[target].origin {
                 // An alias of an imported function needs a pointer to
                 // its thunk when no import record defines __imp_f.
@@ -697,10 +696,9 @@ fn visit_symbol<'s, E: Target>(
     ctx: &'s Context<E>,
     scope: &rayon::Scope<'s>,
     marked: &'s [AtomicU8],
-    cycle: &'s Mutex<Option<(usize, SymbolId)>>,
     id: SymbolId,
     priority: u8,
-) -> Option<SymbolId> {
+) {
     // SEARCH_LIBRARY looks for a real definition of the public name.
     // Its private fallback takes precedence over an /alternatename or
     // local import, so neither should pull in an archive member.
@@ -714,14 +712,15 @@ fn visit_symbol<'s, E: Target>(
             Origin::Alias(t) | Origin::LocalImport(t) if sym.owner().is_none() => Some(t),
             _ => None,
         }) else {
-            return Some(id);
+            return;
         };
         (target, if target == id { priority } else { FALLBACK })
     };
-    let i = ctx.symbols[target].owner()?.file.index();
+    let Some(def) = ctx.symbols[target].owner() else { return };
+    let i = def.file.index();
     let file = &ctx.files[i];
     if file.alive || file.replaced {
-        return None;
+        return;
     }
 
     // Concurrent direct references must win over fallbacks.
@@ -729,20 +728,11 @@ fn visit_symbol<'s, E: Target>(
     if marked[i].load(Relaxed) < mark && marked[i].fetch_max(mark, Relaxed) < mark && mark == DIRECT
     {
         scope.spawn(move |scope| {
-            let mut refs = references(file);
-            if let Some(id) =
-                refs.find_map(|id| visit_symbol(ctx, scope, marked, cycle, id, DIRECT))
-            {
-                // Report the first cycle in file order regardless
-                // of which worker found its member first.
-                let mut error = cycle.lock().unwrap();
-                if error.is_none_or(|(j, _)| i < j) {
-                    *error = Some((i, id));
-                }
+            for id in references(file) {
+                visit_symbol(ctx, scope, marked, id, DIRECT);
             }
         });
     }
-    None
 }
 
 fn mark_live_objects<E: Target>(
@@ -772,8 +762,7 @@ fn mark_live_objects<E: Target>(
     );
 
     let mut marked: Vec<_> = (0..ctx.files.len()).map(|_| AtomicU8::new(0)).collect();
-    let cycle = Mutex::new(None);
-    let error = rayon::scope(|scope| {
+    rayon::scope(|scope| {
         let (roots, fallbacks) = ctx.roots.split_at(direct);
         roots
             .par_iter()
@@ -781,13 +770,8 @@ fn mark_live_objects<E: Target>(
             .chain(refs.par_iter())
             .map(|&id| (id, DIRECT))
             .chain(fallbacks.par_iter().map(|&id| (id, FALLBACK)))
-            .find_map_first(|(id, priority)| {
-                visit_symbol(ctx, scope, &marked, &cycle, id, priority)
-            })
+            .for_each(|(id, priority)| visit_symbol(ctx, scope, &marked, id, priority));
     });
-    if let Some(id) = error.or_else(|| cycle.into_inner().unwrap().map(|(_, id)| id)) {
-        fatal!("cyclic alias for {}", ctx.symbols[id]);
-    }
 
     // Commit one priority at a time. Only selected members can
     // contribute directives, dependencies or a new winning definition.
@@ -889,6 +873,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     select_definitions(ctx, Scope::Live);
     check_duplicate_symbols(ctx);
     resolve_fallbacks(ctx, &mut state);
+    ctx.symbols.flatten_aliases();
 
     for (i, plain) in state.undecorated {
         let id = state.exports[i].unwrap();

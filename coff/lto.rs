@@ -807,7 +807,7 @@ impl Lto {
     fn roots<E: Target>(&self, ctx: &Context<E>) -> Vec<(SymbolId, bool)> {
         let keep = |id: SymbolId, generated: bool| {
             let id = match ctx.symbols[id].origin {
-                Origin::LocalImport(target) => ctx.canonical(target),
+                Origin::LocalImport(target) => ctx.resolve_alias(target)?,
                 _ => id,
             };
             let i = ctx.symbols[id].owner()?.file.index();
@@ -843,7 +843,7 @@ impl Lto {
                     // LLVM sees the IR reference, but not a fallback
                     // from /alternatename or a local dllimport pointer.
                     // Let GC diagnose a cycle if a live relocation reaches it.
-                    let id = ctx.try_canonical(global)?;
+                    let id = ctx.resolve_alias(global)?;
                     if ir && id == global && !ctx.symbols[global].name.starts_with(b"__imp_") {
                         return None;
                     }
@@ -852,7 +852,7 @@ impl Lto {
             })
             .collect();
         error::checkpoint();
-        roots.extend(ctx.resolution_roots().filter_map(|id| keep(ctx.canonical(id), false)));
+        roots.extend(ctx.resolution_roots().filter_map(|id| keep(ctx.resolve_alias(id)?, false)));
         roots
     }
 
