@@ -224,16 +224,12 @@ pub(crate) fn host_path(s: &[u8]) -> PathBuf {
     PathBuf::from(os_str(s))
 }
 
-fn separator(c: u8) -> bool {
-    is_space(c) || c == 0
-}
-
 /// Response files, LINK, _LINK_ and .drectve all use Windows quoting
 /// rules. Unquoted arguments can borrow the input even when they contain
 /// backslashes, so most filenames and directives need no copying.
 fn split_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
     std::iter::from_fn(move || {
-        let start = data.iter().position(|&c| !separator(c))?;
+        let start = data.iter().position(|&c| c != 0 && !is_space(c))?;
         data = &data[start..];
         let mut quoted = false;
         let mut buf = Vec::new();
@@ -259,7 +255,7 @@ fn split_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
                     quoted = !quoted;
                 }
                 begin = i + 1;
-            } else if !quoted && separator(c) {
+            } else if c == 0 || !quoted && is_space(c) {
                 break;
             }
             i += 1;
@@ -532,6 +528,9 @@ fn read_def_file(path: &Path, args: &mut Args) -> Result<()> {
 // A .def file uses ';' for comments and treats '=' and ',' as
 // separate tokens, even without surrounding whitespace.
 fn tokenize_def_line(mut line: &str) -> Result<Vec<&str>> {
+    if line.contains('\0') {
+        return Err("NUL byte in module definition".into());
+    }
     let mut words = Vec::new();
     loop {
         line = line.trim_start();
@@ -759,7 +758,7 @@ fn directive(data: &[u8], d: &mut Directives, exports: &mut HashSet<String>) -> 
     if key.eq_ignore_ascii_case("export") {
         let arg = required(value)?;
         if !exports.contains(arg) {
-            d.parse("export", Some(arg))?;
+            d.exports.push(Export::parse(arg)?);
             exports.insert(arg.to_owned());
         }
     } else if key.eq_ignore_ascii_case("subsystem") {

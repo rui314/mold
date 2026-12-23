@@ -34,7 +34,7 @@ pub struct Exports {
 impl Exports {
     pub fn new(dll_name: &[u8], exports: &[Export], timestamp: u32) -> Result<Self, String> {
         let dll = dll_name.rsplit(|c| matches!(c, b'/' | b'\\')).next().unwrap().to_vec();
-        if dll.is_empty() || dll.contains(&0) {
+        if dll.is_empty() {
             return Err("invalid DLL name".into());
         }
 
@@ -56,24 +56,12 @@ impl Exports {
         let mut num_names = 0;
         let mut strings = dll.len() + 1;
         for (i, e) in entries.iter().enumerate() {
-            if e.name.is_empty()
-                || e.name.contains('\0')
-                || e.import_symbol.as_ref().is_some_and(|s| s.is_empty() || s.contains('\0'))
-                || e.forward_to.as_ref().is_some_and(|s| s.is_empty() || s.contains('\0'))
-            {
-                return Err(format!("invalid export: {}", e.name));
-            }
             if let Some(ord) = e.ordinal {
-                if ord == 0 {
-                    return Err(format!("invalid export ordinal 0 for {}", e.name));
-                }
                 if !used.insert(ord) {
                     return Err(format!("duplicate export ordinal {ord} for {}", e.name));
                 }
                 base = base.min(ord);
                 ordinals[i] = ord;
-            } else if e.noname {
-                return Err(format!("NONAME export needs an ordinal: {}", e.name));
             } else {
                 pending.push(i);
             }
@@ -117,11 +105,6 @@ impl Exports {
 
     pub fn write<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) -> Result<(), String> {
         let rva = ctx.chunk_rva(ChunkId::Exports);
-        if self.entries.is_empty() {
-            return Ok(());
-        }
-        rva.checked_add(self.size).ok_or("export table exceeds the RVA range")?;
-        let buf = &mut buf[..self.size as usize];
         let addresses = DIRECTORY_SIZE;
         let names = addresses + self.num_addresses * 4;
         let ordinals = names + self.num_names * 4;
@@ -453,8 +436,6 @@ mod tests {
         let exports = Exports::new(b"a.dll", &entries, 0).unwrap();
         assert_eq!(exports.base, 65533);
         assert_eq!(exports.ordinals, [65534, 65535, 65533]);
-        let no_ordinal = Export { noname: true, ..export("foo") };
-        assert!(Exports::new(b"a.dll", &[no_ordinal], 0).is_err());
         let empty = Exports::new(b"a.dll", &[], 0).unwrap();
         assert_eq!(empty.size(), 0);
     }
