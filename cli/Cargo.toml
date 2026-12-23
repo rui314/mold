@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "development-tools::build-utils"]
 [[bin]]
 name = "mold"
 path = "main.rs"
+test = false
 
 [[test]]
 name = "integration"

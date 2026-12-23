@@ -33,9 +33,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - run: cargo test --locked -p mold-common -p mold-macho -p mold-tests --lib
+      - run: cargo test --locked --lib
       # The first lldb session in the simulator can take over a minute.
-      - run: cargo test --locked -p mold --test integration -- --timeout 120
+      - run: cargo test --locked --test integration -- --timeout 120
 
       # The harness reports only which tests failed; each test's log
       # and its output directory are kept under the target directory.

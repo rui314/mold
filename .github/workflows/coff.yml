@@ -11,7 +11,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
-    - run: cargo test --locked -p mold-common -p mold-coff -p mold-tests --lib
+    - run: cargo test --locked --lib
     - name: test COFF with MSVC
       run: |
         $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -19,7 +19,7 @@ jobs:
         Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
         $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
         Get-Command clang.exe, llvm-ar.exe -ErrorAction Stop | Out-Null
-        cargo test --locked -p mold --test integration -- --timeout 180
+        cargo test --locked --test integration -- --timeout 180
     - name: archive COFF test results
       uses: actions/upload-artifact@v7
       if: failure()
@@ -43,4 +43,4 @@ jobs:
     - shell: msys2 {0}
       run: cargo build --locked -p mold
     - shell: msys2 {0}
-      run: cargo test --locked -p mold-common -p mold-coff -p mold-tests --lib
+      run: cargo test --locked --lib

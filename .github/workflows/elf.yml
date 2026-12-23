@@ -19,7 +19,6 @@ jobs:
       run: |
         sudo ./install-test-deps.sh
         sudo .github/workflows/install-extras.sh
-    - run: cargo test --locked -p mold-common -p mold-elf -p mold-tests --lib
     - name: check the build for 32-bit hosts
       run: |
         rustup target add armv7-unknown-linux-gnueabihf i686-unknown-linux-gnu \
@@ -31,10 +30,10 @@ jobs:
         cargo check --locked --workspace --all-targets --target powerpc-unknown-linux-gnu
     - name: verify all target toolchains are available
       run: |
-        cargo test --locked -p mold --test integration -- --list |
+        cargo test --locked --test integration -- --list |
           tee "$RUNNER_TEMP/test-inventory.txt"
         ! grep -q '^unavailable:' "$RUNNER_TEMP/test-inventory.txt"
-    - run: cargo test --locked -p mold --test integration
+    - run: cargo test --locked
     - name: archive test results
       uses: actions/upload-artifact@v7
       if: failure()
@@ -125,8 +124,7 @@ jobs:
     - uses: actions/checkout@v7
     - run: ./install-test-deps.sh
     - uses: dtolnay/rust-toolchain@stable
-    - run: cargo build --locked -p mold
-    - run: cargo test --locked -p mold --test integration -- --native
+    - run: cargo test --locked --test integration -- --native
     - name: sanitize distro name
       if: failure()
       id: sanitize
@@ -154,5 +152,4 @@ jobs:
         run: |
           pkg install -y rust
           ./install-test-deps.sh
-          cargo build --locked -p mold
-          cargo test --locked -p mold --test integration -- --native
+          cargo test --locked --test integration -- --native
