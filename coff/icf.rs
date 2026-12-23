@@ -51,7 +51,11 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     !sec.address_taken.load(Relaxed)
         || sec.flags & IMAGE_SCN_MEM_EXECUTE != 0
         || matches!(name, b".pdata" | b".xdata")
-        || sec.global_leader().is_some_and(|id| ctx.symbols[id].name.starts_with(b"??_7"))
+        || sec.global_leader().is_some_and(|id| {
+            // Clang can use the Microsoft or Itanium C++ ABI on Windows.
+            let name = ctx.symbols[id].name;
+            name.starts_with(b"??_7") || name.starts_with(b"_ZTV")
+        })
 }
 
 // .llvm_addrsig is a stream of ULEB128 COFF symbol indices.
