@@ -17,7 +17,8 @@ internally by many companies.
 mold supports x86-64, i386, ARM 32/64, RISC-V 32/64, PowerPC 32/64, s390x,
 LoongArch 32/64, SPARC64, m68k, and SH-4.
 
-mold can also [link programs for x86-64 Windows](coff/README.md).
+mold can also link programs for macOS and [Windows](coff/README.md). These two
+are still in beta.
 
 ## Why does linking speed matter?
 
@@ -127,9 +128,19 @@ Binary packages for the following systems are currently available:
 
 [![Packaging status](https://repology.org/badge/vertical-allrepos/mold.svg)](https://repology.org/project/mold/versions)
 
-Prebuilt binaries for Linux on x86-64, ARM64, ARM32, RISC-V, PPC64LE, s390x,
-and LoongArch are also attached to each
+Prebuilt binaries for Linux, macOS and Windows are attached to each
 [GitHub release](https://github.com/rui314/mold/releases).
+
+You can also install mold from [crates.io](https://crates.io/crates/mold) if
+you have Rust 1.95 or later and a C compiler:
+
+```shell
+cargo install mold
+ln -s mold ~/.cargo/bin/ld.mold
+```
+
+The symbolic link is needed for the compiler's `-fuse-ld=mold` option, which
+looks for `ld.mold`. On macOS, name the link `ld64.mold` instead.
 
 ## How to Build
 
@@ -276,8 +287,8 @@ file. You can print it out to verify that you are actually using mold.
 $ readelf -p .comment <executable-file>
 
 String dump of section '.comment':
-  [     0]  GCC: (Ubuntu 10.2.0-5ubuntu1~20.04) 10.2.0
-  [    2b]  mold 9a1679b47d9b22012ec7dfbda97c8983956716f7
+  [     0]  mold 3.1.0 (compatible with GNU ld)
+  [    24]  GCC: (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0
 ```
 
 If `mold` is present in the `.comment` section, the file was created by mold.
