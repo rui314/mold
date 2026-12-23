@@ -33,7 +33,7 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     let name = name_without_suffix(sec.name);
     // The number of CRT registrations matters, and the TLS template
     // is copied to writable memory for each thread.
-    if matches!(name, b".CRT" | b".tls" | b".ctors" | b".dtors") {
+    if matches!(name, b".CRT" | b".tls") {
         return false;
     }
     // /section applies to the output name after /merge.
@@ -51,10 +51,7 @@ fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     !sec.address_taken.load(Relaxed)
         || sec.flags & IMAGE_SCN_MEM_EXECUTE != 0
         || matches!(name, b".pdata" | b".xdata")
-        || sec.global_leader().is_some_and(|sym| {
-            let name = ctx.symbols[sym].name;
-            name.starts_with(b"??_7") || name.starts_with(b"_ZTV")
-        })
+        || sec.global_leader().is_some_and(|id| ctx.symbols[id].name.starts_with(b"??_7"))
 }
 
 // .llvm_addrsig is a stream of ULEB128 COFF symbol indices.
