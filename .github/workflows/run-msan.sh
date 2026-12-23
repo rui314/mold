@@ -21,8 +21,8 @@ export CARGO_PROFILE_DEV_OPT_LEVEL=1
 # dependency features.
 args=(
   --locked -Zbuild-std --target x86_64-unknown-linux-gnu
-  --package mold-common --package mold-elf --package mold --no-default-features
-  --features mold/system-allocator,mold/x86_64,blake3/pure,zstd/no_asm
+  --package mold-common --package mold-elf --package mold
+  --features mold/system-allocator,blake3/pure,zstd/no_asm
   --test integration
 )
 cargo +nightly test "${args[@]}" -- --native --test-threads 1 --timeout 60 "$@"

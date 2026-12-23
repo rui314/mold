@@ -2,7 +2,6 @@ name: Mach-O CI
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 # A newer push to the same branch supersedes a run still in progress.
@@ -34,16 +33,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # The unit tests, then the shell tests with twice the harness's
-      # default timeout, as mold's CI gives its slow configurations more:
-      # here the simulator's tests are slow, lldb's above all, whose lldb
-      # session alone takes ten seconds on a Mac, and the first of which
-      # ran past a minute on the hosted runners. The executable is built
-      # without the ELF targets, which these tests don't use.
-      - run: cargo test --locked -p mold-macho -p mold-tests --lib
-      - run: |
-          cargo test --locked -p mold --no-default-features --features macho-arm64,macho-x86_64 \
-            --test integration -- --timeout 120
+      - run: cargo test --locked -p mold-common -p mold-macho -p mold-tests --lib
+      # The first lldb session in the simulator can take over a minute.
+      - run: cargo test --locked -p mold --test integration -- --timeout 120
 
       # The harness reports only which tests failed; each test's log
       # and its output directory are kept under the target directory.
