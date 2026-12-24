@@ -41,10 +41,16 @@ pub struct Member {
     pub piece: Piece,
     pub offset: u32,
     pub size: u32,
-    align: u32,
+    p2align: u8,
     code: bool,
     uninitialized: bool,
     pdata: bool,
+}
+
+impl Member {
+    fn alignment(&self) -> u32 {
+        1 << self.p2align
+    }
 }
 
 pub struct OutputSection {
@@ -119,7 +125,9 @@ impl OutputSection {
         let code = flags & IMAGE_SCN_CNT_CODE != 0;
         let uninitialized = flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0;
         let pdata = self.name == b".pdata";
-        self.members.push(Member { piece, size, offset: 0, align, code, uninitialized, pdata });
+        debug_assert!(align.is_power_of_two());
+        let p2align = align.trailing_zeros() as u8;
+        self.members.push(Member { piece, size, offset: 0, p2align, code, uninitialized, pdata });
     }
 
     fn compute_size(&mut self, args: &Args) {
@@ -190,7 +198,7 @@ impl OutputSection {
 fn assign_offsets(members: &mut [Member]) -> u32 {
     fn place(members: &mut [Member], mut offset: u32) -> u32 {
         for m in members {
-            m.offset = align_to(offset, m.align);
+            m.offset = align_to(offset, m.alignment());
             offset = add(m.offset, m.size);
         }
         offset
@@ -205,7 +213,7 @@ fn assign_offsets(members: &mut [Member]) -> u32 {
     let (starts, size) = group_offsets(members, |members| {
         let mut group = Group::default();
         for m in members {
-            group.append(m.size as u64, m.align as u64, 0);
+            group.append(m.size as u64, m.alignment() as u64, 0);
         }
         group
     });
@@ -306,7 +314,7 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
     ctx.output_sections = bin_sections(ctx);
     let sections = &mut ctx.output_sections;
     if let Some(tls) = sections.iter().find(|o| o.name == b".tls") {
-        ctx.tls_alignment = tls.members.iter().map(|m| m.align).max().unwrap_or(1);
+        ctx.tls_alignment = tls.members.iter().map(Member::alignment).max().unwrap_or(1);
     }
 
     let local_size = u32::try_from(ctx.local_imports.len() * 8)
@@ -591,7 +599,7 @@ mod tests {
         let size = assign_offsets(&mut section.members);
         let mut offset = 0u32;
         for m in &section.members {
-            offset = offset.next_multiple_of(m.align);
+            offset = offset.next_multiple_of(m.alignment());
             assert_eq!(m.offset, offset);
             offset += m.size;
         }
