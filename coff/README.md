@@ -78,6 +78,19 @@ cmake -S . -B build -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc \
 cmake --build build
 ```
 
+One caveat: CMake's Windows-GNU platform module only declares the
+BFD and LLD linker types, so with a toolchain that sets
+`CMAKE_SYSTEM_NAME=Windows` (such as the one used by
+`x86_64-w64-mingw32-cmake`) CMake rejects `LINKER_TYPE=MOLD`
+outright. Pre-seeding the variables that module would define
+works around that:
+
+```console
+x86_64-w64-mingw32-cmake -S . -B build -DCMAKE_LINKER_TYPE=MOLD \
+    -DCMAKE_C_USING_LINKER_MOLD=-fuse-ld=mold \
+    -DCMAKE_CXX_USING_LINKER_MOLD=-fuse-ld=mold
+```
+
 The frontend accepts the options MinGW drivers and build systems
 pass, including `-o`, `-shared`, `-L`/`-l` library search,
 `--gc-sections`, `-Wl,--out-implib`, `--output-def`,
