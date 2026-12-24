@@ -120,6 +120,9 @@ pub enum Origin {
     LocalImport(SymbolId),
     Guard,
     ImageBase,
+    Chunk(crate::chunks::ChunkId),
+    ChunkEnd(crate::chunks::ChunkId),
+    AutoImport(SymbolId),
 }
 
 pub struct Symbol {
@@ -167,6 +170,11 @@ impl Symbol {
 
     pub fn set_owner(&mut self, def: Definition) {
         self.binding = Binding::Definition(def);
+    }
+
+    pub fn define_synthetic(&mut self, origin: Origin) {
+        self.binding = Binding::Undefined;
+        self.origin = origin;
     }
 
     pub fn weak_target(&self) -> Option<SymbolId> {

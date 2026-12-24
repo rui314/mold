@@ -29,14 +29,15 @@ fn library_key(path: &Path) -> OsString {
     library_name(path).as_os_str().to_ascii_lowercase()
 }
 
-/// link.exe ignores repeated object files. Use the path found by the
-/// library search, so e.g. "foo" and "./foo.obj" denote the same input.
+/// link.exe ignores repeated object files, while GNU ld processes
+/// each occurrence. Use the path found by the library search, so e.g.
+/// "foo" and "./foo.obj" denote the same input for link.exe.
 /// For /wholearchive, aliases of the same library must also agree on
 /// whether to extract its members. Resolve symlinks for these libraries
 /// without reopening every object file to canonicalize its path.
-fn input_key(path: &Path, ty: FileType) -> Option<PathBuf> {
+fn input_key(args: &Args, path: &Path, ty: FileType) -> Option<PathBuf> {
     let key = match ty {
-        FileType::Object | FileType::Bitcode => std::path::absolute(path),
+        FileType::Object | FileType::Bitcode if !args.mingw => std::path::absolute(path),
         FileType::Archive | FileType::ThinArchive => path.canonicalize(),
         _ => return None,
     }
@@ -160,7 +161,7 @@ impl Reader {
             .map(|p| {
                 let input = open(&ctx.args, p, default);
                 let ty = get_file_type(input.data);
-                (input, ty, input_key(input.path(), ty))
+                (input, ty, input_key(&ctx.args, input.path(), ty))
             })
             .collect();
 
@@ -249,6 +250,13 @@ pub fn parse_inputs<E: Target>(
     }));
     if first == ctx.files.len() {
         return;
+    }
+
+    if ctx.args.mingw {
+        ctx.files[first..]
+            .par_chunk_by_mut(|a, b| a.input.archive == b.input.archive)
+            .filter(|files| files[0].input.archive.is_some())
+            .for_each(crate::mingw::read_imports);
     }
 
     // As in ELF, borrow each input slot until the name table fills it.

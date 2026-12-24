@@ -49,6 +49,7 @@ pub trait Target: Copy + Send + Sync + 'static {
     fn sort_pdata(buf: &mut [u8]);
 
     fn base_reloc(ty: u16) -> Option<u16>;
+    fn relocation_field(buf: &mut [u8], ty: u16) -> Result<&mut [u8], &'static str>;
     fn relocate(
         ctx: &Context<Self>,
         buf: &mut [u8],

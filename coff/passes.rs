@@ -261,6 +261,10 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
         ctx.symbols[ctx.syms.image_base].origin = Origin::ImageBase;
     }
 
+    if ctx.args.mingw {
+        crate::mingw::define_crt_symbols(&mut ctx.symbols, files);
+    }
+
     // Bind the weak references used by aliases before /entry, /export
     // or LTO inspects them. A definition in a newly selected member
     // supersedes a private fallback. A prior /alternatename does not.
@@ -296,6 +300,9 @@ fn resolve_fallbacks<E: Target>(ctx: &mut Context<E>, state: &mut Resolution) {
     // A dllexported function can also be declared dllimport by another
     // TU in the same image. Give __imp_F a local pointer to F.
     state.imports.extend(ctx.symbols.take_imports().map(|id| (id, None)));
+    if ctx.args.auto_import {
+        crate::mingw::auto_import(ctx, &state.imports);
+    }
     let local: Vec<_> = state
         .imports
         .par_iter_mut()
@@ -409,6 +416,9 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     par_objects_mut(&ctx.object_ids, &mut groups).for_each(|(id, groups)| {
         let file = &files[id.index()];
         *groups = file.read_comdats().unwrap_or_else(|e| fatal!("{}: {e}", file.input));
+        if ctx.args.mingw {
+            crate::mingw::associate_unwind(file.object().unwrap(), groups);
+        }
     });
 
     // Only COMDAT leaders compete here. If an ordinary definition
@@ -462,6 +472,7 @@ fn add_directives(args: &mut Args, d: Directives) {
     dest.no_default_libs |= d.no_default_libs;
     dest.excluded_libs.extend(d.excluded_libs);
     dest.includes.extend(d.includes);
+    dest.common_alignments.extend(d.common_alignments);
     dest.alternate_names.extend(d.alternate_names);
     dest.fail_if_mismatch.extend(d.fail_if_mismatch);
     dest.exports.extend(d.exports);
@@ -711,7 +722,11 @@ fn visit_symbol<'s, E: Target>(
         // A later library can break a cycle. Diagnose it only if a
         // live reference still reaches it after symbol resolution.
         let Some(target) = ctx.follow_aliases(id, |sym| match sym.origin {
-            Origin::Alias(t) | Origin::LocalImport(t) if sym.owner().is_none() => Some(t),
+            Origin::Alias(t) | Origin::LocalImport(t) | Origin::AutoImport(t)
+                if sym.owner().is_none() =>
+            {
+                Some(t)
+            }
             _ => None,
         }) else {
             return;
@@ -900,6 +915,17 @@ pub fn convert_common_symbols<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("convert_common_symbols");
     for &id in &ctx.object_ids {
         ctx.files[id.index()].convert_common_symbols(id, &mut ctx.symbols);
+    }
+    // GCC records alignments greater than the natural alignment of
+    // a tentative definition in a separate -aligncomm directive.
+    for (name, align) in &ctx.args.directives.common_alignments {
+        if let Some(id) = ctx.symbols.lookup(name.as_bytes())
+            && let Some(def) = ctx.symbols[id].owner()
+            && matches!(def.kind(&ctx.files), Kind::Common(_))
+            && let Origin::Section(sec, _) = ctx.symbols[id].origin
+        {
+            ctx.section(sec).update_alignment(*align);
+        }
     }
 }
 

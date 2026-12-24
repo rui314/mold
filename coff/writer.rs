@@ -54,6 +54,9 @@ fn write_import_library(args: &Args, exports: &Exports) {
 pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("create_synthetic_sections");
     (ctx.imports, ctx.delay_imports) = Imports::collect(ctx);
+    if ctx.args.auto_import {
+        ctx.pseudo_relocs = crate::mingw::collect_pseudo_relocs(ctx);
+    }
     ctx.guard = GuardTables::collect(ctx);
     ctx.exports = exports(&ctx.args);
 
@@ -75,10 +78,16 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
 pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("symbol_addresses");
     let files = &ctx.files;
+    let chunks = &ctx.chunk_locations;
     ctx.symbols.update(|sym| {
         sym.addr = match sym.origin {
             Origin::Section(id, off) => id.addr(files).map(|a| a.plus(off)),
             Origin::Absolute(v) => Some(Address::absolute(v)),
+            Origin::Chunk(id) => Some(chunks[id as usize].addr),
+            Origin::ChunkEnd(id) => {
+                let loc = chunks[id as usize];
+                Some(loc.addr.plus(loc.size))
+            }
             // The image base is relocatable, but outside the sections.
             Origin::ImageBase => Some(Address { rva: 0, offset: 0, section: u16::MAX }),
             _ => None,

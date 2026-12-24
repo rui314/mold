@@ -69,6 +69,19 @@ impl Target for X86_64 {
     }
 
     #[inline]
+    fn relocation_field(buf: &mut [u8], ty: u16) -> Result<&mut [u8], &'static str> {
+        let size = match ty {
+            IMAGE_REL_AMD64_ABSOLUTE => 0,
+            IMAGE_REL_AMD64_ADDR64 => 8,
+            IMAGE_REL_AMD64_SECTION => 2,
+            IMAGE_REL_AMD64_SECREL7 => 1,
+            IMAGE_REL_AMD64_ADDR32..=IMAGE_REL_AMD64_REL32_5 | IMAGE_REL_AMD64_SECREL => 4,
+            _ => return Err("unsupported AMD64 relocation"),
+        };
+        buf.get_mut(..size).ok_or("relocation extends past end of section")
+    }
+
+    #[inline]
     fn relocate(
         ctx: &Context<Self>,
         buf: &mut [u8],
@@ -76,17 +89,7 @@ impl Target for X86_64 {
         target: Address,
         place: Address,
     ) -> Result<(), &'static str> {
-        let size = match ty {
-            IMAGE_REL_AMD64_ABSOLUTE => return Ok(()),
-            IMAGE_REL_AMD64_ADDR64 => 8,
-            IMAGE_REL_AMD64_SECTION => 2,
-            IMAGE_REL_AMD64_SECREL7 => 1,
-            IMAGE_REL_AMD64_ADDR32..=IMAGE_REL_AMD64_REL32_5 | IMAGE_REL_AMD64_SECREL => 4,
-            _ => return Err("unsupported AMD64 relocation"),
-        };
-        if buf.len() < size {
-            return Err("relocation extends past end of section");
-        }
+        let buf = Self::relocation_field(buf, ty)?;
         // Absolute symbols already hold a VA. Subtract the image base
         // for ADDR32NB and for comparison with the instruction's RVA.
         let image_base = ctx.image_base;
@@ -94,6 +97,7 @@ impl Target for X86_64 {
         let va = base.wrapping_add(u64::from(target.rva));
         let rva = va.wrapping_sub(image_base) as i64;
         match ty {
+            IMAGE_REL_AMD64_ABSOLUTE => (),
             IMAGE_REL_AMD64_ADDR64 => write_ul64(buf, va.wrapping_add(read_ul64(buf))),
             IMAGE_REL_AMD64_ADDR32 => {
                 let v = i128::from(va) + i128::from(read_il32(buf));

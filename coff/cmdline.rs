@@ -102,6 +102,7 @@ pub struct Directives {
     pub fail_if_mismatch: Vec<(String, String)>,
     pub exports: Vec<Export>,
     pub merges: HashMap<Vec<u8>, Vec<u8>>,
+    pub common_alignments: Vec<(String, u32)>,
     pub section_flags: HashMap<Vec<u8>, u32>,
     pub entry: Option<String>,
     /// Some(None) is an explicit /subsystem:default. It can cancel
@@ -134,6 +135,9 @@ pub enum OutputKind {
 
 #[derive(Debug, Default)]
 pub struct Args {
+    pub mingw: bool,
+    pub auto_import: bool,
+    pub export_all: Option<bool>,
     pub inputs: Vec<PathBuf>,
     pub repro: Option<Vec<OsString>>,
     pub output: PathBuf,
@@ -372,7 +376,7 @@ fn library(s: &str) -> String {
     host_path(s.as_bytes()).into_os_string().into_string().unwrap()
 }
 
-fn number(s: &str) -> Result<u64> {
+pub(crate) fn number(s: &str) -> Result<u64> {
     let n = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16)
     } else {
@@ -381,7 +385,7 @@ fn number(s: &str) -> Result<u64> {
     n.map_err(|_| format!("invalid number: {s}"))
 }
 
-fn sized_number<T: TryFrom<u64>>(s: &str) -> Result<T> {
+pub(crate) fn sized_number<T: TryFrom<u64>>(s: &str) -> Result<T> {
     T::try_from(number(s)?).map_err(|_| format!("number too large: {s}"))
 }
 
@@ -391,12 +395,12 @@ fn version(s: &str) -> Result<(u16, u16)> {
     Ok((parse(major)?, parse(minor)?))
 }
 
-fn sizes(s: &str) -> Result<(u64, u64)> {
+pub(crate) fn sizes(s: &str) -> Result<(u64, u64)> {
     let (reserve, commit) = s.split_once(',').unwrap_or((s, "4096"));
     Ok((number(reserve)?, number(commit)?))
 }
 
-fn alignment(s: &str) -> Result<u32> {
+pub(crate) fn alignment(s: &str) -> Result<u32> {
     let n: u32 = sized_number(s)?;
     if !n.is_power_of_two() {
         return Err(format!("alignment is not a power of two: {s}"));
@@ -692,7 +696,7 @@ fn boolean(value: Option<&str>) -> Result<bool> {
 }
 
 impl Directives {
-    fn parse_subsystem(&mut self, s: &str) -> Result<()> {
+    pub(crate) fn parse_subsystem(&mut self, s: &str) -> Result<()> {
         let (name, ver) = s.split_once(',').map_or((s, None), |(n, v)| (n, Some(v)));
         self.subsystem = Some(match name.to_ascii_lowercase().as_str() {
             "default" => None,
@@ -719,6 +723,13 @@ impl Directives {
             "defaultlib" => self.default_libs.push(library(required(value)?)),
             "nodefaultlib" if value.is_none() => self.no_default_libs = true,
             "nodefaultlib" | "disallowlib" => self.excluded_libs.push(library(required(value)?)),
+            "aligncomm" => {
+                let (name, power) =
+                    required(value)?.rsplit_once(',').ok_or("expected symbol,alignment")?;
+                let align =
+                    1u32.checked_shl(sized_number(power)?).ok_or("invalid common alignment")?;
+                self.common_alignments.push((name.into(), align));
+            }
             "include" => self.includes.push(required(value)?.into()),
             "alternatename" => self.alternate_names.push(pair(required(value)?)?),
             "failifmismatch" => self.fail_if_mismatch.push(pair(required(value)?)?),
@@ -857,20 +868,20 @@ fn parse_uac(value: &str) -> Result<Option<(String, String)>> {
 
 /// Resolve these after all arguments have been processed, including /def.
 #[derive(Default)]
-struct Overrides {
+pub(crate) struct Overrides {
     lib: bool,
     repro: bool,
     repro_root: Option<PathBuf>,
     thin: bool,
     empty: bool,
-    gc: Option<bool>,
-    icf: Option<bool>,
-    dynamic_base: Option<bool>,
+    pub(crate) gc: Option<bool>,
+    pub(crate) icf: Option<bool>,
+    pub(crate) dynamic_base: Option<bool>,
     ts_aware: Option<bool>,
     default_manifest_id: bool,
     profile: bool,
     warnings: Vec<String>,
-    fatal_warnings: bool,
+    pub(crate) fatal_warnings: bool,
 }
 
 impl Overrides {
@@ -927,7 +938,7 @@ impl Overrides {
 }
 
 impl Args {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             stack: (1024 * 1024, 4096),
             heap: (1024 * 1024, 4096),
@@ -1125,7 +1136,7 @@ impl Args {
         Ok(())
     }
 
-    fn finish(&mut self, opts: Overrides) -> Result<()> {
+    pub(crate) fn finish(&mut self, opts: Overrides) -> Result<()> {
         error::set_fatal_warnings(opts.fatal_warnings);
         for warning in opts.warnings {
             warn!("{warning}");

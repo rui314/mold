@@ -52,7 +52,7 @@ pub struct Context<E: Target> {
     // A PE section can contain many input sections and synthetic
     // chunks. The data directories refer to the individual chunks.
     pub output_sections: Vec<OutputSection>,
-    chunk_locations: [Location; ChunkId::Reloc as usize + 1],
+    pub chunk_locations: [Location; ChunkId::Reloc as usize + 1],
     pub headers_size: u32,
     pub file_size: u32,
     pub image_size: u32,
@@ -65,6 +65,7 @@ pub struct Context<E: Target> {
     pub guard: GuardTables,
     pub resources: Resources,
     pub relocs: Vec<u8>,
+    pub pseudo_relocs: Vec<crate::mingw::PseudoReloc>,
 
     pub timers: Timers,
     target: PhantomData<E>,
@@ -122,6 +123,7 @@ impl<E: Target> Context<E> {
             guard: GuardTables::default(),
             resources: Resources::default(),
             relocs: vec![],
+            pseudo_relocs: vec![],
             target: PhantomData,
         }
     }
@@ -193,7 +195,7 @@ impl<E: Target> Context<E> {
     #[inline]
     pub fn try_canonical(&self, id: SymbolId) -> Option<SymbolId> {
         self.follow_aliases(id, |sym| match sym.origin {
-            Origin::Alias(target) => Some(target),
+            Origin::Alias(target) | Origin::AutoImport(target) => Some(target),
             _ => None,
         })
     }

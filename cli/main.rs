@@ -108,12 +108,24 @@ fn main() {
     let name = name.to_ascii_lowercase();
     let name = name.strip_suffix(b".exe").unwrap_or(&name);
     let name = name.strip_prefix(b"mold-").unwrap_or(name);
-    if name == b"link" || name == b"lib" {
+    // MinGW GCC passes its PE emulation to ld. On Windows the
+    // entire argument list may be in a response file instead.
+    let mingw = !matches!(name, b"link" | b"lib")
+        && (name == b"mingw"
+            || name == b"x86_64-w64-mingw32-ld"
+            || cfg!(windows) && matches!(name, b"ld" | b"ld.mold")
+            || args
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take_while(|(_, s)| *s != "--")
+                .any(|(i, s)| s == "-mi386pep" || s == "i386pep" && args[i - 1] == "-m"));
+    if name == b"link" || name == b"lib" || mingw {
         if name == b"lib" {
             args.insert(1, "/lib".into());
         }
         #[cfg(feature = "coff-x86_64")]
-        return mold_coff_x86_64::link(args);
+        return mold_coff_x86_64::link(args, mingw);
         #[cfg(not(feature = "coff-x86_64"))]
         {
             eprintln!("mold: rebuild mold with the coff-x86_64 feature to link PE/COFF files");

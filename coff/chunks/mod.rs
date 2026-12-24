@@ -29,6 +29,11 @@ pub enum ChunkId {
     Guard,
     Debug,
     Resources,
+    Ctors,
+    Dtors,
+    CtorsEnd,
+    DtorsEnd,
+    PseudoRelocs,
     Reloc,
 }
 
@@ -59,6 +64,9 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::Guard => ctx.guard.write(buf),
         ChunkId::Debug => debug::write(&ctx.args, loc, buf),
         ChunkId::Resources => ctx.resources.write(buf, rva),
+        ChunkId::Ctors | ChunkId::Dtors => buf.fill(0xff),
+        ChunkId::CtorsEnd | ChunkId::DtorsEnd => buf.fill(0),
+        ChunkId::PseudoRelocs => crate::mingw::write_pseudo_relocs(ctx, buf),
         ChunkId::Reloc => buf.copy_from_slice(&ctx.relocs),
     }
 }

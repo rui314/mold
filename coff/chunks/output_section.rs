@@ -76,8 +76,32 @@ pub(crate) fn name_without_suffix(name: &[u8]) -> &[u8] {
     name.split(|&c| c == b'$').next().unwrap()
 }
 
+// GCC uses both .text$foo and .text.foo. In particular, all .pdata
+// contributions must end up in one sorted exception directory.
+fn section_base<'a>(args: &Args, name: &'a [u8]) -> &'a [u8] {
+    let name = name_without_suffix(name);
+    if args.mingw
+        && name.starts_with(b".")
+        && let Some(i) = name[1..].iter().position(|&c| c == b'.')
+        && matches!(
+            &name[..i + 1],
+            b".text"
+                | b".rdata"
+                | b".data"
+                | b".bss"
+                | b".pdata"
+                | b".xdata"
+                | b".ctors"
+                | b".dtors"
+        )
+    {
+        return &name[..i + 1];
+    }
+    name
+}
+
 pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
-    let mut name = name_without_suffix(original);
+    let mut name = section_base(args, original);
     // An acyclic chain can use each explicit /merge at most once.
     // Implicit merges may occur at several points along the chain.
     let mut remaining = args.directives.merges.len();
@@ -92,6 +116,7 @@ pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
         }
         name = match name {
             b".xdata" | b".CRT" | b".idata" | b".didat" | b".edata" | b".00cfg" => b".rdata",
+            b".ctors" | b".dtors" if args.mingw => b".rdata",
             b".bss" => b".data",
             _ => return name,
         };
@@ -238,7 +263,7 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
         .fold(HashMap::new, |mut groups, (id, sec)| {
             let out = groups
                 .entry(sec.name)
-                .or_insert_with(|| OutputSection::new(name_without_suffix(sec.name)));
+                .or_insert_with(|| OutputSection::new(section_base(&ctx.args, sec.name)));
             let flags = match out.name.as_slice() {
                 b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
                 // The TLS template is a single range ending at _tls_end.
@@ -265,7 +290,7 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
     let mut indices = HashMap::new();
     let mut sections = Vec::new();
     for (name, part) in parts {
-        let base = name_without_suffix(name);
+        let base = section_base(&ctx.args, name);
         let index = *indices.entry(base).or_insert_with(|| {
             sections.push(Vec::new());
             sections.len() - 1
@@ -317,6 +342,19 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.tls_alignment = tls.members.iter().map(Member::alignment).max().unwrap_or(1);
     }
 
+    if ctx.args.mingw {
+        // The CRT walks these lists from a -1 marker to a null pointer.
+        for (name, start, end) in
+            [(b".ctors", C::Ctors, C::CtorsEnd), (b".dtors", C::Dtors, C::DtorsEnd)]
+        {
+            add_chunk(sections, start, name, 8, 8, RDATA);
+            let list = sections.iter_mut().find(|s| s.name == name).unwrap();
+            list.members.rotate_right(1);
+            list.push(Piece::Synthetic(end), 8, 8, RDATA);
+        }
+        let size = 12 * (1 + ctx.pseudo_relocs.len() as u32);
+        add_chunk(sections, C::PseudoRelocs, b".rdata", size, 4, RDATA);
+    }
     let local_size = u32::try_from(ctx.local_imports.len() * 8)
         .unwrap_or_else(|_| fatal!("local import table too large"));
     let delay = &ctx.delay_imports;

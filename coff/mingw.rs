@@ -1,0 +1,642 @@
+//! MinGW extensions to PE/COFF.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use hashbrown::HashMap;
+use mold_common::bytes::split_once;
+use mold_common::endian::{read_ul16, write_ul32};
+use mold_common::{fatal, out};
+use rayon::prelude::*;
+
+use crate::arch::Target;
+use crate::chunks::ChunkId;
+use crate::chunks::output_section::name_without_suffix;
+use crate::cmdline::{Args, Export, Manifest, Overrides, alignment, number, sized_number, sizes};
+use crate::coff::*;
+use crate::context::Context;
+use crate::input_files::{FileKind, Input, InputFile};
+use crate::input_sections::{Comdat, SectionId};
+use crate::symbol::{Origin, SymbolId, SymbolTable};
+
+const HELP: &str = "Usage: ld -m i386pep [options] file...
+
+Input and output
+  -o FILE                        Write the image to FILE
+  -e SYMBOL                      Set the entry point
+  -u SYMBOL                      Require SYMBOL
+  -L DIR                         Add a library search directory
+  -l NAME                        Search for a library
+  -Bstatic, -Bdynamic            Select static or dynamic libraries
+  --whole-archive                Include all members of subsequent archives
+  --no-whole-archive             Resume normal archive extraction
+  --push-state                   Save the current input file options
+  --pop-state                    Restore the saved input file options
+  --[no-]gc-sections             Discard unreferenced COMDAT sections
+  -Map FILE                      Write a link map
+
+DLLs and symbols
+  --shared, --dll                Create a DLL
+  --out-implib FILE              Write an import library
+  --export-all-symbols           Export global symbols from input objects
+  --exclude-all-symbols          Disable automatic exports
+  --enable-auto-import           Allow DLL data references without dllimport
+  --disable-auto-import          Require dllimport for imported data
+  --enable-runtime-pseudo-reloc  Let the CRT fix up DLL data references
+
+PE image
+  --subsystem NAME[:V]           Set the subsystem and its version
+  --major-image-version N        Set the image major version
+  --minor-image-version N        Set the image minor version
+  --image-base ADDR              Set the preferred load address
+  --file-alignment N             Align sections in the file to N bytes
+  --section-alignment N          Align sections in memory to N bytes
+  --stack RESERVE[,COMMIT]       Set stack sizes in bytes
+  --heap RESERVE[,COMMIT]        Set heap sizes in bytes
+  --[disable-]dynamicbase        Enable address space randomization
+  --[disable-]high-entropy-va    Enable high-entropy ASLR
+  --[disable-]nxcompat           Mark the image as compatible with DEP
+  --support-old-code             Accepted for ARM compatibility, ignored on x64
+
+Debug information and diagnostics
+  --verbose                      Trace input files
+  --[no-]fatal-warnings          Treat warnings as errors
+  --help                         Print this message
+  --version                      Print the linker version
+";
+
+fn find_library(dirs: &[PathBuf], name: &str, static_only: bool) -> Result<PathBuf, String> {
+    let names = if let Some(file) = name.strip_prefix(':') {
+        vec![file.to_owned()]
+    } else {
+        let mut names = Vec::new();
+        if !static_only {
+            names.push(format!("lib{name}.dll.a"));
+            names.push(format!("{name}.dll.a"));
+        }
+        names.extend([format!("lib{name}.a"), format!("{name}.lib"), format!("lib{name}.lib")]);
+        names
+    };
+    for dir in dirs {
+        for file in &names {
+            let path = dir.join(file);
+            if path.is_file() {
+                return Ok(path);
+            }
+        }
+    }
+    Err(format!("cannot find -l{name}"))
+}
+
+/// Parse the complete MinGW command line, including argv[0].
+pub fn parse_args(mut argv: Vec<OsString>) -> Args {
+    argv.remove(0);
+    parse(argv).unwrap_or_else(|e| fatal!("{e}"))
+}
+
+fn parse(argv: Vec<OsString>) -> Result<Args, String> {
+    let mut args = Args::new();
+    let mut opts = Overrides::default();
+    args.mingw = true;
+    args.auto_import = true;
+    args.output = "a.exe".into();
+    args.manifest = Manifest::No;
+    args.stack = (2 * 1024 * 1024, 4096);
+    args.directives.alternate_names.push(("__image_base__".into(), "__ImageBase".into()));
+    opts.gc = Some(false);
+    opts.icf = Some(false);
+    let mut whole = false;
+    let mut static_only = false;
+    let mut states = Vec::new();
+    let mut positional = false;
+
+    // Every -L applies to every -l, including those to its left. Keep
+    // each library's position and the switches in force at that point.
+    let mut inputs = Vec::new();
+    let expanded = mold_common::response_file::expand_response_files(argv, false);
+    let mut iter = expanded.iter();
+    while let Some(os) = iter.next() {
+        let arg = os.to_str().ok_or("invalid UTF-8 in MinGW command line")?;
+        if positional || !arg.starts_with('-') {
+            if Path::new(arg).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("def")) {
+                args.def = Some(arg.into());
+            } else {
+                inputs.push((arg, None, whole));
+            }
+            continue;
+        }
+        let mut next = || {
+            iter.next().and_then(|s| s.to_str()).ok_or_else(|| format!("missing argument to {arg}"))
+        };
+        let (key, value) = arg.split_once('=').map_or((arg, None), |(k, v)| (k, Some(v)));
+        let mut take = || value.map_or_else(&mut next, Ok);
+        match key {
+            "--" => positional = true,
+            "--help" | "--version" | "-v" => {
+                out!("mold {} (compatible with GNU linkers)", env!("CARGO_PKG_VERSION"));
+                if key == "--help" {
+                    out!("{HELP}");
+                }
+                if key != "-v" || expanded.len() == 1 {
+                    std::process::exit(0);
+                }
+            }
+            "--output" => args.output = take()?.into(),
+            "--library-path" => args.libpaths.push(take()?.into()),
+            "--library" => inputs.push((take()?, Some(static_only), whole)),
+            "-Bstatic" | "-static" | "--static" => static_only = true,
+            "-Bdynamic" | "-dy" => static_only = false,
+            "--whole-archive" => whole = true,
+            "--no-whole-archive" => whole = false,
+            "--push-state" | "-push-state" => states.push((whole, static_only)),
+            "--pop-state" | "-pop-state" => {
+                (whole, static_only) = states.pop().ok_or("no state pushed before popping")?;
+            }
+            "--entry" | "-entry" => args.directives.entry = Some(take()?.into()),
+            "--undefined" | "-undefined" => args.directives.includes.push(take()?.into()),
+            "-shared" | "--shared" | "--dll" => args.dll = true,
+            "--export-all-symbols"
+            | "-export-all-symbols"
+            | "--export-dynamic"
+            | "-export-dynamic" => args.export_all = Some(true),
+            "--exclude-all-symbols" | "-exclude-all-symbols" => args.export_all = Some(false),
+            "--enable-auto-import" | "-enable-auto-import" | "--disable-auto-import" => {
+                args.auto_import = key != "--disable-auto-import"
+            }
+            "--major-image-version" => args.version.0 = sized_number(take()?)?,
+            "--minor-image-version" => args.version.1 = sized_number(take()?)?,
+            // Accept options shared with 32-bit builds. The Win64 ABI
+            // has no stdcall name decoration.
+            "--kill-at"
+            | "--add-stdcall-alias"
+            | "--enable-stdcall-fixup"
+            | "-enable-stdcall-fixup"
+            | "--disable-stdcall-fixup" => (),
+            "--out-implib" | "-out-implib" => args.implib = Some(take()?.into()),
+            "--subsystem" => args.directives.parse_subsystem(&take()?.replace(':', ","))?,
+            "--image-base" => args.image_base = Some(number(take()?)?),
+            "--stack" => args.directives.stack = Some(sizes(take()?)?),
+            "--heap" => args.heap = sizes(take()?)?,
+            "--file-alignment" => args.file_align = alignment(take()?)?,
+            "--section-alignment" => args.section_align = alignment(take()?)?,
+            "--gc-sections" | "--no-gc-sections" => opts.gc = Some(key == "--gc-sections"),
+            "--dynamicbase" | "--disable-dynamicbase" => {
+                opts.dynamic_base = Some(key == "--dynamicbase")
+            }
+            "--nxcompat" | "--disable-nxcompat" => args.nx_compat = key == "--nxcompat",
+            "--high-entropy-va" | "--disable-high-entropy-va" => {
+                args.high_entropy_va = key == "--high-entropy-va"
+            }
+            "--fatal-warnings" | "--no-fatal-warnings" => {
+                opts.fatal_warnings = key == "--fatal-warnings"
+            }
+            "--no-insert-timestamp" => args.timestamp = 0,
+            "-Map" | "--Map" => args.map = Some(take()?.into()),
+            "--verbose" | "-t" | "--trace" => args.verbose = true,
+            // ARM interworking has no effect on x86-64.
+            "--support-old-code" => (),
+            // GCC supplies plugin arguments even for ordinary COFF
+            // objects. The driver also supplies complete -L paths.
+            "-plugin" | "--plugin" | "-plugin-opt" | "--plugin-opt" | "--sysroot" => {
+                take()?;
+            }
+            // PE import libraries have no undefined references to check,
+            // and references within a DLL already bind locally.
+            "--allow-shlib-undefined"
+            | "--no-allow-shlib-undefined"
+            | "-Bsymbolic"
+            | "-Bsymbolic-functions" => (),
+            "--enable-runtime-pseudo-reloc"
+            | "-enable-runtime-pseudo-reloc"
+            | "--enable-auto-image-base"
+            | "-enable-auto-image-base"
+            | "-s"
+            | "--strip-all"
+            | "-S"
+            | "--strip-debug"
+            | "-g"
+            | "-O1"
+            | "--start-group"
+            | "-start-group"
+            | "--end-group"
+            | "-end-group"
+            | "-("
+            | "-)"
+            | "--no-undefined" => (),
+            // Try long options first, so -entry=foo sets the entry to
+            // foo while -efoo takes the rest of the argument verbatim.
+            _ => {
+                let (opt, rest) = arg.split_at_checked(2).unwrap_or((arg, ""));
+                let mut take = || if rest.is_empty() { next() } else { Ok(rest) };
+                match opt {
+                    "-e" => args.directives.entry = Some(take()?.into()),
+                    "-u" => args.directives.includes.push(take()?.into()),
+                    "-o" => args.output = take()?.into(),
+                    "-L" => args.libpaths.push(take()?.into()),
+                    "-l" => inputs.push((take()?, Some(static_only), whole)),
+                    "-m" => {
+                        let emulation = take()?;
+                        if emulation != "i386pep" {
+                            return Err(format!("unsupported emulation: {emulation}"));
+                        }
+                    }
+                    _ => return Err(format!("unsupported MinGW option: {arg}")),
+                }
+            }
+        }
+    }
+    for (name, library, whole) in inputs {
+        let path = match library {
+            Some(mode) => find_library(&args.libpaths, name, mode)?,
+            None => PathBuf::from(name),
+        };
+        if whole {
+            args.whole_archive_files.push(path.clone());
+        }
+        args.inputs.push(path);
+    }
+    args.no_implib = args.implib.is_none();
+    args.directives.subsystem.get_or_insert(Some(IMAGE_SUBSYSTEM_WINDOWS_CUI));
+    args.directives.entry.get_or_insert_with(|| {
+        if args.dll {
+            "DllMainCRTStartup"
+        } else if args.directives.subsystem == Some(Some(IMAGE_SUBSYSTEM_WINDOWS_GUI)) {
+            "WinMainCRTStartup"
+        } else {
+            "mainCRTStartup"
+        }
+        .into()
+    });
+    args.finish(opts)?;
+    Ok(args)
+}
+
+// GNU import libraries contain ordinary COFF objects. Each DLL
+// has a head (descriptor), a tail (name and null entries), and one
+// member per import. Follow relocations from import to head to tail.
+// Member order varies between dlltool and GNU ld, and one archive
+// can import from many DLLs.
+fn external(obj: CoffObject<'static>, index: usize) -> Option<&'static [u8]> {
+    let (_, sym) = obj.symbols.iter().find(|(_, s)| {
+        s.section_number() == index as i32 + 1 && s.storage_class() == IMAGE_SYM_CLASS_EXTERNAL
+    })?;
+    sym.name().ok()
+}
+
+fn target(obj: CoffObject<'static>, sec: &SectionHeader, offset: u32) -> Option<&'static [u8]> {
+    let rel = obj.relocations(sec).ok()?.iter().find(|r| r.offset.get() == offset)?;
+    obj.symbols.get(rel.symbol.get() as usize)?.name().ok()
+}
+
+pub fn read_imports(files: &mut [InputFile]) {
+    const NAME_OFFSET: u32 = std::mem::offset_of!(ImportDescriptor, name) as u32;
+
+    let mut heads = HashMap::new();
+    let mut tails = HashMap::new();
+    for file in files.iter_mut() {
+        let Some(obj) = file.object() else { continue };
+        for (index, sec) in obj.sections.iter().enumerate() {
+            if &sec.name == b".idata$2"
+                && let Some(head) = external(obj, index)
+                && let Some(tail) = target(obj, sec, NAME_OFFSET)
+            {
+                heads.insert(head, tail);
+                file.alive = false;
+            }
+            if &sec.name == b".idata$7"
+                && let Some(tail) = external(obj, index)
+                && let Ok(data) = obj.section_data(sec)
+                && let Some((dll, _)) = split_once(data, 0)
+            {
+                tails.insert(tail, dll);
+                file.alive = false;
+            }
+        }
+    }
+    if heads.is_empty() {
+        return;
+    }
+
+    // Replace each stub by the short import the MSVC linker would
+    // read. The existing import writer can then build a single IAT
+    // even if the link also includes Microsoft import libraries.
+    for file in files {
+        let Some(obj) = file.object() else { continue };
+        let find = |name| obj.sections.iter().find(|s| &s.name == name);
+        let Some(head) = find(b".idata$7").and_then(|s| target(obj, s, 0)) else { continue };
+        let Some(&dll) = heads.get(head).and_then(|tail| tails.get(tail)) else {
+            fatal!("{}: missing import descriptor or DLL name", file.input)
+        };
+        let Some(index) = obj.sections.iter().position(|s| &s.name == b".idata$5") else {
+            continue;
+        };
+        let Some(name) = external(obj, index).and_then(|n| n.strip_prefix(b"__imp_")) else {
+            fatal!("{}: missing import pointer", file.input)
+        };
+        let ty = if find(b".text\0\0\0").is_some_and(|s| s.size.get() != 0) {
+            IMPORT_CODE
+        } else {
+            IMPORT_DATA
+        };
+        let (hint, import_name, name_type) = if let Some((hint, name)) = find(b".idata$6")
+            .and_then(|s| obj.section_data(s).ok())
+            .and_then(|d| Some((read_ul16(d.get(..2)?), split_once(&d[2..], 0)?.0)))
+            && !name.is_empty()
+        {
+            (hint, name, IMPORT_NAME)
+        } else {
+            let Ok(data) = obj.section_data(&obj.sections[index]) else {
+                fatal!("{}: invalid import slot", file.input)
+            };
+            if data.len() != 8 || data[7] != 0x80 {
+                fatal!("{}: invalid import by ordinal", file.input);
+            }
+            (read_ul16(data), &[][..], IMPORT_ORDINAL)
+        };
+        file.kind = FileKind::Import(ImportObject {
+            machine: obj.machine,
+            name,
+            dll,
+            import_name,
+            ty,
+            name_type,
+            hint,
+        });
+    }
+}
+
+// libgcc and libmingw32 contain empty fallback lists. Define these
+// symbols before archive extraction so we don't pull those members in.
+pub fn define_crt_symbols(symbols: &mut SymbolTable, files: &[InputFile]) {
+    for (name, origin) in [
+        ("__CTOR_LIST__", Origin::Chunk(ChunkId::Ctors)),
+        ("__DTOR_LIST__", Origin::Chunk(ChunkId::Dtors)),
+        ("__RUNTIME_PSEUDO_RELOC_LIST__", Origin::Chunk(ChunkId::PseudoRelocs)),
+        ("__RUNTIME_PSEUDO_RELOC_LIST_END__", Origin::ChunkEnd(ChunkId::PseudoRelocs)),
+    ] {
+        if let Some(id) = symbols.lookup(name.as_bytes())
+            && symbols[id].owner().is_none_or(|d| !files[d.file.index()].alive)
+        {
+            symbols[id].define_synthetic(origin);
+        }
+    }
+}
+
+pub fn prepare_exports<E: Target>(ctx: &mut Context<E>) {
+    if ctx.args.export_all.unwrap_or(ctx.args.dll && ctx.args.directives.exports.is_empty()) {
+        auto_export(ctx);
+    }
+}
+
+// Export definitions from selected archive members as well as regular
+// objects. Omit the startup files and runtime libraries added by GCC.
+fn is_runtime(input: &Input) -> bool {
+    let path = input.archive.unwrap_or(input.name);
+    let base = path.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap();
+    matches!(
+        base,
+        b"crt2.o"
+            | b"crt2u.o"
+            | b"dllcrt2.o"
+            | b"dllcrt2u.o"
+            | b"crtbegin.o"
+            | b"crtend.o"
+            | b"libmingw32.a"
+            | b"libmingwex.a"
+            | b"libgcc.a"
+            | b"libgcc_s.a"
+            | b"libgcc_eh.a"
+            | b"libstdc++.a"
+            | b"libsupc++.a"
+            | b"libmsvcrt.a"
+            | b"libucrt.a"
+            | b"libucrtbase.a"
+    )
+}
+
+fn auto_export<E: Target>(ctx: &mut Context<E>) {
+    let exports = &mut ctx.args.directives.exports;
+    for &file_id in &ctx.object_ids {
+        let file = &ctx.files[file_id.index()];
+        if is_runtime(&file.input) {
+            continue;
+        }
+        for (id, _) in file.global_symbols() {
+            let sym = &ctx.symbols[id];
+            let Origin::Section(sec, _) = sym.origin else { continue };
+            if sec.file != file_id
+                || sym.name.starts_with(b".")
+                || sym.name.starts_with(b"__imp_")
+                || matches!(sym.name, b"DllMain" | b"DllMainCRTStartup")
+            {
+                continue;
+            }
+            // The TLS template does not hold the live value of a variable.
+            let section = &file.sections[sec.index as usize];
+            if name_without_suffix(section.name) == b".tls" {
+                continue;
+            }
+            let name = std::str::from_utf8(sym.name)
+                .unwrap_or_else(|_| fatal!("{}: invalid UTF-8 in export name", file.input));
+            let data = section.flags & IMAGE_SCN_CNT_CODE == 0;
+            exports.push(Export {
+                name: name.into(),
+                target: name.into(),
+                symbol: Some(id),
+                data,
+                ..Default::default()
+            });
+            ctx.roots.push(id);
+        }
+    }
+}
+
+// MinGW permits references to DLL data without dllimport. Link such
+// a reference against the IAT slot, then have the CRT adjust it by
+// the difference between the address of the slot and its contents.
+pub fn auto_import<E: Target>(ctx: &mut Context<E>, imports: &[(SymbolId, Option<SymbolId>)]) {
+    for &(iat, _) in imports {
+        if let Origin::Import(file, false) = ctx.symbols[iat].origin
+            && let FileKind::Import(imp) = ctx.files[file.index()].kind
+            && imp.ty == IMPORT_DATA
+            && let Some(id) = ctx.symbols.lookup(imp.name)
+            && ctx.symbols[id].origin == Origin::Undefined
+        {
+            ctx.symbols[id].origin = Origin::AutoImport(iat);
+        }
+    }
+}
+
+pub struct PseudoReloc {
+    iat: SymbolId,
+    section: SectionId,
+    offset: u32,
+    bits: u32,
+}
+
+pub fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<PseudoReloc> {
+    ctx.par_objects()
+        .flat_map_iter(|(file_id, file)| {
+            let mut out = vec![];
+            for (i, sec) in file.sections.iter().enumerate().filter(|(_, s)| s.is_output()) {
+                for rel in sec.relocs(file) {
+                    if rel.ty.get() == 0 {
+                        continue;
+                    }
+                    let sym = file.symbols[rel.symbol.get() as usize];
+                    if !sym.is_global() {
+                        continue;
+                    }
+                    let Origin::AutoImport(iat) = ctx.symbols[sym].origin else { continue };
+                    let bits = match rel.ty.get() {
+                        IMAGE_REL_AMD64_ADDR64 => 64,
+                        IMAGE_REL_AMD64_ADDR32
+                        | IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5 => 32,
+                        _ => {
+                            fatal!("{}: unsupported relocation for auto-imported data", file.input)
+                        }
+                    };
+                    out.push(PseudoReloc {
+                        iat,
+                        section: SectionId::new(file_id, i),
+                        offset: rel.offset.get(),
+                        bits,
+                    });
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+pub fn write_pseudo_relocs<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
+    // Version 2 starts with two zero words and a version word of 1.
+    write_ul32(&mut buf[8..], 1);
+    for (r, dst) in ctx.pseudo_relocs.iter().zip(buf[12..].as_chunks_mut::<12>().0) {
+        write_ul32(dst, ctx.symbol_addr(r.iat).unwrap().rva);
+        write_ul32(&mut dst[4..], r.section.addr(&ctx.files).unwrap().rva + r.offset);
+        write_ul32(&mut dst[8..], r.bits);
+    }
+}
+
+// GAS marks unwind records as COMDATs but gives them no key or
+// association. They belong to the function with the same suffix.
+pub fn associate_unwind(obj: CoffObject<'_>, groups: &mut [Comdat]) {
+    if !groups.iter().any(|g| matches!(g, Comdat::Unkeyed(_))) {
+        return;
+    }
+    let mut functions = HashMap::new();
+    for (i, group) in groups.iter().enumerate() {
+        if matches!(group, Comdat::Leader(..))
+            && let Ok(name) = obj.section_name(&obj.sections[i])
+            && let Some(key) = name.strip_prefix(b".text$")
+        {
+            functions.insert(key, i as u32);
+        }
+    }
+    for (i, group) in groups.iter_mut().enumerate() {
+        if matches!(group, Comdat::Unkeyed(_))
+            && let Ok(name) = obj.section_name(&obj.sections[i])
+            && let Some(key) =
+                name.strip_prefix(b".pdata$").or_else(|| name.strip_prefix(b".xdata$"))
+            && let Some(&parent) = functions.get(key)
+        {
+            *group = Comdat::Associative(parent);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(options: &[&str]) -> Result<Args, String> {
+        parse(options.iter().map(OsString::from).collect())
+    }
+
+    #[test]
+    fn defaults() {
+        let a = args(&["-mi386pep", "a.o"]).unwrap();
+        assert_eq!(a.output, Path::new("a.exe"));
+        assert_eq!(a.entry.as_deref(), Some("mainCRTStartup"));
+        assert!(!a.dll && !a.gc && !a.icf && a.no_implib);
+        let a = args(&["--subsystem=windows:6.1", "a.o"]).unwrap();
+        assert_eq!(a.entry.as_deref(), Some("WinMainCRTStartup"));
+        assert_eq!(a.subsystem_version, Some((6, 1)));
+    }
+
+    #[test]
+    fn dll() {
+        let a = args(&[
+            "-m",
+            "i386pep",
+            "-shared",
+            "-ofoo.dll",
+            "--out-implib=libfoo.dll.a",
+            "--whole-archive",
+            "foo.a",
+            "--no-whole-archive",
+            "bar.a",
+        ])
+        .unwrap();
+        assert!(a.dll && !a.no_implib);
+        assert_eq!(a.entry.as_deref(), Some("DllMainCRTStartup"));
+        assert_eq!(a.implib.as_deref(), Some(Path::new("libfoo.dll.a")));
+        assert_eq!(a.inputs, [Path::new("foo.a"), Path::new("bar.a")]);
+        assert_eq!(a.whole_archive_files, [Path::new("foo.a")]);
+    }
+
+    #[test]
+    fn single_dash_long_options() {
+        let a = args(&[
+            "-entry=start",
+            "-undefined",
+            "foo",
+            "-out-implib=foo.a",
+            "--disable-auto-import",
+            "-enable-auto-import",
+            "-start-group",
+            "a.o",
+            "-end-group",
+        ])
+        .unwrap();
+        assert_eq!(a.entry.as_deref(), Some("start"));
+        assert_eq!(a.directives.includes, ["foo"]);
+        assert!(a.auto_import);
+        assert_eq!(a.implib.as_deref(), Some(Path::new("foo.a")));
+        assert_eq!(a.inputs, [Path::new("a.o")]);
+
+        let a = args(&["-efoo", "-ubar", "-ofoo=bar", "a.o"]).unwrap();
+        assert_eq!(a.entry.as_deref(), Some("foo"));
+        assert_eq!(a.directives.includes, ["bar"]);
+        assert_eq!(a.output, Path::new("foo=bar"));
+        assert_eq!(args(&["-entryfoo", "a.o"]).unwrap().entry.as_deref(), Some("ntryfoo"));
+    }
+
+    #[test]
+    fn nested_input_state() {
+        let a = args(&[
+            "--push-state",
+            "--whole-archive",
+            "a.a",
+            "--push-state",
+            "--no-whole-archive",
+            "b.a",
+            "--pop-state",
+            "c.a",
+            "--pop-state",
+            "d.a",
+        ])
+        .unwrap();
+        assert_eq!(a.whole_archive_files, [Path::new("a.a"), Path::new("c.a")]);
+        assert!(args(&["--pop-state", "a.o"]).unwrap_err().contains("no state pushed"));
+    }
+
+    #[test]
+    fn diagnostics() {
+        assert!(args(&["-m", "i386pe", "a.o"]).unwrap_err().contains("unsupported emulation"));
+        assert!(args(&["-o"]).unwrap_err().contains("missing argument"));
+        assert!(args(&["-lmissing"]).unwrap_err().contains("cannot find -lmissing"));
+        assert!(args(&["--unknown"]).unwrap_err().contains("--unknown"));
+    }
+}

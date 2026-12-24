@@ -9,7 +9,7 @@ use crate::chunks::{output_section, reloc};
 use crate::cmdline::{Args, OutputKind};
 use crate::context::Context;
 use crate::reader::Reader;
-use crate::{archive, cmdline, gc_sections, icf, passes, repro, writer};
+use crate::{archive, cmdline, gc_sections, icf, mingw, passes, repro, writer};
 
 fn thread_count(args: &Args) -> usize {
     // As in ELF, limit the default to 32 threads.
@@ -25,8 +25,8 @@ fn thread_count(args: &Args) -> usize {
     }
 }
 
-pub fn link<E: Target>(argv: Vec<OsString>) {
-    let args = cmdline::parse_args(&argv);
+pub fn link<E: Target>(argv: Vec<OsString>, mingw: bool) {
+    let args = if mingw { mingw::parse_args(argv) } else { cmdline::parse_args(&argv) };
     // /wx can turn an option warning into an error even for /lib.
     error::checkpoint();
     let mut ctx = Context::<E>::new(args);
@@ -90,6 +90,10 @@ fn link_image<E: Target>(ctx: &mut Context<E>) {
     // sections alive or participate in identical code folding.
     passes::resolve_symbols(ctx, reader);
     passes::convert_common_symbols(ctx);
+    // Automatic exports include common symbols and act as GC roots.
+    if ctx.args.mingw {
+        mingw::prepare_exports(ctx);
+    }
     gc_sections::gc_sections(ctx);
     if ctx.args.icf {
         icf::fold_identical_sections(ctx);

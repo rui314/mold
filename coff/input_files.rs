@@ -384,6 +384,9 @@ impl InputFile {
                 IMAGE_SYM_CLASS_EXTERNAL => match section {
                     IMAGE_SYM_UNDEFINED if sym.value() == 0 => Kind::Undefined,
                     IMAGE_SYM_UNDEFINED => {
+                        if sym.name()? == b"__gnu_lto_slim" {
+                            return Err("GCC LTO object is not supported".into());
+                        }
                         self.num_common_symbols += 1;
                         Kind::Common(sym.value())
                     }

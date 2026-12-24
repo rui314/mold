@@ -276,6 +276,13 @@ impl InputSection {
             // A shared CodeView record may refer to a discarded section.
             // Leave its segment unchanged so the PDB writer can drop it.
             None if self.name == b".debug$S" => return,
+            // GCC leaves jump tables in .rdata with local references
+            // into discarded COMDAT functions. GNU ld clears the fields,
+            // including the addends, which are specific to the lost copy.
+            None if ctx.args.mingw && ctx.files[file.index()].is_discarded_local(sym) => {
+                E::relocation_field(dest, rel.ty.get()).unwrap_or_else(|msg| fail(msg)).fill(0);
+                return;
+            }
             None => fail("relocation to a discarded section"),
         };
         E::relocate(ctx, dest, rel.ty.get(), target, base.plus(rel.offset.get()))
@@ -556,6 +563,15 @@ impl InputFile {
             next = self.sections[child as usize].next_sibling;
             Some(child)
         })
+    }
+
+    fn is_discarded_local(&self, raw: u32) -> bool {
+        if self.symbols[raw as usize] != SymbolId::LOCAL {
+            return false;
+        }
+        let sym = self.object().unwrap().symbols.get(raw as usize).unwrap();
+        let n = sym.section_number();
+        n > 0 && self.section_map.get(n as u32 - 1).is_none()
     }
 
     /// Resolve the symbol as a file-local definition, for static symbols
