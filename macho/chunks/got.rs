@@ -109,7 +109,7 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
         got.hdr.segname = seg;
         got.hdr.flags = flags;
     }
-    if E::ARM64E && ctx.args.shared_region && !ctx.args.is_kernel_or_kext() {
+    if ctx.use_auth_segments() {
         ctx.auth_got.hdr.segname = if ctx.args.data_const { b"__AUTH_CONST" } else { b"__AUTH" };
     }
     // The stand-ins for the __objc_classrefs slots that stay go at their

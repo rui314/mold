@@ -23,15 +23,21 @@ msg() {
 
 not $CC --ld-path=$mold -o $t/a.dylib -shared $t/a.o -mmacosx-version-min=15.0 \
   -Wl,-install_name,/usr/lib/libfoo.dylib 2> $t/log
-# (Before iOS 18 too, an old simulator's, the tuples stay in __DATA.)
-if simulator_older_than 18; then seg=__DATA; else seg=__DATA_CONST; fi
-grep -qF "$(msg $seg)" $t/log
+# The signed pointers move to __AUTH before -rename_section applies.
+# Plain tuples move to __DATA_CONST on macOS 15 and iOS 18.
+seg=__DATA
+[ $ARCH = arm64e ] && seg=__AUTH
+if [ $seg = __DATA ] && ! simulator_older_than 18; then
+  grep -qF "$(msg __DATA_CONST)" $t/log
+else
+  grep -qF "$(msg $seg)" $t/log
+fi
 
 # (A simulator's objects are built for its version, whatever macOS's.)
 if ! on_simulator; then
   not $CC --ld-path=$mold -o $t/b.dylib -shared $t/a.o -mmacosx-version-min=14.0 \
     -Wl,-install_name,/System/Library/Frameworks/Foo.framework/Foo 2> $t/log2
-  grep -qF "$(msg __DATA)" $t/log2
+  grep -qF "$(msg $seg)" $t/log2
 fi
 
 not $CC --ld-path=$mold -o $t/c.dylib -shared $t/b.o -Wl,-install_name,/usr/lib/libfoo.dylib \
@@ -55,7 +61,7 @@ $CC --ld-path=$mold -o $t/f.dylib -shared $t/a.o -Wl,-install_name,/usr/lib/libf
   -Wl,-not_for_dyld_shared_cache
 $CC --ld-path=$mold -o $t/g.dylib -shared $t/a.o -Wl,-install_name,/usr/local/lib/libfoo.dylib
 $CC --ld-path=$mold -o $t/h.dylib -shared $t/a.o -Wl,-install_name,/usr/lib/libfoo.dylib \
-  -Wl,-rename_section,__DATA,__interpose,__DATA,__bar
+  -Wl,-rename_section,$seg,__interpose,__DATA,__bar
 $CC --ld-path=$mold -o $t/i.dylib -shared $t/b.o -Wl,-install_name,/usr/lib/libfoo.dylib \
   -Wl,-sectcreate,__FOO,__interpose,$t/tuples
 

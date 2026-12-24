@@ -377,6 +377,11 @@ impl<E: Target> Context<E> {
         self.args.fixup_chains && !self.chained_fixups.disabled
     }
 
+    /// Only the dyld shared cache separates data that needs signing.
+    pub fn use_auth_segments(&self) -> bool {
+        E::ARM64E && self.args.shared_region && !self.args.is_kernel_or_kext()
+    }
+
     /// Whether the file is the internal object holding synthesized
     /// sections and symbols.
     pub fn is_internal(&self, idx: usize) -> bool {

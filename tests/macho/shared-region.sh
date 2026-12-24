@@ -8,7 +8,8 @@ source "$(dirname "$0")"/common.inc
 # as ld-prime lays out such images: the selector references, the class
 # data (with relative method lists), the lazy pointers and the GOT
 # (with the slots of weak-lookup symbols, which ld-prime puts in a
-# __weak_got of their own) join __DATA_CONST; and a dylib binds the
+# __weak_got of their own) join __DATA_CONST or, for data that needs
+# signing on arm64e, __AUTH_CONST. A dylib binds the
 # pointers to its exported classes to itself.
 cat <<EOF | $CC -o $t/a.o -c -xobjective-c++ -O1 -
 #import <Foundation/Foundation.h>
@@ -29,7 +30,13 @@ link a.dylib -Wl,-add_split_seg_info
 otool -l $t/a.dylib > $t/lc
 grep -q 'cmd LC_SEGMENT_SPLIT_INFO$' $t/lc
 sects a.dylib > $t/sects
-grep -q '__DATA_CONST,__objc_const ' $t/sects
+if [ $ARCH = arm64e ]; then
+  grep -q '__AUTH_CONST,__objc_const ' $t/sects
+  grep -q '__AUTH,__objc_data ' $t/sects
+else
+  grep -q '__DATA_CONST,__objc_const ' $t/sects
+  grep -q '__DATA,__objc_data ' $t/sects
+fi
 grep -q '__DATA_CONST,__got ' $t/sects
 grep -q '__DATA_CONST,__objc_selrefs ' $t/sects
 grep -A10 'sectname __objc_selrefs' $t/lc | grep -q 'flags 0x00000000'
