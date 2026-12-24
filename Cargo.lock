@@ -293,6 +293,7 @@ dependencies = [
  "mold-elf-x86_64",
  "mold-macho",
  "mold-macho-arm64",
+ "mold-macho-arm64e",
  "mold-macho-x86_64",
  "mold-mimalloc",
  "mold-tests",
@@ -520,6 +521,13 @@ dependencies = [
 
 [[package]]
 name = "mold-macho-arm64"
+version = "3.1.0"
+dependencies = [
+ "mold-macho",
+]
+
+[[package]]
+name = "mold-macho-arm64e"
 version = "3.1.0"
 dependencies = [
  "mold-macho",

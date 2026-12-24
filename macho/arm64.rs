@@ -20,7 +20,7 @@ use crate::macho::*;
 use crate::symbol::{NEEDS_GOT, NEEDS_STUB};
 
 #[derive(Clone, Copy, Default)]
-pub struct Arm64;
+pub struct Arm64<const AUTH: bool>;
 
 // The immediate fields relocations fill: B/BL's imm26, ADRP's
 // immlo:immhi, and the imm12 of ADD, LDR and STR.
@@ -54,7 +54,7 @@ fn adrp_reaches(hi: u64, lo: u64) -> bool {
 
 /// Checks that the ADRP of relocation `r` of subsection `isec`, at `p`,
 /// reaches the page of `t`, its target or the GOT slot it loads.
-fn check_adrp(ctx: &Context<Arm64>, isec: &InputSection, r: &Reloc, p: u64, t: u64) {
+fn check_adrp(ctx: &Context<impl Target>, isec: &InputSection, r: &Reloc, p: u64, t: u64) {
     if adrp_reaches(t, p) {
         return;
     }
@@ -108,7 +108,7 @@ fn write_add_ldst(loc: &mut [u8], val: u64) -> Result<(), u32> {
 
 /// Reports an LDR or STR, relocation `r` of subsection `isec`, whose
 /// target (or the GOT slot it loads) its access size doesn't divide.
-fn report_ldst_alignment(ctx: &Context<Arm64>, isec: &InputSection, r: &Reloc, size: u32) {
+fn report_ldst_alignment(ctx: &Context<impl Target>, isec: &InputSection, r: &Reloc, size: u32) {
     let target = r.target_name(ctx, &ctx.objs[isec.file as usize]);
     let target = display(&target);
     let msg = format_args!(
@@ -129,7 +129,7 @@ const NOP: u32 = 0xd503_201f;
 /// What the bl or b of a DTrace probe site becomes, if relocation `r`
 /// is one (see dtrace): a nop, or for an is-enabled test "movz x0, #0",
 /// its result false.
-fn dtrace_site_insn(ctx: &Context<Arm64>, file: &ObjectFile, r: &Reloc) -> Option<u32> {
+fn dtrace_site_insn(ctx: &Context<impl Target>, file: &ObjectFile, r: &Reloc) -> Option<u32> {
     let id = r.sym(file)?;
     match crate::dtrace::site_kind(ctx, id)? {
         SiteKind::Probe => Some(NOP),
@@ -573,7 +573,7 @@ fn loh_adrp_ldr_got_str(h: &mut Hint) {
 /// range in the output file with the instructions. A copy folded into
 /// another subsection has its hints dropped with it.
 fn hint_insns<'a>(
-    ctx: &'a Context<Arm64>,
+    ctx: &'a Context<impl Target>,
     obj: &ObjectFile,
     addrs: &[u64],
 ) -> Option<(std::ops::Range<usize>, [HintInsn<'a>; 3])> {
@@ -600,7 +600,7 @@ fn hint_insns<'a>(
     Some((start..start + isec.size as usize, insns))
 }
 
-fn apply_hints(ctx: &Context<Arm64>, buf: &mut [u8]) {
+fn apply_hints(ctx: &Context<impl Target>, buf: &mut [u8]) {
     struct BufPtr(*mut u8);
     unsafe impl Sync for BufPtr {}
     let bufp = BufPtr(buf.as_mut_ptr());
@@ -687,7 +687,7 @@ impl HelperInsn {
     /// A load helper's last instruction, instruction k: ret, or in a
     /// site's own helper a branch back past the site's adrp (see
     /// LazyUse::Load).
-    fn ret_or_back(&self, ctx: &Context<Arm64>, k: usize, site: Option<(u32, u32)>) -> u32 {
+    fn ret_or_back(&self, ctx: &Context<impl Target>, k: usize, site: Option<(u32, u32)>) -> u32 {
         match site {
             None => 0xd65f_03c0,
             Some((isec, off)) => self.b(k, ctx.isecs[isec as usize].addr(ctx) + off as u64 + 4),
@@ -747,10 +747,11 @@ const DLOPEN_HELPER: [u32; 40] = [
     0xd65f_03c0, // ret
 ];
 
-impl Target for Arm64 {
-    const NAME: &'static str = "arm64";
+impl<const AUTH: bool> Target for Arm64<AUTH> {
+    const NAME: &'static str = if AUTH { "arm64e" } else { "arm64" };
     const CPUTYPE: u32 = CPU_TYPE_ARM64;
-    const CPUSUBTYPE: u32 = CPU_SUBTYPE_ARM64_ALL;
+    const CPUSUBTYPE: u32 =
+        if AUTH { CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_PTRAUTH_ABI } else { CPU_SUBTYPE_ARM64_ALL };
     const PAGE_SIZE: u64 = 16384;
     const STUB_SIZE: u64 = 12;
     const STUB_HELPER_HEADER_SIZE: u64 = 24;
@@ -794,6 +795,24 @@ impl Target for Arm64 {
     }
 
     // No hints are applied to an image bound for the dyld shared cache
+    fn image_cpusubtype(ctx: &Context<Self>) -> u32 {
+        // On macOS ld-prime marks dynamic executables as arm64e.v1.
+        // Their dylibs and bundles must still be arm64e.v0.
+        let args = &ctx.args;
+        if !AUTH {
+            Self::CPUSUBTYPE
+        } else if args.kernel || args.is_kext() {
+            Self::CPUSUBTYPE | (1 << 30) // kernel ABI
+        } else if args.output_type == MH_EXECUTE
+            && !args.static_link
+            && args.platform == PLATFORM_MACOS
+        {
+            Self::CPUSUBTYPE | (1 << 24)
+        } else {
+            Self::CPUSUBTYPE
+        }
+    }
+
     // (resolve_shared_region sets -ignore_optimization_hints): on arm64
     // such an image records split-seg info v2, which lets the cache
     // builder move segments apart, out of the 1 MiB reach a rewrite

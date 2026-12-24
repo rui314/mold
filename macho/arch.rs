@@ -6,7 +6,8 @@
 //! relocation handling. The rest of the linker is generic over it. Each
 //! target is instantiated in a crate of its own under arch/.
 
-pub use crate::arm64::Arm64;
+pub type Arm64 = crate::arm64::Arm64<false>;
+pub type Arm64e = crate::arm64::Arm64<true>;
 pub use crate::x86_64::X86_64;
 
 use std::path::Path;
@@ -160,6 +161,11 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
     const THREAD_STATE_COUNT: u32;
     const THREAD_STATE_SP_OFFSET: usize;
     const THREAD_STATE_PC_OFFSET: usize;
+
+    /// The CPU subtype of a final image, including its ABI flags.
+    fn image_cpusubtype(_ctx: &Context<Self>) -> u32 {
+        Self::CPUSUBTYPE
+    }
 
     /// Whether re-emitting this relocation type in a relocatable output
     /// needs an explicit addend record when its addend is nonzero.
@@ -320,7 +326,7 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
 /// The canonical name of a target named on the command line, if mold
 /// links for it.
 pub fn canonical_name(name: &str) -> Option<&'static str> {
-    [Arm64::NAME, X86_64::NAME].into_iter().find(|&canonical| canonical == name)
+    [Arm64::NAME, Arm64e::NAME, X86_64::NAME].into_iter().find(|&canonical| canonical == name)
 }
 
 /// Returns the target name for a Mach-O CPU type, if we know it.

@@ -1026,7 +1026,7 @@ pub fn write_mach_header<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     let hdr = MachHeader {
         magic: U32::new(MH_MAGIC_64),
         cputype: U32::new(E::CPUTYPE),
-        cpusubtype: U32::new(E::CPUSUBTYPE),
+        cpusubtype: U32::new(E::image_cpusubtype(ctx)),
         filetype: U32::new(if ctx.args.preload { MH_PRELOAD } else { ctx.args.output_type }),
         ncmds: U32::new(cmds.len() as u32),
         sizeofcmds: U32::new(cmds.iter().map(Vec::len).sum::<usize>() as u32),
