@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-case $ARCH in
-  arm64) other=x86_64 ;;
-  x86_64) other=arm64 ;;
-esac
+is_arm64 && other=x86_64 || other=arm64
 
 cat > $t/v4.tbd <<EOF
 --- !tapi-tbd
 tbd-version: 4
-targets: [ arm64-$PLATFORM, x86_64-$PLATFORM, $ARCH-ios ]
+targets: [ $ARCH-$PLATFORM, $other-$PLATFORM, $ARCH-ios ]
 install-name: /usr/lib/libtarget.dylib
 exports:
   - targets: [ $ARCH-$PLATFORM ]
@@ -22,7 +19,7 @@ exports:
 EOF
 cat > $t/v5.tbd <<EOF
 {"tapi_tbd_version":5,"main_library":{
- "target_info":[{"target":"arm64-$PLATFORM"},{"target":"x86_64-$PLATFORM"},{"target":"$ARCH-ios"}],
+ "target_info":[{"target":"$ARCH-$PLATFORM"},{"target":"$other-$PLATFORM"},{"target":"$ARCH-ios"}],
  "install_names":[{"name":"/usr/lib/libtarget.dylib"}],
  "exported_symbols":[
   {"targets":["$ARCH-$PLATFORM"],"text":{"global":["_right"]}},

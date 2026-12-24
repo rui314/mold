@@ -108,11 +108,11 @@ fn arch_name(cputype: u32, cpusubtype: u32) -> &'static str {
 
 /// Whether a Mach-O file of `filetype` built for `cputype` and
 /// `cpusubtype` is one the link takes: an object must be for exactly its
-/// architecture, while a dylib serves every link of its CPU type (an
-/// arm64e one an arm64 link too).
+/// architecture. A dylib can serve other subtypes of its CPU type,
+/// except that an arm64e link needs a dylib with signed pointers.
 fn takes_arch<E: Target>(filetype: u32, cputype: u32, cpusubtype: u32) -> bool {
     match filetype {
-        MH_DYLIB => cputype == E::CPUTYPE,
+        MH_DYLIB if !E::ARM64E => cputype == E::CPUTYPE,
         _ => arch_name(cputype, cpusubtype) == E::NAME,
     }
 }
@@ -130,7 +130,8 @@ pub fn foreign_arch<E: Target>(mf: &MappedFile) -> Option<&'static str> {
 /// has ld-prime take it, but for arm64e, whose pointers are signed.
 pub fn is_subtype_mismatch<E: Target>(mf: &MappedFile) -> bool {
     let hdr = MachHeader::parse(mf.data());
-    hdr.cputype.get() == E::CPUTYPE
+    !E::ARM64E
+        && hdr.cputype.get() == E::CPUTYPE
         && arch_name(hdr.cputype.get(), hdr.cpusubtype.get()) != "arm64e"
 }
 
@@ -187,11 +188,13 @@ pub fn fat_slice<E: Target>(
     let (_, data) = fat_arches(mf)
         .filter(|s| s.cputype == E::CPUTYPE && !s.data.is_empty())
         .filter_map(|s| {
-            let rank = if s.name == E::NAME {
-                0
-            } else if !args.dylib_subtypes_must_match
-                && get_macho_filetype(s.data) == Some(MH_DYLIB)
-            {
+            if s.name == E::NAME {
+                return Some((0, s.data));
+            }
+            let dylib = get_macho_filetype(s.data) == Some(MH_DYLIB);
+            let rank = if dylib && E::ARM64E {
+                return None;
+            } else if dylib && !args.dylib_subtypes_must_match {
                 1
             } else if args.allow_sub_type_mismatches && s.name != "arm64e" {
                 2

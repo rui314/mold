@@ -4,15 +4,16 @@ source "$(dirname "$0")"/common.inc
 # An object for another subtype of the link's CPU type, x86_64h in an
 # x86_64 link, is one ld-prime ignores with a warning, unless
 # -allow_sub_type_mismatches: it links it then, with a warning (ld-prime
-# warns again once the link uses it). arm64e objects, whose
-# pointers are signed, stay out of an arm64 link all the same.
+# warns again once the link uses it). arm64 and arm64e objects use
+# different pointer ABIs and cannot be mixed even with this option.
 echo 'int main() { return 0; }' | $CC -o $t/a.o -c -xc -
 link() { $CC --ld-path=$mold -o $t/exe $t/a.o "$@"; }
 
-if [ $ARCH = arm64 ]; then
-  echo 'int foo() { return 1; }' | ${CC/$ARCH/arm64e} -o $t/b.o -c -xc -
+if is_arm64; then
+  [ "$ARCH" = arm64 ] && other=arm64e || other=arm64
+  echo 'int foo() { return 1; }' | ${CC/$ARCH/$other} -o $t/b.o -c -xc -
   link $t/b.o -Wl,-allow_sub_type_mismatches 2> $t/log
-  grep -q "ignoring file '$t/b.o': found architecture 'arm64e', required architecture 'arm64'" $t/log
+  grep -q "ignoring file '$t/b.o': found architecture '$other', required architecture '$ARCH'" $t/log
   exit
 fi
 

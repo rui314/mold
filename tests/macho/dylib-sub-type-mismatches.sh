@@ -9,6 +9,7 @@ source "$(dirname "$0")"/common.inc
 # warning. Names of other CPUs, or none, change nothing.
 case $ARCH in
 arm64) other=arm64e ;;
+arm64e) other=arm64 ;;
 x86_64) other=x86_64h ;;
 esac
 
@@ -17,6 +18,16 @@ ${CC/$ARCH/$other} -shared $t/foo.c -o $t/thin.dylib -Wl,-install_name,/usr/lib/
 lipo -create $t/thin.dylib -output $t/libfoo.dylib
 
 echo 'int foo(void); int main() { return foo(); }' | $CC -o $t/a.o -c -xc -
+# An arm64e link always requires an arm64e dylib, even when the
+# caller explicitly allows other CPU subtypes.
+if [ "$ARCH" = arm64e ]; then
+  for flag in '' -Wl,-allow_sub_type_mismatches; do
+    not $CC --ld-path=$mold -o $t/exe $t/a.o $t/libfoo.dylib $flag 2> $t/log
+    grep -q "warning: ignoring file '$t/libfoo.dylib': fat file missing arch '$ARCH', file has '$other'" $t/log
+  done
+  exit
+fi
+
 $CC --ld-path=$mold -o $t/exe $t/a.o $t/libfoo.dylib
 
 not $CC --ld-path=$mold -o $t/exe $t/a.o $t/libfoo.dylib \

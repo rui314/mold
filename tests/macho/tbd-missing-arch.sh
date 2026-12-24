@@ -5,7 +5,7 @@ source "$(dirname "$0")"/common.inc
 # with a warning naming the file as given and as it is: as a library
 # named on the command line, as one a library re-exports, and in a link
 # that would ignore a dylib anyway (-r).
-[ $ARCH = arm64 ] && other=x86_64 || other=arm64
+is_arm64 && other=x86_64 || other=arm64
 dir=$(cd $t && pwd -P)
 
 cat > $t/libother.tbd <<EOF

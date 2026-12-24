@@ -856,16 +856,24 @@ fn select_target(arch: &'static str, platform: u32, targets: &[Target]) -> (Targ
     ((arch, chosen), platforms)
 }
 
-// Apple's macOS SDK describes many system libraries only as arm64e.
-// Use that ABI-compatible slice for arm64 only when no arm64 slice exists.
+// Text stubs can stand in for either arm64 subtype. A stub describing
+// both can export different symbols for each, so prefer an exact match.
 fn select_arch<'a>(arch: &'a str, available: impl Iterator<Item = &'a str>) -> &'a str {
-    let mut exact = false;
-    let mut arm64e = false;
+    let fallback = match arch {
+        "arm64" => "arm64e",
+        "arm64e" => "arm64",
+        _ => return arch,
+    };
+    let mut selected = arch;
     for name in available {
-        exact |= name == arch;
-        arm64e |= name == "arm64e";
+        if name == arch {
+            return arch;
+        }
+        if name == fallback {
+            selected = name;
+        }
     }
-    if arch == "arm64" && !exact && arm64e { "arm64e" } else { arch }
+    selected
 }
 
 #[cfg(test)]
@@ -952,12 +960,22 @@ install-name: /inline
 exports:
   - targets: [ arm64e-macos ]
     symbols: [ _fallback ]
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: /reverse
+exports:
+  - targets: [ arm64-macos ]
+    symbols: [ _other ]
 "#,
         );
         let tbd = parse(mf, "arm64", PLATFORM_MACOS).unwrap();
         assert_eq!(strs(&tbd.exports), ["_arm"]);
         assert!(tbd.reexports.is_empty());
         assert_eq!(strs(&tbd.document(b"/inline").unwrap().exports), ["_fallback"]);
+        let tbd = parse(mf, "arm64e", PLATFORM_MACOS).unwrap();
+        assert_eq!(strs(&tbd.exports), ["_arme"]);
+        assert_eq!(strs(&tbd.document(b"/reverse").unwrap().exports), ["_other"]);
     }
 
     #[test]
