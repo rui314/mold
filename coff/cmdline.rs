@@ -151,6 +151,12 @@ pub struct Args {
     pub os_version: Option<(u16, u16)>,
     pub version: (u16, u16),
     pub dll: bool,
+    /// The GNU/MinGW frontend (mingw.rs) is in use. It changes a few
+    /// defaults that differ from link.exe, notably the runtime
+    /// pseudo-relocation list symbols defined by the GNU ld script.
+    pub mingw: bool,
+    pub export_all_symbols: bool,
+    pub exclude_symbols: Vec<String>,
     pub no_entry: bool,
     pub image_base: Option<u64>,
     pub stack: (u64, u64),
@@ -184,6 +190,7 @@ pub struct Args {
     pub implib: Option<PathBuf>,
     pub no_implib: bool,
     pub def: Option<PathBuf>,
+    pub output_def: Option<PathBuf>,
     pub module_name: Option<String>,
     pub manifest: Manifest,
     pub manifest_file: Option<PathBuf>,
@@ -311,7 +318,7 @@ fn decode_text(data: &[u8]) -> Result<Cow<'_, [u8]>, &'static str> {
     Ok(Cow::Owned(text.into_bytes()))
 }
 
-fn expand_response_file(arg: &[u8], depth: usize, out: &mut Vec<OsString>) {
+pub(crate) fn expand_response_file(arg: &[u8], depth: usize, out: &mut Vec<OsString>) {
     let Some(path) = arg.strip_prefix(b"@") else {
         out.push(os_str(arg).to_owned());
         return;
@@ -372,7 +379,7 @@ fn library(s: &str) -> String {
     host_path(s.as_bytes()).into_os_string().into_string().unwrap()
 }
 
-fn number(s: &str) -> Result<u64> {
+pub(crate) fn number(s: &str) -> Result<u64> {
     let n = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16)
     } else {
@@ -385,18 +392,18 @@ fn sized_number<T: TryFrom<u64>>(s: &str) -> Result<T> {
     T::try_from(number(s)?).map_err(|_| format!("number too large: {s}"))
 }
 
-fn version(s: &str) -> Result<(u16, u16)> {
+pub(crate) fn version(s: &str) -> Result<(u16, u16)> {
     let (major, minor) = s.split_once('.').unwrap_or((s, "0"));
     let parse = |val: &str| val.parse().map_err(|_| format!("invalid version: {s}"));
     Ok((parse(major)?, parse(minor)?))
 }
 
-fn sizes(s: &str) -> Result<(u64, u64)> {
+pub(crate) fn sizes(s: &str) -> Result<(u64, u64)> {
     let (reserve, commit) = s.split_once(',').unwrap_or((s, "4096"));
     Ok((number(reserve)?, number(commit)?))
 }
 
-fn alignment(s: &str) -> Result<u32> {
+pub(crate) fn alignment(s: &str) -> Result<u32> {
     let n: u32 = sized_number(s)?;
     if !n.is_power_of_two() {
         return Err(format!("alignment is not a power of two: {s}"));
@@ -520,7 +527,7 @@ impl Export {
     }
 }
 
-fn read_def_file(path: &Path, args: &mut Args) -> Result<()> {
+pub(crate) fn read_def_file(path: &Path, args: &mut Args) -> Result<()> {
     let data = must_read(path);
     repro::record(path, data);
     let bytes = decode_text(data).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -692,7 +699,7 @@ fn boolean(value: Option<&str>) -> Result<bool> {
 }
 
 impl Directives {
-    fn parse_subsystem(&mut self, s: &str) -> Result<()> {
+    pub(crate) fn parse_subsystem(&mut self, s: &str) -> Result<()> {
         let (name, ver) = s.split_once(',').map_or((s, None), |(n, v)| (n, Some(v)));
         self.subsystem = Some(match name.to_ascii_lowercase().as_str() {
             "default" => None,
@@ -857,20 +864,20 @@ fn parse_uac(value: &str) -> Result<Option<(String, String)>> {
 
 /// Resolve these after all arguments have been processed, including /def.
 #[derive(Default)]
-struct Overrides {
-    lib: bool,
-    repro: bool,
-    repro_root: Option<PathBuf>,
-    thin: bool,
-    empty: bool,
-    gc: Option<bool>,
-    icf: Option<bool>,
-    dynamic_base: Option<bool>,
-    ts_aware: Option<bool>,
-    default_manifest_id: bool,
-    profile: bool,
-    warnings: Vec<String>,
-    fatal_warnings: bool,
+pub(crate) struct Overrides {
+    pub(crate) lib: bool,
+    pub(crate) repro: bool,
+    pub(crate) repro_root: Option<PathBuf>,
+    pub(crate) thin: bool,
+    pub(crate) empty: bool,
+    pub(crate) gc: Option<bool>,
+    pub(crate) icf: Option<bool>,
+    pub(crate) dynamic_base: Option<bool>,
+    pub(crate) ts_aware: Option<bool>,
+    pub(crate) default_manifest_id: bool,
+    pub(crate) profile: bool,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) fatal_warnings: bool,
 }
 
 impl Overrides {
@@ -927,7 +934,7 @@ impl Overrides {
 }
 
 impl Args {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             stack: (1024 * 1024, 4096),
             heap: (1024 * 1024, 4096),
@@ -1125,14 +1132,18 @@ impl Args {
         Ok(())
     }
 
-    fn finish(&mut self, opts: Overrides) -> Result<()> {
+    pub(crate) fn finish(&mut self, opts: Overrides) -> Result<()> {
         error::set_fatal_warnings(opts.fatal_warnings);
         for warning in opts.warnings {
             warn!("{warning}");
         }
         self.entry = self.directives.entry.take();
         self.subsystem = self.directives.subsystem.take().flatten();
-        self.subsystem_version = self.directives.subsystem_version.take();
+        // Keep a version preset by the frontend (the MinGW defaults)
+        // when no directive supplied one.
+        if let Some(version) = self.directives.subsystem_version.take() {
+            self.subsystem_version = Some(version);
+        }
         self.checksum = std::mem::take(&mut self.directives.checksum);
         if let Some(stack) = self.directives.stack.take() {
             self.stack = stack;
