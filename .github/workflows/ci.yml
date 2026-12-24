@@ -104,6 +104,14 @@ jobs:
         $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
         Get-Command clang.exe, llvm-ar.exe -ErrorAction Stop | Out-Null
         cargo test --locked --test integration -- --timeout 180
+    - uses: msys2/setup-msys2@v2
+      with:
+        msystem: UCRT64
+        path-type: inherit
+        install: mingw-w64-ucrt-x86_64-gcc
+    - name: test COFF with MinGW
+      shell: msys2 {0}
+      run: cargo test --locked --test integration -- --triple x86_64-w64-mingw32 --timeout 180
     - name: archive COFF test results
       uses: actions/upload-artifact@v7
       if: failure()

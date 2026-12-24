@@ -23,6 +23,37 @@ mold-link /debug hello.obj
 This creates `hello.exe` and `hello.pdb`. Run `mold-link /?` for a list
 of supported options.
 
+## MinGW-w64
+
+The experimental GNU linker frontend supports x86-64 MinGW-w64.
+Build mold in Developer PowerShell as above. In the MSYS2 UCRT64
+shell, put a copy named `ld.mold.exe` on your search path. This also works
+when libtool drops the compiler's `-B` option.
+
+```sh
+mkdir -p target/mingw
+cp target/release/mold.exe target/mingw/ld.mold.exe
+export PATH="$PWD/target/mingw:$PATH"
+gcc -fuse-ld=mold hello.c -o hello.exe
+./hello.exe
+```
+
+The same option works with `g++`. You can link against GNU or Microsoft
+import libraries.
+
+When building a DLL, pass `-Wl,--out-implib,libfoo.dll.a` to write an
+import library.
+
+To run the MinGW tests, install `mingw-w64-ucrt-x86_64-gcc` in MSYS2.
+In Developer PowerShell, keep the MSVC tools ahead of MSYS2's
+`link.exe` on the search path.
+
+```powershell
+$vc = Split-Path (Get-Command link.exe).Source
+$env:PATH = "$vc;C:\msys64\ucrt64\bin;C:\msys64\usr\bin;$env:PATH"
+cargo test --test integration -- --triple x86_64-w64-mingw32
+```
+
 ## Using mold with build systems
 
 ### MSBuild

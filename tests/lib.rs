@@ -1,13 +1,13 @@
 //! Runs mold's shell tests in parallel for Cargo's test harness.
 //!
-//! The tests are shell scripts in elf/, macho/ and coff/. They exercise
+//! The tests are shell scripts in elf/, macho/, coff/ and mingw/. They exercise
 //! mold with the real compilers, binutils and loaders of each target. The
 //! runner owns test discovery, target selection, scheduling, timeouts and
 //! reporting. The ELF tests run for the host and, under QEMU, for each
 //! cross target whose toolchain is installed (see elf.rs). The Mach-O
 //! tests, which drive Apple's toolchain, run on macOS for the host, for
 //! x86_64 under Rosetta and on simulator devices (see macho.rs). The
-//! COFF tests are PowerShell scripts run on Windows with MSVC.
+//! Windows tests use PowerShell with MSVC and Bash with MinGW.
 
 #[cfg(windows)]
 pub mod coff;
@@ -129,7 +129,8 @@ fn usage() -> ! {
          installed, and the Mach-O tests for macOS (arm64, and x86_64 under Rosetta) and the \
          arm64 iOS simulator; --all adds the other simulators. --native runs the targets the \
          host runs directly, --triple one cross or simulator target (e.g. aarch64-linux-gnu \
-         or arm64-apple-tvos-simulator). Windows runs the COFF tests."
+         or arm64-apple-tvos-simulator). Windows runs the MSVC tests by default \
+         and the MinGW tests with --triple x86_64-w64-mingw32."
     );
     std::process::exit(2);
 }
@@ -209,8 +210,11 @@ fn matches_patterns(name: &str, patterns: &[String]) -> bool {
 }
 
 /// The scripts in `dir` that the patterns select, by name.
-fn selected_scripts(dir: &Path, patterns: &[String]) -> io::Result<Vec<(String, PathBuf)>> {
-    let ext = if cfg!(windows) { "ps1" } else { "sh" };
+fn selected_scripts(
+    dir: &Path,
+    ext: &str,
+    patterns: &[String],
+) -> io::Result<Vec<(String, PathBuf)>> {
     let mut scripts = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
@@ -267,7 +271,7 @@ fn replace_file_link(source: &Path, destination: &Path) -> io::Result<()> {
 /// with ./mold and the compiler's -B. option (upstream LLVM defaults to
 /// ld.lld on FreeBSD, so overriding only ld is not enough), and
 /// ld64.mold, the name under which mold acts as the Mach-O linker.
-/// Windows tests invoke the COFF driver as mold-link.exe.
+/// Windows tests use mold-link.exe with MSVC and ld.mold.exe with GCC.
 fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
     let mold = mold.canonicalize()?;
     let profile_dir = mold.parent().ok_or_else(|| {
@@ -281,7 +285,7 @@ fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
     #[cfg(unix)]
     let names = ["mold", "ld", "ld.lld", "ld64.mold"];
     #[cfg(not(unix))]
-    let names = ["mold-link.exe"];
+    let names = ["mold-link.exe", "ld.mold.exe"];
     for name in names {
         replace_file_link(&mold, &work_dir.join(name))?;
     }
@@ -333,7 +337,7 @@ fn run_process(root: &Path, job: &TestJob, timeout: Duration) -> Result<Outcome,
     #[cfg(not(windows))]
     let mut command = Command::new(&job.script);
     #[cfg(windows)]
-    let mut command = coff::powershell(&job.script);
+    let mut command = coff::command(&job.script);
     command.current_dir(root).stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
     for (name, value) in &job.target.env {
         match value {

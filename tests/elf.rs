@@ -175,7 +175,8 @@ pub fn run(cases_dir: &Path, mold: &Path) -> ExitCode {
     let options = parse_options();
     let work_dir = prepare_work_dir(mold).unwrap_or_else(|err| fail(err));
     let (targets, unavailable) = selected_targets(&options);
-    let scripts = selected_scripts(cases_dir, &options.patterns).unwrap_or_else(|err| fail(err));
+    let scripts =
+        selected_scripts(cases_dir, "sh", &options.patterns).unwrap_or_else(|err| fail(err));
     if options.list {
         return print_inventory(&scripts, &work_dir, targets, &unavailable);
     }
