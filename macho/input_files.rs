@@ -1526,7 +1526,7 @@ impl KeptFdes {
     pub fn of(args: &crate::cmdline::Args) -> Self {
         if args.no_dwarf_unwind {
             Self::None
-        } else if args.keeps_all_fdes() {
+        } else if args.keeps_all_fdes {
             Self::All
         } else {
             Self::Uncovered

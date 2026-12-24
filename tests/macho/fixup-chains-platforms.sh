@@ -6,7 +6,8 @@ source "$(dirname "$0")"/common.inc
 # simulators 15 on either architecture (macOS's later start for x86-64
 # executables doesn't apply), and every visionOS. ld-prime's "new OS
 # versions" start there too: __mod_init_func becomes __init_offsets,
-# and -no_pie is deprecated.
+# and -no_pie is deprecated. arm64e requires chains and raises older
+# deployment targets to the first version with support for them.
 plats='ios-simulator tvos-simulator xros-simulator'
 is_arm64 && plats="ios tvos xros $plats"
 
@@ -46,7 +47,7 @@ EOF
   }
   check() {
     otool -l $d/$1 > $d/$1.lc
-    if [ $2 = chained ]; then
+    if [ $2 = chained ] || [ "$ARCH" = arm64e ]; then
       grep -q LC_DYLD_CHAINED_FIXUPS $d/$1.lc
       grep -q 'sectname __init_offsets' $d/$1.lc
     else
@@ -62,7 +63,14 @@ EOF
     check lib1.dylib classic
     $mold -arch $ARCH -platform_version $name $old 27.0 -syslibroot $sdk -lSystem $d/a.o \
       -o $d/exe2 -no_pie 2> $d/log2
-    not grep -q 'no_pie is deprecated' $d/log2
+    if [ "$ARCH" = arm64e ]; then
+      grep -q "increasing deployment target to $new" $d/log2
+      grep -q "minos $new$" $d/exe1.lc
+      grep -q "minos $new$" $d/lib1.dylib.lc
+      grep -q 'no_pie is deprecated' $d/log2
+    else
+      not grep -q 'no_pie is deprecated' $d/log2
+    fi
   fi
   link $new exe3
   check exe3 chained

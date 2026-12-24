@@ -605,6 +605,9 @@ pub struct Args {
     /// -no_compact_unwind: no __unwind_info; the image unwinds by its
     /// __eh_frame alone (GCC's driver passes it on every link).
     pub no_compact_unwind: bool,
+    /// Keep the FDEs of functions covered by compact unwind records
+    /// too (ld64's -keep_dwarf_unwind default for older unwinders).
+    pub keeps_all_fdes: bool,
     /// Warn about an FDE beyond the 16 MiB of __eh_frame an
     /// __unwind_info entry can point into (-no_warn_eh_frame_too_large
     /// silences it).
@@ -953,15 +956,6 @@ impl Args {
     /// their __eh_frame alone and so keep every FDE.
     pub fn unwind_info(&self) -> bool {
         !self.relocatable && !self.without_dyld() && !self.no_compact_unwind
-    }
-
-    /// Whether the FDEs of the functions that have compact unwind
-    /// records reach the output too: in an image without __unwind_info
-    /// for the records, and, as ld-prime keeps them, in one for an OS
-    /// older than macOS 10.9 or iOS 7, whose unwinders ld64 still gave
-    /// the FDEs (its -keep_dwarf_unwind default).
-    pub fn keeps_all_fdes(&self) -> bool {
-        !self.unwind_info() || self.predates(&VERSION_2013_FALL)
     }
 
     /// Whether the deployment target is at or past the OS releases of
@@ -2774,7 +2768,6 @@ pub fn parse_args(
     if args.platform == 0 {
         crate::reader::infer_platform(&mut args);
     }
-    check_deployment_target(&args);
     ParsedArgs { args, st }
 }
 
@@ -2861,12 +2854,24 @@ fn apply_target_triple(args: &mut Args, triple: &str) {
     args.arch = Some(triple_arch(arch, triple));
 }
 
-/// Refuses an iOS deployment target older than 4.3, the first iOS to
-/// slide a main executable, whatever the link's options or objects
-/// name it by: ld-prime makes every image position-independent, and
-/// links for no older one, nor for its simulator (counted in iOS
-/// versions). Only a -preload image, which no iOS loads, may be.
-fn check_deployment_target(args: &Args) {
+/// An arm64e image needs a dyld that understands its chained fixups.
+/// ld-prime raises an older deployment target to the first such OS.
+fn resolve_deployment_target(target: &TargetTraits, args: &mut Args) {
+    if target.name == "arm64e" && !args.relocatable && !args.without_dyld() {
+        let first = first_chained_os(target.name, args.output_type, args.platform).unwrap_or(0);
+        if args.platform_minos < first {
+            warn!(
+                "building for arm64e {} with {} minimum deployment target is no longer supported, \
+                 increasing deployment target to {}",
+                platform_name(args.platform),
+                format_version(args.platform_minos),
+                format_version(first)
+            );
+            args.platform_minos = first;
+        }
+    }
+    // iOS 4.3 was the first to slide a main executable. Only a
+    // -preload image, which no iOS loads, may target an older one.
     if matches!(args.platform, PLATFORM_IOS | PLATFORM_IOSSIMULATOR)
         && args.platform_minos < encode_version(4, 3, 0)
         && !args.preload
@@ -2922,6 +2927,11 @@ fn resolve_defaults(target: &TargetTraits, args: &mut Args, st: &ParseState) {
     };
     args.source_version =
         st.source_version.unwrap_or(!args.predates(&VERSION_2012_FALL)).then_some(number);
+
+    // ld-prime picks the unwind and source version defaults from the
+    // requested version, but the rest from the version it records.
+    args.keeps_all_fdes = !args.unwind_info() || args.predates(&VERSION_2013_FALL);
+    resolve_deployment_target(target, args);
 
     // ld-prime signs the arm64 images a Mac runs - macOS's and the
     // simulators' - by default: Apple silicon runs no unsigned arm64

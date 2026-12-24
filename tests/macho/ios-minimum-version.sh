@@ -43,8 +43,19 @@ fi
 
 if sdk=$(xcrun --sdk iphonesimulator --show-sdk-path 2> /dev/null); then
   cc -target $ARCH-apple-ios17.0-simulator -isysroot $sdk -o $t/sim.o -c $t/a.c
-  not $mold -arch $ARCH -platform_version ios-simulator 4.2 27.0 -syslibroot $sdk -o $t/exe \
-    $t/sim.o -lSystem 2> $t/log
+  link_sim() {
+    $mold -arch $ARCH -platform_version ios-simulator 4.2 27.0 -syslibroot $sdk -o $t/exe \
+      $t/sim.o "$@" 2> $t/log
+  }
+  if [ "$ARCH" = arm64e ]; then
+    link_sim -lSystem
+    grep -q 'increasing deployment target to 15.0' $t/log
+    otool -l $t/exe | grep -q 'minos 15.0$'
+    not link_sim -r
+    not link_sim -static -e _main
+  else
+    not link_sim -lSystem
+  fi
   grep -q 'building for iOS with 4.2 minimum deployment target is no longer supported' $t/log
   # (An x86_64 executable that old starts at "start", which a.c lacks.)
   $mold -arch $ARCH -platform_version ios-simulator 4.3 27.0 -syslibroot $sdk -o $t/lib.dylib \

@@ -9,7 +9,15 @@ echo 'int main() { return 0; } int (*f)() = main;' | $CC -c -xc - -o $t/a.o
 $CC --ld-path=$mold -o $t/exe $t/a.o
 $CC --ld-path=$mold -shared -o $t/lib.dylib $t/a.o
 $CC --ld-path=$mold -bundle -o $t/bundle $t/a.o
-$mold -r -o $t/rel.o $t/a.o
+
+# An arm64e image dyld loads requires at least macOS 11. An object
+# for a subsequent link keeps the requested version.
+$mold -platform_version macos 10.15 15 -r -o $t/rel.o $t/a.o
+otool -l $t/rel.o | grep -q 'minos 10.15$'
+$mold -platform_version macos 10.15 15 -syslibroot "$SDK" -lSystem $t/a.o -o $t/old 2> $t/log
+grep -q 'increasing deployment target to 11.0' $t/log
+otool -l $t/old | grep -q 'minos 11.0$'
+
 $mold -static -e _main -o $t/static $t/a.o 2> $t/log
 grep -q 'stripped authenticated pointers .* without fixups' $t/log
 $mold -static -pie -e _main -o $t/pie $t/a.o 2> $t/log
