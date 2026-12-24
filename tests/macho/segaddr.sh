@@ -129,7 +129,13 @@ _f:
 EOF
 not $CC --ld-path=$mold -shared -o $t/d.dylib $t/d.o -Wl,-no_fixup_chains \
   -Wl,-segaddr,__TEXT,0x200000000 -Wl,-segaddr,__AAA,0x100000000 2> $t/log15
-grep -q 'segment __AAA address is out of order' $t/log15
+if [ "$ARCH" = arm64e ]; then
+  # With chains __TEXT is pinned but the preferred base is ignored,
+  # so __DATA already precedes __TEXT.
+  grep -q 'segment __DATA address is out of order' $t/log15
+else
+  grep -q 'segment __AAA address is out of order' $t/log15
+fi
 
 # Overlaps are checked once the segments are placed: __BBB, after
 # __AAA, floats out of the way of __CCC. (ld-prime checks before it

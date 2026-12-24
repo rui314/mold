@@ -22,8 +22,13 @@ grep -q 'prefered load addresses (-seg1addr) are disabled with chained fixups' $
 [ "$(text $t/b.dylib)" = 0x0000000000000000 ]
 
 $CC --ld-path=$mold -o $t/c.dylib -shared $t/a.o -Wl,-seg1addr,0x200000000 \
-  -mmacosx-version-min=14.0 -Wl,-no_fixup_chains
-[ "$(text $t/c.dylib)" = 0x0000000200000000 ]
+  -mmacosx-version-min=14.0 -Wl,-no_fixup_chains 2> $t/log3
+if [ "$ARCH" = arm64e ]; then
+  grep -q 'prefered load addresses (-seg1addr) are disabled with chained fixups' $t/log3
+  [ "$(text $t/c.dylib)" = 0x0000000000000000 ]
+else
+  [ "$(text $t/c.dylib)" = 0x0000000200000000 ]
+fi
 
 $mold -arch $ARCH -static -e _main $t/a.o -image_base 0x200000000 -o $t/exe2
 [ "$(text $t/exe2)" = 0x0000000200000000 ]

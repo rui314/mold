@@ -29,10 +29,16 @@ grep -q 'alignment for -segalign 0x3000 is not a power of two, using 0x2000' $t/
 $CC --ld-path=$mold -o $t/exe3 $t/a.o -Wl,-segalign,0x1000
 [ "$(vmsize $t/exe3 __DATA)" = 0x0000000000001000 ]
 
+align=0x8000
 if is_arm64; then
   not $CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-segalign,0x8000 2> $t/log
   grep -q 'chained fixups' $t/log
-  $CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-segalign,0x8000,-no_fixup_chains
+  if [ "$ARCH" = arm64e ]; then
+    not $CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-segalign,0x8000,-no_fixup_chains 2> $t/log
+    grep -q ': chained fixups' $t/log
+    align=0x4000
+  fi
+  $CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-segalign,$align,-no_fixup_chains
   $RUN $t/exe4
 else
   $CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-segalign,0x8000
@@ -40,7 +46,7 @@ else
     $RUN $t/exe4
   fi
 fi
-[ "$(vmsize $t/exe4 __DATA)" = 0x0000000000008000 ]
+[ $(( $(vmsize $t/exe4 __DATA) )) = $((align)) ]
 
 # A section may be aligned no more than its segment.
 cat <<EOF | $CC -o $t/c.o -c -xassembler -
@@ -87,4 +93,4 @@ else
 fi
 not grep -q 'pointer not aligned' $t/log
 grep -o 'reducing alignment of section [^ ]*' $t/log | cut -d' ' -f5 | tr '\n' ' ' > $t/sects
-[ "$(cat $t/sects)" = '__TEXT,__text __TEXT,__stubs __TEXT,__unwind_info __DATA_CONST,__got __DATA,__data ' ]
+[ "$(cat $t/sects)" = "__TEXT,__text __TEXT,$STUBS __TEXT,__unwind_info __DATA_CONST,$FUNC_GOT __DATA,__data " ]

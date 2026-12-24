@@ -28,5 +28,10 @@ $CC --ld-path=$mold -o $t/exe3 $t/a.o -Wl,-pagezero_size,0x200000000 2> $t/log3
 grep -q -- '-pagezero_size is too large, setting it to 4GB' $t/log3
 [ $(hex $(pagezero $t/exe3)) = 0x100000000 ]
 
-$CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-pagezero_size,0x200000000 -Wl,-no_fixup_chains
-[ $(hex $(pagezero $t/exe4)) = 0x200000000 ]
+$CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-pagezero_size,0x200000000 -Wl,-no_fixup_chains 2> $t/log4
+if [ "$ARCH" = arm64e ]; then
+  grep -q -- '-pagezero_size is too large, setting it to 4GB' $t/log4
+  [ $(hex $(pagezero $t/exe4)) = 0x100000000 ]
+else
+  [ $(hex $(pagezero $t/exe4)) = 0x200000000 ]
+fi

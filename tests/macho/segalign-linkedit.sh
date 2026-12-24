@@ -42,15 +42,23 @@ for len in 1 2 3 4 5 6 7 8; do
 #include <stdio.h>
 int main(void) { puts("$(printf "%${len}s" | tr ' ' x)"); return 0; }
 EOF
+  if [ "$ARCH" = arm64e ]; then
+    # With a GOT to bind, even -no_fixup_chains requires chain pages.
+    not link -segalign 0x4 -no_fixup_chains $t/b.o -o $t/exe2 2> $t/log
+    grep -q ': chained fixups' $t/log
+    break
+  fi
   link -segalign 0x4 -no_fixup_chains $t/b.o -o $t/exe2 2> /dev/null
   otool -l $t/exe2 | awk '$1 ~ /_(off|size)$/ { print $1, $2 }' > $t/offs
   start=$(off rebase_off)
   [ $((start % 8)) = 0 ] || break
 done
-[ $((start % 8)) != 0 ]
-[ $(off bind_off) = $((start + $(off rebase_size))) ]
-[ $(off lazy_bind_off) = $(($(off bind_off) + $(off bind_size))) ]
-[ $(($(off export_off) % 8)) = 0 ]
+if [ "$ARCH" != arm64e ]; then
+  [ $((start % 8)) != 0 ]
+  [ $(off bind_off) = $((start + $(off rebase_size))) ]
+  [ $(off lazy_bind_off) = $(($(off bind_off) + $(off bind_size))) ]
+  [ $(($(off export_off) % 8)) = 0 ]
+fi
 
 $mold -arch $ARCH -static -e _main -segalign 0x1 $t/a.o -o $t/exe3
 offsets $t/exe3 > $t/offs
