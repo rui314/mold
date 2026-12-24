@@ -34,7 +34,12 @@ grep -q LC_DYLD_CHAINED_FIXUPS $t/lc
 $mold -arch $ARCH -dylib $t/v110.o $t/v131.o -syslibroot $SDK -lSystem -o $t/b.dylib 2> /dev/null
 otool -l $t/b.dylib > $t/lc2
 grep -A4 'cmd LC_BUILD_VERSION' $t/lc2 | grep -q 'minos 11.0'
-not grep -q LC_DYLD_CHAINED_FIXUPS $t/lc2
+if [ "$ARCH" = arm64e ]; then
+  grep -q LC_DYLD_CHAINED_FIXUPS $t/lc2
+  dyld_info -fixup_chains $t/b.dylib | grep -Eq 'pointer_format: +1 '
+else
+  not grep -q LC_DYLD_CHAINED_FIXUPS $t/lc2
+fi
 
 # An object without a platform load command doesn't count: it is taken
 # for macOS with a warning. Nor do archive members, even loaded ones,

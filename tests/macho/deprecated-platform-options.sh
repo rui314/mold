@@ -22,14 +22,22 @@ mac 15.0 15.0 -dylib $t/mac.o -lSystem -flat_namespace -undefined dynamic_lookup
 not grep -q deprecated $t/log
 mac 15.0 15.0 -dylib $t/mac.o -lSystem -bind_at_load
 grep -q -- '-bind_at_load is deprecated on macOS' $t/log
+# Only arm64e still uses chains in these cases.
+check_bind_at_load() {
+  if [ "$ARCH" = arm64e ]; then
+    grep -q -- '-bind_at_load is deprecated on macOS' $t/log
+  else
+    not grep -q deprecated $t/log
+  fi
+}
 mac 11.0 15.0 -dylib $t/mac.o -lSystem -bind_at_load
-not grep -q deprecated $t/log
+check_bind_at_load
 mac 11.0 15.0 -dylib $t/mac.o -lSystem -bind_at_load -fixup_chains
 grep -q -- '-bind_at_load is deprecated on macOS' $t/log
 mac 15.0 15.0 -dylib $t/mac.o -lSystem -bind_at_load -no_fixup_chains
-not grep -q deprecated $t/log
+check_bind_at_load
 mac 15.0 15.0 -dylib $t/mac.o -lSystem -bind_at_load -undefined dynamic_lookup
-not grep -q deprecated $t/log
+check_bind_at_load
 mac 15.0 15.0 -r $t/mac.o -bind_at_load
 not grep -q deprecated $t/log
 mac 15.0 15.0 -r $t/mac.o -bind_at_load -fixup_chains

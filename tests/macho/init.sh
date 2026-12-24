@@ -31,9 +31,12 @@ otool -l $t/lib.dylib | grep -A4 'sectname __init_offsets' | grep -q 'size 0x0*8
 # Of an older image, which keeps __mod_init_func, ld-prime runs no
 # -init function; ld64 named it in LC_ROUTINES_64, which dyld runs
 # before the other initializers, and so do we. (A simulator's objects
-# are built for its version, whatever macOS's.)
+# are built for its version, whatever macOS's.) On arm64e even macOS
+# 11 uses offsets unless -no_fixup_chains is given.
 if is_mold && ! on_simulator; then
-  $CC --ld-path=$mold -o $t/lib2.dylib -shared $t/a.o -Wl,-init,_init -mmacosx-version-min=11.0
+  opts=-mmacosx-version-min=11.0
+  [ "$ARCH" != arm64e ] || opts="$opts -Wl,-no_fixup_chains"
+  $CC --ld-path=$mold -o $t/lib2.dylib -shared $t/a.o -Wl,-init,_init $opts
   [ "$($RUN $t/exe2 $t/lib2.dylib)" = 'main init ctor 1' ]
   otool -l $t/lib2.dylib | grep -q 'cmd LC_ROUTINES_64'
 fi

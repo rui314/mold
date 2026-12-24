@@ -47,11 +47,15 @@ pc() { otool -l $1 | awk '{ for (i = 1; i < NF; i++) if ($i == "pc" || $i == "ri
 # the image's start; there is no import to bind, and a call to a weak
 # definition goes straight to it.
 dyld_info -fixups -exports -fixup_chains $t/dyld > $t/info
-grep -q 'pointer_format:  6 (DYLD_CHAINED_PTR_64_OFFSET)' $t/info
+if [ "$ARCH" = arm64e ]; then
+  grep -q 'pointer_format:  12 (DYLD_CHAINED_PTR_ARM64E_USERLAND24)' $t/info
+else
+  grep -q 'pointer_format:  6 (DYLD_CHAINED_PTR_64_OFFSET)' $t/info
+fi
 grep -q 'imports_count:    0' $t/info
 [ "$(grep -c ' rebase ' $t/info)" = 2 ]
 not grep -q ' bind ' $t/info
-not grep -Eq 'sectname __(stubs|got)$' $t/lc
+not grep -Eq 'sectname __(auth_)?(stubs|got)$' $t/lc
 grep -Eq '0x0*[0-9A-F]+  _exported_fn$' $t/info
 grep -Eq '0x0*[0-9A-F]+  _weak_fn \[weak-def\]$' $t/info
 grep -Eq '0x0*[0-9A-F]+  start$' $t/info
