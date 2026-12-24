@@ -93,6 +93,19 @@ pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
         name = match name {
             b".xdata" | b".CRT" | b".idata" | b".didat" | b".edata" | b".00cfg" => b".rdata",
             b".bss" => b".data",
+            // GCC/Clang use dot suffixes where MSVC uses $ suffixes
+            // (.text.startup, .pdata.startup, ...). Merge them into
+            // the base output section like GNU ld's script does;
+            // keeping .text.startup as its own output section puts
+            // executable code in a separate page that loaders
+            // refuse to execute from in practice.
+            _ if name.starts_with(b".gnu.linkonce.t.") => b".text",
+            _ if name.starts_with(b".text.") => b".text",
+            _ if name.starts_with(b".rdata.") => b".rdata",
+            _ if name.starts_with(b".data.") => b".data",
+            _ if name.starts_with(b".bss.") => b".data",
+            _ if name.starts_with(b".pdata.") => b".pdata",
+            _ if name.starts_with(b".xdata.") => b".rdata",
             _ => return name,
         };
     }
