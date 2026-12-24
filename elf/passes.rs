@@ -11,6 +11,7 @@ use mold_common::bits::align_to;
 use mold_common::compress::Compressor;
 use mold_common::error::strerror;
 use mold_common::glob::GlobBuilder;
+use mold_common::linker_script::has_wildcard;
 use mold_common::mem::leak_bytes;
 use mold_common::output_file::OutputFile;
 use mold_common::parallel::stable_partition;
@@ -43,7 +44,7 @@ use crate::input_files::{
     symbol_resolution_rank,
 };
 use crate::input_sections::{InputSection, InputSectionId, SectionRef};
-use crate::linker_script::{VersionPattern, has_wildcard};
+use crate::linker_script::VersionPattern;
 use crate::symbol::{
     NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC, NEEDS_TLSGD,
     Symbol, SymbolId, is_c_identifier,

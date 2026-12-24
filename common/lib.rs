@@ -16,6 +16,7 @@ pub mod icf;
 pub mod jobs;
 pub mod layout;
 pub mod leb128;
+pub mod linker_script;
 pub mod mapped_file;
 pub mod mem;
 pub mod output_file;
