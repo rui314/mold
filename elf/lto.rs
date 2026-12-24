@@ -202,11 +202,6 @@ type ClaimFileHandler = unsafe extern "C" fn(*const PluginInputFile, *mut c_int)
 type Hook = unsafe extern "C" fn() -> c_int;
 type NewInputHandler = unsafe extern "C" fn(*const PluginInputFile) -> c_int;
 
-unsafe extern "C" {
-    /// The printf-like diagnostics callback, defined in `c/lto-message.c`.
-    fn mold_lto_message(level: c_int, fmt: *const c_char, ...) -> c_int;
-}
-
 /// The hooks the plugin registers during `onload`.
 #[derive(Default)]
 struct Hooks {
@@ -289,19 +284,30 @@ static CLAIMED_SYMBOLS: Mutex<Vec<ClaimedSymbol>> = Mutex::new(Vec::new());
 static CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 
 // Event handlers
-/// Reports a message the plugin formatted.
-///
-/// # Safety
-///
-/// `msg` must point to a NUL-terminated string.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mold_lto_report(level: c_int, msg: *const c_char) {
-    let msg = unsafe { CStr::from_ptr(msg) }.to_string_lossy();
+/// The linker plugin's printf-like diagnostics callback.
+unsafe extern "C" fn message(level: c_int, fmt: *const c_char, args: ...) -> c_int {
+    unsafe extern "C" {
+        #[cfg_attr(windows, link_name = "_vsnprintf")]
+        fn vsnprintf(
+            buf: *mut c_char,
+            size: usize,
+            fmt: *const c_char,
+            args: std::ffi::VaList<'_>,
+        ) -> c_int;
+    }
+
+    let mut buf = [0; 1000];
+    // SAFETY: the plugin supplies a printf format and its arguments.
+    unsafe { vsnprintf(buf.as_mut_ptr(), buf.len(), fmt, args) };
+    // _vsnprintf on Windows can truncate without writing a NUL.
+    buf[999] = 0;
+    let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
     match level {
         LDPL_INFO => out!("{msg}"),
         LDPL_WARNING => warn!("{msg}"),
         _ => fatal!("{msg}"),
     }
+    LDPS_OK
 }
 
 unsafe extern "C" fn register_claim_file_hook(f: ClaimFileHandler) -> c_int {
@@ -648,7 +654,7 @@ fn load_plugin<E: Target>(ctx: &Context<E>) {
     };
 
     let mut tv = vec![
-        TagValue::ptr(LDPT_MESSAGE, mold_lto_message as *const c_void),
+        TagValue::ptr(LDPT_MESSAGE, message as *const c_void),
         TagValue::int(LDPT_LINKER_OUTPUT, output),
     ];
     for opt in &ctx.args.plugin_opt {

@@ -12,7 +12,7 @@ default-members = ["cli", "common", "coff", "elf", "macho", "tests"]
 [workspace.package]
 version = "3.1.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.99"
 license = "MIT"
 repository = "https://github.com/rui314/mold"
 

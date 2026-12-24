@@ -75,7 +75,7 @@ case $# in
   ;;
 esac
 
-rust_version=1.97.1
+rust_version=1.99.0
 
 # Switch to the pinned snapshot.debian.org sources that the Debian images
 # ship commented out; the live mirrors no longer carry every architecture.
@@ -89,55 +89,55 @@ x86_64)
   # Docker Hub (docker.io) because docker.io has a strict rate limit policy.
   base_image=mirror.gcr.io/library/debian:stretch@sha256:c5c5200ff1e9c73ffbf188b4a67eb1c91531b644856b4aefe86a58d2f0cb05be
   rust_target=x86_64-unknown-linux-gnu
-  rust_sha256=b4cdbc7cc6b0ee0a2666b1872769fdb2ad8393b28b63952f6493b4b400e4832b
+  rust_sha256=de0581ca9d732295a6474cfbd02461db27d69acd5050a8206523a8d6fa1599db
   ;;
 aarch64)
   # Debian 11 (Bullseye) released in August 2021.
   base_image=mirror.gcr.io/library/debian:bullseye-20240904@sha256:8ccc486c29a3ad02ad5af7f1156e2152dff3ba5634eec9be375269ef123457d8
   rust_target=aarch64-unknown-linux-gnu
-  rust_sha256=2f2496c70bd336a66a4c8baf2d303ba161f3552f192444c3639ba903c7c1e2c5
+  rust_sha256=42214e693ec00733e2a591e67c13af98faf02a82934108a9f37afd247b376dd0
   ;;
 arm)
   # Debian 11 (Bullseye) released in August 2021.
   base_image=mirror.gcr.io/library/debian:bullseye-20240904@sha256:8ccc486c29a3ad02ad5af7f1156e2152dff3ba5634eec9be375269ef123457d8
   rust_target=armv7-unknown-linux-gnueabihf
-  rust_sha256=e89c5e33aaddc6ef56857000c9117875c2997e9a1a500bd7b16277c9874b002f
+  rust_sha256=c3a3c5177971d6818c478b8414c8e942e08c3af6dc0cf607d71d1b613f6aa168
   ;;
 riscv64)
   base_image=mirror.gcr.io/riscv64/debian:unstable-20240926@sha256:25654919c2926f38952cdd14b3300d83d13f2d820715f78c9f4b7a1d9399bf48
   apt_setup="sed -i -e '/^URIs/d' -e 's/^# http/URIs: http/' /etc/apt/sources.list.d/debian.sources"
   rust_target=riscv64gc-unknown-linux-gnu
-  rust_sha256=59bec35d8febb2ab918fa41cffbaa5b07146a63bdc33f029ff756d70a3151ece
+  rust_sha256=c6d21031de5f65d1486ace8f2ab16d8a6962f0a3b58a057d288a0252adbbb2e7
   ;;
 ppc64le)
   # Debian 11 (Bullseye) released in August 2021.
   base_image=mirror.gcr.io/library/debian:bullseye-20240904@sha256:8ccc486c29a3ad02ad5af7f1156e2152dff3ba5634eec9be375269ef123457d8
   rust_target=powerpc64le-unknown-linux-gnu
-  rust_sha256=ff524eef5a59d801df09ccad5cdaf9ea1f0a07d75cbed2a7e9f013a9eb76a3c1
+  rust_sha256=2db292783506bf29b465fd73f7e4c09445d533ef2a6897c5407463f39048e22e
   ;;
 s390x)
   # Debian 11 (Bullseye) released in August 2021.
   base_image=mirror.gcr.io/library/debian:bullseye-20240904@sha256:8ccc486c29a3ad02ad5af7f1156e2152dff3ba5634eec9be375269ef123457d8
   rust_target=s390x-unknown-linux-gnu
-  rust_sha256=808268af9e880d41b8cb32b242e38c9bd3ea7aba6409b02fbffa0fbc5370c538
+  rust_sha256=3d576e0ddb69b341593ae0f371e63233b427729fefeb380e9adb46762b23f1f2
   ;;
 loongarch64)
   base_image=mirror.gcr.io/loongarch64/debian:sid@sha256:0356df4e494bbb86bb469377a00789a5b42bbf67d5ff649a3f9721b745cbef77
   apt_setup="echo 'deb http://deb.debian.org/debian sid main' > /etc/apt/sources.list"
   rust_target=loongarch64-unknown-linux-gnu
-  rust_sha256=d5a925962854730ae7641420d8337af93988ea4ff47b503a856ec53776c87841
+  rust_sha256=26969dd72bf9eb4b277d18c7afb3d2ea89ae6b6d4e32796770127d3328e864b6
   ;;
 x86_64-musl)
   # Alpine 3.21 released in December 2024.
   base_image=mirror.gcr.io/library/alpine:3.21.8@sha256:ce64758a109eb420d874a118f87920e625e12d3634e03b4a5573fd9f6e5d3507
   rust_target=x86_64-unknown-linux-musl
-  rust_sha256=40dbea28193cf2b488cf3e4a89274ccfb60efa50883f19917a382f84fd05bdc4
+  rust_sha256=c812c6f52447721fe64cf0feb516769cf758475548a0da25c5b76b65613050a9
   ;;
 aarch64-musl)
   # Alpine 3.21 released in December 2024.
   base_image=mirror.gcr.io/library/alpine:3.21.8@sha256:ce64758a109eb420d874a118f87920e625e12d3634e03b4a5573fd9f6e5d3507
   rust_target=aarch64-unknown-linux-musl
-  rust_sha256=c5f45b5c6eb7f8fdb277c54c08402b7c931516740fbd4eccc26ba148f7cd5d57
+  rust_sha256=2d979ae621949ef802f357369f888f17c97fd3731a8dc4dc13f713e9d3a6784f
   ;;
 *)
   usage

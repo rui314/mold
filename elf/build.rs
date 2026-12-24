@@ -1,34 +1,13 @@
-//! Builds the two small C parts of mold.
-//!
-//! `mold-wrapper.so` is the preload library behind `mold -run`. It
-//! interposes the exec family, including the C-variadic `execl` functions
-//! that stable Rust cannot define, so it is a C file. The `mold`
-//! executable embeds it.
-//!
-//! `lto-message.c` adapts the LTO plugin's printf-like diagnostics
-//! callback, which is C-variadic as well, and is linked into mold.
+//! Builds the preload library that mold embeds for `mold -run`.
 
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=c/mold-wrapper.c");
-    println!("cargo:rerun-if-changed=c/lto-message.c");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
-    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap();
-    if target_os == "windows" && target_env == "msvc" {
-        return;
-    }
-
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let mut build = cc::Build::new();
-    build.opt_level(2).pic(true);
-    if let Ok(sanitizer) = std::env::var("CARGO_CFG_SANITIZE") {
-        build.flag(format!("-fsanitize={sanitizer}"));
-    }
-    build.file("c/lto-message.c").compile("ltomessage");
-
     if !matches!(target_os.as_str(), "linux" | "android" | "freebsd") {
         return;
     }

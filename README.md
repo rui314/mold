@@ -132,7 +132,7 @@ Prebuilt binaries for Linux, macOS and Windows are attached to each
 [GitHub release](https://github.com/rui314/mold/releases).
 
 You can also install mold from [crates.io](https://crates.io/crates/mold) if
-you have Rust 1.95 or later and a C compiler:
+you have Rust 1.99 or later and a C compiler:
 
 ```shell
 cargo install mold
@@ -144,7 +144,7 @@ looks for `ld.mold`. On macOS, name the link `ld64.mold` instead.
 
 ## How to Build
 
-mold is written in Rust and built with Cargo. It requires Rust 1.95 or later;
+mold is written in Rust and built with Cargo. It requires Rust 1.99 or later;
 if your system's Rust is older, install the stable toolchain with
 [rustup](https://rustup.rs/). You also need Git and a C compiler such as GCC or
 Clang, which you can install with your system's package manager.
