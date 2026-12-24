@@ -48,7 +48,7 @@ impl Default for IndirectSymtabSection {
 /// are.
 pub fn sections<E: Target>(ctx: &Context<E>) -> impl Iterator<Item = ChunkId> + '_ {
     ctx.chunks.iter().copied().filter(|&id| match id {
-        ChunkId::Stubs | ChunkId::LazyPtrs | ChunkId::Got => true,
+        ChunkId::Stubs | ChunkId::LazyPtrs | ChunkId::Got | ChunkId::AuthGot => true,
         ChunkId::Output(osec) => {
             !ctx.args.relocatable
                 && ctx.output_section(osec).hdr.flags & SECTION_TYPE == S_NON_LAZY_SYMBOL_POINTERS
@@ -60,7 +60,6 @@ pub fn sections<E: Target>(ctx: &Context<E>) -> impl Iterator<Item = ChunkId> + 
 /// A section's slots: the symbol each holds, or None for
 /// INDIRECT_SYMBOL_LOCAL (a GOT slot filled in here).
 fn entries<E: Target>(ctx: &Context<E>, id: ChunkId) -> Vec<Option<SymbolId>> {
-    let got = &ctx.got;
     let got_slots = |syms: &[SymbolId]| -> Vec<Option<SymbolId>> {
         syms.iter()
             .map(|&id| Some(id).filter(|&id| ctx.symbols[id].binds_at_runtime(ctx)))
@@ -71,7 +70,8 @@ fn entries<E: Target>(ctx: &Context<E>, id: ChunkId) -> Vec<Option<SymbolId>> {
         ChunkId::LazyPtrs => {
             ctx.stubs.lazy.iter().map(|&i| Some(ctx.stubs.symbols[i as usize])).collect()
         }
-        ChunkId::Got => got_slots(&got.got_syms),
+        ChunkId::Got => got_slots(&ctx.got.got_syms),
+        ChunkId::AuthGot => got_slots(&ctx.auth_got.got_syms),
         ChunkId::Output(osec) => {
             let members = &ctx.output_section(osec).members;
             members.iter().flat_map(|&isec| input_slots(ctx, isec as usize)).collect()

@@ -204,6 +204,10 @@ pub const ARM64_RELOC_TLVP_LOAD_PAGEOFF12: u8 = 9;
 pub const ARM64_RELOC_ADDEND: u8 = 10;
 pub const ARM64_RELOC_AUTHENTICATED_POINTER: u8 = 11;
 
+// Upper 32 bits of an arm64e function pointer signed with the IA key,
+// address diversity and a zero discriminator.
+pub const ARM64E_AUTH_FUNCTION: u32 = 0x8001_0000;
+
 // ARM64 linker optimization hint kinds
 pub const LOH_ARM64_ADRP_ADRP: u8 = 1;
 pub const LOH_ARM64_ADRP_LDR: u8 = 2;

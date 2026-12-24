@@ -29,7 +29,7 @@ sect() {
   otool -l $1 | grep -A6 "sectname $2\$" | awk '$1 == "size" || $1 == "align" { printf "%s ", $2 }'
 }
 got() {
-  otool -Iv $1 | awk '/Indirect symbols for/ { s = /,__got\)/; next }
+  otool -Iv $1 | awk -v got="$FUNC_GOT" '/Indirect symbols for/ { s = index($0, "," got ")"); next }
     s && $1 ~ /^0x/ { printf "%s ", $3 }'
 }
 
@@ -37,10 +37,10 @@ for v in 11.0 13.0; do
   $CC --ld-path=$mold -o $t/exe $t/a.o -framework Foundation -mmacosx-version-min=$v \
     -Wl,-objc_stubs_small
   $RUN $t/exe | grep -q '^1 2 1$'
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     [ "$(sect $t/exe __objc_stubs)" = '0x0000000000000018 2^2 ' ]
     [ "$(got $t/exe | grep -o '_objc_msgSend ' | tr -d '\n')" = '_objc_msgSend ' ]
-    stub=$(otool -Iv $t/exe | awk '/Indirect symbols for/ { s = /,__stubs\)/; next }
+    stub=$(otool -Iv $t/exe | awk -v stubs="$STUBS" '/Indirect symbols for/ { s = index($0, "," stubs ")"); next }
       s && $3 == "_objc_msgSend" { sub(/^0x0*/, "0x", $1); print $1 }')
     objdump -d --no-show-raw-insn --section=__objc_stubs $t/exe > $t/dis
     [ "$(grep -Ec "	b	$stub( |\$)" $t/dis)" = 2 ]
@@ -51,7 +51,7 @@ for v in 11.0 13.0; do
   $CC --ld-path=$mold -o $t/exe2 $t/a.o -framework Foundation -mmacosx-version-min=$v \
     -Wl,-objc_stubs_small -Wl,-objc_stubs_fast
   $RUN $t/exe2 | grep -q '^1 2 1$'
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     [ "$(sect $t/exe2 __objc_stubs)" = '0x0000000000000040 2^5 ' ]
     [ "$(got $t/exe2 | grep -o '_objc_msgSend ' | tr -d '\n')" = '_objc_msgSend ' ]
   fi

@@ -32,8 +32,8 @@ pub struct GotSection {
 }
 
 impl GotSection {
-    pub fn new() -> Self {
-        let mut hdr = ChunkHeader::new(b"__DATA", b"__got");
+    pub fn new(name: &'static [u8]) -> Self {
+        let mut hdr = ChunkHeader::new(b"__DATA", name);
         hdr.flags = S_NON_LAZY_SYMBOL_POINTERS;
         hdr.p2align = 3;
         Self { hdr, got_syms: Vec::new(), stand_ins: Vec::new() }
@@ -44,9 +44,16 @@ impl GotSection {
     }
 }
 
-impl Default for GotSection {
-    fn default() -> Self {
-        Self::new()
+/// Allocate a pointer for an indirect call. On arm64e dyld signs it
+/// with its slot address, independently of any ordinary GOT loads.
+pub fn add_function_got_symbol<E: Target>(ctx: &mut Context<E>, id: SymbolId) {
+    if !E::ARM64E {
+        return add_got_symbol(ctx, id);
+    }
+    let aux = ctx.symbols.aux_mut(id);
+    if aux.auth_got_idx == crate::symbol::NO_IDX {
+        aux.auth_got_idx = ctx.auth_got.got_syms.len() as u32;
+        ctx.auth_got.got_syms.push(id);
     }
 }
 
@@ -96,10 +103,14 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     // a PIE's - one that has an indirect symbol table.
     let plain = ctx.args.is_kext() || (ctx.args.static_link && !ctx.args.pie);
     let flags = if plain { S_REGULAR } else { S_NON_LAZY_SYMBOL_POINTERS };
-    let hdr = &mut ctx.got.hdr;
-    hdr.size = ctx.got.got_syms.len() as u64 * 8;
-    hdr.segname = seg;
-    hdr.flags = flags;
+    for got in [&mut ctx.got, &mut ctx.auth_got] {
+        got.hdr.size = got.got_syms.len() as u64 * 8;
+        got.hdr.segname = seg;
+        got.hdr.flags = flags;
+    }
+    if E::ARM64E && ctx.args.shared_region && !ctx.args.is_kernel_or_kext() {
+        ctx.auth_got.hdr.segname = if ctx.args.data_const { b"__AUTH_CONST" } else { b"__AUTH" };
+    }
     // The stand-ins for the __objc_classrefs slots that stay go at their
     // classes' entries (see objc::fold_objc_classrefs).
     for i in 0..ctx.got.stand_ins.len() {
@@ -109,7 +120,7 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
+pub fn copy_buf<E: Target>(ctx: &Context<E>, got: &GotSection, buf: &mut [u8]) {
     // Slots for imported symbols stay zero; dyld fills them via
     // the bind stream. Legacy LINKEDIT's slot of an interposable
     // export, which dyld binds by name too, starts out with its
@@ -118,7 +129,7 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         true => ctx.symbols[id].is_imported(),
         false => ctx.symbols[id].binds_as_import(ctx),
     };
-    for (i, &id) in ctx.got.got_syms.iter().enumerate() {
+    for (i, &id) in got.got_syms.iter().enumerate() {
         if !binds(id) {
             buf[i * 8..i * 8 + 8].copy_from_slice(&ctx.symbols[id].addr(ctx).to_le_bytes());
         }
@@ -143,7 +154,10 @@ pub fn rebase_locations<E: Target>(ctx: &Context<E>, locs: &mut Vec<u64>) {
 /// The GOT slots' references to the symbols of this image they hold,
 /// for LC_SEGMENT_SPLIT_INFO.
 pub(crate) fn split_info_entries<E: Target>(p: &Places<'_, E>, out: &mut Vec<Entry>) {
-    for (i, &id) in p.ctx.got.got_syms.iter().enumerate() {
-        push(out, p.got_index(i), DYLD_CACHE_ADJ_V2_POINTER_64, p.own_sym(id));
+    for (chunk, got) in [(ChunkId::Got, &p.ctx.got), (ChunkId::AuthGot, &p.ctx.auth_got)] {
+        for (i, &id) in got.got_syms.iter().enumerate() {
+            let slot = p.chunk_addr(chunk, got.slot_addr(i));
+            push(out, slot, DYLD_CACHE_ADJ_V2_POINTER_64, p.own_sym(id));
+        }
     }
 }

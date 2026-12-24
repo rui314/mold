@@ -55,6 +55,7 @@ macro_rules! chunk_header {
             ChunkId::StubHelper => &$($mutable)? $ctx.stub_helper.hdr,
             ChunkId::LazyPtrs => &$($mutable)? $ctx.lazy_ptrs.hdr,
             ChunkId::Got => &$($mutable)? $ctx.got.hdr,
+            ChunkId::AuthGot => &$($mutable)? $ctx.auth_got.hdr,
             ChunkId::DelayStubs => &$($mutable)? $ctx.delay_init.stubs_hdr,
             ChunkId::DelayHelper => &$($mutable)? $ctx.delay_init.helper_hdr,
             ChunkId::LazyHelpers => &$($mutable)? $ctx.lazy_helpers.hdr,
@@ -164,6 +165,7 @@ pub struct Context<E: Target> {
     pub stub_helper: StubHelperSection,
     pub lazy_ptrs: LazyPtrsSection,
     pub got: GotSection,
+    pub auth_got: GotSection,
     pub delay_init: DelayInit,
     pub lazy_helpers: LazyHelpersSection,
     pub lazy_load_got: LazyLoadGotSection,
@@ -286,7 +288,8 @@ impl<E: Target> Context<E> {
             stubs: StubsSection::new(),
             stub_helper: StubHelperSection::new(),
             lazy_ptrs: LazyPtrsSection::new(),
-            got: GotSection::new(),
+            got: GotSection::new(b"__got"),
+            auth_got: GotSection::new(b"__auth_got"),
             delay_init: DelayInit::new(),
             lazy_helpers: LazyHelpersSection::new(),
             lazy_load_got: LazyLoadGotSection::new(),
@@ -432,9 +435,9 @@ impl<E: Target> Context<E> {
         Some(id)
     }
 
-    /// Returns the address of the __got slot the objc stubs load
+    /// Returns the address of the GOT slot the objc stubs load
     /// _objc_msgSend from.
     pub fn objc_msgsend_got_addr(&self) -> u64 {
-        self.symbols[self.objc_stubs.msgsend_sym.unwrap()].got_addr(self)
+        self.symbols[self.objc_stubs.msgsend_sym.unwrap()].function_got_addr(self)
     }
 }

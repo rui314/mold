@@ -41,12 +41,18 @@ if [ $ARCH = arm64 ]; then classic=11.0; else classic=12.0; fi
 $CC --ld-path=$mold -o $t/exe1 $t/main.o $t/liba.dylib $t/libb.dylib \
   -Wl,-rpath,$PWD/$t -mmacosx-version-min=14.0
 $RUN $t/exe1 | grep -q x
-[ "$(slots $t/exe1 __stubs)" = '_Zup _afun _bfun _puts _zfun ' ]
-[ "$(slots $t/exe1 __got)" = '_Zup _aa _afun _bb _bfun _printf _puts _zfun _zz ' ]
+[ "$(slots $t/exe1 $STUBS)" = '_Zup _afun _bfun _puts _zfun ' ]
+if [ "$ARCH" = arm64e ]; then
+  [ "$(slots $t/exe1 __auth_got)" = '_Zup _afun _bfun _puts _zfun ' ]
+  [ "$(slots $t/exe1 __got)" = '_aa _bb _printf _zz ' ]
+  dyld_info -fixups $t/exe1 > $t/fixups
+  [ "$(grep -c '__auth_got .*auth-bind .*div=0x0000 ad=1 key=IA' $t/fixups)" = 5 ]
+else
+  [ "$(slots $t/exe1 __got)" = '_Zup _aa _afun _bb _bfun _printf _puts _zfun _zz ' ]
+fi
 
-# (A simulator's objects are built for its version, which binds no stub
-# lazily.)
-if ! on_simulator; then
+# Neither arm64e nor current simulators bind stubs lazily.
+if ! on_simulator && [ "$ARCH" != arm64e ]; then
   $CC --ld-path=$mold -o $t/exe2 $t/main.o $t/liba.dylib $t/libb.dylib \
     -Wl,-rpath,$PWD/$t -mmacosx-version-min=$classic
   $RUN $t/exe2 | grep -q x
@@ -71,8 +77,8 @@ int main() { int *p = new int(W<long>::f() + W<char>::f()); std::printf("%d\n", 
 EOF
 $CXX --ld-path=$mold -o $t/exe3 $t/c.o -mmacosx-version-min=14.0
 $RUN $t/exe3 | grep -q '^9$'
-[ "$(slots $t/exe3 __got)" = '__ZN1WIcE1fEv __ZN1WIlE1fEv __Znwm _printf ' ]
-on_simulator && exit 0
+[ "$(slots $t/exe3 $FUNC_GOT)" = '__ZN1WIcE1fEv __ZN1WIlE1fEv __Znwm _printf ' ]
+if on_simulator || [ "$ARCH" = arm64e ]; then exit 0; fi
 
 # With lazy binding only the lazily bound stubs have a lazy pointer and
 # a stub helper entry; a weak-lookup stub jumps through its GOT slot.

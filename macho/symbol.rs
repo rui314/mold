@@ -101,6 +101,7 @@ pub const NONE: u32 = u32::MAX;
 /// Symbol flags set while scanning relocations.
 pub const NEEDS_GOT: u8 = 1 << 0;
 pub const NEEDS_STUB: u8 = 1 << 1;
+pub const NEEDS_FUNCTION_GOT: u8 = 1 << 2;
 
 impl Default for Symbol {
     fn default() -> Self {
@@ -683,6 +684,23 @@ impl Symbol {
         }
     }
 
+    /// Stubs and unwind tables use signed function pointers on arm64e.
+    /// A regular GOT load of the same symbol needs a separate, unsigned
+    /// pointer.
+    pub fn function_got_slot<E: Target>(&self, ctx: &Context<E>) -> (ChunkId, u64) {
+        if E::ARM64E {
+            let idx = self.aux(&ctx.symbols).unwrap().auth_got_idx;
+            debug_assert_ne!(idx, NO_IDX);
+            (ChunkId::AuthGot, ctx.auth_got.slot_addr(idx as usize))
+        } else {
+            self.got_slot(ctx)
+        }
+    }
+
+    pub fn function_got_addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
+        self.function_got_slot(ctx).1
+    }
+
     /// The address of the pointer slot the symbol's stub, stub `i`,
     /// jumps through: its lazy pointer, or its GOT slot - mold's
     /// gotplt_addr. A weak definition of this image always goes
@@ -693,7 +711,7 @@ impl Symbol {
             let slot = ctx.stubs.lazy.binary_search(&(i as u32)).unwrap();
             ctx.lazy_ptrs.slot_addr(slot)
         } else {
-            self.got_addr(ctx)
+            self.function_got_addr(ctx)
         }
     }
 
@@ -791,6 +809,7 @@ pub const NO_IDX: u32 = u32::MAX;
 pub struct SymbolAux {
     pub stub_idx: u32,
     pub got_idx: u32,
+    pub auth_got_idx: u32,
     pub objc_stub_idx: u32,
     /// A lazily loaded import's call helper (its entry in
     /// ctx.lazy_helpers) and its __lazy_load_got slot.
@@ -809,6 +828,7 @@ impl Default for SymbolAux {
         Self {
             stub_idx: NO_IDX,
             got_idx: NO_IDX,
+            auth_got_idx: NO_IDX,
             objc_stub_idx: NO_IDX,
             lazy_stub_idx: NO_IDX,
             lazy_got_idx: NO_IDX,

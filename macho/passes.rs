@@ -36,7 +36,9 @@ use crate::input_sections::{
 };
 use crate::macho::*;
 use crate::mapped_file::MappedFile;
-use crate::symbol::{NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId, symbols_in_file_order};
+use crate::symbol::{
+    NEEDS_FUNCTION_GOT, NEEDS_GOT, NEEDS_STUB, Symbol, SymbolId, symbols_in_file_order,
+};
 use crate::symbol_moves::{Move, MoveOption};
 
 /// Adds the object that owns what the linker synthesizes: the
@@ -2622,7 +2624,7 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
         let unwind = ctx_ref.unwind_records.par_iter().filter_map(|rec| rec.personality());
         let cies =
             ctx_ref.fdes.par_iter().filter_map(|fde| ctx_ref.cies[fde.cie as usize].personality);
-        unwind.chain(cies).for_each(|id| ctx_ref.symbols[id].add_flags(NEEDS_GOT));
+        unwind.chain(cies).for_each(|id| ctx_ref.symbols[id].add_flags(NEEDS_FUNCTION_GOT));
     }
     // Exit if a thread-local was referred to as regular data, or the
     // reverse.
@@ -2633,6 +2635,9 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
         let flags = ctx.symbols[id].flags();
         if flags & NEEDS_GOT != 0 {
             chunks::got::add_got_symbol(ctx, id);
+        }
+        if flags & NEEDS_FUNCTION_GOT != 0 {
+            chunks::got::add_function_got_symbol(ctx, id);
         }
         if flags & NEEDS_STUB != 0 {
             chunks::stubs::add_symbol(ctx, id);
@@ -3875,8 +3880,11 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chunks.push(ChunkId::LazyLoadGot);
     }
 
+    chunks::got::update_shdr(ctx);
+    if !ctx.auth_got.got_syms.is_empty() {
+        ctx.chunks.push(ChunkId::AuthGot);
+    }
     if !ctx.got.got_syms.is_empty() {
-        chunks::got::update_shdr(ctx);
         ctx.chunks.push(ChunkId::Got);
     }
 

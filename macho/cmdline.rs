@@ -885,6 +885,11 @@ impl Args {
         self.output_type == MH_KEXT_BUNDLE
     }
 
+    /// Whether kmutil links the image into a kernel collection.
+    pub fn is_kernel_or_kext(&self) -> bool {
+        self.kernel || self.is_kext()
+    }
+
     /// Whether the image is dyld itself (MH_DYLINKER), which the kernel
     /// maps next to a main executable and starts: it loads no dylib, and
     /// slides itself by its fixups before it loads anything else.

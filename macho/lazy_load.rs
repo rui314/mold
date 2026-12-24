@@ -149,7 +149,7 @@ fn lazy_uses<E: Target>(ctx: &Context<E>) -> Vec<LazyUseSite> {
     // objc::fold_objc_classrefs) would be a pointer dyld binds at
     // launch, and is refused alike. (ld-prime leaves a personality's
     // slot zero.)
-    for &id in ctx.stubs.symbols.iter().chain(&ctx.got.got_syms) {
+    for &id in ctx.stubs.symbols.iter().chain(&ctx.got.got_syms).chain(&ctx.auth_got.got_syms) {
         let sym = &ctx.symbols[id];
         if sym.is_lazy_import(ctx) {
             error!("use of '{sym}' in 'anon' cannot be lazy loaded.");

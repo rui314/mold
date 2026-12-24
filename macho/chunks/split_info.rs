@@ -294,6 +294,11 @@ impl<'a, E: Target> Places<'a, E> {
         self.chunk_addr(ChunkId::LazyHelpers, self.ctx.lazy_helpers.helper_addr(i as usize))
     }
 
+    pub(crate) fn function_got_slot(&self, id: SymbolId) -> Place {
+        let (chunk, addr) = self.ctx.symbols[id].function_got_slot(self.ctx);
+        self.chunk_addr(chunk, addr)
+    }
+
     pub(crate) fn got_index(&self, i: usize) -> Place {
         self.chunk_addr(ChunkId::Got, self.ctx.got.slot_addr(i))
     }
@@ -466,7 +471,7 @@ impl<'a, E: Target> Places<'a, E> {
         let kind = DYLD_CACHE_ADJ_V2_IMAGE_OFF_32;
         let personalities = word(12) as usize;
         for (i, &id) in ctx.unwind_info.personalities.iter().enumerate() {
-            push(out, from(personalities + 4 * i), kind, Some(self.got_slot(id)));
+            push(out, from(personalities + 4 * i), kind, Some(self.function_got_slot(id)));
         }
         let (index, count) = (word(20) as usize, word(24) as usize);
         for i in 0..count {
@@ -493,7 +498,7 @@ impl<'a, E: Target> Places<'a, E> {
         for cie in ctx.cies.iter().filter(|cie| cie.is_alive) {
             if let Some(id) = cie.personality {
                 let from = at((cie.output_offset + cie.personality_offset) as u64);
-                push(out, from, DYLD_CACHE_ADJ_V2_DELTA_32, Some(self.got_slot(id)));
+                push(out, from, DYLD_CACHE_ADJ_V2_DELTA_32, Some(self.function_got_slot(id)));
             }
         }
         for fde in &ctx.fdes {

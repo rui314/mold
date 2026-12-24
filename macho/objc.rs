@@ -98,7 +98,7 @@ use crate::input_files::{
 };
 use crate::input_sections::{Reloc, RelocTarget};
 use crate::macho::*;
-use crate::symbol::{NEEDS_GOT, NEEDS_STUB};
+use crate::symbol::{NEEDS_FUNCTION_GOT, NEEDS_GOT, NEEDS_STUB};
 
 /// A reference held by a rewritten method-list entry, resolved to an
 /// address when the list is written.
@@ -486,14 +486,14 @@ pub fn drop_dead_objc_stubs<E: Target>(ctx: &mut Context<E>) {
 }
 
 /// The synthesized objc stubs call _objc_msgSend through its GOT slot,
-/// which other GOT loads of it share. Small stubs branch to it instead,
+/// signed on arm64e. Small stubs branch to it instead,
 /// as a call in the code would: to its __stubs entry if it is imported.
 /// (passes::scan_relocations makes the slot or the stub.)
 pub fn scan_objc_stubs<E: Target>(ctx: &mut Context<E>) {
     if let Some(id) = ctx.objc_stubs.msgsend_sym {
         let sym = &ctx.symbols[id];
         if !ctx.args.objc_stubs_small {
-            sym.add_flags(NEEDS_GOT);
+            sym.add_flags(NEEDS_FUNCTION_GOT);
         } else if sym.binds_as_import(ctx) || sym.binds_weak_lookup(ctx) {
             sym.add_flags(NEEDS_STUB);
         }

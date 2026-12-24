@@ -162,7 +162,7 @@ pub(crate) fn split_info_entries<E: Target>(p: &Places<'_, E>, out: &mut Vec<Ent
     let stubs = &ctx.objc_stubs;
     if ctx.chunks.contains(&ChunkId::ObjcStubs) {
         let [sel, msgsend] = E::OBJC_STUB_REF_OFFS;
-        let msgsend_slot = p.got_slot(stubs.msgsend_sym.unwrap());
+        let msgsend_slot = p.function_got_slot(stubs.msgsend_sym.unwrap());
         for i in 0..stubs.symbols.len() {
             let at = entry_offset(ctx, i as u32);
             p.pcrel(out, p.chunk(ChunkId::ObjcStubs, at + sel), Some(p.selref(i)));

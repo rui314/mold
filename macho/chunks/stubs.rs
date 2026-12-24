@@ -59,13 +59,16 @@ pub fn add_symbol<E: Target>(ctx: &mut Context<E>, id: SymbolId) {
     if ctx.args.lazy_binding && !ctx.symbols[id].binds_weak_lookup(ctx) {
         crate::chunks::stub_helper::ensure_stub_binder(ctx);
     } else {
-        crate::chunks::got::add_got_symbol(ctx, id);
+        crate::chunks::got::add_function_got_symbol(ctx, id);
     }
 }
 
 pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     if ctx.args.text_exec {
         ctx.stubs.hdr.segname = b"__TEXT_EXEC";
+    }
+    if E::ARM64E {
+        ctx.stubs.hdr.sectname = b"__auth_stubs";
     }
     ctx.stubs.hdr.reserved2 = E::STUB_SIZE as u32;
     ctx.stubs.hdr.size = ctx.stubs.symbols.len() as u64 * E::STUB_SIZE;
@@ -87,7 +90,7 @@ pub(crate) fn split_info_entries<E: Target>(p: &Places<'_, E>, out: &mut Vec<Ent
             let lazy = ctx.stubs.lazy.binary_search(&(i as u32)).unwrap();
             p.chunk_addr(ChunkId::LazyPtrs, ctx.lazy_ptrs.slot_addr(lazy))
         } else {
-            p.got_slot(id)
+            p.function_got_slot(id)
         };
         let off = entry_offset::<E>(i as u32) + E::STUB_REF_OFF;
         p.pcrel(out, p.chunk(ChunkId::Stubs, off), Some(slot));

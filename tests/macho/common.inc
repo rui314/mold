@@ -99,6 +99,19 @@ if [ -z "$mold" ]; then
   mold=$PWD/$TESTDIR/ld64.mold
 fi
 
+# arm64e uses the arm64 instruction set, but its stubs and their
+# signed function pointers live in sections of their own.
+is_arm64() {
+  [ "$ARCH" = arm64 ] || [ "$ARCH" = arm64e ]
+}
+if [ "$ARCH" = arm64e ]; then
+  STUBS=__auth_stubs
+  FUNC_GOT=__auth_got
+else
+  STUBS=__stubs
+  FUNC_GOT=__got
+fi
+
 # Common functions
 # Unlike shell negation, a failed assertion here reaches the ERR trap
 # even when more commands follow it. Use this for expected failures.

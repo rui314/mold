@@ -923,6 +923,7 @@ fn indexed_imports<E: Target>(ctx: &Context<E>) -> Vec<bool> {
         .symbols
         .iter()
         .chain(&ctx.got.got_syms)
+        .chain(&ctx.auth_got.got_syms)
         .copied()
         .chain(ctx.objc_stubs.msgsend_sym)
         .chain(ctx.stub_helper.dyld_stub_binder)

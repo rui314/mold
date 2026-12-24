@@ -539,16 +539,21 @@ fn collect_fixups<E: Target>(ctx: &Context<E>) -> (Vec<Fixup>, Vec<(u32, u64)>) 
         })
         .collect();
 
-    for (i, &id) in ctx.got.got_syms.iter().enumerate() {
-        if ctx.symbols[id].is_absolute(ctx) && !ctx.symbols[id].binds_at_runtime(ctx) {
-            continue;
+    // dyld signs function pointers with the IA key and slot address.
+    for (got, auth) in [(&ctx.got, 0), (&ctx.auth_got, ARM64E_AUTH_FUNCTION)] {
+        for (i, &id) in got.got_syms.iter().enumerate() {
+            if ctx.symbols[id].is_absolute(ctx) && !ctx.symbols[id].binds_at_runtime(ctx) {
+                continue;
+            }
+            let slot = got.slot_addr(i);
+            let mut f = if ctx.symbols[id].binds_at_runtime(ctx) {
+                Fixup::bind(slot, id, 0)
+            } else {
+                Fixup::rebase(slot)
+            };
+            f.auth = auth;
+            fixups.push(f);
         }
-        let slot = ctx.got.slot_addr(i);
-        fixups.push(if ctx.symbols[id].binds_at_runtime(ctx) {
-            Fixup::bind(slot, id, 0)
-        } else {
-            Fixup::rebase(slot)
-        });
     }
     for i in 0..ctx.objc_stubs.symbols.len() + ctx.objc_stubs.extra_selrefs.len() {
         let slot = ctx.objc_stubs.selref_addr(ctx, i);

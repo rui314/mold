@@ -3,7 +3,7 @@ source "$(dirname "$0")"/common.inc
 
 # -dead_strip leaves no _objc_msgSend$<selector> stub, selector reference
 # or selector name of only dead code's.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   call() { echo "bl _objc_msgSend\$$1"; }
 else
   call() { echo "callq _objc_msgSend\$$1"; }

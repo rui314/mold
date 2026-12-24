@@ -754,6 +754,24 @@ const DLOPEN_HELPER: [u32; 40] = [
     0xd65f_03c0, // ret
 ];
 
+/// Jump through a GOT slot. An arm64e stub authenticates the target
+/// with the address of the slot, so it needs that address in x17.
+fn write_stub<const AUTH: bool>(buf: &mut [u8], slot: u64, pc: u64) {
+    if AUTH {
+        // adrp x17, slot@PAGE; add x17, x17, slot@PAGEOFF
+        // ldr x16, [x17]; braa x16, x17
+        write_ul32(buf, 0x9000_0011 | page_offset(slot, pc));
+        write_ul32(&mut buf[4..], 0x9100_0231 | ((slot as u32 & 0xfff) << 10));
+        write_ul32(&mut buf[8..], 0xf940_0230);
+        write_ul32(&mut buf[12..], 0xd71f_0a11);
+    } else {
+        // adrp x16, slot@PAGE; ldr x16, [x16, slot@PAGEOFF]; br x16
+        write_ul32(buf, 0x9000_0010 | page_offset(slot, pc));
+        write_ul32(&mut buf[4..], 0xf940_0210 | (bits(slot, 11, 3) as u32) << 10);
+        write_ul32(&mut buf[8..], 0xd61f_0200);
+    }
+}
+
 impl<const AUTH: bool> Target for Arm64<AUTH> {
     const NAME: &'static str = if AUTH { "arm64e" } else { "arm64" };
     const ARM64E: bool = AUTH;
@@ -761,7 +779,7 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
     const CPUSUBTYPE: u32 =
         if AUTH { CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_PTRAUTH_ABI } else { CPU_SUBTYPE_ARM64_ALL };
     const PAGE_SIZE: u64 = 16384;
-    const STUB_SIZE: u64 = 12;
+    const STUB_SIZE: u64 = if AUTH { 16 } else { 12 };
     const STUB_HELPER_HEADER_SIZE: u64 = 24;
     const STUB_HELPER_ENTRY_SIZE: u64 = 12;
     const UNWIND_MODE_DWARF: u32 = UNWIND_ARM64_MODE_DWARF;
@@ -884,10 +902,7 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
                 );
             }
 
-            // adrp x16, $ptr@PAGE; ldr x16, [x16, $ptr@PAGEOFF]; br x16
-            write_ul32(&mut ent[0..], 0x9000_0010 | page_offset(ptr_addr, ent_addr));
-            write_ul32(&mut ent[4..], 0xf940_0210 | (bits(ptr_addr, 11, 3) as u32) << 10);
-            write_ul32(&mut ent[8..], 0xd61f_0200);
+            write_stub::<AUTH>(ent, ptr_addr, ent_addr);
         }
     }
 
@@ -947,13 +962,12 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
             let sel_addr = ctx.objc_stubs.selref_addr(ctx, i);
 
             // adrp x1, sel@PAGE; ldr x1, [x1, sel@PAGEOFF]
-            // adrp x16, _objc_msgSend@GOTPAGE; ldr x16, [...]; br x16
             write_ul32(&mut ent[0..], 0x9000_0001 | page_offset(sel_addr, ent_addr));
             write_ul32(&mut ent[4..], 0xf940_0021 | (bits(sel_addr, 11, 3) as u32) << 10);
-            write_ul32(&mut ent[8..], 0x9000_0010 | page_offset(msgsend_got, ent_addr + 8));
-            write_ul32(&mut ent[12..], 0xf940_0210 | (bits(msgsend_got, 11, 3) as u32) << 10);
-            write_ul32(&mut ent[16..], 0xd61f_0200);
-            write_ul32(&mut ent[20..], 0xd420_0020);
+            write_stub::<AUTH>(&mut ent[8..], msgsend_got, ent_addr + 8);
+            if !AUTH {
+                write_ul32(&mut ent[20..], 0xd420_0020);
+            }
             write_ul32(&mut ent[24..], 0xd420_0020);
             write_ul32(&mut ent[28..], 0xd420_0020);
         }

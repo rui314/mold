@@ -38,8 +38,11 @@ idx = (int(sys.argv[2], 16) >> 28) & 3
 print(hex(0x100000000 + struct.unpack_from('<I', d, po + 4 * (idx - 1))[0]) if idx else 'none')
 EOF2
 }
-got_slot() { dyld_info -fixups $1 | awk -v s=$2 '$NF ~ "/" s "$" { print tolower($3) }'; }
-if [ $ARCH = arm64 ]; then dwarf=3; else dwarf=4; fi
+got_slot() {
+  dyld_info -fixups $1 | awk -v s=$2 -v got=$FUNC_GOT '
+    $2 == got && $5 ~ "/" s "$" { print tolower($3) }'
+}
+if is_arm64; then dwarf=3; else dwarf=4; fi
 
 mode() { echo $(( ($(unwind_lookup $1 $2) >> 24) & 0xf )); }
 [ $(mode $t/exe __Z7catcheri) = $dwarf ]
