@@ -15,5 +15,5 @@ otool -hv $t/exe > $t/hdr
 not grep -q BINDATLOAD $t/hdr
 otool -l $t/exe > $t/lc
 not grep -q '__la_symbol_ptr' $t/lc
-dyld_info -fixups $t/exe | grep '__got .* bind .*_printf'
+dyld_info -fixups $t/exe | grep "$FUNC_GOT .* $FUNC_BIND .*_printf"
 $RUN $t/exe | grep hi

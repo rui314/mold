@@ -54,9 +54,9 @@ cat <<EOF | $CC -o $t/d.o -c -xc -
 int main() { puts("hi"); }
 EOF
 $CC --ld-path=$mold -o $t/exe3 $t/c.o $t/d.o -Wl,-sectalign,__DATA,__mid,2 \
-  -Wl,-sectalign,__DATA,__big,0x8000 -Wl,-sectalign,__DATA_CONST,__got,1 2> $t/log3
+  -Wl,-sectalign,__DATA,__big,0x8000 -Wl,-sectalign,__DATA_CONST,$FUNC_GOT,1 2> $t/log3
 $RUN $t/exe3 | grep -q hi
 awk '/alignment/ { for (i = 1; i <= NF; i++) if ($i ~ /^__[A-Z_]+,__/) { print $i; break } }' \
   $t/log3 | tr '\n' ' ' > $t/order
-[ "$(cat $t/order)" = '__TEXT,__tbig __DATA_CONST,__got __DATA,__big __DATA,__big __DATA,__mid ' ]
-otool -l $t/exe3 | grep -A6 'sectname __got' | grep -q 'align 2\^0'
+[ "$(cat $t/order)" = "__TEXT,__tbig __DATA_CONST,$FUNC_GOT __DATA,__big __DATA,__big __DATA,__mid " ]
+otool -l $t/exe3 | grep -A6 "sectname $FUNC_GOT" | grep -q 'align 2\^0'

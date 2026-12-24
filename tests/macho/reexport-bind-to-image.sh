@@ -26,8 +26,8 @@ $CC --ld-path=$mold -shared -o $t/lib/libpbar.dylib $t/bar.o \
 
 $CC --ld-path=$mold -o $t/exe $t/main.o -L$t/lib -Wl,-reexport-lfoo \
   -Wl,-reexport-lbar -lbaz -Wl,-rpath,@loader_path/lib
-dyld_info -fixups $t/exe > $t/fixups1
-grep __got $t/fixups1 | grep -v libSystem > $t/got1
+fixup_targets $t/exe > $t/fixups1
+grep $FUNC_GOT $t/fixups1 | grep -v libSystem > $t/got1
 [ "$(awk '{print $NF}' $t/got1 | sort | tr '\n' ' ')" = "<this-image>/_bar <this-image>/_foo libbaz/_baz " ]
 otool -L $t/exe > $t/libs1
 grep -A1 'libfoo.dylib .*reexport)' $t/libs1 | grep -q 'libbar.dylib .*reexport)'

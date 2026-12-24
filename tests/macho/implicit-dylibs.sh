@@ -32,7 +32,7 @@ $RUN $t/exe
 otool -L $t/exe | tail -n +2 | awk '{print $1}' | sed 's|.*/||' > $t/loads
 [ "$(sort $t/loads | tr '\n' ' ')" = "AppKit CoreFoundation Foundation libSystem.B.dylib " ]
 [ "$(grep -e '^AppKit$' -e '^libSystem' $t/loads | tr '\n' ' ')" = "AppKit libSystem.B.dylib " ]
-dyld_info -fixups $t/exe | grep bind | awk '{print $NF}' | sort -u > $t/binds
+fixup_targets $t/exe | grep bind | awk '{print $NF}' | sort -u > $t/binds
 grep -q '^AppKit/_NSApp$' $t/binds
 grep -q '^AppKit/_NSAttachmentAttributeName$' $t/binds
 grep -q '^Foundation/_NSHomeDirectory$' $t/binds
@@ -41,7 +41,7 @@ grep -q '^CoreFoundation/_CFRelease$' $t/binds
 $CC --ld-path=$mold -o $t/exe2 $t/a.o -framework AppKit -Wl,-no_implicit_dylibs
 $RUN $t/exe2
 [ "$(otool -L $t/exe2 | tail -n +2 | awk '{print $1}' | sed 's|.*/||' | tr '\n' ' ')" = "AppKit libSystem.B.dylib " ]
-dyld_info -fixups $t/exe2 | grep bind | awk '{print $NF}' | sort -u > $t/binds2
+fixup_targets $t/exe2 | grep bind | awk '{print $NF}' | sort -u > $t/binds2
 grep -q '^AppKit/_NSHomeDirectory$' $t/binds2
 grep -q '^AppKit/_CFRelease$' $t/binds2
 
@@ -65,7 +65,7 @@ EOF2
 $CC --ld-path=$mold -o $t/exe4 $t/gl.o -framework OpenGL
 otool -L $t/exe4 > $t/loads4
 not grep -q libGL $t/loads4
-dyld_info -fixups $t/exe4 | grep -q 'OpenGL/_glClear$'
+fixup_targets $t/exe4 | grep -q 'OpenGL/_glClear$'
 
 mkdir -p $t/lib
 for name in Bar.framework/Versions/A/XBar Foo.framework/Libraries/Bar; do
@@ -91,5 +91,5 @@ exports:
 EOF2
   echo 'void bar(void); int main() { bar(); return 0; }' | $CC -o $t/b.o -c -xc -
   $CC --ld-path=$mold -o $t/exe5 $t/b.o -L$t/lib -lfoo
-  dyld_info -fixups $t/exe5 | grep -q 'libfoo/_bar$'
+  fixup_targets $t/exe5 | grep -q 'libfoo/_bar$'
 done

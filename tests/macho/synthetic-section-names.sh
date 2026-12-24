@@ -11,7 +11,7 @@ cat <<EOF | $CC -o $t/a.o -c -xc -
 #include <stdio.h>
 #include <stdlib.h>
 __attribute__((section("__DATA_CONST,__got"))) long gdata[2] = {0x1111, 0x2222};
-__attribute__((section("__TEXT,__stubs,regular,pure_instructions")))
+__attribute__((section("__TEXT,$STUBS,regular,pure_instructions")))
 int three(void) { return 3; }
 int main() {
   void *(*p)(size_t) = malloc;
@@ -23,14 +23,14 @@ $CC --ld-path=$mold -o $t/exe $t/a.o
 $RUN $t/exe | grep '^2222 3 1$'
 otool -l $t/exe > $t/load
 [ "$(grep -c 'sectname __got' $t/load)" = 2 ]
-[ "$(grep -c 'sectname __stubs' $t/load)" = 2 ]
+[ "$(grep -c "sectname $STUBS" $t/load)" = 2 ]
 grep -A10 'sectname __got' $t/load | grep -E 'flags 0x00000000$'
 grep -A10 'sectname __got' $t/load | grep -E 'flags 0x00000006$'
-grep -A10 'sectname __stubs' $t/load | grep -E 'flags 0x80000400$'
-grep -A10 'sectname __stubs' $t/load | grep -E 'flags 0x80000408$'
+grep -A10 "sectname $STUBS" $t/load | grep -E 'flags 0x80000400$'
+grep -A10 "sectname $STUBS" $t/load | grep -E 'flags 0x80000408$'
 otool -Iv $t/exe > $t/indirect
 grep -A3 -F '(__DATA_CONST,__got)' $t/indirect | grep -F _malloc
-grep -A2 -F '(__TEXT,__stubs)' $t/indirect | grep -F _printf
+grep -A2 -F "(__TEXT,$STUBS)" $t/indirect | grep -F _printf
 
 # Renamed into the GOT's name, an input section stays data.
 cat <<EOF | $CC -o $t/b.o -c -xc -
@@ -54,8 +54,10 @@ $CC --ld-path=$mold -o $t/exe3 $t/b.o -Wl,-sectcreate,__DATA_CONST,__got,$t/blob
 $RUN $t/exe3 | grep '^3333 1$'
 otool -Iv $t/exe3 > $t/indirect3
 grep -A3 -F '(__DATA_CONST,__got)' $t/indirect3 | grep -F _malloc
-off=$(otool -l $t/exe3 | awk '$1 == "sectname" { s = $2 } s == "__got" && $1 == "size" { z = $2 }
-  s == "__got" && $1 == "offset" && z == "0x0000000000000008" { print $2 }')
+# A one-slot GOT has the same size as the blob. Identify the latter
+# by its regular section type.
+off=$(otool -l $t/exe3 | awk '$1 == "sectname" { s = $2 } $1 == "offset" { off = $2 }
+  s == "__got" && $1 == "flags" && $2 == "0x00000000" { print off }')
 dd if=$t/exe3 bs=1 skip=$off count=8 2> /dev/null > $t/blob3
 cmp $t/blob $t/blob3
 

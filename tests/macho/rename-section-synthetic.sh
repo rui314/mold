@@ -29,16 +29,16 @@ sects() {
 }
 
 echo blob > $t/blob
-$CC --ld-path=$mold -o $t/exe $t/a.o -Wl,-rename_section,__TEXT,__stubs,__TEXT_EXEC,__stubs \
-  -Wl,-rename_section,__DATA_CONST,__got,__GOT,__got \
+$CC --ld-path=$mold -o $t/exe $t/a.o -Wl,-rename_section,__TEXT,$STUBS,__TEXT_EXEC,$STUBS \
+  -Wl,-rename_section,__DATA_CONST,$FUNC_GOT,__GOT,$FUNC_GOT \
   -Wl,-rename_section,__TEXT,__unwind_info,__FOO,__unwind_info \
   -Wl,-sectcreate,__SC,__sc,$t/blob -Wl,-rename_segment,__SC,__SC2
 sects $t/exe > $t/sects
-grep -qx '__TEXT_EXEC,__stubs' $t/sects
-grep -qx '__GOT,__got' $t/sects
+grep -qx "__TEXT_EXEC,$STUBS" $t/sects
+grep -qx "__GOT,$FUNC_GOT" $t/sects
 grep -qx '__TEXT,__unwind_info' $t/sects
 grep -qx '__SC2,__sc' $t/sects
-not grep -q '__TEXT,__stubs\|__FOO' $t/sects
+not grep -q "__TEXT,$STUBS\|__FOO" $t/sects
 # (__TEXT_EXEC is executable, as in ld64.)
 $RUN $t/exe | grep -q hello
 

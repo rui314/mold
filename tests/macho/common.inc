@@ -112,14 +112,22 @@ is_arm64() {
 if [ "$ARCH" = arm64e ]; then
   STUBS=__auth_stubs
   FUNC_GOT=__auth_got
+  FUNC_BIND=auth-bind
   SIGN_LR=pacibsp
   FRAME_RET=retab
 else
   STUBS=__stubs
   FUNC_GOT=__got
+  FUNC_BIND=bind
   SIGN_LR=
   FRAME_RET=ret
 fi
+
+# Keep the target and any addend or weak-import marker at the end
+# of the line when checking which library a pointer binds to.
+fixup_targets() {
+  dyld_info -fixups "$1" | sed 's/ (div=0x.*)$//'
+}
 
 # Common functions
 # Unlike shell negation, a failed assertion here reaches the ERR trap

@@ -41,7 +41,12 @@ sects() {
 
 $CC --ld-path=$mold -o $t/exe15 $t/a.o $t/b.o -framework Foundation -mmacosx-version-min=15.0
 sects $t/exe15 > $t/sects15
-grep -q '^__DATA_CONST,__auth_got 0x0*0 0x00000006$' $t/sects15
+# On arm64e, printf and objc_msgSend occupy two real slots.
+if [ "$ARCH" = arm64e ]; then
+  grep -q '^__DATA_CONST,__auth_got 0x0*10 0x00000006$' $t/sects15
+else
+  grep -q '^__DATA_CONST,__auth_got 0x0*0 0x00000006$' $t/sects15
+fi
 grep -q '^__DATA_CONST,__weak_got 0x0*0 0x00000006$' $t/sects15
 grep -q '^__DATA_CONST,__objc_classrefs 0x0*0 ' $t/sects15
 not grep -q '^__DATA,__objc_classrefs' $t/sects15

@@ -24,7 +24,7 @@ dyld_info -exports $t/lib.dylib > $t/exports
 not grep -q twice $t/exports
 grep -q thrice $t/exports
 # twice is called directly, thrice through a weak-lookup bind.
-otool -Iv $t/lib.dylib | awk '/__stubs/{f=1;next} /Indirect/{f=0} f&&NF>=3{print $NF}' > $t/stubs
+otool -Iv $t/lib.dylib | awk -v s=$STUBS 'index($0,s){f=1;next} /Indirect/{f=0} f&&NF>=3{print $NF}' > $t/stubs
 not grep -q twice $t/stubs
 grep -q thrice $t/stubs
 otool -hv $t/lib.dylib > $t/hdr

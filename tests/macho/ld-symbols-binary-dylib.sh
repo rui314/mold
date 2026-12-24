@@ -42,7 +42,7 @@ EOF
 
 for lib in libfoo libouter; do
   $CC --ld-path=$mold -o $t/exe $t/a.o $t/$lib.dylib -Wl,-platform_version,macos,13.0,13.0
-  dyld_info -fixups $t/exe > $t/fixups
+  fixup_targets $t/exe > $t/fixups
   grep -q "$lib/_added$" $t/fixups
   grep -q "$lib/_bar$" $t/fixups
   grep -q "libbaz/_baz$" $t/fixups

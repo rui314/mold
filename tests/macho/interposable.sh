@@ -29,9 +29,9 @@ __attribute__((used, section("__DATA,__interpose"))) static struct {
 EOF
 
 $CC --ld-path=$mold -o $t/liba.dylib -shared $t/a.o -Wl,-interposable
-dyld_info -fixups $t/liba.dylib > $t/fixups
-grep -Eq '__data .* bind +<this-image>/_foo$' $t/fixups
-grep -Eq '__got .* bind +<this-image>/_bar$' $t/fixups
+fixup_targets $t/liba.dylib > $t/fixups
+grep -Eq "__data .* $FUNC_BIND +<this-image>/_foo$" $t/fixups
+grep -Eq "$FUNC_GOT .* $FUNC_BIND +<this-image>/_bar$" $t/fixups
 not grep -q _hid $t/fixups
 otool -tV $t/liba.dylib > $t/text
 grep -q 'symbol stub for: _foo' $t/text
@@ -52,7 +52,7 @@ fi
 echo _foo > $t/list
 $CC --ld-path=$mold -o $t/liba.dylib -shared $t/a.o -Wl,-interposable \
   -Wl,-interposable_list,$t/list
-dyld_info -fixups $t/liba.dylib > $t/fixups
+fixup_targets $t/liba.dylib > $t/fixups
 grep -Eq 'bind +<this-image>/_foo$' $t/fixups
 not grep -q _bar $t/fixups
 if native_arch; then

@@ -27,7 +27,7 @@ $RUN $t/exe
 
 $CC --ld-path=$mold -o $t/exe2 $t/b.o $t/opt.o -framework Foundation
 otool -L $t/exe2 | grep -q CoreFoundation.framework
-dyld_info -fixups $t/exe2 | grep -q 'CoreFoundation/_CFRelease$'
+fixup_targets $t/exe2 | grep -q 'CoreFoundation/_CFRelease$'
 
 $CC --ld-path=$mold -o $t/exe3 $t/a.o -framework Foundation -framework CoreFoundation
 otool -L $t/exe3 | grep -q CoreFoundation.framework

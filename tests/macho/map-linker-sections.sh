@@ -47,11 +47,11 @@ whole() {
   local sect=$(grep $'\t'"$1"$'\t'"$2"'$' $t/map | cut -f1,2)
   [ -n "$sect" ] && grep -qx "$sect"$'\t\\[  0\\] '"$1,$2" $t/map
 }
-whole __TEXT __stubs
+whole __TEXT $STUBS
 whole __TEXT __unwind_info
 whole __TEXT __eh_frame
 whole __TEXT __blob
-whole __DATA_CONST __got
+whole __DATA_CONST $FUNC_GOT
 
 # On arm64, the Objective-C stubs and the method lists in the relative
 # form, and the stubs' selector references after the inputs'.
@@ -75,5 +75,11 @@ int main() { puts("hi"); }
 EOF
 $CC --ld-path=$mold -o $t/exe2 $t/d.o -mmacosx-version-min=11.0 -Wl,-map,$t/map
 $RUN $t/exe2 | grep -q hi
-whole __TEXT __stub_helper
-whole __DATA __la_symbol_ptr
+if [ "$ARCH" = arm64e ]; then
+  whole __TEXT __auth_stubs
+  whole __DATA_CONST __auth_got
+  not grep -q '__stub_helper\|__la_symbol_ptr' $t/map
+else
+  whole __TEXT __stub_helper
+  whole __DATA __la_symbol_ptr
+fi

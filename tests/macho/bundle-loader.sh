@@ -45,7 +45,11 @@ $RUN $t/host $t/plugin.bundle | grep '^461$'
 # every test's setUp).
 $CC --ld-path=$mold -bundle -o $t/plugin2.bundle $t/plugin.o -Wl,-bundle_loader,$t/host -Wl,-undefined,dynamic_lookup
 dyld_info -fixups $t/plugin2.bundle > $t/fixups2
-grep -q 'lazy-bind *<main-executable>/_host_func' $t/fixups2
+if [ "$ARCH" = arm64e ]; then
+  grep -q 'auth-bind *<main-executable>/_host_func' $t/fixups2
+else
+  grep -q 'lazy-bind *<main-executable>/_host_func' $t/fixups2
+fi
 grep -q 'bind *<main-executable>/_host_value' $t/fixups2
 not grep -q 'this-image' $t/fixups2
 $RUN $t/host $t/plugin2.bundle | grep '^461$'

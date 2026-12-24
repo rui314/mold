@@ -36,7 +36,7 @@ EOF
 $CXX --ld-path=$mold -o $t/exe $t/f.o $t/a.o $t/b.o $t/c.o
 $RUN $t/exe | grep -Eq '^-?[0-9]+$'
 sections $t/exe > $t/order
-grep -Eq '__text .*__stubs .*__cstring .*__gcc_except_tab' $t/order
+grep -Eq "__text .*$STUBS .*__cstring .*__gcc_except_tab" $t/order
 grep -Eq '__data (__bss|__common|__zz) (__bss|__common|__zz) (__bss|__common|__zz) ' $t/order
 
 # A common symbol without an alignment of its own is aligned to its

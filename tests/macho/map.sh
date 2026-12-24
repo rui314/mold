@@ -61,8 +61,8 @@ grep -qxF "$(row _data1 $t/b.o __data 2)" $t/syms
 # The C string is anon, a.o's; the stubs and the unwind info are the
 # linker's.
 grep -qx $'0x[0-9A-F]*\t0x0000000D\t\\[  1\\] anon' $t/syms
-stubs=$(grep $'\t__TEXT\t__stubs$' $t/map | cut -f1,2)
-grep -qx "$stubs"$'\t\\[  0\\] __TEXT,__stubs' $t/syms
+stubs=$(grep $'\t__TEXT\t'"$STUBS$" $t/map | cut -f1,2)
+grep -qx "$stubs"$'\t\\[  0\\] __TEXT,'"$STUBS" $t/syms
 grep -qx $'0x[0-9A-F]*\t0x[0-9A-F]*\t\\[  0\\] __TEXT,__unwind_info' $t/syms
 not grep -q ltmp $t/map
 

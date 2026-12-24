@@ -59,10 +59,10 @@ _mine: .quad 3
 _coal: .quad 4
 EOF2
 
-# Classic dyld info (macOS 11) keeps __mod_init_func as a section.
+# -no_fixup_chains keeps __mod_init_func as a section, even on arm64e.
 # (Category merging is off so the category list stays to be placed.)
 $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o $t/c.o -framework Foundation \
-  -mmacosx-version-min=11.0 -Wl,-no_objc_category_merging
+  -mmacosx-version-min=11.0 -Wl,-no_fixup_chains,-no_objc_category_merging
 otool -l $t/exe | awk '/^ *sectname/{s=$2} /^ *segname/{g=$2} /^ *flags/{if (s != "") print g","s, $2; s=""}' > $t/sects
 
 for s in __const __cfstring __objc_classlist __objc_catlist __objc_protolist \
@@ -95,16 +95,16 @@ grep -q '^__DATA_CONST,__mod_init_func 0x00000009$' $t/sects
 
 # Order.
 awk -F'[ ,]' '{print $1","$2}' $t/sects > $t/order
-python3 - $t/order <<'EOF2'
+python3 - $t/order $STUBS $FUNC_GOT <<'EOF2'
 import sys
 o = [l.strip() for l in open(sys.argv[1])]
 def before(a, b): assert o.index(a) < o.index(b), (a, b, o)
 # Code first, then data, in __TEXT; segments in their standard order;
 # zero fill last.
 before("__TEXT,__text", "__TEXT,__cstring")
-before("__TEXT,__stubs", "__TEXT,__cstring")
+before("__TEXT," + sys.argv[2], "__TEXT,__cstring")
 before("__TEXT,__unwind_info", "__DATA_CONST,__const")
-before("__DATA_CONST,__got", "__DATA,__data")
+before("__DATA_CONST," + sys.argv[3], "__DATA,__data")
 assert o[-1] == "__DATA,__common", o
 EOF2
 $RUN $t/exe

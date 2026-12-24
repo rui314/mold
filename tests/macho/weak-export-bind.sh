@@ -23,10 +23,15 @@ otool -hv $t/lib.dylib | grep 'BINDS_TO_WEAK'
 # and listed in weak_bind; no lazy binding for these calls.
 $CXX --ld-path=$mold -dynamiclib -o $t/libc.dylib $t/a.o -Wl,-undefined,dynamic_lookup
 dyld_info -fixups $t/libc.dylib > $t/cfixups
-grep -q 'bind *libc++/__Znam' $t/cfixups
-otool -l $t/libc.dylib | grep -A11 'LC_DYLD_INFO' > $t/info
-grep 'weak_bind_size' $t/info | grep -v ' 0$'
-grep 'lazy_bind_size' $t/info | grep ' 0$'
+if [ "$ARCH" = arm64e ]; then
+  grep -q 'auth-bind *<weak-def-coalesce>/__Znam' $t/cfixups
+  grep -q 'auth-bind *<weak-def-coalesce>/__ZdaPv' $t/cfixups
+else
+  grep -q 'bind *libc++/__Znam' $t/cfixups
+  otool -l $t/libc.dylib | grep -A11 'LC_DYLD_INFO' > $t/info
+  grep 'weak_bind_size' $t/info | grep -v ' 0$'
+  grep 'lazy_bind_size' $t/info | grep ' 0$'
+fi
 
 # And an override in the executable wins for both dylibs.
 cat <<EOF2 | $CXX -O2 -o $t/main.o -c -xc++ -

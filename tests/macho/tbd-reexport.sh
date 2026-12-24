@@ -59,8 +59,8 @@ otool -L $t/exe | grep '/usr/frameworks/SomeFramework.framework/SomeFramework'
 # weak import - after the libraries named on the command line.
 otool -L $t/exe > $t/deps
 grep -q '/usr/lib/libbar.dylib.*weak' $t/deps
-dyld_info -fixups $t/exe | grep -q 'libbar/_bar \[weak-import\]'
-dyld_info -fixups $t/exe | grep -q 'SomeFramework/_foo'
+fixup_targets $t/exe | grep -q 'libbar/_bar \[weak-import\]'
+fixup_targets $t/exe | grep -q 'SomeFramework/_foo'
 nm -m $t/exe | grep -q 'weak external _bar (from libbar)'
 
 # A strong reference loads it strongly.
@@ -72,7 +72,7 @@ EOF
 $CC --ld-path=$mold -o $t/exe2 $t/b.o -F$t/libs -Wl,-framework,SomeFramework
 otool -L $t/exe2 > $t/deps2
 grep '/usr/lib/libbar.dylib' $t/deps2 | not grep -q weak
-dyld_info -fixups $t/exe2 | grep -q 'libbar/_bar$'
+fixup_targets $t/exe2 | grep -q 'libbar/_bar$'
 
 # A public library with a stub of its own loads from that stub, not
 # from the copy inlined in the umbrella's.
@@ -97,7 +97,7 @@ EOF
 $CC --ld-path=$mold -o $t/exe4 $t/c.o -F$t/libs -Wl,-framework,SomeFramework \
   -Wl,-syslibroot,$t/root
 otool -L $t/exe4 | grep -q '/usr/lib/libbar.dylib (.*current version 5.0.0)'
-dyld_info -fixups $t/exe4 | grep -q 'libbar/_baz$'
+fixup_targets $t/exe4 | grep -q 'libbar/_baz$'
 
 # A re-exported library in a private location binds through the
 # umbrella and gets no load command.
@@ -107,7 +107,7 @@ sed 's|/usr/lib/libbar.dylib|/usr/lib/foo/libbar.dylib|; s|SomeFramework|Priv|g'
 $CC --ld-path=$mold -o $t/exe3 $t/b.o -F$t/priv -Wl,-framework,Priv
 otool -L $t/exe3 > $t/deps3
 not grep -q libbar $t/deps3
-dyld_info -fixups $t/exe3 | grep -q 'Priv/_bar'
+fixup_targets $t/exe3 | grep -q 'Priv/_bar'
 
 # An inlined library's load command carries its own document's
 # compatibility version.

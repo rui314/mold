@@ -42,11 +42,11 @@ $RUN $t/exe | grep -q '^4460$'
 $CC --ld-path=$mold -o $t/libfoo.dylib -shared $t/a.o $t/b.o \
   -Wl,-flat_namespace -mmacosx-version-min=13.0
 $RUN $t/exe | grep -q '^4460$'
-dyld_info -fixups $t/libfoo.dylib > $t/fixups
+fixup_targets $t/libfoo.dylib > $t/fixups
 grep -Eq '__data .* bind +<flat-namespace>/_gvar$' $t/fixups
-grep -Eq '__data .* bind +<flat-namespace>/_gfunc$' $t/fixups
+grep -Eq "__data .* $FUNC_BIND +<flat-namespace>/_gfunc$" $t/fixups
 grep -Eq '__got .* bind +<flat-namespace>/_gvar$' $t/fixups
-grep -Eq '__got .* bind +<flat-namespace>/_gfunc$' $t/fixups
+grep -Eq "$FUNC_GOT .* $FUNC_BIND +<flat-namespace>/_gfunc$" $t/fixups
 [ "$(grep -c '__data .* rebase ' $t/fixups)" = 2 ]
 
 # A two-level namespace dylib keeps them to itself.

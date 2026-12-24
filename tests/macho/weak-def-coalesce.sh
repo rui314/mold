@@ -43,14 +43,18 @@ EOF2
 $CXX --ld-path=$mold -dynamiclib -o $t/libw.dylib $t/w.o
 dyld_info -fixups $t/libw.dylib > $t/wfixups
 [ "$(grep -c 'bind *<weak-def-coalesce>/__Z2wkIiEiT_' $t/wfixups)" = 2 ]
-otool -Iv $t/libw.dylib | awk '/__stubs/{f=1;next} /Indirect/{f=0} f&&NF>=3{print $NF}' | grep '^__Z2wkIiEiT_$'
+otool -Iv $t/libw.dylib | awk -v s=$STUBS 'index($0,s){f=1;next} /Indirect/{f=0} f&&NF>=3{print $NF}' | grep '^__Z2wkIiEiT_$'
 
 # Classic dyld info (-undefined dynamic_lookup selects it): the slots
 # are rebased to this image's copy and listed in the weak_bind stream.
 for lib in a b; do
 $CXX --ld-path=$mold -dynamiclib -o $t/lib${lib}c.dylib $t/$lib.o -install_name @rpath/lib${lib}c.dylib -Wl,-undefined,dynamic_lookup
 done
-otool -l $t/libac.dylib | grep 'LC_DYLD_INFO'
-otool -l $t/libac.dylib | grep -A11 'LC_DYLD_INFO' | grep 'weak_bind_size' | grep -v ' 0$'
+if [ "$ARCH" = arm64e ]; then
+  # Dynamic lookup still uses chained fixups on arm64e.
+  dyld_info -fixups $t/libac.dylib | grep -q 'bind *<weak-def-coalesce>/__ZZ7next_idvE7counter'
+else
+  otool -l $t/libac.dylib | grep -A11 'LC_DYLD_INFO' | grep 'weak_bind_size' | grep -v ' 0$'
+fi
 $CC --ld-path=$mold -o $t/exec $t/main.o $t/libac.dylib $t/libbc.dylib -Wl,-rpath,$PWD/$t
 $RUN $t/exec | grep '^1 2 3$'

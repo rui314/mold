@@ -44,7 +44,7 @@ otool -L $t/exe | tail -n +2 | awk '{print $1}' > $t/libs
 [ "$(sort $t/libs | tr '\n' ' ')" = "/aaa/libold4.dylib /bbb/libauto.dylib /bbb/libold3.dylib \
 /ccc/libold2.dylib /ddd/libold.dylib /mmm/libfoo.dylib /usr/lib/libSystem.B.dylib " ]
 [ "$(grep -e libfoo -e libSystem $t/libs | tr '\n' ' ')" = "/mmm/libfoo.dylib /usr/lib/libSystem.B.dylib " ]
-dyld_info -fixups $t/exe | grep bind | awk '{print $NF}' | sort -u > $t/binds
+fixup_targets $t/exe | grep bind | awk '{print $NF}' | sort -u > $t/binds
 grep -qx 'libfoo/_baz' $t/binds
 grep -qx 'libold/_bar' $t/binds
 grep -qx 'libold2/_foo' $t/binds

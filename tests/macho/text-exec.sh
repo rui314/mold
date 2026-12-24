@@ -15,5 +15,5 @@ otool -l $t/exe | awk '$1 == "segname" { seg = $2 } $1 == "sectname" { sect = $2
 grep -q '^__TEXT 0x00000001$' $t/segs
 grep -q '^__TEXT_EXEC 0x00000005$' $t/segs
 grep -q '^__text __TEXT_EXEC$' $t/segs
-grep -q '^__stubs __TEXT_EXEC$' $t/segs
+grep -q "^$STUBS __TEXT_EXEC$" $t/segs
 grep -q '^__cstring __TEXT$' $t/segs
