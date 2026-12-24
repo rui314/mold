@@ -58,7 +58,13 @@ lipo $t/c.o -create -output $t/fatc.o
 rm -f $t/libd.a
 ar rcs $t/libd.a $t/d.o
 lipo $t/libd.a -create -output $t/libfatd.a
-$CC --ld-path=$mold -o $t/exe2 $t/b.o $t/a.o $t/fatc.o $t/libfatd.a -Wl,-u,_d1 \
-  -Wl,-no_fixup_chains 2> $t/log2
+link() { $CC --ld-path=$mold -o $t/exe2 $t/b.o $t/a.o -Wl,-no_fixup_chains "$@"; }
+if [ $ARCH = arm64e ]; then
+  # Chained fixups are mandatory, so the link stops at the first pointer.
+  not link $t/fatc.o 2> $t/log2
+  not link $t/libfatd.a -Wl,-u,_d1 2>> $t/log2
+else
+  link $t/fatc.o $t/libfatd.a -Wl,-u,_d1 2> $t/log2
+fi
 grep -q "pointer not aligned.*'_c1' ($t/fatc.o(for architecture $ARCH))" $t/log2
 grep -q "pointer not aligned.*'_d1' ($t/libfatd.a(for architecture $ARCH)(d.o))" $t/log2

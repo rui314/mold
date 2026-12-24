@@ -5,8 +5,7 @@ source "$(dirname "$0")"/common.inc
 # whatever its name: a final image keeps its type, naming each slot's
 # symbol in the indirect symbol table (or INDIRECT_SYMBOL_LOCAL for a
 # pointer it fills in itself), moves it from __DATA to __DATA_CONST
-# as it does the GOT, and aligns each slot to a pointer. A kext's are
-# plain data.
+# as it does the GOT, and aligns each slot to a pointer.
 if is_arm64; then
   cat <<EOF > $t/a.s
 .data
@@ -103,7 +102,7 @@ grep -q 'segname __DATA$' $t/foo2
 grep -q 'flags 0x00000006' $t/foo2
 otool -Iv $t/exe2 | grep -q '(__DATA,__foo) 2 entries'
 
-# A kext's are plain data.
+# A kext keeps the pointer type only with chained fixups (arm64e).
 cat <<EOF > $t/c.s
 .section __DATA,__foo,non_lazy_symbol_pointers
 .p2align 3
@@ -115,7 +114,13 @@ _bar: .long 42
 EOF
 $CC -o $t/c.o -c $t/c.s
 $mold -arch $ARCH -kext -o $t/kext $t/c.o
-otool -l $t/kext | grep -A10 'sectname __foo$' | grep -q 'flags 0x00000000'
+otool -l $t/kext | grep -A10 'sectname __foo$' > $t/kfoo
+if [ $ARCH = arm64e ]; then
+  grep -q 'flags 0x00000006' $t/kfoo
+  otool -Iv $t/kext | grep -q '(__DATA_CONST,__foo) 1 entries'
+else
+  grep -q 'flags 0x00000000' $t/kfoo
+fi
 
 # A -r output keeps the type and the relocations, and so is pointers
 # to a later link (ld-prime names the slots in the indirect symbol

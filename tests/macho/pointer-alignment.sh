@@ -68,11 +68,17 @@ if is_arm64; then
   grep -q 'pointer not aligned' $t/log1
 fi
 
-$CC --ld-path=$mold -o $t/exe2 $t/a.o $t/b.o -Wl,-no_fixup_chains 2> $t/log2
-not grep -q 'disabling chained fixups' $t/log2
-grep -q "warning: pointer not aligned.*'_r1' " $t/log2
-grep -q "warning: pointer not aligned.*'_r2' " $t/log2
-$RUN $t/exe2
+# arm64e cannot fall back to classic dyld info, even when requested.
+if [ $ARCH = arm64e ]; then
+  not $CC --ld-path=$mold -o $t/exe2 $t/a.o $t/b.o -Wl,-no_fixup_chains 2> $t/log2
+  grep -q "pointer not aligned.*'_r1'" $t/log2
+else
+  $CC --ld-path=$mold -o $t/exe2 $t/a.o $t/b.o -Wl,-no_fixup_chains 2> $t/log2
+  not grep -q 'disabling chained fixups' $t/log2
+  grep -q "warning: pointer not aligned.*'_r1' " $t/log2
+  grep -q "warning: pointer not aligned.*'_r2' " $t/log2
+  $RUN $t/exe2
+fi
 
 $mold -r -arch $ARCH -o $t/r.o $t/a.o 2> $t/log3
 not grep -q aligned $t/log3
@@ -90,7 +96,10 @@ _r2: .quad _bar
 EOF
 echo 'int bar = 3; extern char r1[]; int main() { return !r1[0]; }' |
   $CC -o $t/e.o -c -xc - -mmacosx-version-min=11.0
-if ! on_simulator; then
+if [ $ARCH = arm64e ]; then
+  not $CC --ld-path=$mold -o $t/exe4 $t/c.o $t/e.o -mmacosx-version-min=11.0 2> $t/log4
+  grep -q "pointer not aligned.*'_r1'" $t/log4
+elif ! on_simulator; then
   $CC --ld-path=$mold -o $t/exe4 $t/c.o $t/e.o -mmacosx-version-min=11.0 2> $t/log4
   not grep -q aligned $t/log4
 fi
@@ -130,15 +139,25 @@ grep -q "section __DATA/__cfstring is not pointer aligned in $t/lib.a(f.o)$" $t/
 # the first unaligned pointer, or silences them (x86-64 still gives
 # chained fixups up, saying so). An arm64 image with chained fixups
 # fails all the same, with a warning if the option says warning.
-$CC --ld-path=$mold -o $t/exe8 $t/a.o $t/b.o -Wl,-no_fixup_chains \
-  -Wl,-unaligned_pointers,suppress 2> $t/log8
-not grep -q aligned $t/log8
+if [ $ARCH = arm64e ]; then
+  not $CC --ld-path=$mold -o $t/exe8 $t/a.o $t/b.o -Wl,-no_fixup_chains \
+    -Wl,-unaligned_pointers,suppress 2> $t/log8
+  grep -q "pointer not aligned.*'_r1'" $t/log8
+else
+  $CC --ld-path=$mold -o $t/exe8 $t/a.o $t/b.o -Wl,-no_fixup_chains \
+    -Wl,-unaligned_pointers,suppress 2> $t/log8
+  not grep -q aligned $t/log8
+fi
 not $CC --ld-path=$mold -o $t/exe9 $t/a.o $t/b.o -Wl,-no_fixup_chains \
   -Wl,-unaligned_pointers,error 2> $t/log9
 grep -q "pointer not aligned.*'_r1' " $t/log9
 not grep -q 'warning: pointer not aligned' $t/log9
 [ "$(grep -c 'pointer not aligned' $t/log9)" = 1 ]
-if ! on_simulator; then
+if [ $ARCH = arm64e ]; then
+  not $CC --ld-path=$mold -o $t/exe10 $t/c.o $t/e.o -mmacosx-version-min=11.0 \
+    -Wl,-unaligned_pointers,warn 2> $t/log10
+  grep -q "pointer not aligned.*'_r1'" $t/log10
+elif ! on_simulator; then
   $CC --ld-path=$mold -o $t/exe10 $t/c.o $t/e.o -mmacosx-version-min=11.0 \
     -Wl,-unaligned_pointers,warn 2> $t/log10
   grep -q "pointer not aligned.*'_r1' " $t/log10

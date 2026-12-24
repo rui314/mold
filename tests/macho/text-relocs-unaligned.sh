@@ -39,10 +39,15 @@ else
 fi
 
 not $CC --ld-path=$mold -o $t/exe2 $t/a.o -Wl,-no_fixup_chains 2> $t/log2
-grep -E '^  text-relocation' $t/log2 | sort | diff $t/expected -
-grep -q 'Found illegal text-relocations' $t/log2
+if [ $ARCH = arm64e ]; then
+  grep -q "pointer not aligned.*'_dp'+0x4 ($dir/a.o)" $t/log2
+else
+  grep -E '^  text-relocation' $t/log2 | sort | diff $t/expected -
+  grep -q 'Found illegal text-relocations' $t/log2
+fi
 
-# Without text relocations, the warnings come.
+# With just data pointers, classic dyld info permits the link with
+# warnings. arm64e still requires chained fixups.
 cat <<EOF | $CC -o $t/b.o -c -xassembler -
 .text
 .globl _main
@@ -59,6 +64,11 @@ _dp:
   .long 0
   .quad _main
 EOF
-$CC --ld-path=$mold -o $t/exe3 $t/b.o -Wl,-no_fixup_chains 2> $t/log3
-grep -q "warning: pointer not aligned.*'_dp'+0x4 ($dir/b.o)" $t/log3
-grep -q "warning: pointer not aligned.*'_dp'+0x1C ($dir/b.o)" $t/log3
+if [ $ARCH = arm64e ]; then
+  not $CC --ld-path=$mold -o $t/exe3 $t/b.o -Wl,-no_fixup_chains 2> $t/log3
+  grep -q "pointer not aligned.*'_dp'" $t/log3
+else
+  $CC --ld-path=$mold -o $t/exe3 $t/b.o -Wl,-no_fixup_chains 2> $t/log3
+  grep -q "warning: pointer not aligned.*'_dp'+0x4 ($dir/b.o)" $t/log3
+  grep -q "warning: pointer not aligned.*'_dp'+0x1C ($dir/b.o)" $t/log3
+fi

@@ -58,10 +58,10 @@ entry __const $(a _dd) __data $(a _y) 4
 not entry __data $(a _ep) - - 2
 entry __text - __data $(a _x) $page
 entry __text - __data $(a _x) $pageoff
-entry __text - __stubs - $branch
+entry __text - $STUBS - $branch
 not entry __text - __text - $branch
-entry __stubs - __got - $page
-entry __stubs - __got - $pageoff
+entry $STUBS - $FUNC_GOT - $page
+entry $STUBS - $FUNC_GOT - $pageoff
 entry __unwind_info - __text - 12
 if grep -q 'sectname __init_offsets' $t/lc; then
   entry __init_offsets - __text $(a _ctor) 12

@@ -55,13 +55,15 @@ otool -l $t/d.dylib > $t/lc_d
 grep -q 'cmd LC_SEGMENT_SPLIT_INFO$' $t/lc_d
 
 # With lazy binding the lazy pointers join __DATA_CONST too, and the
-# indirect symbol table names their slots. (A simulator's objects are
-# built for its version, which binds no stub lazily.)
+# indirect symbol table names their slots. On arm64e even macOS 11
+# binds calls eagerly through the authenticated GOT.
 if ! on_simulator; then
   link e.dylib -Wl,-add_split_seg_info -mmacosx-version-min=11.0
-  sects e.dylib | grep -q '__DATA_CONST,__la_symbol_ptr '
+  pointers=__DATA_CONST,__la_symbol_ptr
+  [ $ARCH = arm64e ] && pointers=__AUTH_CONST,__auth_got
+  sects e.dylib | grep -q "$pointers "
   otool -Iv $t/e.dylib > $t/isyms_e
-  grep -A4 '(__DATA_CONST,__la_symbol_ptr)' $t/isyms_e | grep _puts
+  grep -A4 "($pointers)" $t/isyms_e | grep _puts
 fi
 
 # The cache builder binds every symbol, so none may be looked up

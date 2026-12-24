@@ -157,7 +157,7 @@ EOF
   grep -q 'Found illegal text-relocations' $t/log14
   $CC --ld-path=$mold -o $t/exe15 $t/main.o $t/b.o $t/libext.dylib -Wl,-no_pie 2> /dev/null
 else
-  not $mold -arch arm64 -kext -o $t/kext1 $t/b.o -read_only_relocs suppress 2> $t/log13
+  not $mold -arch $ARCH -kext -o $t/kext1 $t/b.o -read_only_relocs suppress 2> $t/log13
   grep -q -- '-read_only_relocs relocs cannot be used in this configuration' $t/log13
   grep -q 'Found illegal text-relocations' $t/log13
 fi
