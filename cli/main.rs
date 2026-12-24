@@ -103,6 +103,39 @@ fn main() {
         std::process::exit(0);
     }
 
+    // A MinGW toolchain invokes the linker as, e.g.,
+    // x86_64-w64-mingw32-ld, and both GCC (-fuse-ld=mold, which looks
+    // for ld.mold) and Clang pass the PE emulation as -m i386pep. Use
+    // the GNU-style frontend for either signal.
+    {
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(b".exe").unwrap_or(&lower);
+        let mingw_name = stem.windows(5).any(|w| w == b"mingw");
+        let pe_emulation = args.windows(2).any(|w| {
+            w[0].as_encoded_bytes() == b"-m"
+                && matches!(w[1].as_encoded_bytes(), b"i386pep" | b"i386pe")
+        }) || args.iter().any(|arg| {
+            matches!(
+                arg.as_encoded_bytes(),
+                b"-mi386pep"
+                    | b"-mi386pe"
+                    | b"--m=i386pep"
+                    | b"-m=i386pep"
+                    | b"--m=i386pe"
+                    | b"-m=i386pe"
+            )
+        });
+        if mingw_name || pe_emulation {
+            #[cfg(feature = "coff-x86_64")]
+            return mold_coff_x86_64::link_mingw(args);
+            #[cfg(not(feature = "coff-x86_64"))]
+            {
+                eprintln!("mold: rebuild mold with the coff-x86_64 feature to link PE/COFF files");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // MSBuild invokes link.exe and lib.exe separately. Accept the names
     // mold-link and mold-lib too so we can install them alongside MSVC.
     let name = name.to_ascii_lowercase();

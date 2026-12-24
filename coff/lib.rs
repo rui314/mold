@@ -14,6 +14,7 @@ pub(crate) mod icf;
 pub(crate) mod input_files;
 pub(crate) mod input_sections;
 pub(crate) mod lto;
+pub(crate) mod mingw;
 pub(crate) mod passes;
 pub(crate) mod pdb;
 pub(crate) mod reader;

@@ -26,7 +26,17 @@ fn thread_count(args: &Args) -> usize {
 }
 
 pub fn link<E: Target>(argv: Vec<OsString>) {
-    let args = cmdline::parse_args(&argv);
+    link_inner::<E>(argv, false);
+}
+
+/// Link with the GNU/MinGW command line frontend (mingw.rs) instead
+/// of the link.exe frontend.
+pub fn link_mingw<E: Target>(argv: Vec<OsString>) {
+    link_inner::<E>(argv, true);
+}
+
+fn link_inner<E: Target>(argv: Vec<OsString>, mingw: bool) {
+    let args = if mingw { crate::mingw::parse_args(&argv) } else { cmdline::parse_args(&argv) };
     // /wx can turn an option warning into an error even for /lib.
     error::checkpoint();
     let mut ctx = Context::<E>::new(args);

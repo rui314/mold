@@ -157,6 +157,8 @@ pub struct Args {
     pub mingw: bool,
     pub export_all_symbols: bool,
     pub exclude_symbols: Vec<String>,
+    pub enable_auto_import: bool,
+    pub enable_runtime_pseudo_reloc: bool,
     pub no_entry: bool,
     pub image_base: Option<u64>,
     pub stack: (u64, u64),
