@@ -96,12 +96,66 @@ fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<(SectionId, u32, Sy
     items
 }
 
+/// Collect the .ctors/.dtors contributions into the layout GNU
+/// ld's script builds for __CTOR_LIST__/__DTOR_LIST__: the plain
+/// sections first, then the prioritized ones sorted by name (the
+/// priorities are zero-padded, so name order is numeric order).
+/// The collected sections are removed from the ordinary output
+/// and copied into the CtorList chunk instead.
+fn collect_ctor_lists<E: Target>(ctx: &mut Context<E>) {
+    fn rank(name: &[u8], plain: &[u8], short: &[u8], prefix: &[u8]) -> Option<(u8, Vec<u8>)> {
+        if name == plain {
+            Some((0, Vec::new()))
+        } else if name == short {
+            Some((1, Vec::new()))
+        } else if name.starts_with(prefix) {
+            Some((2, name.to_vec()))
+        } else {
+            None
+        }
+    }
+    let mut ctors: Vec<(u8, Vec<u8>, usize, SectionId)> = Vec::new();
+    let mut dtors: Vec<(u8, Vec<u8>, usize, SectionId)> = Vec::new();
+    let mut seq = 0;
+    for (i, file) in ctx.files.iter().enumerate() {
+        if !file.alive {
+            continue;
+        }
+        for (j, sec) in file.sections.iter().enumerate() {
+            if !sec.is_output() {
+                continue;
+            }
+            let id = SectionId::new(FileId(i as u32), j);
+            if let Some((r, name)) = rank(sec.name, b".ctors", b".ctor", b".ctors.") {
+                ctors.push((r, name, seq, id));
+            } else if let Some((r, name)) = rank(sec.name, b".dtors", b".dtor", b".dtors.") {
+                dtors.push((r, name, seq, id));
+            }
+            seq += 1;
+        }
+    }
+    let finish = |mut v: Vec<(u8, Vec<u8>, usize, SectionId)>| {
+        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        v.into_iter().map(|(_, _, _, id)| id).collect::<Vec<_>>()
+    };
+    ctx.ctor_sections = finish(ctors);
+    ctx.dtor_sections = finish(dtors);
+    for &id in ctx.ctor_sections.iter().chain(&ctx.dtor_sections) {
+        ctx.files[id.file.index()].sections[id.index as usize]
+            .live
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+    ctx.ctor_list = ctx.symbols.lookup(b"__CTOR_LIST__");
+    ctx.dtor_list = ctx.symbols.lookup(b"__DTOR_LIST__");
+}
+
 pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("create_synthetic_sections");
     ctx.pseudo_relocs = collect_pseudo_relocs(ctx);
     if ctx.args.mingw {
         ctx.pseudo_reloc_list = ctx.symbols.lookup(b"__RUNTIME_PSEUDO_RELOC_LIST__");
         ctx.pseudo_reloc_list_end = ctx.symbols.lookup(b"__RUNTIME_PSEUDO_RELOC_LIST_END__");
+        collect_ctor_lists(ctx);
     }
     (ctx.imports, ctx.delay_imports) = Imports::collect(ctx);
     ctx.guard = GuardTables::collect(ctx);
@@ -177,6 +231,24 @@ pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
         }
         if let Some(id) = ctx.pseudo_reloc_list_end {
             ctx.symbols[id].addr = Some(end);
+        }
+        // __CTOR_LIST__/__DTOR_LIST__ bound the merged lists in
+        // the CtorList chunk, overriding the placeholder
+        // definitions in libgcc's _ctors.o.
+        let loc = ctx.chunk_location(ChunkId::CtorList);
+        if loc.size != 0 {
+            if let Some(id) = ctx.ctor_list {
+                ctx.symbols[id].addr = Some(loc.addr);
+            }
+            if let Some(id) = ctx.dtor_list {
+                let off =
+                    8 + ctx.ctor_sections.iter().map(|&s| ctx.section(s).size).sum::<u32>() + 8;
+                ctx.symbols[id].addr = Some(Address {
+                    rva: loc.addr.rva + off,
+                    section: loc.addr.section,
+                    offset: loc.addr.offset + off,
+                });
+            }
         }
     }
     GuardTables::finalize(ctx);

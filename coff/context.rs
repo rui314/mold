@@ -72,6 +72,12 @@ pub struct Context<E: Target> {
     /// before the symbol name map is released.
     pub pseudo_reloc_list: Option<SymbolId>,
     pub pseudo_reloc_list_end: Option<SymbolId>,
+    /// The .ctors/.dtors contributions merged into the constructor
+    /// lists (MinGW frontend), in layout order.
+    pub ctor_sections: Vec<SectionId>,
+    pub dtor_sections: Vec<SectionId>,
+    pub ctor_list: Option<SymbolId>,
+    pub dtor_list: Option<SymbolId>,
     /// Discarded COMDAT sections mapped to their kept copies:
     /// (file, original section index) -> kept section. Relocations
     /// against a section symbol in a discarded copy (GCC jump
@@ -138,6 +144,10 @@ impl<E: Target> Context<E> {
             pseudo_relocs: vec![],
             pseudo_reloc_list: None,
             pseudo_reloc_list_end: None,
+            ctor_sections: vec![],
+            dtor_sections: vec![],
+            ctor_list: None,
+            dtor_list: None,
             comdat_winners: HashMap::new(),
             relocs: vec![],
             target: PhantomData,

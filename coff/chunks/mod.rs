@@ -29,6 +29,7 @@ pub enum ChunkId {
     Guard,
     Debug,
     Resources,
+    CtorList,
     PseudoReloc,
     Reloc,
 }
@@ -60,6 +61,30 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::Guard => ctx.guard.write(buf),
         ChunkId::Debug => debug::write(&ctx.args, loc, buf),
         ChunkId::Resources => ctx.resources.write(buf, rva),
+        ChunkId::CtorList => {
+            // The layout GNU ld's script builds for __CTOR_LIST__
+            // and __DTOR_LIST__: a -1 header, the kept contributions,
+            // and a zero terminator, for each list in turn.
+            buf.fill(0);
+            let mut off = 0;
+            let mut put_sections = |ctx: &Context<E>,
+                                    sections: &[crate::input_sections::SectionId],
+                                    off: &mut usize,
+                                    buf: &mut [u8]| {
+                write_ul32(&mut buf[*off..], u32::MAX);
+                write_ul32(&mut buf[*off + 4..], u32::MAX);
+                *off += 8;
+                for &id in sections {
+                    let sec = ctx.section(id);
+                    sec.write_to(ctx, id.file, &mut buf[*off..*off + sec.size as usize]);
+                    *off += sec.size as usize;
+                }
+                *off += 8;
+            };
+            put_sections(ctx, &ctx.ctor_sections, &mut off, buf);
+            put_sections(ctx, &ctx.dtor_sections, &mut off, buf);
+            debug_assert_eq!(off, buf.len());
+        }
         ChunkId::PseudoReloc => {
             // The v2 list _pei386_runtime_relocator walks: a header
             // {0, 0, 1}, then 12-byte items {iat_rva, slot_rva, 0x40}

@@ -312,6 +312,8 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
 
     let _t = ctx.timer("bin_sections");
     ctx.output_sections = bin_sections(ctx);
+    let ctor_bytes: u32 =
+        ctx.ctor_sections.iter().chain(&ctx.dtor_sections).map(|&id| ctx.section(id).size).sum();
     let sections = &mut ctx.output_sections;
     if let Some(tls) = sections.iter().find(|o| o.name == b".tls") {
         ctx.tls_alignment = tls.members.iter().map(Member::alignment).max().unwrap_or(1);
@@ -331,6 +333,12 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
     let pseudo_reloc_size =
         if ctx.pseudo_relocs.is_empty() { 0 } else { 12 + 12 * ctx.pseudo_relocs.len() as u32 };
     add_chunk(sections, C::PseudoReloc, b".rdata", pseudo_reloc_size, 8, RDATA);
+    let ctor_list_size = if ctx.ctor_sections.is_empty() && ctx.dtor_sections.is_empty() {
+        0
+    } else {
+        32 + ctor_bytes
+    };
+    add_chunk(sections, C::CtorList, b".rdata", ctor_list_size, 8, RDATA);
     add_chunk(sections, C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
     add_chunk(sections, C::Debug, b".rdata", debug::size(&ctx.args), 4, RDATA);
     add_chunk(sections, C::Resources, b".rsrc", ctx.resources.size(), 8, RDATA);
