@@ -78,6 +78,27 @@ const MACHO_TARGETS: &[(&str, MachoLinkFn)] = &[
     ("x86_64", mold_macho_x86_64::link),
 ];
 
+/// collect2 may pass every linker argument in a single @response
+/// file (it does so for the LTO plugin claim pass), hiding the
+/// `-m i386pep` emulation from the argv scan above. Peek into the
+/// response file for the emulation name as a token.
+fn response_file_is_pe(arg: &std::ffi::OsStr) -> bool {
+    let bytes = arg.as_encoded_bytes();
+    let Some(path) = bytes.strip_prefix(b"@") else { return false };
+    let path = path.strip_prefix(b"\"").and_then(|p| p.strip_suffix(b"\"")).unwrap_or(path);
+    // SAFETY: path is a prefix/suffix-trimmed slice of an OsStr's
+    // bytes, trimmed only at ASCII boundaries.
+    let path = Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(path) });
+    let Ok(data) = std::fs::read(path) else { return false };
+    [b"i386pep".as_slice(), b"i386pe".as_slice()].iter().any(|needle| {
+        data.windows(needle.len()).enumerate().any(|(i, w)| {
+            w == *needle
+                && (i == 0
+                    || matches!(data[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'm' | b'"'))
+        })
+    })
+}
+
 fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
     for &(name, link) in targets {
         if name == target {
@@ -124,7 +145,7 @@ fn main() {
                     | b"--m=i386pe"
                     | b"-m=i386pe"
             )
-        });
+        }) || args.iter().any(|arg| response_file_is_pe(arg));
         if mingw_name || pe_emulation {
             #[cfg(feature = "coff-x86_64")]
             return mold_coff_x86_64::link_mingw(args);
