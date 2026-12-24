@@ -343,6 +343,12 @@ impl SymbolTable {
             .gather(&mut self.symbols, bins, additional, Self::new_global, |slot, id| *slot = id);
     }
 
+    /// Gather reserves space for every occurrence of a global name.
+    /// Once all inputs are known we only need one slot per symbol.
+    pub fn finish_gather(&mut self) {
+        self.symbols.shrink_to_fit();
+    }
+
     pub fn bind_weak_references(&mut self, bind: impl Fn(SymbolId, &Symbol, Definition) -> Origin) {
         for &(private, def) in &self.weak_references {
             let id = self.symbols[private.index()].weak_target().unwrap();
@@ -367,6 +373,9 @@ impl SymbolTable {
     /// The map file still uses owner.file, but not the index into globals.
     /// Keep raw symbol IDs for relocation and debug information.
     pub fn release_input_symbols(&mut self, files: &mut [InputFile]) {
+        // All remaining references use symbol IDs, including relocations
+        // in the debug information. No one looks up a name after this.
+        self.names = SymbolMap::default();
         self.weak_references = Vec::new();
         self.locks = Vec::new();
         files.par_iter_mut().for_each(|file| {

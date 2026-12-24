@@ -868,6 +868,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
             }
         }
     }
+    ctx.symbols.finish_gather();
     eliminate_comdats(ctx);
 
     // Resolve the selected definitions using the compacted section IDs.
