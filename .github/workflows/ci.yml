@@ -27,6 +27,11 @@ jobs:
         sudo ./install-test-deps.sh
         sudo .github/workflows/install-extras.sh
     - name: check the build for 32-bit hosts
+      # Even cargo check links mold-wrapper.so for the target.
+      env:
+        CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+        CARGO_TARGET_I686_UNKNOWN_LINUX_GNU_LINKER: i686-linux-gnu-gcc
+        CARGO_TARGET_POWERPC_UNKNOWN_LINUX_GNU_LINKER: powerpc-linux-gnu-gcc
       run: |
         rustup target add armv7-unknown-linux-gnueabihf i686-unknown-linux-gnu \
           powerpc-unknown-linux-gnu
