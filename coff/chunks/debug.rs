@@ -74,11 +74,11 @@ fn module(id: FileId, file: &InputFile) -> Option<Module<'static>> {
         if sec.name == b".debug$S" {
             module.symbols.push(pdb::DebugSection::new(
                 SectionId::new(id, i),
-                sec.data,
-                sec.relocs,
+                sec.data(file),
+                sec.relocs(file),
             ));
         } else if matches!(sec.name, b".debug$T" | b".debug$P") {
-            module.types = Some(sec.data);
+            module.types = Some(sec.data(file));
         } else if sec.is_output()
             && sec.size != 0
             && let Some(addr) = sec.assigned_addr()

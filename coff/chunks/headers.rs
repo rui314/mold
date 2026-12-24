@@ -126,7 +126,7 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
             fatal!("invalid location of _load_config_used");
         };
         let sec = ctx.section(id);
-        let available = sec.data.len().saturating_sub(off as usize);
+        let available = sec.data(&ctx.files[id.file.index()]).len().saturating_sub(off as usize);
         if available < 4 {
             fatal!("_load_config_used is missing its size field");
         }

@@ -1,6 +1,6 @@
 //! Sections of live object files.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
 
 use mold_common::bytes::display;
 use mold_common::fatal;
@@ -53,15 +53,17 @@ const NO_SECTION: u32 = u32::MAX;
 
 pub struct InputSection {
     pub name: &'static [u8],
-    // Uninitialized data has a size but no bytes in the object.
     pub size: u32,
     pub flags: u32,
-    align: AtomicU32,
-    pub data: &'static [u8],
-    pub relocs: &'static [Reloc],
-    /// The COMDAT leader, or SymbolId::LOCAL if the key is private to
-    /// the object. Associated sections instead have a parent section.
-    leader: Option<SymbolId>,
+    p2align: AtomicU8,
+    // Keep the file offsets of the ranges checked by init_sections.
+    // BSS has a size but no data in the object.
+    data_offset: u32,
+    reloc_offset: u32,
+    num_relocs: u32,
+    extended_reloc_count: bool,
+    /// The COMDAT key, or SymbolId::LOCAL if there is no global key.
+    leader: SymbolId,
     pub associative: bool,
     // Each associative COMDAT has exactly one parent. Store its
     // sibling link here to avoid allocating a Vec for every function.
@@ -81,16 +83,22 @@ pub struct InputSection {
     rva: AtomicU32,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<InputSection>() == 64);
+
 impl InputSection {
     fn new(name: &'static [u8], size: u32, align: u32, flags: u32) -> Self {
+        debug_assert!(align.is_power_of_two());
         Self {
             name,
             size,
-            align: AtomicU32::new(align),
+            p2align: AtomicU8::new(align.trailing_zeros() as u8),
             flags,
-            data: &[],
-            relocs: &[],
-            leader: None,
+            data_offset: 0,
+            reloc_offset: 0,
+            num_relocs: 0,
+            extended_reloc_count: false,
+            leader: SymbolId::LOCAL,
             associative: false,
             first_child: NO_SECTION,
             next_sibling: NO_SECTION,
@@ -104,13 +112,34 @@ impl InputSection {
     }
 
     pub fn alignment(&self) -> u32 {
-        self.align.load(Relaxed)
+        1 << self.p2align.load(Relaxed)
     }
 
     pub fn update_alignment(&self, align: u32) {
+        debug_assert!(align.is_power_of_two());
         if align > self.alignment() {
-            self.align.fetch_max(align, Relaxed);
+            self.p2align.fetch_max(align.trailing_zeros() as u8, Relaxed);
         }
+    }
+
+    pub fn data(&self, file: &InputFile) -> &'static [u8] {
+        if self.data_offset == 0 {
+            return &[];
+        }
+        let start = self.data_offset as usize;
+        &file.input.data[start..start + self.size as usize]
+    }
+
+    pub fn relocs(&self, file: &InputFile) -> &'static [Reloc] {
+        if self.num_relocs == 0 {
+            return &[];
+        }
+        // An extended count occupies the first record. Skip it here
+        // since only the original file offset is guaranteed to fit in u32.
+        let start =
+            self.reloc_offset as usize + self.extended_reloc_count as usize * size_of::<Reloc>();
+        let size = self.num_relocs as usize * size_of::<Reloc>();
+        records_from_bytes(&file.input.data[start..start + size])
     }
 
     pub fn icf_index(&self) -> Option<u32> {
@@ -167,7 +196,7 @@ impl InputSection {
     }
 
     pub fn global_leader(&self) -> Option<SymbolId> {
-        self.leader.filter(|id| id.is_global())
+        self.leader.is_global().then_some(self.leader)
     }
 
     pub fn is_metadata(&self) -> bool {
@@ -203,15 +232,16 @@ impl InputSection {
     // The PE writer owns a disjoint part of the output buffer for this
     // section. Apply relocations immediately after copying its contents.
     pub fn write_to<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
-        if !self.data.is_empty() {
-            buf.copy_from_slice(self.data);
+        let data = self.data(&ctx.files[file.index()]);
+        if !data.is_empty() {
+            buf.copy_from_slice(data);
         }
         self.apply_relocations(ctx, file, buf);
     }
 
     fn apply_relocations<E: Target>(&self, ctx: &Context<E>, file: FileId, buf: &mut [u8]) {
         let base = self.assigned_addr().unwrap_or_default();
-        for rel in self.relocs {
+        for rel in self.relocs(&ctx.files[file.index()]) {
             if rel.ty.get() == 0 {
                 continue;
             }
@@ -456,11 +486,13 @@ impl InputFile {
             map.insert(i, self.sections.len() as u32);
             let name = obj.section_name(hdr)?;
             self.sections.push(InputSection {
-                data,
-                relocs,
+                data_offset: if data.is_empty() { 0 } else { hdr.data_offset.get() },
+                reloc_offset: hdr.reloc_offset.get(),
+                num_relocs: relocs.len() as u32,
+                extended_reloc_count: hdr.has_extended_reloc_count(),
                 leader: match groups[i] {
-                    Comdat::Leader(_, key) => Some(key),
-                    _ => None,
+                    Comdat::Leader(_, key) => key,
+                    _ => SymbolId::LOCAL,
                 },
                 associative: matches!(groups[i], Comdat::Associative(_)),
                 ..InputSection::new(
@@ -546,7 +578,56 @@ impl InputFile {
 
 #[cfg(test)]
 mod tests {
+    use mold_common::mem::leak_bytes;
+
     use super::*;
+    use crate::arch::X86_64;
+    use crate::input_files::Input;
+
+    #[test]
+    fn section_ranges() {
+        let hdr = FileHeader {
+            machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+            num_sections: U16::new(2),
+            ..Default::default()
+        };
+        let bss = SectionHeader {
+            size: U32::new(32),
+            characteristics: U32::new(IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_ALIGN_8192BYTES),
+            ..Default::default()
+        };
+        let text = SectionHeader {
+            size: U32::new(4),
+            data_offset: U32::new(100),
+            reloc_offset: U32::new(104),
+            num_relocs: U16::new(u16::MAX),
+            characteristics: U32::new(IMAGE_SCN_LNK_NRELOC_OVFL),
+            ..Default::default()
+        };
+        let count = Reloc { offset: U32::new(2), ..Default::default() };
+        let rel = Reloc { symbol: U32::new(42), ..Default::default() };
+        let buf = [
+            hdr.as_bytes(),
+            bss.as_bytes(),
+            text.as_bytes(),
+            b"abcd",
+            count.as_bytes(),
+            rel.as_bytes(),
+        ]
+        .concat();
+        let input = Input { name: b"ranges.obj", archive: None, data: leak_bytes(buf) };
+        let mut file = InputFile::parse::<X86_64>(input, false).unwrap();
+        file.parse_sections().unwrap();
+        let bss = &file.sections[0];
+        assert_eq!(bss.size, 32);
+        assert_eq!(bss.alignment(), 8192);
+        assert!(bss.data(&file).is_empty());
+        assert!(bss.relocs(&file).is_empty());
+        let text = &file.sections[1];
+        assert_eq!(text.data(&file), b"abcd");
+        assert_eq!(text.relocs(&file).len(), 1);
+        assert_eq!(text.relocs(&file)[0].symbol.get(), 42);
+    }
 
     #[test]
     fn associative_sections_follow_their_leaders() {
@@ -587,10 +668,6 @@ mod tests {
 
     #[test]
     fn codeview_and_associations() {
-        use crate::arch::X86_64;
-        use crate::input_files::Input;
-        use mold_common::mem::leak_bytes;
-
         let names = [*b".pdata\0\0", *b".debug$S", *b".text\0\0\0", *b".xdata\0\0"];
         let header = FileHeader {
             machine: U16::new(IMAGE_FILE_MACHINE_AMD64),

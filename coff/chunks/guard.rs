@@ -274,7 +274,7 @@ fn collect_file<E: Target>(ctx: &Context<E>, file_id: FileId, entries: &mut Tabl
         // relocation to a function takes its address. On x64 even REL32
         // can be used for this purpose, e.g. by a RIP-relative LEA.
         if !guarded && sec.is_output() {
-            for r in sec.relocs {
+            for r in sec.relocs(file) {
                 let raw = r.symbol.get();
                 if r.ty.get() == 0 || seen[raw as usize] {
                     continue;
@@ -301,7 +301,7 @@ fn collect_file<E: Target>(ctx: &Context<E>, file_id: FileId, entries: &mut Tabl
         if !sec.is_live() {
             continue;
         }
-        let (indices, trailing) = sec.data.as_chunks::<4>();
+        let (indices, trailing) = sec.data(file).as_chunks::<4>();
         if !trailing.is_empty() {
             warn!("{}: ignoring malformed {} section", file.input, display(sec.name));
             continue;
@@ -398,6 +398,10 @@ mod tests {
     const RDATA: Address = Address { section: 2, rva: 0x2000, offset: 0 };
 
     fn fixture() -> Context<X86_64> {
+        fixture_with_relocs(&[])
+    }
+
+    fn fixture_with_relocs(relocs: &[Reloc]) -> Context<X86_64> {
         // Three code sections, one of which was garbage-collected, with
         // functions, local continuation labels and an imported function.
         let sections: &[(&[u8], &[u8])] = &[
@@ -418,8 +422,15 @@ mod tests {
             }
             hdr.data_offset.set(data.len() as u32);
             hdr.size.set(bytes.len() as u32);
-            hdr.write(&mut data[20 + 40 * i..]);
             data.extend_from_slice(bytes);
+            if i == 0 {
+                hdr.reloc_offset.set(data.len() as u32);
+                hdr.num_relocs.set(relocs.len() as u16);
+                for rel in relocs {
+                    data.extend_from_slice(rel.as_bytes());
+                }
+            }
+            hdr.write(&mut data[20 + 40 * i..]);
         }
         FileHeader {
             machine: U16::new(X86_64::MACHINE),
@@ -597,16 +608,15 @@ mod tests {
 
     #[test]
     fn uninstrumented_input() {
-        let mut ctx = fixture();
-        let file = &mut ctx.files[0];
-        file.features = 0;
         let reloc = |i| Reloc {
             ty: U16::new(IMAGE_REL_AMD64_REL32),
             symbol: U32::new(i),
             ..Default::default()
         };
-        file.sections[0].relocs =
-            Box::leak(Box::new([reloc(0), reloc(0), reloc(1), reloc(3), reloc(4), reloc(5)]));
+        let mut ctx =
+            fixture_with_relocs(&[reloc(0), reloc(0), reloc(1), reloc(3), reloc(4), reloc(5)]);
+        let file = &mut ctx.files[0];
+        file.features = 0;
         file.sections[1].set_replacement(SectionId::new(FileId(0), 0));
         ctx.guard = GuardTables::collect(&ctx);
         // Only live function symbols. The second function folded into the first.

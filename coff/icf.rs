@@ -25,7 +25,7 @@ use crate::symbol::{Origin, SymbolId};
 fn is_eligible<E: Target>(ctx: &Context<E>, sec: &InputSection) -> bool {
     if !sec.is_comdat()
         || !sec.is_output()
-        || sec.data.is_empty()
+        || sec.size == 0
         || sec.flags & (IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_UNINITIALIZED_DATA) != 0
     {
         return false;
@@ -103,7 +103,7 @@ fn compute_address_significance<E: Target>(ctx: &Context<E>) {
             return;
         }
         if let Some(sec) = file.sections.iter().find(|s| s.name == b".llvm_addrsig") {
-            let mut data = sec.data;
+            let mut data = sec.data(file);
             while !data.is_empty() {
                 let Some(index) = read_index(&mut data) else {
                     fatal!("{}: malformed .llvm_addrsig", file.input);
@@ -213,12 +213,13 @@ impl<E: Target> Icf for Context<E> {
         h.update(&sec.name.len().to_ne_bytes());
         h.update(sec.name);
         h.update(&(sec.flags & OUTPUT_FLAGS).to_ne_bytes());
-        h.update(&sec.data.len().to_ne_bytes());
-        h.update(sec.data);
+        let data = sec.data(file);
+        h.update(&data.len().to_ne_bytes());
+        h.update(data);
 
         // COFF addends are already in the section contents. A symbol's
         // offset into its section still distinguishes two references.
-        for rel in sec.relocs {
+        for rel in sec.relocs(file) {
             let ty = rel.ty.get();
             if ty == 0 {
                 continue;
@@ -304,28 +305,36 @@ mod tests {
     // One local symbol per section, in section order. The relocation
     // targets in each row are zero-based indices into this symbol table.
     fn object(parts: &[(&'static [u8], &[u32])]) -> InputFile {
+        object_with_data(parts, |_| &[0; 12])
+    }
+
+    fn object_with_data(
+        parts: &[(&'static [u8], &[u32])],
+        data: impl Fn(usize) -> &'static [u8],
+    ) -> InputFile {
         let mut buf = vec![0; 20 + 40 * parts.len()];
         for (i, &(name, refs)) in parts.iter().enumerate() {
+            let bytes = data(i);
             let flags = match name {
                 b".data" => DATA,
                 _ if name.starts_with(b".text") => CODE,
                 _ => RDATA,
             };
             let hdr = SectionHeader {
-                size: U32::new(12),
+                size: U32::new(bytes.len() as u32),
                 data_offset: U32::new(buf.len() as u32),
-                reloc_offset: U32::new(buf.len() as u32 + 12),
+                reloc_offset: U32::new((buf.len() + bytes.len()) as u32),
                 num_relocs: U16::new(refs.len() as u16),
                 characteristics: U32::new(IMAGE_SCN_LNK_COMDAT | flags),
                 ..Default::default()
             };
             hdr.write(&mut buf[20 + 40 * i..]);
-            buf.extend_from_slice(&[0; 12]);
+            buf.extend_from_slice(bytes);
             for (j, &target) in refs.iter().enumerate() {
                 let rel = Reloc {
                     offset: U32::new(4 * j as u32),
                     symbol: U32::new(target),
-                    ty: U16::new(IMAGE_REL_AMD64_ADDR32NB),
+                    ty: U16::new(if target == u32::MAX { 0 } else { IMAGE_REL_AMD64_ADDR32NB }),
                 };
                 buf.extend_from_slice(rel.as_bytes());
             }
@@ -365,12 +374,14 @@ mod tests {
     fn unwind_associations_and_alignment() {
         let mut ctx = Context::<X86_64>::new(Default::default());
         for i in 0..3 {
-            let mut f = object(&[
-                (b".text", &[0]),
-                (b".pdata", &[0, 0, 2]),
-                (b".xdata", &[]),
-                (b".debug$S", &[]),
-            ]);
+            let mut f = object_with_data(
+                &[(b".text", &[0]), (b".pdata", &[0, 0, 2]), (b".xdata", &[]), (b".debug$S", &[])],
+                |j| match (i, j) {
+                    (1, 3) => &[1; 12],
+                    (2, 2) => &[2; 12],
+                    _ => &[0; 12],
+                },
+            );
             let children = if i == 1 { [3, 2, 1] } else { [1, 2, 3] };
             for child in children {
                 f.add_child(0, child);
@@ -381,8 +392,6 @@ mod tests {
             ctx.push_object(f);
         }
         ctx.files[1].sections[0].update_alignment(64);
-        ctx.files[1].sections[3].data = &[1; 12];
-        ctx.files[2].sections[2].data = &[2; 12];
         fold_identical_sections(&ctx);
         assert_eq!(ctx.section(first(0)).alignment(), 64);
         for i in 0..3 {
@@ -402,12 +411,9 @@ mod tests {
         const N: usize = 67;
         let edges: Vec<_> = (0..N).map(|i| [((i + 1) % N) as u32]).collect();
         let parts: Vec<_> = edges.iter().map(|e| (b".text".as_slice(), e.as_slice())).collect();
-        for _ in 0..3 {
-            ctx.push_object(object(&parts));
+        for tail in [&[1; 12], &[1; 12], &[2; 12]] {
+            ctx.push_object(object_with_data(&parts, |i| if i == N - 1 { tail } else { &[0; 12] }));
         }
-        ctx.files[0].sections[N - 1].data = &[1; 12];
-        ctx.files[1].sections[N - 1].data = &[1; 12];
-        ctx.files[2].sections[N - 1].data = &[2; 12];
         fold_identical_sections(&ctx);
         for i in 0..N {
             assert!(ctx.section(first(i)).is_output());
@@ -460,20 +466,22 @@ mod tests {
     #[test]
     fn address_significance_and_special_sections() {
         let mut ctx = Context::<X86_64>::new(Default::default());
-        let mut f = object(&[
-            (b".rdata", &[]),
-            (b".rdata", &[]),
-            (b".rdata", &[]),
-            (b".rdata", &[]),
-            (b".data", &[]),
-            (b".data", &[]),
-            (b".CRT$XCU", &[]),
-            (b".CRT$XCU", &[]),
-            (b".text", &[]),
-            (b".text", &[]),
-            (b".llvm_addrsig", &[]),
-        ]);
-        f.sections[10].data = &[2];
+        let f = object_with_data(
+            &[
+                (b".rdata", &[]),
+                (b".rdata", &[]),
+                (b".rdata", &[]),
+                (b".rdata", &[]),
+                (b".data", &[]),
+                (b".data", &[]),
+                (b".CRT$XCU", &[]),
+                (b".CRT$XCU", &[]),
+                (b".text", &[]),
+                (b".text", &[]),
+                (b".llvm_addrsig", &[]),
+            ],
+            |i| if i == 10 { &[2] } else { &[0; 12] },
+        );
         ctx.push_object(f);
         ctx.push_object(object(&[(b".rdata", &[])]));
         let exported = ctx.symbols.intern(b"exported");
@@ -499,12 +507,8 @@ mod tests {
             (b".text", &[]),
             (b".text", &[0, 1]),
             (b".text", &[1, 0]),
-            (b".text", &[0, 1, 2]),
+            (b".text", &[0, 1, u32::MAX]),
         ]));
-        let mut rels = ctx.files[0].sections[4].relocs.to_vec();
-        rels[2].ty = U16::new(0);
-        rels[2].symbol = U32::new(u32::MAX);
-        ctx.files[0].sections[4].relocs = rels.leak();
         fold_identical_sections(&ctx);
         assert!(ctx.section(first(2)).is_output());
         assert!(ctx.section(first(3)).is_output());

@@ -165,11 +165,6 @@ impl<E: Target> Context<E> {
         id.get(&self.files)
     }
 
-    #[cfg(test)]
-    pub fn section_mut(&mut self, id: SectionId) -> &mut InputSection {
-        &mut self.files[id.file.index()].sections[id.index as usize]
-    }
-
     // Archive extraction follows synthetic aliases up to the first real
     // owner. Ordinary lookups follow aliases but stop at an import slot.
     // Use Brent's cycle detection to allow long chains without allocating

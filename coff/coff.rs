@@ -111,6 +111,11 @@ pub struct SectionHeader {
 }
 
 impl SectionHeader {
+    pub fn has_extended_reloc_count(&self) -> bool {
+        self.num_relocs.get() == u16::MAX
+            && self.characteristics.get() & IMAGE_SCN_LNK_NRELOC_OVFL != 0
+    }
+
     pub fn alignment(&self) -> u32 {
         let flags = self.characteristics.get();
         if flags & IMAGE_SCN_TYPE_NO_PAD != 0 {
@@ -341,7 +346,7 @@ impl<'a> CoffObject<'a> {
         if off == 0 {
             return Err("missing COFF relocation table".into());
         }
-        if n == u16::MAX && sec.characteristics.get() & IMAGE_SCN_LNK_NRELOC_OVFL != 0 {
+        if sec.has_extended_reloc_count() {
             // The count in the first record includes that record itself.
             let count = table::<Reloc>(self.data, off, 1, "relocation")?[0].offset.get();
             return table(self.data, off, count, "relocation")?

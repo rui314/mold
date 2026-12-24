@@ -926,7 +926,7 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
             selected_sections += file.sections.len() as i64;
             for sec in file.sections.iter().filter(|s| s.is_output()) {
                 live_sections += 1;
-                relocations += sec.relocs.len() as i64;
+                relocations += sec.relocs(file).len() as i64;
             }
         }
     }

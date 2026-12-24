@@ -77,12 +77,13 @@ fn scan_relocations<E: Target>(
     mut mark: impl FnMut(SectionId),
 ) -> Result<(), String> {
     let sec = ctx.section(id);
-    if sec.relocs.is_empty() {
+    let file = &ctx.files[id.file.index()];
+    let relocs = sec.relocs(file);
+    if relocs.is_empty() {
         return Ok(());
     }
-    let file = &ctx.files[id.file.index()];
     let metadata = sec.is_metadata();
-    for rel in sec.relocs {
+    for rel in relocs {
         if rel.ty.get() == 0 {
             continue;
         }
@@ -230,7 +231,7 @@ fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<Undefined> {
     for &file_id in &ctx.object_ids {
         let file = &ctx.files[file_id.index()];
         for (j, sec) in file.sections.iter().enumerate().filter(|(_, s)| s.is_output()) {
-            for rel in sec.relocs {
+            for rel in sec.relocs(file) {
                 if rel.ty.get() == 0 {
                     continue;
                 }
@@ -283,46 +284,49 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
 
 #[cfg(test)]
 mod tests {
-    use mold_common::mem::{leak, leak_bytes};
+    use mold_common::mem::leak_bytes;
 
     use super::*;
     use crate::arch::X86_64;
     use crate::coff::*;
     use crate::input_files::{FileId, Input, InputFile};
 
-    // Each COMDAT has one relocation to the supplied global symbol.
-    fn object(target: SymbolId, names: &[&'static [u8]]) -> InputFile {
+    // Each COMDAT has one REL32 relocation at the given offset and symbol index.
+    fn object(target: SymbolId, parts: &[(&[u8], u32, u32)]) -> InputFile {
         let header = FileHeader {
             machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
-            num_sections: U16::new(names.len() as u16),
+            num_sections: U16::new(parts.len() as u16),
             ..Default::default()
         };
         // All test sections share the same bytes. The REL32 at offset 7
         // occupies the last four bytes.
-        let offset = size_of::<FileHeader>() + size_of::<SectionHeader>() * names.len();
-        let section = SectionHeader {
-            size: U32::new(11),
-            data_offset: U32::new(offset as u32),
-            characteristics: U32::new(IMAGE_SCN_LNK_COMDAT),
-            ..Default::default()
-        };
+        let offset = size_of::<FileHeader>() + size_of::<SectionHeader>() * parts.len();
         let mut buf = header.as_bytes().to_vec();
-        for _ in names {
+        for (i, &(name, _, _)) in parts.iter().enumerate() {
+            let mut section = SectionHeader {
+                size: U32::new(11),
+                data_offset: U32::new(offset as u32),
+                num_relocs: U16::new(1),
+                reloc_offset: U32::new((offset + 11 + i * size_of::<Reloc>()) as u32),
+                characteristics: U32::new(IMAGE_SCN_LNK_COMDAT),
+                ..Default::default()
+            };
+            section.name[..name.len()].copy_from_slice(name);
             buf.extend_from_slice(section.as_bytes());
         }
         buf.extend_from_slice(&[0; 11]);
+        for &(_, offset, symbol) in parts {
+            let rel = Reloc {
+                offset: U32::new(offset),
+                symbol: U32::new(symbol),
+                ty: U16::new(IMAGE_REL_AMD64_REL32),
+            };
+            buf.extend_from_slice(rel.as_bytes());
+        }
         let input = Input { name: b"gc.obj", archive: None, data: leak_bytes(buf) };
         let mut file = InputFile::parse::<X86_64>(input, false).unwrap();
         file.parse_sections().unwrap();
         file.symbols.push(target);
-        for (sec, name) in file.sections.iter_mut().zip(names) {
-            sec.name = name;
-            sec.relocs = leak([Reloc {
-                offset: U32::new(7),
-                symbol: U32::new(0),
-                ty: U16::new(IMAGE_REL_AMD64_REL32),
-            }]);
-        }
         file
     }
 
@@ -382,19 +386,19 @@ mod tests {
     fn metadata_relocations() {
         let mut ctx = Context::<X86_64>::new(Default::default());
         let missing = ctx.symbols.intern(b"missing");
-        ctx.push_object(object(missing, &[b".debug$S"]));
-        let id = SectionId::new(FileId(0), 0);
+        ctx.push_object(object(
+            missing,
+            &[(b".debug$S", 7, 0), (b".debug$S", 7, 1), (b".debug$S", 11, 0)],
+        ));
         let undefined = AtomicBool::new(false);
-        let scan =
-            |ctx: &Context<X86_64>| scan_relocations(ctx, id, &undefined, |_| unreachable!());
-        scan(&ctx).unwrap();
+        let scan = |i| {
+            scan_relocations(&ctx, SectionId::new(FileId(0), i), &undefined, |_| unreachable!())
+        };
+        scan(0).unwrap();
         assert!(!undefined.load(Relaxed));
         assert!(!ctx.symbols[missing].referenced.load(Relaxed));
-        let rel = ctx.section(id).relocs[0];
-        ctx.section_mut(id).relocs = leak([Reloc { symbol: U32::new(1), ..rel }]);
-        assert!(scan(&ctx).unwrap_err().contains("invalid relocation symbol"));
-        ctx.section_mut(id).relocs = leak([Reloc { offset: U32::new(11), ..rel }]);
-        assert!(scan(&ctx).unwrap_err().contains("offset out of bounds"));
+        assert!(scan(1).unwrap_err().contains("invalid relocation symbol"));
+        assert!(scan(2).unwrap_err().contains("offset out of bounds"));
     }
 
     #[test]
@@ -405,9 +409,9 @@ mod tests {
             let target = ctx.symbols.intern(b"missing");
             let alias = ctx.symbols.intern(b"alias");
             ctx.symbols[alias].origin = Origin::Alias(target);
-            ctx.push_object(object(target, &[b".text"]));
-            ctx.push_object(object(alias, &[b".text"]));
-            ctx.push_object(object(target, &[b".CRT$XCU"]));
+            ctx.push_object(object(target, &[(b".text", 7, 0)]));
+            ctx.push_object(object(alias, &[(b".text", 7, 0)]));
+            ctx.push_object(object(target, &[(b".CRT$XCU", 7, 0)]));
             let start = ctx.symbols.intern(b"start");
             ctx.symbols[start].origin = Origin::Section(SectionId::new(FileId(1), 0), 0);
             ctx.roots.push(start);
@@ -433,12 +437,14 @@ mod tests {
         ctx.symbols[target].origin = Origin::Section(SectionId::new(FileId(1), 0), 0);
         ctx.roots.push(import);
         let missing = ctx.symbols.intern(b"missing");
-        ctx.push_object(object(missing, &[b".text"]));
-        let mut f = object(import, &[b".text", b".pdata", b".debug$S", b".xdata"]);
+        ctx.push_object(object(missing, &[(b".text", 7, 0)]));
+        let mut f = object(
+            import,
+            &[(b".text", 7, 0), (b".pdata", 7, 0), (b".debug$S", 7, 1), (b".xdata", 7, 0)],
+        );
         f.add_child(0, 2);
         f.add_child(0, 1);
         f.symbols.push(missing);
-        f.sections[2].relocs = leak([Reloc { symbol: U32::new(1), ..f.sections[2].relocs[0] }]);
         ctx.push_object(f);
         assert!(!trace(&ctx));
         assert!(!ctx.files[0].sections[0].is_live());

@@ -23,7 +23,8 @@ pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                 let rva = out.hdr.virtual_address.get() + member.offset;
                 match member.piece {
                     Piece::Input(id) => {
-                        for r in ctx.section(id).relocs {
+                        let file = &ctx.files[id.file.index()];
+                        for r in ctx.section(id).relocs(file) {
                             if let Some(ty) = E::base_reloc(r.ty.get())
                                 && let Some(section) = ctx.symbol_section(id.file, r.symbol.get())
                                 && section != 0
