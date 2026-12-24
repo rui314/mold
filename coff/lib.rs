@@ -13,6 +13,7 @@ pub(crate) mod gc_sections;
 pub(crate) mod icf;
 pub(crate) mod input_files;
 pub(crate) mod input_sections;
+pub(crate) mod llvm_lto;
 pub(crate) mod lto;
 mod mingw;
 pub(crate) mod passes;

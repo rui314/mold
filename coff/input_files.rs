@@ -19,7 +19,7 @@ use crate::cmdline::Args;
 use crate::coff::*;
 use crate::input_sections::{InputSection, SectionMap};
 use crate::symbol::{Definition, Global, Kind, NamedSymbol, SymbolId};
-use crate::{lto, repro};
+use crate::{llvm_lto, repro};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct FileId(pub u32);
@@ -245,7 +245,8 @@ impl InputFile {
                 }
             }
             FileKind::Bitcode(_) => {
-                let (triple, module) = lto::parse_lazy(&self.input.to_string(), self.input.data)?;
+                let (triple, module) =
+                    llvm_lto::parse_lazy(&self.input.to_string(), self.input.data)?;
                 self.kind = FileKind::Bitcode(triple);
                 self.directives = module.directives;
                 names = module.symbols;
@@ -346,7 +347,7 @@ impl InputFile {
 
     pub fn is_compatible<E: Target>(&self) -> bool {
         if let FileKind::Bitcode(triple) = self.kind {
-            return lto::supports(triple);
+            return llvm_lto::supports(triple);
         }
         // OLDNAMES.lib and the CRT contain machine-independent alias objects.
         let machine = self.machine();
@@ -355,7 +356,7 @@ impl InputFile {
 
     pub fn check_machine<E: Target>(&self) -> Result<(), String> {
         if let FileKind::Bitcode(triple) = self.kind {
-            return lto::check_target(triple);
+            return llvm_lto::check_target(triple);
         }
         if self.is_compatible::<E>() {
             return Ok(());

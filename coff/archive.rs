@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use crate::cmdline::Args;
 use crate::coff::*;
 use crate::input_files::Input;
-use crate::{lto, reader, repro};
+use crate::{llvm_lto, reader, repro};
 
 pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     let files: Vec<_> = args.inputs.par_iter().map(|p| reader::open(args, p, false)).collect();
@@ -159,7 +159,7 @@ fn symbols(file: &Input) -> Result<Vec<&'static [u8]>, String> {
             imp.machine
         }
         FileType::Bitcode => {
-            let module = lto::parse(&file.to_string(), data)?;
+            let module = llvm_lto::parse(&file.to_string(), data)?;
             for sym in module.symbols {
                 if sym.kind.is_definition() {
                     names.push(sym.name);
