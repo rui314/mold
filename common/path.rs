@@ -21,7 +21,7 @@ pub fn clean_path(path: &std::path::Path) -> std::path::PathBuf {
             Component::CurDir => {}
             Component::ParentDir => match out.components().next_back() {
                 Some(Component::RootDir) => {}
-                None | Some(Component::ParentDir) => out.push(".."),
+                None | Some(Component::ParentDir | Component::Prefix(_)) => out.push(".."),
                 _ => {
                     out.pop();
                 }
@@ -49,6 +49,21 @@ mod tests {
             ("/..", "/"),
         ] {
             let expected = expected.replace('/', std::path::MAIN_SEPARATOR_STR);
+            assert_eq!(path_clean(input), expected, "{input}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clean_windows_paths() {
+        for (input, expected) in [
+            (r"C:..\foo", r"C:..\foo"),
+            (r"C:a\..\..\b", r"C:..\b"),
+            (r"C:..", r"C:.."),
+            (r"C:\..", r"C:\"),
+            (r"C:\a\..\..", r"C:\"),
+            (r"\\server\share\a\..\..", r"\\server\share\"),
+        ] {
             assert_eq!(path_clean(input), expected, "{input}");
         }
     }
