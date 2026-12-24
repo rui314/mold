@@ -25,7 +25,6 @@ use mold_common::{fatal, out};
 use crate::cmdline::{
     Args, Overrides, expand_response_file, host_path, number, read_def_file, version,
 };
-use crate::coff::IMAGE_SUBSYSTEM_WINDOWS_GUI;
 use crate::repro;
 
 type Result<T> = std::result::Result<T, String>;
@@ -842,6 +841,7 @@ fn parse(argv: &[OsString]) -> Result<Args> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coff::IMAGE_SUBSYSTEM_WINDOWS_GUI;
     use std::path::Path;
 
     fn options(argv: &[&str]) -> Result<Args> {

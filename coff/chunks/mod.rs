@@ -10,7 +10,7 @@ pub mod imports;
 pub mod output_section;
 pub mod reloc;
 
-use mold_common::endian::write_ul64;
+use mold_common::endian::{write_ul32, write_ul64};
 use mold_common::fatal;
 
 use crate::arch::{Address, Target};
@@ -29,6 +29,7 @@ pub enum ChunkId {
     Guard,
     Debug,
     Resources,
+    PseudoReloc,
     Reloc,
 }
 
@@ -59,6 +60,38 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::Guard => ctx.guard.write(buf),
         ChunkId::Debug => debug::write(&ctx.args, loc, buf),
         ChunkId::Resources => ctx.resources.write(buf, rva),
+        ChunkId::PseudoReloc => {
+            // The v2 list _pei386_runtime_relocator walks: a header
+            // {0, 0, 1}, then 12-byte items {iat_rva, slot_rva, 0x40}
+            // (0x40 marks a 64-bit slot). The relocator computes
+            // *slot = *slot - (image_base + iat_rva) + *iat, which
+            // turns the statically linked address of the IAT slot
+            // into the address of the imported data itself.
+            // One item per auto-imported ADDR64 slot. Slots are
+            // unique before layout because the frontend that
+            // produces them never folds sections (no ICF).
+            let mut items: Vec<(u32, u32)> = ctx
+                .pseudo_relocs
+                .iter()
+                .map(|&(sec, off, imp)| {
+                    let slot = sec.addr(&ctx.files).unwrap().rva + off;
+                    let iat = ctx.symbol_addr(imp).unwrap().rva;
+                    (slot, iat)
+                })
+                .collect();
+            items.sort_unstable();
+            debug_assert_eq!(buf.len(), 12 + 12 * items.len());
+            buf.fill(0);
+            write_ul32(&mut buf[8..], 1);
+            let mut tail = &mut buf[12..];
+            for (slot, iat) in items {
+                let (item, rest) = tail.split_at_mut(12);
+                write_ul32(&mut item[0..], iat);
+                write_ul32(&mut item[4..], slot);
+                write_ul32(&mut item[8..], 0x40);
+                tail = rest;
+            }
+        }
         ChunkId::Reloc => buf.copy_from_slice(&ctx.relocs),
     }
 }

@@ -26,11 +26,12 @@ use crate::chunks::guard::GuardTables;
 use crate::chunks::imports::Imports;
 use crate::chunks::{debug, headers};
 use crate::cmdline::Args;
-use crate::coff::IMAGE_SCN_CNT_CODE;
+use crate::coff::{IMAGE_REL_AMD64_ADDR64, IMAGE_SCN_CNT_CODE};
 use crate::context::Context;
 use crate::exports::Exports;
-use crate::input_files::FileKind;
-use crate::symbol::Origin;
+use crate::input_files::{FileId, FileKind};
+use crate::input_sections::SectionId;
+use crate::symbol::{Origin, SymbolId};
 
 pub fn exports(args: &Args) -> Exports {
     let mut dll = args.module_name.clone().unwrap_or_else(|| {
@@ -51,8 +52,57 @@ fn write_import_library(args: &Args, exports: &Exports) {
     exports.write_implib(&path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
 }
 
+/// Find the slots a runtime pseudo-relocation must patch: ADDR64
+/// relocations against a plain name that resolved through an
+/// auto-import alias to a data import's IAT slot. The slot then
+/// statically holds the slot's own address; the MinGW startup
+/// relocator rewrites it to the imported object's address.
+fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<(SectionId, u32, SymbolId)> {
+    if !ctx.args.mingw || !ctx.args.enable_runtime_pseudo_reloc {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    for (index, file) in ctx.files.iter().enumerate() {
+        if !file.alive {
+            continue;
+        }
+        for (j, sec) in file.sections.iter().enumerate() {
+            if !sec.is_output() {
+                continue;
+            }
+            for rel in sec.relocs(file) {
+                if rel.ty.get() != IMAGE_REL_AMD64_ADDR64 {
+                    continue;
+                }
+                let Some(&target) = file.symbols.get(rel.symbol.get() as usize) else {
+                    continue;
+                };
+                if !target.is_global() {
+                    continue;
+                }
+                if let Origin::Alias(imp) = ctx.symbols[target].origin {
+                    let imp = ctx.canonical(imp);
+                    if matches!(ctx.symbols[imp].origin, Origin::Import(_, false)) {
+                        items.push((
+                            SectionId::new(FileId(index as u32), j),
+                            rel.offset.get(),
+                            imp,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
 pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("create_synthetic_sections");
+    ctx.pseudo_relocs = collect_pseudo_relocs(ctx);
+    if ctx.args.mingw {
+        ctx.pseudo_reloc_list = ctx.symbols.lookup(b"__RUNTIME_PSEUDO_RELOC_LIST__");
+        ctx.pseudo_reloc_list_end = ctx.symbols.lookup(b"__RUNTIME_PSEUDO_RELOC_LIST_END__");
+    }
     (ctx.imports, ctx.delay_imports) = Imports::collect(ctx);
     ctx.guard = GuardTables::collect(ctx);
     ctx.exports = exports(&ctx.args);
@@ -94,6 +144,41 @@ pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
     let iat = ctx.chunk_location(ChunkId::DelayIat).addr;
     let thunks = ctx.chunk_location(ChunkId::DelayThunks).addr;
     ctx.delay_imports.assign_addresses::<E>(&mut ctx.symbols, iat, thunks);
+    if ctx.args.mingw {
+        // GNU ld's script defines the pseudo-reloc list bounds
+        // around the items it synthesized, overriding the dummy
+        // definitions in pseudo-reloc-list.o. With no items, both
+        // bounds are the end of .rdata so the startup relocator
+        // sees an empty list.
+        let loc = ctx.chunk_location(ChunkId::PseudoReloc);
+        let (start, end) = if loc.size != 0 {
+            (
+                loc.addr,
+                Address {
+                    rva: loc.addr.rva + loc.size,
+                    section: loc.addr.section,
+                    offset: loc.addr.offset + loc.size,
+                },
+            )
+        } else if let Some(i) = ctx.output_sections.iter().position(|s| s.name == b".rdata") {
+            let sec = &ctx.output_sections[i];
+            let addr = Address {
+                rva: sec.hdr.virtual_address.get() + sec.hdr.virtual_size.get(),
+                section: i as u16 + 1,
+                offset: sec.hdr.virtual_size.get(),
+            };
+            (addr, addr)
+        } else {
+            let addr = Address { rva: 0, section: u16::MAX, offset: 0 };
+            (addr, addr)
+        };
+        if let Some(id) = ctx.pseudo_reloc_list {
+            ctx.symbols[id].addr = Some(start);
+        }
+        if let Some(id) = ctx.pseudo_reloc_list_end {
+            ctx.symbols[id].addr = Some(end);
+        }
+    }
     GuardTables::finalize(ctx);
 }
 
@@ -192,9 +277,7 @@ pub fn write<E: Target>(ctx: &mut Context<E>) {
 
     write_import_library(&ctx.args, &ctx.exports);
     if let Some(path) = &ctx.args.output_def {
-        ctx.exports
-            .write_def(path)
-            .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
+        ctx.exports.write_def(path).unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
     }
     if let Some(pdb) = pdb {
         let _t = ctx.timer("close_pdb");

@@ -64,6 +64,13 @@ pub struct Context<E: Target> {
     pub exports: Exports,
     pub guard: GuardTables,
     pub resources: Resources,
+    /// Runtime pseudo-relocation items for auto-imported data:
+    /// (slot section, offset within it, __imp_ symbol).
+    pub pseudo_relocs: Vec<(SectionId, u32, SymbolId)>,
+    /// The __RUNTIME_PSEUDO_RELOC_LIST__[_END__] symbols, resolved
+    /// before the symbol name map is released.
+    pub pseudo_reloc_list: Option<SymbolId>,
+    pub pseudo_reloc_list_end: Option<SymbolId>,
     pub relocs: Vec<u8>,
 
     pub timers: Timers,
@@ -121,6 +128,9 @@ impl<E: Target> Context<E> {
             exports: Exports::default(),
             guard: GuardTables::default(),
             resources: Resources::default(),
+            pseudo_relocs: vec![],
+            pseudo_reloc_list: None,
+            pseudo_reloc_list_end: None,
             relocs: vec![],
             target: PhantomData,
         }

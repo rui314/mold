@@ -830,6 +830,7 @@ fn resolve_archives<E: Target>(
             select_definitions(ctx, Scope::All);
         }
         resolve_fallbacks(ctx, state);
+        add_auto_import_aliases(ctx);
         let (subsystem, direct) = find_roots(ctx, state);
         selected = mark_live_objects(ctx, selected.as_deref(), &mut refs, direct);
         if selected.is_none() {
@@ -889,6 +890,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     if ctx.args.export_all_symbols && ctx.args.dll {
         add_auto_exports(ctx);
     }
+    add_auto_import_aliases(ctx);
     if ctx.args.verbose {
         notice!(
             "mold: selected {} of {} inputs",
@@ -992,6 +994,44 @@ fn add_auto_exports<E: Target>(ctx: &mut Context<E>) {
             });
             taken.insert(sym_name.to_vec());
             ctx.roots.push(id);
+        }
+    }
+}
+
+/// --enable-auto-import: an undefined data symbol whose `__imp_`
+/// counterpart is defined by a data import resolves through that
+/// import slot. Relocations against the plain name then contain
+/// the slot's address, which a runtime pseudo-relocation (see
+/// writer.rs) patches to the imported object's address at startup.
+/// This is how MinGW code that was not compiled with
+/// __declspec(dllimport) refers to imported variables such as
+/// std::cout.
+///
+/// This runs in every archive-resolution round, before live
+/// marking: following the alias is what extracts the import member
+/// that defines `__imp_<name>`, since nothing references that name
+/// directly.
+fn add_auto_import_aliases<E: Target>(ctx: &mut Context<E>) {
+    if !ctx.args.mingw || !ctx.args.enable_auto_import {
+        return;
+    }
+    let mut candidates: HashSet<SymbolId> = HashSet::new();
+    for file in ctx.files.iter().filter(|f| f.alive) {
+        for (id, kind) in file.global_symbols() {
+            if kind == Kind::Undefined && !ctx.symbols[id].name.starts_with(b"__imp_") {
+                candidates.insert(ctx.canonical(id));
+            }
+        }
+    }
+    for id in candidates {
+        if ctx.symbols[id].origin != Origin::Undefined {
+            continue;
+        }
+        let imp_name = [b"__imp_".as_slice(), ctx.symbols[id].name].concat();
+        let Some(imp) = ctx.symbols.lookup(&imp_name) else { continue };
+        let imp = ctx.canonical(imp);
+        if matches!(ctx.symbols[imp].origin, Origin::Import(_, false)) {
+            ctx.symbols[id].origin = Origin::Alias(imp);
         }
     }
 }

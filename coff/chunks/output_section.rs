@@ -328,6 +328,9 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
     add_chunk(sections, C::DelayThunks, b".text", delay.thunk_size::<E>(), 16, CODE);
     add_chunk(sections, C::DelayPdata, b".pdata", delay.pdata_size::<E>(), 4, RDATA);
     add_chunk(sections, C::Exports, b".edata", ctx.exports.size(), 4, RDATA);
+    let pseudo_reloc_size =
+        if ctx.pseudo_relocs.is_empty() { 0 } else { 12 + 12 * ctx.pseudo_relocs.len() as u32 };
+    add_chunk(sections, C::PseudoReloc, b".rdata", pseudo_reloc_size, 8, RDATA);
     add_chunk(sections, C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
     add_chunk(sections, C::Debug, b".rdata", debug::size(&ctx.args), 4, RDATA);
     add_chunk(sections, C::Resources, b".rsrc", ctx.resources.size(), 8, RDATA);
