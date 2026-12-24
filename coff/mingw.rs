@@ -66,13 +66,17 @@ pub fn parse_args(argv: &[OsString]) -> Args {
     parse(&argv[1..]).unwrap_or_else(|e| fatal!("{e}"))
 }
 
-fn show_version() -> ! {
+fn print_version() {
     out!(
         "mold {} ({})",
         env!("CARGO_PKG_VERSION"),
         mold_common::GIT_HASH.unwrap_or("compatible with GNU ld")
     );
     out!("GNU ld (MinGW) emulation: i386pep");
+}
+
+fn show_version() -> ! {
+    print_version();
     std::process::exit(0);
 }
 
@@ -341,6 +345,7 @@ fn parse(argv: &[OsString]) -> Result<Args> {
     let mut subsys_minor: Option<u16> = None;
     let mut image_major: Option<u16> = None;
     let mut image_minor: Option<u16> = None;
+    let mut version_shown = false;
     let mut i = 0;
 
     macro_rules! next_value {
@@ -784,7 +789,13 @@ fn parse(argv: &[OsString]) -> Result<Args> {
                 b'u' => args.directives.includes.push(value()?),
                 b'M' if attached.is_empty() => {}
                 b'M' => args.map = Some(host_path(attached)),
-                b'v' | b'V' => show_version(),
+                // GNU ld's -v/-V print the version and still link;
+                // build systems pass -Wl,-v on every link.
+                b'v' | b'V' => {
+                    print_version();
+                    args.verbose = true;
+                    version_shown = true;
+                }
                 b'y' => {
                     let _ = value()?;
                 }
@@ -823,6 +834,10 @@ fn parse(argv: &[OsString]) -> Result<Args> {
     }
     if image_major.is_some() || image_minor.is_some() {
         args.version = (image_major.unwrap_or(0), image_minor.unwrap_or(0));
+    }
+
+    if version_shown && args.inputs.is_empty() && defs.is_empty() {
+        std::process::exit(0);
     }
 
     let mut defs = defs.into_iter();
@@ -970,6 +985,16 @@ mod tests {
         assert_eq!(a.module_name.as_deref(), Some("foo.dll"));
         std::fs::remove_file(&def).unwrap();
         std::fs::remove_dir(temp).unwrap();
+    }
+
+    #[test]
+    fn verbose_does_not_exit() {
+        // -Wl,-v reaches the linker on every CMake link; it must
+        // print the version and still link.
+        let a = options(&["-v", "-o", "x.exe", "main.o"]).unwrap();
+        assert_eq!(a.output, Path::new("x.exe"));
+        assert_eq!(a.inputs, [Path::new("main.o")]);
+        assert!(a.verbose);
     }
 
     #[test]
