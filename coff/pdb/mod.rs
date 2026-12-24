@@ -73,7 +73,6 @@ pub struct Input<'a> {
     pub source_path: Option<&'a Path>,
     pub section_headers: &'a [u8],
     pub natvis: &'a [PathBuf],
-    pub publics: Vec<Public<'a>>,
     pub modules: Vec<Module<'a>>,
 }
 
@@ -208,11 +207,14 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
     }
 }
 
-/// Plan a complete PDB. The callback applies one relocation to the
-/// field at the start of a slice in the corresponding CodeView record.
+/// Plan a complete PDB. Collect symbols and section contributions
+/// after type merging has released its per-record digests and hash
+/// table. The relocation callback applies one relocation to the field
+/// at the start of a slice in the corresponding CodeView record.
 pub fn build<'a>(
     path: &Path,
-    pdb: Input<'a>,
+    mut pdb: Input<'a>,
+    collect: impl FnOnce(&mut [Module<'a>]) -> Vec<Public<'a>>,
     relocate: &'a Relocate<'a>,
     timer: &Timer,
 ) -> Result<Output<'a>, String> {
@@ -225,8 +227,12 @@ pub fn build<'a>(
     }
 
     let (types, maps) = types::merge(&pdb.modules, path, &timer.child("pdb_types"))?;
+    let t = timer.child("pdb_symbols");
+    let publics = collect(&mut pdb.modules);
+    drop(t);
+
     let t = timer.child("pdb_publics");
-    let (psi, publics) = gsi::publics(pdb.publics)?;
+    let (psi, publics) = gsi::publics(publics)?;
     drop(t);
 
     let cwd = std::env::current_dir().ok();
@@ -453,17 +459,12 @@ mod tests {
             characteristics: U32::new(0x60000020),
             ..Default::default()
         };
-        let module = |name, offset, size| Module {
+        let module = |name| Module {
             name,
             archive: None,
             types: None,
             symbols: vec![],
-            contributions: vec![Contribution {
-                section: 1,
-                offset,
-                size,
-                characteristics: 0x60000020,
-            }],
+            contributions: vec![],
         };
         let pdb = Input {
             machine: IMAGE_FILE_MACHINE_AMD64,
@@ -471,15 +472,22 @@ mod tests {
             source_path: Some(Path::new(r"C:\src")),
             section_headers: header.as_bytes(),
             natvis: &[],
-            publics: vec![],
-            modules: vec![
-                module(b"b.obj", 16, 32),
-                module(b"empty.obj", 0, 0),
-                module(b"a.obj", 0, 16),
-            ],
+            modules: vec![module(b"b.obj"), module(b"empty.obj"), module(b"a.obj")],
+        };
+        let collect = |modules: &mut [Module<'_>]| {
+            for (m, (offset, size)) in modules.iter_mut().zip([(16, 32), (0, 0), (0, 16)]) {
+                m.contributions.push(Contribution {
+                    section: 1,
+                    offset,
+                    size,
+                    characteristics: 0x60000020,
+                });
+            }
+            vec![]
         };
         let timer = mold_common::perf::Timers::disabled().start("prepare_pdb");
-        let output = build(Path::new("test.pdb"), pdb, &|_, _, _| unreachable!(), &timer).unwrap();
+        let output =
+            build(Path::new("test.pdb"), pdb, collect, &|_, _, _| unreachable!(), &timer).unwrap();
         let mut bytes = vec![0; output.file_size() as usize];
         let guid = output.write(&mut bytes, b"image", &timer).unwrap();
         let stream = |n| msf::read_stream(&bytes, n).unwrap();

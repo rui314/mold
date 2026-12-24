@@ -12,7 +12,7 @@ use crate::cmdline::Args;
 use crate::coff::Reloc;
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
-use crate::input_sections::SectionId;
+use crate::input_sections::{InputSection, SectionId};
 use crate::pdb::{self, Contribution, Module, Public};
 use crate::symbol::Origin;
 
@@ -56,58 +56,59 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
     }
 }
 
-// A PDB module represents an object file, including a member extracted
-// from a library. Most of its metadata can be read directly from the
-// object. Keep .debug$S in the input mapping until we write the PDB.
-fn module(id: FileId, file: &InputFile) -> Option<Module<'static>> {
-    let mut module = Module {
+fn contribution(sec: &InputSection) -> Option<Contribution> {
+    if sec.size == 0 {
+        return None;
+    }
+    // Only sections placed in the image have their own address.
+    // An ICF duplicate must not contribute its leader's range again.
+    let addr = sec.assigned_addr()?;
+    Some(Contribution {
+        section: addr.section,
+        offset: addr.offset,
+        size: sec.size,
+        characteristics: sec.flags,
+    })
+}
+
+// Use the last live type stream. It is often near the end of the object.
+fn module(file: &InputFile) -> Option<Module<'static>> {
+    let types =
+        file.sections.iter().rfind(|s| matches!(s.name, b".debug$T" | b".debug$P") && s.is_live());
+
+    // A compiler can pass the linker a temporary object containing
+    // only symbol references, e.g. rustc's symbols.o. Recording its
+    // random path would change the PDB and its GUID on every build.
+    let has_data =
+        |s: &InputSection| (s.name == b".debug$S" && s.is_live()) || contribution(s).is_some();
+    if types.is_none() && !file.sections.iter().any(has_data) {
+        return None;
+    }
+    Some(Module {
         name: file.input.name,
         archive: file.input.archive,
-        types: None,
+        types: types.map(|s| s.data(file)),
         symbols: Vec::new(),
         contributions: Vec::new(),
-    };
+    })
+}
+
+fn collect_symbols(module: &mut Module<'_>, id: FileId, file: &InputFile) {
     for (i, sec) in file.sections.iter().enumerate() {
-        if !sec.is_live() {
-            continue;
-        }
-        if sec.name == b".debug$S" {
+        if sec.name == b".debug$S" && sec.is_live() {
             module.symbols.push(pdb::DebugSection::new(
                 SectionId::new(id, i),
                 sec.data(file),
                 sec.relocs(file),
             ));
-        } else if matches!(sec.name, b".debug$T" | b".debug$P") {
-            module.types = Some(sec.data(file));
-        } else if sec.is_output()
-            && sec.size != 0
-            && let Some(addr) = sec.assigned_addr()
-        {
-            module.contributions.push(Contribution {
-                section: addr.section,
-                offset: addr.offset,
-                size: sec.size,
-                characteristics: sec.flags,
-            });
+        } else if let Some(c) = contribution(sec) {
+            module.contributions.push(c);
         }
     }
-
-    // A compiler can pass the linker a temporary object containing
-    // only symbol references, e.g. rustc's symbols.o. Recording its
-    // random path would change the PDB and its GUID on every build.
-    // Keep type-only objects, including precompiled headers.
-    if module.contributions.is_empty() && module.types.is_none() && module.symbols.is_empty() {
-        return None;
-    }
-    Some(module)
 }
 
-pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<OutputFile> {
-    let path = ctx.args.pdb.as_deref()?;
-    let timer = ctx.timer("prepare_pdb");
-    let inputs = timer.child("pdb_inputs");
-    let publics = ctx
-        .symbols
+fn publics<E: Target>(ctx: &Context<E>) -> Vec<Public<'static>> {
+    ctx.symbols
         .par_iter()
         .filter_map(|sym| {
             let addr = sym.addr?;
@@ -123,8 +124,15 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<Output
             };
             Some(Public { name: sym.name, section: addr.section, offset: addr.offset, function })
         })
-        .collect();
-    let modules = ctx.par_objects().filter_map(|(id, file)| module(id, file)).collect();
+        .collect()
+}
+
+pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<OutputFile> {
+    let path = ctx.args.pdb.as_deref()?;
+    let timer = ctx.timer("prepare_pdb");
+    let inputs = timer.child("pdb_inputs");
+    let (ids, modules): (Vec<_>, Vec<_>) =
+        ctx.par_objects().filter_map(|(id, file)| module(file).map(|m| (id, m))).unzip();
     drop(inputs);
 
     let relocate = |id: SectionId, rel: &Reloc, dst: &mut [u8]| {
@@ -138,10 +146,15 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<Output
         source_path: ctx.args.pdb_source_path.as_deref(),
         section_headers: headers::section_headers(image, ctx.output_sections.len()),
         natvis: &ctx.args.natvis,
-        publics,
         modules,
     };
-    let pdb = pdb::build(path, input, &relocate, &timer)
+    let collect = |modules: &mut [Module<'_>]| {
+        modules.par_iter_mut().zip_eq(ids).for_each(|(m, id)| {
+            collect_symbols(m, id, &ctx.files[id.index()]);
+        });
+        publics(ctx)
+    };
+    let pdb = pdb::build(path, input, collect, &relocate, &timer)
         .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
     drop(timer);
 
