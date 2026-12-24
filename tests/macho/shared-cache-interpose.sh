@@ -60,7 +60,7 @@ $CC --ld-path=$mold -o $t/i.dylib -shared $t/b.o -Wl,-install_name,/usr/lib/libf
   -Wl,-sectcreate,__FOO,__interpose,$t/tuples
 
 # An arm64 kext is bound for a kernel collection's shared region.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not $mold -arch $ARCH -kext $t/b.o -o $t/kext -sectcreate __DATA __interpose $t/tuples \
     2> $t/log6
   grep -qF "$(msg __DATA)" $t/log6

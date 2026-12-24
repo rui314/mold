@@ -26,7 +26,7 @@ _dw:
 .subsections_via_symbols
 EOF
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   base=0xfffffff007004000
   exec_text=(-rename_section __TEXT __text __TEXT_EXEC __text)
 else
@@ -44,7 +44,7 @@ grep -A1 'sectname __const' $t/lc | grep -q 'segname __DATA_CONST'
 
 # Code renamed into __TEXT_EXEC runs from there (r-x), and leaves no
 # empty __TEXT,__text behind.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -A8 'segname __TEXT_EXEC' $t/lc | grep -q 'maxprot 0x00000005'
   grep -A1 'sectname __text' $t/lc > $t/text
   not grep -q 'segname __TEXT$' $t/text

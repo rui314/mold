@@ -27,7 +27,7 @@ $RUN $t/exe | grep -q '^42 1$'
 nm -pm $t/exe | awk '/__objc_const/ { print $NF }' | tr '\n' ' ' > $t/const
 grep -q '__OBJC_CLASS_PROTOCOLS_$_Foo __OBJC_METACLASS_RO_$_Foo __OBJC_$_INSTANCE_VARIABLES_Foo __OBJC_$_PROP_LIST_Foo __OBJC_CLASS_RO_$_Foo ' $t/const
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   nm -pm $t/exe | awk '/__objc_methlist/ { print $NF }' | sort | tr '\n' ' ' > $t/methlist
   [ "$(cat $t/methlist)" = '__OBJC_$_CLASS_METHODS_Foo __OBJC_$_INSTANCE_METHODS_Foo(Cat) __OBJC_$_PROTOCOL_INSTANCE_METHODS_P ' ]
 fi

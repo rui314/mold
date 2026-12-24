@@ -27,7 +27,7 @@ grep -Eq ' DYLINKER +[0-9]+ +[0-9]+ +NOUNDEFS DYLDLINK TWOLEVEL WEAK_DEFINES BIN
 otool -l $t/dyld > $t/lc
 cmds() { awk '$1 == "cmd" { printf "%s ", $2 }' $1; }
 expected='LC_SEGMENT_64 LC_SEGMENT_64 LC_SEGMENT_64 LC_SEGMENT_64 LC_DYLD_CHAINED_FIXUPS LC_DYLD_EXPORTS_TRIE LC_SYMTAB LC_DYSYMTAB LC_ID_DYLINKER LC_UUID LC_BUILD_VERSION LC_SOURCE_VERSION LC_UNIXTHREAD LC_SEGMENT_SPLIT_INFO LC_FUNCTION_STARTS LC_DATA_IN_CODE '
-[ $ARCH = arm64 ] && expected="${expected}LC_CODE_SIGNATURE "
+is_arm64 && expected="${expected}LC_CODE_SIGNATURE "
 [ "$(cmds $t/lc)" = "$expected" ]
 grep -A2 LC_ID_DYLINKER $t/lc | grep -q 'name /usr/lib/dyld '
 

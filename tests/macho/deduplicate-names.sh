@@ -8,7 +8,7 @@
 # name and those folding into it. (ld-prime lists the survivor's own
 # name once of each scope.) -map lists every folded function's name as
 # a row of no size at the copy it folded into.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   body() { echo "mov w0, #$1"; echo ret; }
   jump() { echo "b $1"; }
 else

@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # its DWARF-mode entry in __unwind_info all the same, pointing at offset
 # 0 of the __eh_frame there isn't; a -r output keeps its record in
 # __compact_unwind.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .text
 .globl _main

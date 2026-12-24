@@ -2,7 +2,7 @@
 source "$(dirname "$0")"/common.inc
 
 command -v swiftc >/dev/null || skip
-[ "$ARCH" = "$(uname -m)" ] || skip
+native_arch || skip
 
 # From macOS 11 on, method lists are rewritten in relative form - class
 # methods too, found through the metaclass that the class_t's isa

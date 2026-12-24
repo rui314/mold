@@ -18,7 +18,7 @@ link() { $mold -arch $ARCH -o $t/out $t/none.o "$@" 2> $t/log; }
 
 for p in macos:macOS ios-simulator:iOS-simulator tvos-simulator:tvOS-simulator \
   xros-simulator:visionOS-simulator ios:iOS tvos:tvOS xros:visionOS; do
-  [ $ARCH = arm64 ] || [[ $p = *-simulator:* ]] || [[ $p = macos:* ]] || continue
+  is_arm64 || [[ $p = *-simulator:* ]] || [[ $p = macos:* ]] || continue
   link -r -platform_version ${p%:*} 17.0 27.0
   grep -q "no platform load command found in '.*none.o', assuming: ${p#*:}\$" $t/log
   link -static -e _main -platform_version ${p%:*} 17.0 27.0

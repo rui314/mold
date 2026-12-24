@@ -7,7 +7,7 @@ source "$(dirname "$0")"/common.inc
 # reach it, an output lists it as a local at most, another object's
 # reference to it is undefined, and another definition of the name is
 # no duplicate. (ld-prime lists it nowhere.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat > $t/a.s <<'EOF'
 .text
 .globl _main

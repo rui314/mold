@@ -2,8 +2,7 @@
 . $(dirname $0)/common.inc
 
 command -v swiftc >/dev/null || skip
-# swiftc drives the link itself; there is no per-arch cc wrapper here.
-[ "$ARCH" = "$(uname -m)" ] || skip
+native_arch || skip
 
 cat <<EOF2 > $t/main.swift
 struct Point { var x: Int; var y: Int }

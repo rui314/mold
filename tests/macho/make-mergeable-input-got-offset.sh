@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # so the reference must name the slot it reads. ld-prime records the
 # first slot and the offset, and a program that merges its dylib reads
 # the wrong slot: this test fails with ld-prime as $mold.
-[ $ARCH = arm64 ] || skip
+is_arm64 || skip
 
 cat > $t/a.s <<EOF
 .text

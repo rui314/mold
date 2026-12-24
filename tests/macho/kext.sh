@@ -47,7 +47,7 @@ sect() { otool -l $t/kext | awk -v s=__data -v f=$1 '$1 == "sectname" { n = $2 }
 off=$(( $(sect offset) + 0x$(a _local_ptr) - $(sect addr) ))
 [ $((0x$(od -An -tx8 -j $off -N8 $t/kext | tr -d ' '))) = $((0x$(a _local_data))) ]
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   segs=$(awk '$1 == "segname" && !seen[$2]++ { printf "%s ", $2 }' $t/lc)
   [ "$segs" = '__TEXT __TEXT_EXEC __DATA __DATA_CONST __LINKEDIT ' ]
   grep -A8 'segname __TEXT$' $t/lc | grep -q 'maxprot 0x00000001'

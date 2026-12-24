@@ -27,7 +27,7 @@ check() {
 check .data '.short _x'
 check .data '.byte _x'
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   check .data '.long _x'
   check .data '.quad _x@GOT'
   check .data '.quad _x@GOT - .'

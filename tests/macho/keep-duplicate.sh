@@ -27,7 +27,7 @@ $CC -O2 --ld-path=$mold -o $t/exe3 $t/a.o -Wl,-keep_duplicates_list,$t/list
 [ "$(addr $t/exe3 f1)" != "$(addr $t/exe3 f2)" ]
 [ "$(addr $t/exe3 f2)" != "$(addr $t/exe3 f3)" ]
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   [ "$(addr $t/exe1 f1)" = "$(addr $t/exe1 f4)" ]
   $CC -O2 --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-keep_duplicate,_f4
   [ "$(addr $t/exe4 f1)" = "$(addr $t/exe4 f3)" ]

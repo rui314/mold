@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ $ARCH = arm64 ] || skip
+is_arm64 || skip
 
 # -map lists each branch island as a row of the linker's, named as the
 # symbol table names it: after its target. (Islands go between

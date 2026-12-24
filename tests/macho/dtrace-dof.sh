@@ -7,7 +7,7 @@ source "$(dirname "$0")"/common.inc
 # tests, each slot pointing at its site (which dof_dump checks). The
 # probes are sorted: ld-prime has them by name, mold in the order of
 # their first sites.
-if [ $ARCH = arm64 ]; then call=bl; else call=call; fi
+if is_arm64; then call=bl; else call=call; fi
 
 cat > $t/a.s <<EOF
 .globl _main

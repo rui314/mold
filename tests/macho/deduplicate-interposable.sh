@@ -4,7 +4,7 @@ source "$(dirname "$0")"/common.inc
 # foo and bar start at the same address in the dylib. The executable
 # overrides just bar. Folding these two jumps together would make
 # both calls bind to the same name.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   branch=b
   body='mov w0, #1'
 else

@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # The offset half of a GOT load of a symbol defined in the image
 # relaxes: ld-prime turns the ldr of the slot into an add of the

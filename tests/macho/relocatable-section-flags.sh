@@ -65,7 +65,7 @@ $mold -arch $ARCH -r $t/b.o $t/c.o -o $t/bc.o
 $mold -arch $ARCH -r $t/e.o $t/c.o -o $t/ec.o
 [ "$(attrs $t/ec.o __empty)" = 'S_REGULAR NO_DEAD_STRIP' ]
 $mold -arch $ARCH -r $t/f.o $t/c.o -o $t/fc.o
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   [ "$(attrs $t/fc.o __empty)" = 'S_REGULAR NO_DEAD_STRIP' ]
 else
   [ "$(attrs $t/fc.o __empty)" = 'S_REGULAR (none)' ]

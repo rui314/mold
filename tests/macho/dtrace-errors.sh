@@ -3,7 +3,7 @@ source "$(dirname "$0")"/common.inc
 
 # A probe symbol of another encoding than the v1 of dtrace -h fails the
 # link, as its fields can't be read.
-if [ $ARCH = arm64 ]; then call=bl; else call=call; fi
+if is_arm64; then call=bl; else call=call; fi
 stab='___dtrace_stability$p$v1$1_1_0_1_1_0_1_1_0_1_1_0_1_1_0'
 typedefs='___dtrace_typedefs$p$v2'
 
@@ -23,7 +23,7 @@ not $CC --ld-path=$mold -o $t/exe $t/v2.o 2> $t/log
 main nodof "$call "'___dtrace_probe$p$x$v1' ".reference $stab" ".reference $typedefs"
 $CC --ld-path=$mold -o $t/exe $t/nodof.o
 not $CC --ld-path=$mold -o $t/exe $t/nodof.o -Wl,-no_dtrace_dof 2> $t/log
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -qF "$t/nodof.o: _main+0x0: B/BL out of range" $t/log
 else
   grep -qF "$t/nodof.o: _main+0x1: 32-bit RIP-relative" $t/log

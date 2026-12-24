@@ -7,7 +7,7 @@ source "$(dirname "$0")"/common.inc
 # compact unwind record - in a final image. A -r output keeps _g's FDE
 # for the next link. (ld-prime keeps a lone CIE, in its place among the
 # records, unless -dead_strip.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   ret=ret ra=30 sp='0x0c, 31, 0' got='@GOT - .'
 else
   ret=retq ra=16 sp='0x0c, 7, 8' got=@GOTPCREL

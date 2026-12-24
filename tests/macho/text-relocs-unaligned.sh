@@ -30,7 +30,7 @@ cat <<EOF > $t/expected
   text-relocation in '_tp'+0xC ($dir/a.o) to '_main'
 EOF
 not $CC --ld-path=$mold -o $t/exe1 $t/a.o 2> $t/log1
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q "pointer not aligned.*'_dp'+0x4 ($dir/a.o)" $t/log1
 else
   grep -q 'warning: disabling chained fixups because of unaligned pointers' $t/log1

@@ -43,7 +43,7 @@ segs() { awk '$1 == "segname" && !seen[$2]++ { printf "%s ", $2 }' $1; }
 grep -A8 'segname __UNIXSTACK' $t/lc7 | awk '{ printf "%s %s ", $1, $2 }' > $t/stack7
 # (The stack tops out at 0x120000000 but on x86_64 macOS.)
 if [ $ARCH = x86_64 ] && ! on_simulator; then top=0x7fff5c000000; else top=0x120000000; fi
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q " sp  $(printf '0x%016x' $top) " $t/lc7
 else
   grep -q " rsp $(printf '0x%016x' $top) " $t/lc7
@@ -58,7 +58,7 @@ not $mold -arch $ARCH -static -stack_size 0x8000 -pagezero_size 0x800000000000 $
   -o $t/exe8 2> $t/log8
 grep -q -- "-segaddr __UNIXSTACK 0x$(printf %X $((top - 0x8000))) conflicts with -pagezero_size" \
   $t/log8
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not $mold -arch $ARCH -static -stack_size 0x20000000 $t/b.o -o $t/exe9 2> $t/log9
   grep -q 'custom segments overlap: __TEXT(0x100000000-0x100004000) __UNIXSTACK(0x100000000-0x120000000)' $t/log9
 fi

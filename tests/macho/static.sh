@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # a register state that is all zero but the program counter, which
 # holds the entry point. macOS still runs such an x86-64 program; an
 # arm64 one it refuses, so there only the load commands are checked.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .text
 .globl __start
@@ -40,7 +40,7 @@ grep -q 'cmd LC_UNIXTHREAD' $t/lc
 not grep -q 'cmd LC_MAIN' $t/lc
 not grep -q 'cmd LC_LOAD_DYLINKER' $t/lc
 entry=$(nm $t/exe | awk '$3 == "__start" { print $1 }')
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q " pc 0x$entry" $t/lc
 else
   grep -q "rip 0x$entry" $t/lc
@@ -73,7 +73,7 @@ grep -q '(__TEXT,__text) .*__mh_execute_header' $t/nm2
 # (on x86-64 the first writable one).
 otool -r $t/exe2 > $t/rel2
 grep -q 'Local relocation information 1 entries' $t/rel2
-if [ $ARCH = arm64 ]; then seg=__TEXT; else seg=__DATA; fi
+if is_arm64; then seg=__TEXT; else seg=__DATA; fi
 base=$(otool -l $t/exe2 | awk -v s=$seg '$1 == "segname" && $2 == s { getline; print $2; exit }')
 p=$(nm $t/exe2 | awk '$3 == "_p" { print $1 }')
 rel=$(printf '%08x 0 3 0 0 0 1' $((0x$p - base)))

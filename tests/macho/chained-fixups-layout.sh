@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # entries need (4 bytes, 8 for 64-bit addends), the names, and padding
 # to 8. Here __PAGEZERO, __TEXT, __DATA and __LINKEDIT make four
 # segments, so the starts table ends 4 bytes past an 8-byte boundary.
-[ $ARCH = arm64 ] && page=16384 || page=4096
+is_arm64 && page=16384 || page=4096
 
 header() {
   dyld_info -fixup_chain_header $1 | awk '$1 == "'$2'" { print $2; exit }'

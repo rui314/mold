@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # output lists the hints subsection by subsection in address order,
 # each subsection's in input order. ld-prime 27037 drops every hint in
 # -r, so it fails this test; ld-classic passes it.
-[ $ARCH = arm64 ] || skip
+is_arm64 || skip
 
 cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .text

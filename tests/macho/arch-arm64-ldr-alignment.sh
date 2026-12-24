@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # An LDR or STR scales its 12-bit offset by its access size, so it can
 # only reach a target that size divides. One that doesn't is an error

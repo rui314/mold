@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # A code subsection larger than a branch reaches leaves no place for a
 # thunk between its ends: a branch across it goes through a thunk placed

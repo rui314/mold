@@ -33,7 +33,7 @@ int main() { return [[A new] baz]; }
 EOF
 
 $CC --ld-path=$mold -o $t/exe $t/a.o -framework Foundation -Wl,-trace_symbol_layout > $t/log
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -Fx "symbol '__OBJC_\$_CLASS_METHODS_B', mapped to __TEXT/__objc_methlist" $t/log
 else
   grep -Fx "symbol '__OBJC_\$_CLASS_METHODS_B', mapped to __DATA/__objc_const" $t/log

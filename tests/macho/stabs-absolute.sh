@@ -5,7 +5,7 @@ source "$(dirname "$0")"/common.inc
 # to give: it gets none, though it stays in the symbol table, and the
 # unit's functions get theirs. (ld-prime notes an external one by name
 # and a local one with its value.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   zero='mov w0, #0'; ret=ret
 else
   zero='xorl %eax, %eax'; ret=retq

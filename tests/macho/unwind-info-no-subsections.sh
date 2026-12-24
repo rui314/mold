@@ -25,7 +25,7 @@ void trace(void) { int n = 0; _Unwind_Backtrace(print_frame, &n); }
 int main(int argc, char **argv) { if (argc > 1) g(); else f(); }
 EOF
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF | $CC -o $t/b.o -c -xassembler -
 .text
 .globl _f, _g, _h
@@ -97,7 +97,7 @@ $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o
 # The code ahead of the first record has no unwind info either.
 # (ld-prime cuts such a section at its labels instead: the code of _a
 # ahead of its record gets _main's encoding there.)
-if [ $ARCH = arm64 ]; then ret=ret; n=4; else ret=retq; n=1; fi
+if is_arm64; then ret=ret; n=4; else ret=retq; n=1; fi
 rec() { printf '.quad %s\n.long %s\n.long %s\n.quad 0\n.quad 0\n' $1 $n $2; }
 cat <<EOF | $CC -o $t/c.o -c -xassembler -
 .text

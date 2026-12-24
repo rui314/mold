@@ -31,7 +31,7 @@ u3=$(otool -l $t/exe3 | grep uuid)
 u4=$(otool -l $t/exe4 | grep uuid)
 [ "$u3" != "$u4" ]
 echo "$u3" | grep -Eq 'uuid [0-9A-F]{8}-[0-9A-F]{4}-4[0-9A-F]{3}-[89AB][0-9A-F]{3}-[0-9A-F]{12}$'
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   codesign -v $t/exe3
 fi
 $CC --ld-path=$mold -o $t/exe5 $t/a.o -Wl,-random_uuid,-no_uuid

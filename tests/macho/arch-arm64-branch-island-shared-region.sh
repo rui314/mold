@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # A dylib bound for the shared region has its __stubs after
 # __unwind_info, whose size is only known once the code is placed, so

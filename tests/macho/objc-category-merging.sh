@@ -93,7 +93,7 @@ grep -E '^ *name .* (pa|pb|base)$' $t/ov | head -3 | awk '{print $NF}' | tr '\n'
 # ld-prime merges the categories' properties in this order on arm64
 # (relative method lists) and the other way round on x86-64 (classic
 # lists); we match each.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q '^pa pb base $' $t/props
 else
   grep -q '^pb pa base $' $t/props

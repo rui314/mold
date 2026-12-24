@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # UNSIGNED, an arm64 ADDEND and the PAGE21 or PAGEOFF12 it goes with -
 # together and in order, so that a later link reads each as the input
 # had it. (ld-prime lists each subsection's by descending offset.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .text
 .globl _hp
@@ -63,7 +63,7 @@ awk -v sub_=$sub '
   $2 == sub_ || (sub_ == 1 && $2 == 10) { pending = $1 }
   END { if (pending != "") exit 1 }' $t/relocs
 [ "$(grep -c " $sub\$" $t/relocs)" = 1 ]
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   [ "$(grep -c ' 10$' $t/relocs)" = 2 ]
 fi
 

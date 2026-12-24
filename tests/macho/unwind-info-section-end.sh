@@ -5,7 +5,7 @@ source "$(dirname "$0")"/common.inc
 # relocation names, as for a label: one at the section's end is the
 # last subsection's, or that of a label there, and not the next
 # section's, which keeps its own.
-if [ $ARCH = arm64 ]; then ret=ret; else ret=retq; fi
+if is_arm64; then ret=ret; else ret=retq; fi
 rec() { printf '.quad %s\n.long 0\n.long %s\n.quad 0\n.quad 0\n' $1 $2; }
 
 for sub in '' .subsections_via_symbols; do

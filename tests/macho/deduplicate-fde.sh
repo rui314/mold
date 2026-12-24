@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # copies are in objects of their own or in one a -r link made, all of
 # one name. (ld-prime keeps every copy's FDE in the latter case, each
 # with an __unwind_info entry at the survivor's address.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   prologue() { echo 'stp x29, x30, [sp, #-16]!'; echo '.cfi_def_cfa_offset 16'; }
   body() { echo 'mov w0, #7'; echo 'ldp x29, x30, [sp], #16'; echo ret; }
   jump() { echo "b $1"; }

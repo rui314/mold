@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # address, as this one did. (ld-prime names a symbol at the place
 # instead.)
 for subs in '' .subsections_via_symbols; do
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     cat <<EOF | $CC -o $t/a.o -c -xassembler -
 $subs
 .globl _main, _w, _g

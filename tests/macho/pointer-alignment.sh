@@ -33,7 +33,7 @@ int main() {
 }
 EOF
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o 2> $t/log
   grep -q "pointer not aligned.*'_r1'" $t/log
 else
@@ -63,7 +63,7 @@ _d1: .quad _bar
 .subsections_via_symbols
 EOF
 echo 'int bar = 3; int main() { return 0; }' | $CC -o $t/m.o -c -xc -
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not $CC --ld-path=$mold -o $t/exe1 $t/d.o $t/m.o 2> $t/log1
   grep -q 'pointer not aligned' $t/log1
 fi
@@ -143,7 +143,7 @@ if ! on_simulator; then
     -Wl,-unaligned_pointers,warn 2> $t/log10
   grep -q "pointer not aligned.*'_r1' " $t/log10
 fi
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not $CC --ld-path=$mold -o $t/exe11 $t/a.o $t/b.o -Wl,-unaligned_pointers,warning 2> $t/log11
   grep -q 'warning: unaligned pointer errors are fatal when using chained fixups' $t/log11
   grep -q "pointer not aligned.*'_r1' " $t/log11

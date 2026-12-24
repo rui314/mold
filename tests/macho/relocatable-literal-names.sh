@@ -1,6 +1,6 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
-[ $ARCH = arm64 ] || skip
+is_arm64 || skip
 
 # arm64 relocations must name what they refer to. A -r output keeps the
 # literal records and their labels as they are, for the final link to

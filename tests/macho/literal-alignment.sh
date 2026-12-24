@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # A fixed-size literal is aligned to its size, whatever its section
 # header says. Compilers emit a 16-byte constant whose type is only

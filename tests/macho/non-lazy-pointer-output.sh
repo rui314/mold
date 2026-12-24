@@ -7,7 +7,7 @@ source "$(dirname "$0")"/common.inc
 # pointer it fills in itself), moves it from __DATA to __DATA_CONST
 # as it does the GOT, and aligns each slot to a pointer. A kext's are
 # plain data.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF > $t/a.s
 .data
 .byte 1

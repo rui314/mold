@@ -4,11 +4,12 @@ source "$(dirname "$0")"/common.inc
 # Suppress ranlib so the archive contains a universal object. Otherwise
 # Apple's ranlib turns it into a universal file of separate archives.
 echo 'int answer(void); int main() { return answer() != 42; }' | $CC -c -xc - -o $t/main.o
-for arch in arm64 x86_64; do
+is_arm64 && other=x86_64 || other=arm64
+for arch in $ARCH $other; do
   echo 'int answer(void) { return 42; }' | ${CC/$ARCH/$arch} -g -c -xc - -o $t/$arch.o
 done
 for opt in '' -fat64; do
-  lipo -create $opt $t/arm64.o $t/x86_64.o -output $t/both.o
+  lipo -create $opt $t/$ARCH.o $t/$other.o -output $t/both.o
   rm -f $t/lib.a
   ar rcS $t/lib.a $t/both.o
   $CC --ld-path=$mold -o $t/exe $t/main.o $t/lib.a -Wl,-why_load 2> $t/log
@@ -17,7 +18,6 @@ for opt in '' -fat64; do
   nm -ap $t/exe | grep -q ' OSO .*lib.a(both.o)$'
 done
 
-[ $ARCH = arm64 ] && other=x86_64 || other=arm64
 lipo -create $t/$other.o -output $t/other.o
 rm -f $t/foreign.a
 ar rcS $t/foreign.a $t/other.o

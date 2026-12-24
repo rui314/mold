@@ -55,7 +55,7 @@ grep -q '(undefined) external _dlopen (from libSystem)' $t/nm
 grep -q '(__TEXT,__delay_stubs) non-external (was a private external) _foo$delayInitStub' $t/nm
 grep -q '(__TEXT,__delay_helper) non-external _dlopenHelper$libfoo.dylib' $t/nm
 grep -q '(__DATA,__data) non-external _dlopenHelperFlag$libfoo.dylib' $t/nm
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q '_fdata$loadHelper_x8$for$_leaf+0' $t/nm
 else
   grep -q '_fdata$loadHelper_rax' $t/nm

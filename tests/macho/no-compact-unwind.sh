@@ -33,7 +33,7 @@ otool -l $t/exe2 > $t/exe2.lc
 not grep -q __unwind_info $t/exe2.lc
 # (clang gives an x86_64 simulator's object an FDE only for a function
 # compact unwind can't describe, -femit-dwarf-unwind=always or not.)
-if [ $ARCH = arm64 ] || ! on_simulator; then
+if is_arm64 || ! on_simulator; then
   $RUN $t/exe2
   dwarfdump --eh-frame $t/b.o | grep -c ' FDE ' > $t/b.fdes
   dwarfdump --eh-frame $t/exe2 | grep -c ' FDE ' > $t/exe2.fdes

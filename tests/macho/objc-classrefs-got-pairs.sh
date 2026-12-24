@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # the next: code that loads twice through one adrp (as -O0 code can)
 # keeps a rebased GOT slot for the class, and then every load of it,
 # even a well-paired one, reads that slot.
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 cat <<EOF | $CC -o $t/a.o -c -xobjective-c -fno-objc-arc -
 #import <Foundation/Foundation.h>

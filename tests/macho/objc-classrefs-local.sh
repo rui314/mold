@@ -11,7 +11,7 @@ source "$(dirname "$0")"/common.inc
 # own, and points the load of one into a subsection's middle at the
 # subsection's start.)
 class() {
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     load='adrp x8, _OBJC_CLASSLIST_REFERENCES_$_@PAGE
   ldr x0, [x8, _OBJC_CLASSLIST_REFERENCES_$_@PAGEOFF]'
     addr='adrp x0, LCls@PAGE
@@ -50,7 +50,7 @@ class a ''
 $CC --ld-path=$mold -o $t/exe $t/main.o $t/a.o -mmacosx-version-min=15.0
 $RUN $t/exe | grep -q '^1$'
 otool -l $t/exe > $t/lc
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not grep -q __objc_classrefs $t/lc
 elif is_mold; then
   grep -q 'sectname __objc_classrefs' $t/lc

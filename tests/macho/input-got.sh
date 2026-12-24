@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # keeps the slots data their relocations fill: one of non-lazy pointers
 # would need the indirect symbol table, and neither linker takes an
 # object that has one.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF > $t/a.s
 .section __DATA,__got,non_lazy_symbol_pointers
 .p2align 3

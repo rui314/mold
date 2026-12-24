@@ -29,7 +29,7 @@ grep -q 'alignment for -segalign 0x3000 is not a power of two, using 0x2000' $t/
 $CC --ld-path=$mold -o $t/exe3 $t/a.o -Wl,-segalign,0x1000
 [ "$(vmsize $t/exe3 __DATA)" = 0x0000000000001000 ]
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not $CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-segalign,0x8000 2> $t/log
   grep -q 'chained fixups' $t/log
   $CC --ld-path=$mold -o $t/exe4 $t/a.o -Wl,-segalign,0x8000,-no_fixup_chains
@@ -78,7 +78,7 @@ cat <<EOF | $CC -o $t/d.o -c -xc -
 int x = 5;
 int main() { printf("%d\n", x); }
 EOF
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not $CC --ld-path=$mold -o $t/exe9 $t/d.o -Wl,-segalign,0x1 2> $t/log
   grep -q 'chained fixups' $t/log
 else

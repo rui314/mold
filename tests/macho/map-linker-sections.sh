@@ -55,7 +55,7 @@ whole __DATA_CONST __got
 
 # On arm64, the Objective-C stubs and the method lists in the relative
 # form, and the stubs' selector references after the inputs'.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   whole __TEXT __objc_stubs
   whole __TEXT __objc_methlist
   grep -Eq $'^0x[0-9A-F]+\t0x[0-9A-F]+\t\\[  0\\] __DATA,__objc_selrefs$' $t/map

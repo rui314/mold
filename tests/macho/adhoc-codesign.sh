@@ -23,7 +23,7 @@ grep -q LC_UUID $t/log2
 # output is not (Intel Macs and Rosetta run unsigned code).
 $CC --ld-path=$mold -B. -o $t/exe3 $t/a.o
 otool -l $t/exe3 > $t/log3
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q LC_CODE_SIGNATURE $t/log3
   codesign -v $t/exe3
 else
@@ -40,16 +40,16 @@ if sdk=$(xcrun --sdk iphonesimulator --show-sdk-path 2> /dev/null); then
   $mold -arch $ARCH -platform_version ios-simulator 17.0 27.0 -syslibroot $sdk -lSystem \
     $t/sim.o -o $t/sim
   otool -l $t/sim > $t/log4
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     grep -q LC_CODE_SIGNATURE $t/log4
     codesign -v $t/sim
   else
     not grep -q LC_CODE_SIGNATURE $t/log4
   fi
 fi
-if [ $ARCH = arm64 ] && sdk=$(xcrun --sdk iphoneos --show-sdk-path 2> /dev/null); then
+if is_arm64 && sdk=$(xcrun --sdk iphoneos --show-sdk-path 2> /dev/null); then
   echo 'int main() { return 0; }' | \
-    cc -target arm64-apple-ios17.0 -isysroot $sdk -o $t/dev.o -c -xc -
+    cc -target $ARCH-apple-ios17.0 -isysroot $sdk -o $t/dev.o -c -xc -
   $mold -arch $ARCH -platform_version ios 17.0 27.0 -syslibroot $sdk -lSystem $t/dev.o \
     -o $t/dev
   otool -l $t/dev > $t/log5

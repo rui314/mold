@@ -64,7 +64,7 @@ grep -q -- '-max_code_deduplicate_passes.*missing' $t/log
 
 # -x86_64_layout_emulation is for arm64 links: another gets a warning.
 link -x86_64_layout_emulation 2> $t/log
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not grep -q "ignoring -x86_64_layout_emulation" $t/log
 else
   grep -q 'warning: ignoring -x86_64_layout_emulation option, it can only be used with -arch arm64' \

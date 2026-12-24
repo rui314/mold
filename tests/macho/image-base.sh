@@ -88,7 +88,7 @@ cmp $t/r.o $t/r2.o
 $mold -arch $ARCH -static -e _main $t/a.o -image_base 0x200001001 -segaddr __TEXT 0x200004000 \
   -o $t/exe10 2> $t/log10
 grep -q 'base address 0x200001001 is not properly aligned. Changing it to 0x20000[24]000' $t/log10
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not grep -q 'must match' $t/log10
   [ "$(text $t/exe10)" = 0x0000000200004000 ]
 fi

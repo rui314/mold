@@ -14,7 +14,7 @@ link() {
     -o $t/exe "$@" 2> $t/log
 }
 warnings() { grep -o 'warning: .*' $t/log | sed 's/^warning: //' | sort -u > $t/got; }
-[ $ARCH = arm64 ] && arm64=1 || arm64=
+is_arm64 && arm64=1 || arm64=
 
 link -mark_dead_strippable_dylib -force_symbols_weak_list $t/list -U _x -undefined dynamic_lookup \
   -read_only_relocs suppress -headerpad 0x10 -image_base 0x100001001 -stack_size 0 \

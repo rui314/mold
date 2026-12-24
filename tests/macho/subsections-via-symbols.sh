@@ -46,7 +46,7 @@ $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o $t/c.o 2> $t/log
 # ld64 reduces it with a warning, and dyld_info rejects an unreduced one.
 grep -q 'reducing alignment of section __TEXT,__text' $t/log
 dyld_info -exports $t/exe | grep _main
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   $RUN $t/exe | grep '^4 1$'
 else
   $RUN $t/exe | grep '^1 1$'   # a one-byte nop

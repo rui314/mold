@@ -10,7 +10,7 @@ source "$(dirname "$0")"/common.inc
 # store after it; and of two adrp of one page the second goes. ld-prime
 # never applies hints, so it fails this test; ld-classic passes it
 # where it can read the SDK.
-[ $ARCH = arm64 ] || skip
+is_arm64 || skip
 
 cat <<EOF | $CC -o $t/ext.o -c -xc -
 long ext[2] = {5, 6};

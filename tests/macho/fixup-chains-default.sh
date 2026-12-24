@@ -21,7 +21,7 @@ EOF2
 fmt() { otool -l $1 | grep -E 'LC_DYLD_INFO|LC_DYLD_CHAINED' | awk '{print $2}'; }
 init() { otool -l $1 | grep -E 'sectname (__init_offsets|__mod_init_func)' | awk '{print $2}'; }
 
-if [ $ARCH = arm64 ]; then lo=11.0; hi=12.0; else lo=12.0; hi=13.0; fi
+if is_arm64; then lo=11.0; hi=12.0; else lo=12.0; hi=13.0; fi
 $CC --ld-path=$mold -o $t/lo $t/a.o -mmacosx-version-min=$lo
 [ "$(fmt $t/lo)" = LC_DYLD_INFO_ONLY ]
 [ "$(init $t/lo)" = __mod_init_func ]

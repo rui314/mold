@@ -48,7 +48,7 @@ char small[100];
 int main() { return big[0] + small[0]; }
 EOF
 $CC --ld-path=$mold -o $t/exe3 $t/e.o
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   [ "$(align $t/exe3 __common)" = 2^14 ]
 else
   [ "$(align $t/exe3 __common)" = 2^4 ]

@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # dylib records each slot in its place, as a GOT slot ("got" content
 # type, an entry of its own, not merged by content), so that a merging
 # link, the linker or ld-prime, takes it as the object had it.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat > $t/a.s <<EOF
 .text
 .globl _getsum

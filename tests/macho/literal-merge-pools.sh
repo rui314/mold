@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # A record with a relocation never merges: its bytes are the addend
 # alone, so identical records may point at different targets.
 for n in a b; do
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     load="adrp x8, Lp_$n@PAGE
   ldr x8, [x8, Lp_$n@PAGEOFF]
   ldr w0, [x8]

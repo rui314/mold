@@ -28,7 +28,7 @@ otool -l $t/c.dylib | grep -A5 'sectname __common' | grep -q 'align 2^8'
 
 echo '.comm _c40000, 40000' | $CC -o $t/d.o -c -xassembler -
 $CC --ld-path=$mold -shared -o $t/d.dylib $t/d.o 2> $t/log
-if [ $ARCH = arm64 ]; then page=0x4000; else page=0x1000; fi
+if is_arm64; then page=0x4000; else page=0x1000; fi
 grep -q "reducing alignment of section __DATA,__common from 0x8000 to $page" $t/log
 
 # -max_default_common_align lowers that cap: a hexadecimal power of two

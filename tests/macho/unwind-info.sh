@@ -32,7 +32,7 @@ not grep -q '^0x0$\|none' $t/enc2
 # of only data without .subsections_via_symbols, which the arm64
 # assembler labels (ltmp0), at the end of the code or ahead of the
 # function that shares its address - which still finds its own.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   printf '.data\n.quad 1\n' | $CC -o $t/f.o -c -xassembler -
   $CC --ld-path=$mold -o $t/exe4 $t/c.o $t/a.o $t/f.o
   $RUN $t/exe4
@@ -84,7 +84,7 @@ unwind_lookup $t/exe3 $(for i in $(seq 0 2499); do echo _f$i; done) > $t/enc3
 # The leaf functions share a mode (x86-64 describes each by an FDE of
 # its own), the others an encoding. (clang gives an x86_64 simulator's
 # object an FDE only for a function compact unwind can't describe.)
-if [ $ARCH = arm64 ] || ! on_simulator; then
+if is_arm64 || ! on_simulator; then
   python3 - $t/enc3 <<'EOF2'
 import sys
 enc = [int(l, 16) for l in open(sys.argv[1])]

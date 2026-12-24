@@ -68,7 +68,7 @@ grep -A1 '_garply, referenced from:' $t/log | grep -q "^ *_d in $t/d.o\$"
 [ $(grep -c ' in .*/d.o$' $t/log) = 1 ]
 not grep -q '_grault, referenced' $t/log
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF2 | $CC -o $t/e.o -c -xassembler -
 .text
 .globl _f, _g, _h

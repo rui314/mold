@@ -7,7 +7,7 @@ source "$(dirname "$0")"/common.inc
 # address. (ld-prime lists the names in an order of its own, the
 # subsection's best name last.) -map lists every name there, one with
 # the subsection's size.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   body() { echo 'mov w0, #7'; echo ret; }
   jump() { echo "b $1"; }
 else

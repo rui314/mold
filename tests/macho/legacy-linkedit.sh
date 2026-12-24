@@ -12,13 +12,17 @@ on_simulator && skip
 # pointer starts out at its stub helper entry, which hands crt1.o's
 # dyld_stub_binding_helper the pointer's address; there is no
 # dyld_stub_binder, nor __dyld_private. An arm64 image has LC_DYLD_INFO
-# whatever the target.
+# whatever the target. arm64e always uses chained fixups.
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   echo 'int main() { return 0; }' | $CC -o $t/a.o -c -xc -
-  $mold -arch arm64 -syslibroot $SDK -o $t/exe $t/a.o -lSystem \
+  $mold -arch $ARCH -syslibroot $SDK -o $t/exe $t/a.o -lSystem \
     -platform_version macos 10.5 27.0 2> /dev/null
-  otool -l $t/exe | grep -q 'cmd LC_DYLD_INFO_ONLY'
+  if [ "$ARCH" = arm64e ]; then
+    otool -l $t/exe | grep -q 'cmd LC_DYLD_CHAINED_FIXUPS'
+  else
+    otool -l $t/exe | grep -q 'cmd LC_DYLD_INFO_ONLY'
+  fi
   exit
 fi
 

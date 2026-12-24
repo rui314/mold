@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # exported weak definition (_wext) is bound by weak lookup, so that
 # another image's copy may replace it, and an import (___stderrp) is
 # bound to its library. The slots may come in any order.
-[ $ARCH = arm64 ] || skip
+is_arm64 || skip
 
 cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .text

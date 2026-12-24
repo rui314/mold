@@ -5,7 +5,7 @@ source "$(dirname "$0")"/common.inc
 # taken or it is exported, but not an @objc thunk ("...To"), which an
 # Objective-C method list names: that folds only as a C function does,
 # when it is hidden and its address is not taken.
-[ $ARCH = arm64 ] || skip
+is_arm64 || skip
 
 obj() {
   cat <<EOF | $CC -o $t/$1.o -c -xassembler -

@@ -44,7 +44,7 @@ cells() {
 }
 # (clang gives an x86_64 simulator's object an FDE only for a function
 # compact unwind can't describe.)
-if [ $ARCH = arm64 ] || ! on_simulator; then
+if is_arm64 || ! on_simulator; then
   [ -n "$(cells $t/r.o __TEXT __eh_frame)" ]
   [ "$(cells $t/r.o __TEXT __eh_frame)" = "$(cells $t/a.o __TEXT __eh_frame)" ]
 fi

@@ -10,7 +10,7 @@ _main:
   ret
 EOF
 
-if [ $ARCH = arm64 ]; then page=0x4000; else page=0x1000; fi
+if is_arm64; then page=0x4000; else page=0x1000; fi
 pagezero() { otool -l $1 | awk '$1 == "segname" && $2 == "__PAGEZERO" { getline; getline; print $2; exit }'; }
 text() { otool -l $1 | awk '$1 == "segname" && $2 == "__TEXT" { getline; print $2; exit }'; }
 hex() { printf '%#x' $(($1)); }

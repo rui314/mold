@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # is its class's GOT entry. (ld-prime names that by its own numbering of
 # the subsections of its "stubs-got-file", "anon-N"; a slot in place it
 # names by the object's subsections'.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   load() { printf 'adrp x0, %s@PAGE\n  ldr x0, [x0, %s@PAGEOFF]\n' $1 $1; }
   call='bl _puts'
 else

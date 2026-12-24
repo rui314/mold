@@ -92,7 +92,7 @@ row $(addr _cm) 0x00000008 0 _cm
 # A function folded into an identical one (-deduplicate) is listed at
 # the copy it folded into, after the copy's own names, of no size. (An
 # x86-64 compiler pads h1 to align h2, which makes them differ.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF | $CC -o $t/e.o -c -xc -O1 -
 __attribute__((noinline)) static int h1(int x) { return x * 7 + 3; }
 __attribute__((noinline)) static int h2(int x) { return x * 7 + 3; }

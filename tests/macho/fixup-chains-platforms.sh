@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # versions" start there too: __mod_init_func becomes __init_offsets,
 # and -no_pie is deprecated.
 plats='ios-simulator tvos-simulator xros-simulator'
-[ $ARCH = arm64 ] && plats="ios tvos xros $plats"
+is_arm64 && plats="ios tvos xros $plats"
 
 sdk_name() {
   case $1 in

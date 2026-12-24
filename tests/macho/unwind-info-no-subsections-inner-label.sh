@@ -27,7 +27,7 @@ void trace(void) { int n = 0; _Unwind_Backtrace(print_frame, &n); }
 int main() { f(); }
 EOF
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF | $CC -o $t/b.o -c -xassembler -
 .text
 .globl _f, _inner

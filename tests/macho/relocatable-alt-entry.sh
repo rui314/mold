@@ -29,7 +29,7 @@ _keep:
 .p2align 2
 _use_weak:
 .weak_reference _maybe
-$(if [ $ARCH = arm64 ]; then echo 'adrp x0, _maybe@GOTPAGE'; echo 'ldr x0, [x0, _maybe@GOTPAGEOFF]'; echo 'ret'; else echo 'movq _maybe@GOTPCREL(%rip), %rax'; echo 'ret'; fi)
+$(if is_arm64; then echo 'adrp x0, _maybe@GOTPAGE'; echo 'ldr x0, [x0, _maybe@GOTPAGEOFF]'; echo 'ret'; else echo 'movq _maybe@GOTPCREL(%rip), %rax'; echo 'ret'; fi)
 EOF
 # Without subsections a section is one subsection ld64 keeps whole
 # (below); the flags are kept as such only with subsections.

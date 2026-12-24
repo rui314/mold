@@ -10,7 +10,7 @@ long x = 5;
 EOF
 $CC --ld-path=$mold -shared -o $t/libx.dylib $t/a.o
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cat <<EOF | $CC -o $t/b.o -c -xassembler -
 .text
 .globl _f

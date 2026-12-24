@@ -5,7 +5,7 @@ source "$(dirname "$0")"/common.inc
 # section of pure instructions, whatever its name or segment, and
 # before -rename_section, which so cannot catch it under its input
 # name. A section with only some instructions stays where it is.
-[ $ARCH = arm64 ] || skip
+is_arm64 || skip
 
 cat <<EOF | $CC -o $t/a.o -c -xc -O1 -mkernel -
 int kext_start(void) { return 0; }

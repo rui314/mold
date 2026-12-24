@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # main and far_func are separated by 136 MiB of code, more than the
 # +-128 MiB reach of a b/bl instruction: main's call forward to

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # A b/bl reaches 128 MiB and an adrp 4 GiB. A branch to code in a
 # segment -segaddr puts farther than 128 MiB away goes through a range

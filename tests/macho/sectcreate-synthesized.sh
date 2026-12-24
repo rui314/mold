@@ -20,7 +20,7 @@ nm -m $t/exe | grep -F '(__DATA,__data) non-external __dyld_private'
 # Or the selector names of arm64's objc_msgSend$ stubs: the stub for
 # bar absorbs the input's name "bar", so __objc_methname is only
 # synthesized.
-[ $ARCH = arm64 ] || exit 0
+is_arm64 || exit 0
 
 cat <<EOF | $CC -o $t/b.o -c -xobjective-c -
 #import <Foundation/Foundation.h>

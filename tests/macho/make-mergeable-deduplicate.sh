@@ -7,7 +7,7 @@ source "$(dirname "$0")"/common.inc
 # imports, which its other labels are aliases of in turn. A merging
 # link finds an exported Swift function folded so (Swift promises no
 # function an address of its own), and the image has every name.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   body() { echo "mov w0, #$1"; echo ret; }
 else
   body() { echo "movl \$$1, %eax"; echo ret; echo nop; echo nop; }

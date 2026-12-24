@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # labels too - a local one as a local symbol of the final image, by its
 # own name in a -r output.
 for i in 1 2; do
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     load="adrp x8, _sel$i@PAGE
   ldr x0, [x8, _sel$i@PAGEOFF]
   ret"

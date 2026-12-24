@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # entry of __unwind_info. (ld-prime takes a section with
 # pure_instructions for code but one it knows for data, and refuses an
 # FDE in a section of data, by type or by name, as __DATA,__data.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   ra=30 sp=31
 else
   ra=16 sp=7

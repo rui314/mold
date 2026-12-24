@@ -45,7 +45,7 @@ grep -E '^[0-9a-f]+ ' $t/log | awk '{ print $NF }' | tr '\n' ' ' > $t/order
 # table lists as a local at the list. (ld-prime lists no name of a
 # list entry.)
 command -v swiftc >/dev/null || exit 0
-[ "$ARCH" = "$(uname -m)" ] || exit 0
+native_arch || exit 0
 cat <<EOF2 > $t/ext.swift
 import Foundation
 extension NSString { @objc public func swA() -> Int { return 1 } }

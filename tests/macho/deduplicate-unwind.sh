@@ -10,7 +10,7 @@
 # (ld-prime compares only the personality and the LSDA, so it folds them
 # all, and an exception through a caller of a folded copy is unwound by
 # the survivor's rules.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   prologue() { echo 'stp x29, x30, [sp, #-16]!'; echo 'mov x29, sp'; }
   body() { echo 'mov w0, #5'; echo 'ldp x29, x30, [sp], #16'; echo ret; }
   frame() {

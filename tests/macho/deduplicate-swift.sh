@@ -8,7 +8,7 @@
 # known by: of the labels at its start, an exported one before a local
 # one, and among locals the greatest. ld-prime deduplicates at -O1 and
 # up or with -deduplicate.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   body() { echo "mov w0, #$1"; echo ret; }
 else
   body() { echo "movl \$$1, %eax"; echo ret; echo nop; echo nop; }

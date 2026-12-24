@@ -20,7 +20,7 @@ Class foo_class(void) { return [Foo class]; }
 Class array_class(void) { return [NSMutableArray class]; }
 EOF
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   addr() { printf 'adrp x8, %s@PAGE\n  add x0, x8, %s@PAGEOFF\n  ret\n' $1 $1; }
 else
   addr() { printf 'leaq %s(%%rip), %%rax\n  retq\n' $1; }

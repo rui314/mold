@@ -24,7 +24,7 @@ $CC --ld-path=$mold -framework Foundation -o $t/exe $t/a.o
 # image, and on x86-64 in dylibs and bundles only: an x86-64
 # executable keeps the compiler's absolute lists in __objc_const.
 otool -l $t/exe > $t/sections
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q 'sectname __objc_methlist' $t/sections
 else
   not grep -q 'sectname __objc_methlist' $t/sections

@@ -27,7 +27,7 @@ cat <<EOF | $CC -o $t/b.o -c -g -xobjective-c -
 int main(void) { Foo *f = [Foo new]; f->x = 3; return f->x - 3 + !@protocol(P); }
 EOF
 
-if [ $ARCH = arm64 ]; then ret=ret; else ret=retq; fi
+if is_arm64; then ret=ret; else ret=retq; fi
 cat <<EOF | $CC -o $t/c.o -c -g -xassembler -
   .text
   .globl _fin

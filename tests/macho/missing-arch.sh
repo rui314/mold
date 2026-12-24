@@ -5,7 +5,7 @@ source "$(dirname "$0")"/common.inc
 # target. Archives, dylibs, stubs and universal files don't count; with
 # nothing else, there is no target. A file that can't be opened stops
 # the search, in words that name no input.
-[ $ARCH = arm64 ] && other=x86_64 || other=arm64
+is_arm64 && other=x86_64 || other=arm64
 echo 'int main() { return 0; }' > $t/a.c
 $CC -c $t/a.c -o $t/a.o
 ${CC/$ARCH/$other} -c $t/a.c -o $t/other.o
@@ -27,8 +27,7 @@ grep -q 'Missing -arch option' $t/log
 
 link $t/liba.a $t/libfoo.dylib $t/a.o $t/other.o 2> $t/log
 grep -qF "ignoring file '$t/other.o': found architecture '$other', required architecture '$ARCH'" $t/log
-otool -hv $t/exe > $t/hdr
-grep -q " $(echo $ARCH | tr a-z A-Z) " $t/hdr
+[ "$(lipo -archs $t/exe)" = "$ARCH" ]
 
 not link $t/libfoo.dylib $t/nonexistent.o $t/a.o 2> $t/log
 grep -qF "$t/nonexistent.o" $t/log

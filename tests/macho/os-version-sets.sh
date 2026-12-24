@@ -7,7 +7,7 @@ source "$(dirname "$0")"/common.inc
 # up to its first release. Each check links just before and at a
 # season's iOS or visionOS version.
 plats='ios-simulator tvos-simulator xros-simulator'
-[ $ARCH = arm64 ] && plats="ios tvos xros $plats"
+is_arm64 && plats="ios tvos xros $plats"
 
 sdk_name() {
   case $1 in
@@ -106,7 +106,7 @@ EOF
   # __unwind_info alone, so the FDEs of the functions it covers go.
   # (Clang gives code for these targets compact unwind records alone,
   # so the object has both by hand.)
-  if [ $ARCH = arm64 ]; then
+  if is_arm64; then
     insn=ret encoding=0x04000000 ra=30 cfa='0x0c, 31, 0, 0, 0'
   else
     insn=ret encoding=0x02010000 ra=16 cfa='0x0c, 7, 8, 0x90, 1'

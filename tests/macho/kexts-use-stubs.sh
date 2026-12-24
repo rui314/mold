@@ -16,7 +16,7 @@ $mold -arch $ARCH -kext $t/a.o -o $t/kext
 cp $t/kext $t/kext0
 $mold -arch $ARCH -kext $t/a.o -o $t/kext -kexts_use_stubs
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   cmp $t/kext $t/kext0
   exit
 fi

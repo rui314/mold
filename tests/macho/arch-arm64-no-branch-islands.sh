@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # 116 MiB of code between main and the functions it calls, one in a
 # second code section, with the stubs after them all: far more than a

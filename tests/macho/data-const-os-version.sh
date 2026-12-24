@@ -52,7 +52,7 @@ otool -l $t/fw.dylib | grep -q 'segname __DATA_CONST'
 # A non-PIE executable has none even when bound for the shared region,
 # but arm64 makes every executable PIE.
 segs 13.0 15.0 -no_pie -add_split_seg_info > $t/segs8
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q __DATA_CONST $t/segs8
 else
   not grep -q __DATA_CONST $t/segs8

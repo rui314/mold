@@ -67,7 +67,7 @@ not grep -qx $(addr $t/exe2 _in_const) $t/starts2
 
 # The empty __text of an object of only data, which the arm64
 # assembler labels (ltmp0), is no function either.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   printf '.data\n.quad 1\n' | $CC -o $t/c.o -c -xassembler -
   echo 'int main() { return 0; }' | $CC -o $t/d.o -c -xc -
   $CC --ld-path=$mold -o $t/exe3 $t/d.o $t/c.o

@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # simulator image gets LC_BUILD_VERSION at any version, and so does a
 # visionOS one.
 plats='ios-simulator tvos-simulator xros-simulator'
-[ $ARCH = arm64 ] && plats="ios tvos $plats"
+is_arm64 && plats="ios tvos $plats"
 
 sdk_name() {
   case $1 in
@@ -42,7 +42,7 @@ for name in $plats; do
   tvos) legacy=LC_VERSION_MIN_TVOS ;;
   *) legacy= ;;
   esac
-  [ $ARCH = arm64 ] && [ $name != $os ] && legacy=
+  is_arm64 && [ $name != $os ] && legacy=
 
   link 11.4 exe1
   link 12.0 exe2
@@ -58,7 +58,7 @@ for name in $plats; do
 done
 
 # Unlike macOS's, tvOS's version 0.0 has one too.
-if [ $ARCH = arm64 ] && sdk=$(xcrun --sdk appletvos --show-sdk-path 2> /dev/null); then
+if is_arm64 && sdk=$(xcrun --sdk appletvos --show-sdk-path 2> /dev/null); then
   $mold -arch $ARCH -platform_version tvos 0.0 27.0 -syslibroot $sdk -lSystem \
     $t/tvos/a.o -o $t/exe3 2> /dev/null
   [ "$(cmd $t/exe3)" = 'cmd LC_VERSION_MIN_TVOS version 0.0 sdk 27.0 ' ]

@@ -42,7 +42,7 @@ while pos < len(d):
     pos += 4 + length
 # __unwind_info points each function at an FDE of its own (DWARF mode
 # with the FDE's offset).
-mode = 3 if sys.argv[3] == 'arm64' else 4
+mode = 3 if sys.argv[3] in ('arm64', 'arm64e') else 4
 encs = [int(m, 16) for m in re.findall(r'encoding\[\d+\]: (0x[0-9a-f]+)', open(sys.argv[2]).read())]
 offs = {e & 0xffffff for e in encs if (e >> 24) & 0xf == mode}
 assert offs == fdes, (offs, fdes)

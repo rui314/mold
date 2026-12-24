@@ -36,7 +36,7 @@ slots() {
     s && $1 ~ /^0x/ { print ($3 == "" ? $2 : $3) }' | sort | tr '\n' ' '
 }
 
-if [ $ARCH = arm64 ]; then classic=11.0; else classic=12.0; fi
+if is_arm64; then classic=11.0; else classic=12.0; fi
 
 $CC --ld-path=$mold -o $t/exe1 $t/main.o $t/liba.dylib $t/libb.dylib \
   -Wl,-rpath,$PWD/$t -mmacosx-version-min=14.0

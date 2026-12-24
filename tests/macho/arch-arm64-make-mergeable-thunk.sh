@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # A mergeable dylib with more than 128 MiB of code reaches far
 # functions through range-extension thunks, which its record has no

@@ -59,6 +59,6 @@ cat <<EOF | $CC -o $t/e.o -c -xassembler -
 _p: .quad 0
 EOF
 
-[ $ARCH = arm64 ] && n=0x0000000000000018 || n=0x0000000000000008
+is_arm64 && n=0x0000000000000018 || n=0x0000000000000008
 $CC --ld-path=$mold -o $t/exe2 $t/base.o $t/c.o $t/d.o $t/e.o -framework Foundation
 [ "$(size $t/exe2 __objc_protorefs)" = $n ]

@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 command -v swiftc >/dev/null || skip
-[ "$ARCH" = "$(uname -m)" ] || skip
+native_arch || skip
 
 # A Swift class's class_ro_t is 80 bytes: RO_HAS_SWIFT_INITIALIZER
 # (flag 1 << 6) says a metadata-initializer pointer follows the seven

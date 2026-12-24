@@ -21,7 +21,7 @@ $CC --ld-path=$mold -o $t/exe $t/a.o $t/libb.dylib
 $RUN $t/exe | grep '^42 7$'
 
 objdump -d $t/exe > $t/dis
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   # local: adrp+add; dylib: adrp+ldr through the GOT
   sed -n '/<_get_local>:/,/ret/p' $t/dis > $t/local
   grep -q adrp $t/local && grep -q 'add' $t/local && ! grep -q 'ldr' $t/local

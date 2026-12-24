@@ -30,7 +30,7 @@ otool -l $t/exe > $t/lc
 not grep -q 'sectname __got' $t/lc
 not grep -q 'sectname __stubs' $t/lc
 otool -tv $t/exe > $t/dis
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   not grep -q ldr $t/dis
 else
   grep -q 'leaq' $t/dis

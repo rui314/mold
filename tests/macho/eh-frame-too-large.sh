@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # reach offset 0 - the unwinder then looks for it through the whole
 # section - and warns, unless -no_warn_eh_frame_too_large. Here a CIE padded with
 # 16 MiB of DW_CFA_nops puts the FDEs of _f and _g past it.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   ret=ret ra=30 sp='0x0c, 31, 0' dwarf=3
 else
   ret=retq ra=16 sp='0x0c, 7, 8' dwarf=4

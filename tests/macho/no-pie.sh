@@ -13,7 +13,7 @@ echo 'int main() { return 0; }' | $CC -o $t/a.o -c -xc -
 
 flags() { otool -hv $1 | tail -1; }
 
-if [ $ARCH = arm64 ]; then old=11.0; new=12.0; else old=12.0; new=13.0; fi
+if is_arm64; then old=11.0; new=12.0; else old=12.0; new=13.0; fi
 
 $CC --ld-path=$mold -o $t/exe $t/a.o -mmacosx-version-min=$new
 flags $t/exe | grep -q ' PIE'
@@ -26,7 +26,7 @@ $CC --ld-path=$mold -o $t/exe2 $t/a.o -mmacosx-version-min=$new -Wl,-no_pie 2> $
 $RUN $t/exe2
 grep -q -- '-no_pie is deprecated when targeting new OS versions' $t/log2
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   flags $t/exe1 | grep -q ' PIE'
   flags $t/exe2 | grep -q ' PIE'
   grep -q -- '-no_pie ignored for arm64' $t/log1

@@ -85,7 +85,7 @@ done
 for p in ios:iphoneos:10.3:11.0 tvos:appletvos:10.2:11.0 ios-simulator:iphonesimulator:9.0:11.0 \
   xros:xros:1.0:2.0; do
   IFS=: read name sdkname old new <<< "$p"
-  [ $ARCH = arm64 ] || [ $name = ios-simulator ] || continue
+  is_arm64 || [ $name = ios-simulator ] || continue
   sdk=$(xcrun --sdk $sdkname --show-sdk-path 2> /dev/null) || continue
   os=${name%-simulator}
   env=${name#$os}

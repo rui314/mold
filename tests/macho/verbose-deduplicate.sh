@@ -17,7 +17,7 @@ int use(int x) { return f1(x) + f2(x) + f3(x) + g1(x) + g2(x); }
 int main() { return use(1); }
 EOF
 
-[ $ARCH = arm64 ] && n=12 || n=16
+is_arm64 && n=12 || n=16
 $CC --ld-path=$mold -o $t/exe $t/a.o -Wl,-O1,-verbose_deduplicate 2> $t/log
 total=$(grep '^code deduplicated functions 3 ' $t/log | sed 's/.* out of total \([0-9]*\) (size: \([0-9]*\)).*/\1 \2/')
 [ "$(echo $total | cut -d' ' -f1)" = 7 ]

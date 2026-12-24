@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # personality being the one the GOT-relative relocation names, if any.
 # Written out here in GCC's shape, 8-byte pc-relative pointers, for a
 # frame an exception unwinds through.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   ra=30 got='___gxx_personality_v0@GOT - .'
   code='stp x29, x30, [sp, -16]!
   mov x29, sp

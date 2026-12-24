@@ -31,7 +31,7 @@ reports() { echo "-Wl,-map,$t/$1.map -Wl,-dependency_info,$t/$1.dep"; }
 # image, fails the link as the output is written.
 echo 'long x = 5;' | $CC -o $t/x.o -c -xc -
 $CC --ld-path=$mold -shared -o $t/libx.dylib $t/x.o
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   ref='adrp x0, _x@PAGE'
 else
   ref='leaq _x(%rip), %rax'

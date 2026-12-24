@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # A dylib calls its weak definition w across 140 MiB of code, through
 # w's stub, which dyld binds to the executable's w, the first one in

@@ -22,7 +22,7 @@ Class get_foo(void);
 int main() { printf("%s %d\n", class_getName(get_foo()), get_foo() == [Foo class]); }
 EOF
 
-if [ "$ARCH" = arm64 ]; then
+if is_arm64; then
   load='adrp x8, l_pair@PAGE
   ldr x0, [x8, l_pair@PAGEOFF]
   ret'

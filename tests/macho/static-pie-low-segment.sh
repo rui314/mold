@@ -21,7 +21,7 @@ EOF
 
 $mold -arch $ARCH -static -pie -e _main -pagezero_size 0 -image_base 0xffffff8000200000 \
   -segaddr __HIB 0xffffff8000100000 $t/a.o -o $t/exe
-if [ $ARCH = arm64 ]; then seg=__TEXT; else seg=__DATA; fi
+if is_arm64; then seg=__TEXT; else seg=__DATA; fi
 base=$(otool -l $t/exe | awk -v s=$seg '$1 == "segname" && $2 == s { getline; print $2; exit }')
 h=0x$(nm $t/exe | awk '$3 == "_h" { print $1 }')
 off=$(otool -l $t/exe | awk '$1 == "locreloff" { print $2 }')

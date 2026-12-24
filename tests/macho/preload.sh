@@ -41,7 +41,7 @@ nm $t/exe > $t/nm
 grep -q '^0000000000000000 T _start$' $t/nm
 [ "$(od -An -tx1 -j 8192 -N 8 $t/exe | tr -d ' \n')" = 0810000000000000 ]
 not grep -q __mh_execute_header $t/nm
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q ' pc 0x0000000000000000' $t/lc
 else
   grep -q 'rip 0x0000000000000000' $t/lc
@@ -82,7 +82,7 @@ otool -l $t/exe5 > $t/lc5
 # -headerpad: a 32-byte header and 4064 bytes of commands fill a page.
 # The commands are 3 fixed ones (336 bytes on arm64, 232 on x86-64), a
 # 72-byte LC_SEGMENT_64 per segment and 80 bytes per section.
-if [ $ARCH = arm64 ]; then nsegs=2 nsects=40; else nsegs=9 nsects=28; fi
+if is_arm64; then nsegs=2 nsects=40; else nsegs=9 nsects=28; fi
 {
   echo '.globl _start'
   echo '.text'

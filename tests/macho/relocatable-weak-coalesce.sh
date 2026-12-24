@@ -72,7 +72,7 @@ otool -l $t/w.o | grep -A3 'sectname __swift5_typeref' | grep 'size 0x0000000000
 # unwind records go, in -r and in the final link alike. The output is
 # then the size it would be without the dropped copy.
 echo 'int main() { return 0; }' | $CC -o $t/main.o -c -xc -
-insn=$([ $ARCH = arm64 ] && echo bl || echo call)
+insn=$(is_arm64 && echo bl || echo call)
 cat <<EOF2 > $t/big.s
 .text
 .globl _sized

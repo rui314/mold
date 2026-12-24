@@ -2,7 +2,7 @@
 source "$(dirname "$0")"/common.inc
 
 command -v swiftc >/dev/null || skip
-[ "$ARCH" = "$(uname -m)" ] || skip
+native_arch || skip
 
 # A Swift class whose superclass comes from a resilient module has no
 # static class_t: the runtime reaches it through a class stub, and the

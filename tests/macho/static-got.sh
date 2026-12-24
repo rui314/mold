@@ -5,7 +5,7 @@ source "$(dirname "$0")"/common.inc
 # load can't become an address computation. Without an indirect symbol
 # table to name its slots, ld-prime makes its __got plain data - but a
 # PIE's, which has the table, holds non-lazy symbol pointers.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   load='adrp x0, _abs@GOTPAGE
   ldr x0, [x0, _abs@GOTPAGEOFF]'
 else

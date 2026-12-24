@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # Every code section gets range-extension thunks, whatever its segment
 # and the output type: a -static executable's __TEXT code, a kext's

@@ -18,6 +18,9 @@ if [ -z "$TRIPLE" ]; then
   CC="cc -arch $ARCH"
   CXX="c++ -arch $ARCH"
   SWIFTC=swiftc
+  if [ "$ARCH" = arm64e ]; then
+    SWIFTC="swiftc -target arm64e-apple-macos14.0"
+  fi
   RUN=
   LLDB=lldb
 else
@@ -133,7 +136,8 @@ is_mold() {
 # (debugserver never reports the launch), so scripts run lldb only on
 # binaries of the host's own architecture.
 native_arch() {
-  [ "$ARCH" = "$(uname -m)" ]
+  local host=$(uname -m)
+  [ "$ARCH" = "$host" ] || { is_arm64 && [ "$host" = arm64 ]; }
 }
 
 # A simulator runs a program as a host process, but with the simulator's

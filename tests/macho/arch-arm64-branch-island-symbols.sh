@@ -1,7 +1,7 @@
 #!/bin/bash
 source "$(dirname "$0")"/common.inc
 
-[ "$ARCH" = arm64 ] || skip
+is_arm64 || skip
 
 # 140 MiB of code in 1 MiB subsections, twice: main, far and mid are
 # each beyond the +-128 MiB reach of a bl from the one before, and

@@ -19,14 +19,15 @@ $CC -g -c $dir/sub/f2.c -o $t/f2.o
 # by the file's own path, and has the file's modification time.
 echo 'int af(void) { return 5; }' > $t/a.c
 echo 'int of(void) { return 6; }' > $t/o.c
-for arch in arm64 x86_64; do
+is_arm64 && other=x86_64 || other=arm64
+for arch in $ARCH $other; do
   ${CC/$ARCH/$arch} -g -c $t/a.c -o $t/a-$arch.o
   rm -f $t/liba-$arch.a
   ar rcs $t/liba-$arch.a $t/a-$arch.o
   ${CC/$ARCH/$arch} -g -c $t/o.c -o $t/o-$arch.o
 done
-lipo -create $t/liba-arm64.a $t/liba-x86_64.a -output $t/libfat.a
-lipo -create $t/o-arm64.o $t/o-x86_64.o -output $t/fat.o
+lipo -create $t/liba-$ARCH.a $t/liba-$other.a -output $t/libfat.a
+lipo -create $t/o-$ARCH.o $t/o-$other.o -output $t/fat.o
 
 cat <<EOF | $CC -o $t/main.o -c -xc -
 int f1(void), f2(void), f3(void), f4(void), af(void), of(void);

@@ -32,7 +32,7 @@ echo 'int start() { return 0; }' | $CC -target $ARCH-apple-firmware -c -xc - -o 
   -Wno-incompatible-sysroot
 if ! file $t/b.o | grep -q Mach-O; then
   :
-elif [ $ARCH = arm64 ]; then
+elif is_arm64; then
   $CC -target $ARCH-apple-firmware --ld-path=$mold -Wno-incompatible-sysroot -nostdlib \
     -e _start $t/b.o -o $t/exe4
   otool -hv $t/exe4 | grep -q EXECUTE

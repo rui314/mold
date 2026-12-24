@@ -11,7 +11,7 @@ source "$(dirname "$0")"/common.inc
 #
 # The records are written out, with the named labels older compilers
 # gave them, as no assembler directive makes a CIE with these letters.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   ra=30 sp=31 size=8
 else
   ra=16 sp=7 size=2

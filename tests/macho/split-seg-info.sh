@@ -50,7 +50,7 @@ entry() {
       (NF == 6 || $7 == k) { n++ }
     END { exit !n }' $t/split
 }
-if [ $ARCH = arm64 ]; then page=5; pageoff=6; branch=7; else page=3; pageoff=3; branch=3; fi
+if is_arm64; then page=5; pageoff=6; branch=7; else page=3; pageoff=3; branch=3; fi
 
 entry __data $(a _p) __data $(a _x) 2
 entry __data $(a _fp) __text $(a _f) 2

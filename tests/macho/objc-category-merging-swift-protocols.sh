@@ -2,7 +2,7 @@
 source "$(dirname "$0")"/common.inc
 
 command -v swiftc >/dev/null || skip
-[ "$ARCH" = "$(uname -m)" ] || skip
+native_arch || skip
 
 # Swift gives a class's metaclass ro record a protocol list of its own,
 # a copy of the class's (clang's metaclass shares the class's). When a

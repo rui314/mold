@@ -26,7 +26,7 @@ bv() {
 for p in ios:2:17.0 ios-simulator:7:17.0 tvos:3:17.0 tvos-simulator:8:17.0 \
   xros:11:2.0 xros-simulator:12:2.0; do
   IFS=: read name num ver <<< "$p"
-  [ $ARCH = arm64 ] || [[ $name = *-simulator ]] || continue
+  is_arm64 || [[ $name = *-simulator ]] || continue
   sdk=$(xcrun --sdk $(sdk_name $name) --show-sdk-path 2> /dev/null) || continue
   os=${name%-simulator}
   env=${name#$os}
@@ -58,7 +58,7 @@ done
 
 # A device's code doesn't link into a simulator's image, nor the other
 # way around, and the two platforms can't both be named.
-if [ $ARCH = arm64 ] && sdk=$(xcrun --sdk iphonesimulator --show-sdk-path 2> /dev/null); then
+if is_arm64 && sdk=$(xcrun --sdk iphonesimulator --show-sdk-path 2> /dev/null); then
   not $mold -arch $ARCH -platform_version ios-simulator 17.0 27.0 -syslibroot $sdk -lSystem \
     $t/ios.o -o $t/exe1 2> $t/log1
   grep -q "building for 'iOS-simulator', but linking in object file (.*ios.o) built for 'iOS'" \

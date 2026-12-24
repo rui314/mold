@@ -30,7 +30,7 @@ EOF
 }
 hex='0x[0-9A-F]{9}'
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   fixup adrp '  adrp x0, _x@PAGE
   add x0, x0, _x@PAGEOFF'
   grep -Eq "$t/adrp.o: start\+0x0: ADRP out of range, from $hex to 0x200000000 \('_x'\)" $t/adrp.log
@@ -95,7 +95,7 @@ _ext: .quad 1
 EOF
 $mold -arch $ARCH -platform_version ${PLATFORM_VERSION:-macos 14.0 14.0} -syslibroot "$SDK" -dylib \
   -o $t/libext.dylib $t/ext.o -lSystem
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   load='  adrp x0, _ext@GOTPAGE
   ldr x0, [x0, _ext@GOTPAGEOFF]'
 else
@@ -136,7 +136,7 @@ grep -q "stub for _extg: .* to its pointer at 0x200000008$" $t/call.log
 
 # Every such error is reported. (ld-prime reports only the first in the
 # output file, and prints the layout.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   far='  bl _far'
   near='  adrp x0, _x@PAGE'
 else
@@ -180,7 +180,7 @@ grep -q "$t/first2.o: _c+0x" $t/first.log
 # A call to an import, or to a definition dyld may interpose, goes to
 # its stub. (ld-prime names the stub ''. An arm64 thunk would reach the
 # stub; -no_branch_islands leaves the branch out of reach.)
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   call=bl
   late=0x110000000
   islands=-no_branch_islands

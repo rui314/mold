@@ -8,7 +8,7 @@
 # refers to it. An exported function, weak or not, keeps an address of
 # its own. ld-prime deduplicates at -O1 and up or with -deduplicate;
 # mold always unless -no_deduplicate.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   body() { echo "mov w0, #$1"; echo ret; }
   call() { echo "bl $1"; }
   prologue='stp x29, x30, [sp, #-16]!'

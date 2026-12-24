@@ -6,7 +6,7 @@ source "$(dirname "$0")"/common.inc
 # naming the file after them: for an object or an archive member of
 # another architecture, a dylib, a fat file without the slice, and a
 # stub without the target.
-[ $ARCH = arm64 ] && other=x86_64 || other=arm64
+is_arm64 && other=x86_64 || other=arm64
 
 echo 'int main() { return 0; }' | $CC -o $t/a.o -c -xc -
 echo 'int foo() { return 1; }' | ${CC/$ARCH/$other} -o $t/b.o -c -xc -

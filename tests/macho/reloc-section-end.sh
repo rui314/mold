@@ -8,7 +8,7 @@ source "$(dirname "$0")"/common.inc
 # The reader rejected those as "bad relocation". A final link discards
 # the DWARF sections before reading their relocations; a -r link,
 # which Xcode's prelink of a package target is, keeps them.
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   body='mov w0, #5'
 else
   body='movl $5, %eax'

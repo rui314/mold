@@ -22,7 +22,7 @@ _hdr: .quad __mh_execute_header
 .quad 3
 EOF
 
-if [ $ARCH = arm64 ]; then page=0x4000; else page=0x1000; fi
+if is_arm64; then page=0x4000; else page=0x1000; fi
 addr() { otool -l $1 | awk -v s=$2 '$1 == "segname" && $2 == s { getline; print $2; exit }'; }
 size() { otool -l $1 | awk -v s=$2 '$1 == "segname" && $2 == s { getline; getline; print $2; exit }'; }
 end() { printf '%#x' $(($(addr $1 $2) + $(size $1 $2))); }

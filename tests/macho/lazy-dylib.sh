@@ -51,7 +51,7 @@ grep -q '(undefined) external __dyld_lazy_load (from libSystem)' $t/nm
 grep -q 'non-external (was a private external) _foo$lazyLoadStub' $t/nm
 grep -q '(__DATA,__lazy_load_got) non-external _foo$lazyGOT' $t/nm
 grep -q '(__DATA,__data) non-external _lazyLoadFlag$libfoo.dylib' $t/nm
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   grep -q '_fdata$lazyGOT$loadHelper_x8$for$_leaf+0' $t/nm
 else
   grep -q '_fdata$lazyGOT$loadHelper_rax' $t/nm

@@ -17,7 +17,7 @@ _ref: .long _target - .
 .subsections_via_symbols
 EOF
 
-if [ $ARCH = arm64 ]; then
+if is_arm64; then
   got='_target@GOT - .'
 else
   got='_target@GOTPCREL'

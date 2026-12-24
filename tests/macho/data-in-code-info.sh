@@ -39,5 +39,5 @@ $mold -r -arch $ARCH -o $t/r.o $t/a.o $t/b.o
 otool -G $t/r.o > $t/log5
 grep -q '(1 entries)' $t/log5
 start2=0x$(nm $t/r.o | awk '$3 == "_start2" {print $1}')
-insn=$([ $ARCH = arm64 ] && echo 4 || echo 1)
+insn=$(is_arm64 && echo 4 || echo 1)
 grep -Eq "^$(printf '0x%08x' $((start2 + insn))) +8 +0x0004" $t/log5
