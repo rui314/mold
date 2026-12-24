@@ -211,7 +211,20 @@ impl Source<'_> {
         key: &[u8; 16],
     ) -> Result<(), String> {
         let prefix = pch.map_or(&[][..], |s| &s.indices.slots[..self.indices.prefix_len]);
-        let end = header + bytes.len();
+
+        // All three arrays stay live until we group the types from every
+        // object. Count the records first so that growing the arrays
+        // geometrically doesn't leave unused capacity in every file.
+        let mut rest = bytes;
+        let mut count = 0;
+        while !rest.is_empty() {
+            next_record(&mut rest)?;
+            count += 1;
+        }
+        self.indices.slots.reserve_exact(count);
+        self.digests.reserve_exact(count);
+        self.offsets.reserve_exact(count);
+
         let mut scratch = Vec::new();
         // Usually a record only refers backwards, so both collections
         // stay empty. For a forward reference, defer the original bytes
@@ -222,6 +235,7 @@ impl Source<'_> {
         // A type server restarts the numbering for IPI. A /Yu object
         // starts after the indices supplied by its precompiled header.
         let base = self.indices.first_id.unwrap_or(0);
+        let end = header + bytes.len();
         while !bytes.is_empty() {
             let offset = (end - bytes.len()) as u32;
             let rec = next_record(&mut bytes)?;
