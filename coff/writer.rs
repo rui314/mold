@@ -160,7 +160,7 @@ fn write_map<E: Target>(ctx: &Context<E>) -> std::io::Result<()> {
     out.flush()
 }
 
-pub fn write<E: Target>(ctx: &Context<E>) {
+pub fn write<E: Target>(ctx: &mut Context<E>) {
     let t_open = ctx.timer("open_file");
     let mut file = OutputFile::open(&ctx.args.output, u64::from(ctx.file_size), 0o777, false, true);
     drop(t_open);
@@ -171,6 +171,11 @@ pub fn write<E: Target>(ctx: &Context<E>) {
     headers::write(ctx, bytes);
     error::checkpoint();
     drop(t_copy);
+
+    // Only the section headers are needed for the PDB and map file.
+    for section in &mut ctx.output_sections {
+        section.members = Vec::new();
+    }
 
     let pdb = debug::write_pdb(ctx, bytes);
     // /WX can turn a PDB warning into an error. Check before replacing
