@@ -138,6 +138,7 @@ pub struct Args {
     pub mingw: bool,
     pub auto_import: bool,
     pub export_all: Option<bool>,
+    pub version_scripts: Vec<PathBuf>,
     pub inputs: Vec<PathBuf>,
     pub repro: Option<Vec<OsString>>,
     pub output: PathBuf,

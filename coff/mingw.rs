@@ -4,8 +4,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use hashbrown::HashMap;
-use mold_common::bytes::split_once;
+use mold_common::bytes::{display, split_once};
+use mold_common::demangle::demangle_cpp;
 use mold_common::endian::{read_ul16, write_ul32};
+use mold_common::glob::{Glob, GlobBuilder};
+use mold_common::linker_script::{has_wildcard, read_version_body, tokenize};
+use mold_common::mapped_file::MappedFile;
 use mold_common::{fatal, out};
 use rayon::prelude::*;
 
@@ -40,6 +44,7 @@ DLLs and symbols
   --out-implib FILE              Write an import library
   --export-all-symbols           Export global symbols from input objects
   --exclude-all-symbols          Disable automatic exports
+  --version-script FILE          Filter automatic DLL exports
   --enable-auto-import           Allow DLL data references without dllimport
   --disable-auto-import          Require dllimport for imported data
   --enable-runtime-pseudo-reloc  Let the CRT fix up DLL data references
@@ -172,6 +177,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             | "--enable-stdcall-fixup"
             | "-enable-stdcall-fixup"
             | "--disable-stdcall-fixup" => (),
+            "--version-script" => args.version_scripts.push(take()?.into()),
             "--out-implib" | "-out-implib" => args.implib = Some(take()?.into()),
             "--subsystem" => args.directives.parse_subsystem(&take()?.replace(':', ","))?,
             "--image-base" => args.image_base = Some(number(take()?)?),
@@ -382,9 +388,60 @@ pub fn define_crt_symbols(symbols: &mut SymbolTable, files: &[InputFile]) {
     }
 }
 
+// PE has no symbol versions. GNU ld uses the global and local patterns
+// from version scripts to filter automatic exports only.
+struct ExportFilter {
+    raw: Glob,
+    cpp: Glob,
+}
+
+impl ExportFilter {
+    fn new(paths: &[PathBuf]) -> Self {
+        let mut raw = GlobBuilder::default();
+        let mut cpp = GlobBuilder::default();
+        for path in paths {
+            let mf = MappedFile::must_open(path);
+            let tokens = tokenize(mf);
+            let mut tok = tokens.as_slice();
+            while let Some(&t) = tok.first() {
+                if t != b"{" {
+                    tok = &tok[1..]; // Skip the version name.
+                }
+                tok = read_version_body(mf, tok, |pat, global, is_cpp| {
+                    // Exact names beat globs, which beat a bare '*'.
+                    // On a tie the global pattern wins.
+                    let priority = if pat == b"*" {
+                        0
+                    } else if has_wildcard(pat) {
+                        2
+                    } else {
+                        4
+                    };
+                    let builder = if is_cpp { &mut cpp } else { &mut raw };
+                    if !builder.add(pat, priority + i64::from(global)) {
+                        fatal!("{}: invalid version pattern: {}", path.display(), display(pat));
+                    }
+                });
+            }
+        }
+        Self { raw: raw.build(), cpp: cpp.build() }
+    }
+
+    fn is_local(&self, name: &[u8]) -> bool {
+        let mut priority = self.raw.find(name);
+        if !self.cpp.is_empty() {
+            let demangled = demangle_cpp(name);
+            let s = demangled.as_deref().map_or(name, str::as_bytes);
+            priority = priority.max(self.cpp.find(s));
+        }
+        priority >= 0 && priority % 2 == 0
+    }
+}
+
 pub fn prepare_exports<E: Target>(ctx: &mut Context<E>) {
+    let filter = ExportFilter::new(&ctx.args.version_scripts);
     if ctx.args.export_all.unwrap_or(ctx.args.dll && ctx.args.directives.exports.is_empty()) {
-        auto_export(ctx);
+        auto_export(ctx, &filter);
     }
 }
 
@@ -414,7 +471,7 @@ fn is_runtime(input: &Input) -> bool {
     )
 }
 
-fn auto_export<E: Target>(ctx: &mut Context<E>) {
+fn auto_export<E: Target>(ctx: &mut Context<E>, filter: &ExportFilter) {
     let exports = &mut ctx.args.directives.exports;
     for &file_id in &ctx.object_ids {
         let file = &ctx.files[file_id.index()];
@@ -433,7 +490,7 @@ fn auto_export<E: Target>(ctx: &mut Context<E>) {
             }
             // The TLS template does not hold the live value of a variable.
             let section = &file.sections[sec.index as usize];
-            if name_without_suffix(section.name) == b".tls" {
+            if name_without_suffix(section.name) == b".tls" || filter.is_local(sym.name) {
                 continue;
             }
             let name = std::str::from_utf8(sym.name)
