@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "mold-wrapper"
+version = "0.0.0"
+edition = "2024"
+
+[lib]
+path = "wrapper.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+libc = { version = "0.2", default-features = false }
+
+[profile.release]
+panic = "abort"
+strip = true

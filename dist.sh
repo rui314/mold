@@ -213,8 +213,13 @@ podman run --arch "$arch" -it --rm --userns=host --pids-limit=-1 --network=none 
   $setarch bash -c '
 set -e
 export CARGO_TARGET_DIR=/build/target
+# Both this Cargo invocation and the one building mold-wrapper.so need
+# to use the vendored sources.
+export CARGO_HOME=/build/cargo
+mkdir -p "$CARGO_HOME"
+cp /vendor/config.toml "$CARGO_HOME"
 cd /mold
-cargo build --release --frozen --config /vendor/config.toml --package mold
+cargo build --release --frozen --package mold
 
 # Link mold again with the mold just built, so that every release binary
 # gets Identical Code Folding (see cli/build.rs). The default linker for
@@ -223,7 +228,7 @@ cargo build --release --frozen --config /vendor/config.toml --package mold
 # directory.
 mkdir /build/stage1
 cp $CARGO_TARGET_DIR/release/mold /build/stage1
-/build/stage1/mold -run cargo rustc --release --frozen --config /vendor/config.toml \
+/build/stage1/mold -run cargo rustc --release --frozen \
   --package mold --bin mold -- -Clink-arg=-Wl,--icf=all
 
 stage=/build/$DEST

@@ -212,10 +212,17 @@ point symbol in a script.
   easily test that your program works in the reversed initialization order.
 
 * `--run` _command_ _arg_...:
-  Run _command_ with `mold` as `/usr/bin/ld`. Specifically, `mold` runs a
-  given command with the `LD_PRELOAD` environment variable set to intercept
-  exec(3) family functions, which replace `argv[0]` with `mold` if it is `ld`,
-  `ld.bfd`, `ld.gold`, or `ld.lld`.
+  Run _command_ with `mold` as the linker. A preloaded library intercepts
+  calls to exec(3) and posix_spawn(3) and runs `mold` in place of `ld`,
+  `ld.bfd`, `ld.gold`, `ld.lld`, or `ld.mold`.
+
+  The library accepts up to 4095 arguments including `argv[0]` for
+  `execl`, `execlp` and `execle`. This limit does not apply to functions
+  that take an argument array. If a program reuses the library's file
+  descriptor, the library must remove itself from the child's environment.
+  The resulting environment can have up to 4095 entries, with up to 8192
+  bytes for the preload entries including their names and terminating NULs.
+  Exceeding these limits causes the call to fail with `E2BIG`.
 
 * `--separate-debug-file`, `--separate-debug-file`=_file_:
   Bundle debug info sections into a separate file instead of embedding them in

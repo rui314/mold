@@ -10,7 +10,7 @@ use mold_common::fatal;
 /// The library is passed to the command in a sealed memfd. Child processes
 /// inherit the descriptor and preload the library from it, so no file is
 /// installed or left behind, and the kernel frees the memfd when the last
-/// process using it exits. c/mold-wrapper.c describes how the library
+/// process using it exits. wrapper.rs describes how the library
 /// keeps the descriptor valid in descendant processes.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub fn process_run_subcommand(argv: &[std::ffi::OsString]) -> ! {
@@ -22,9 +22,6 @@ pub fn process_run_subcommand(argv: &[std::ffi::OsString]) -> ! {
 
     if argv.len() < 3 {
         fatal!("-run: argument missing");
-    }
-    if WRAPPER.is_empty() {
-        fatal!("-run: mold was built without mold-wrapper.so");
     }
     let self_path = std::env::current_exe().expect("cannot get current executable path");
     let fd = create_sealed_memfd(WRAPPER).to_string();

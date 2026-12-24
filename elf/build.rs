@@ -1,44 +1,42 @@
-//! Builds the preload library that mold embeds for `mold -run`.
+//! Build the preload library that mold embeds for `mold -run`.
 
+use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rerun-if-changed=c/mold-wrapper.c");
+    println!("cargo:rerun-if-changed=wrapper.rs");
+    println!("cargo:rerun-if-changed=wrapper.toml");
 
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    if !matches!(target_os.as_str(), "linux" | "android" | "freebsd") {
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if !matches!(os.as_str(), "linux" | "android" | "freebsd") {
         return;
     }
 
-    // The library is loaded into the processes that `mold -run` starts,
-    // which are not built with sanitizers, so we leave them out even if
-    // CFLAGS asks for them.
-    let compiler = cc::Build::new().opt_level(2).pic(true).get_compiler();
-    let mut command = Command::new(compiler.path());
-    command.args(
-        compiler
-            .args()
-            .iter()
-            .filter(|arg| !arg.to_str().is_some_and(|arg| arg.starts_with("-fsanitize"))),
-    );
+    // Stable Cargo can't depend on a cdylib artifact. Build it in
+    // OUT_DIR with its own target directory. Its only dependency,
+    // libc, is already a dependency of mold-elf.
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let target = env::var("TARGET").unwrap();
+    let manifest = out.join("Cargo.toml");
+    fs::copy("wrapper.toml", &manifest).unwrap();
+    fs::copy("wrapper.rs", out.join("wrapper.rs")).unwrap();
 
-    // The executable embeds the library as plain bytes, which strip and
-    // debuginfo extraction tools cannot see, so we omit debug info even if
-    // CFLAGS asks for it. -g0 overrides any -g option that comes before it.
-    command.arg("-g0");
+    let mut cmd = Command::new(env::var_os("CARGO").unwrap());
+    cmd.args(["build", "--release", "--offline", "--target", &target]);
+    cmd.arg("--manifest-path").arg(manifest).arg("--target-dir").arg(&out);
+    // The library runs inside other programs, so don't instrument it
+    // with mold's sanitizers or link in a static copy of libc.
+    cmd.env("CARGO_ENCODED_RUSTFLAGS", "-Ctarget-feature=-crt-static");
+    if let Some(linker) = env::var_os("RUSTC_LINKER") {
+        cmd.env(
+            format!("CARGO_TARGET_{}_LINKER", target.to_ascii_uppercase().replace('-', "_")),
+            linker,
+        );
+    }
 
-    let wrapper = out_dir.join("mold-wrapper.so");
-    command.args(["-shared", "-o"]);
-    command.arg(&wrapper).arg("c/mold-wrapper.c");
-    if target_os == "android" || target_os == "linux" {
-        command.arg("-ldl");
-    }
-    let status = command.status();
-    if !matches!(status, Ok(s) if s.success()) {
-        println!("cargo:warning=could not build mold-wrapper.so; `mold -run` will not work");
-        // The executable embeds the file, and `-run` fails if it is empty.
-        std::fs::write(&wrapper, b"").unwrap();
-    }
+    assert!(cmd.status().unwrap().success(), "failed to build mold-wrapper.so");
+    fs::copy(out.join(target).join("release/libmold_wrapper.so"), out.join("mold-wrapper.so"))
+        .unwrap();
 }

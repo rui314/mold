@@ -15,3 +15,15 @@ not ./mold -run bash -c 'eval "echo foo >&$MOLD_WRAPPER_FD"'
 # process runs don't preload anything from it.
 ./mold -run bash -c 'eval "exec $MOLD_WRAPPER_FD</dev/null"; env' >& $t/log
 not grep -E '^MOLD_WRAPPER_FD=|/proc/self/fd|^LD_PRELOAD_FDS=.|ld\.so' $t/log
+
+# Keep the other libraries in LD_PRELOAD with either separator.
+if [ "$(uname)" = Linux ] && [ "$CC" = cc ]; then
+  echo 'int x;' | $CC -shared -fPIC -xc -o $t/other.so -
+  for sep in : ' '; do
+    ./mold -run bash -c '
+      eval "exec $MOLD_WRAPPER_FD</dev/null"
+      export LD_PRELOAD="$LD_PRELOAD$1$2"
+      exec env
+    ' bash "$sep" "$t/other.so" | grep -Fx "LD_PRELOAD=$t/other.so"
+  done
+fi

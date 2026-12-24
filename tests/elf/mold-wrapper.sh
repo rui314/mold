@@ -17,6 +17,7 @@ cat <<'EOF' | $CC -xc -o $t/exe -
 
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -55,6 +56,9 @@ int main(int argc, char **argv) {
 
   if (!strcmp(argv[1], "execvpe")) {
     char *env[] = {"FOO=bar", NULL};
+    // A failed execvpe must leave the caller's environment intact.
+    assert(execvpe("./no-such-program", argv, env) == -1);
+    assert(!strcmp(getenv("FOO"), "original"));
     execvpe("/usr/bin/ld", (char *[]){"/usr/bin/ld", "execvpe", (char *)0}, env);
     perror("execl");
     return 1;
@@ -70,4 +74,4 @@ EOF
 ./mold -run env MOLD_PATH=$t/a.sh $t/exe execle | grep 'a.sh execle'
 ./mold -run env MOLD_PATH=$t/a.sh $t/exe execv | grep 'a.sh execv'
 ./mold -run env MOLD_PATH=$t/a.sh $t/exe execvp | grep 'a.sh execvp'
-./mold -run env MOLD_PATH=$t/a.sh $t/exe execvpe | grep 'a.sh execvpe bar'
+./mold -run env MOLD_PATH=$t/a.sh FOO=original $t/exe execvpe | grep 'a.sh execvpe bar'
