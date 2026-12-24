@@ -1,5 +1,7 @@
 //! PE32+ image headers and the optional checksum of the whole file.
 
+use std::io::Write;
+
 use mold_common::bytes::write_cstr;
 use mold_common::endian::{read_ul16, read_ul32, write_ul32};
 use mold_common::{fatal, warn};
@@ -65,7 +67,39 @@ const _: () = assert!(size_of::<OptionalHeader>() == 240 && align_of::<OptionalH
 // SAFETY: all fields are bytes or byte-backed integers, with no padding.
 unsafe impl FileRecord for OptionalHeader {}
 
-pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
+// PE section names are normally truncated to eight bytes. MinGW
+// tools use the COFF string table to distinguish .debug_info,
+// .debug_line, etc. The table follows the (empty) symbol table.
+pub fn string_table<E: Target>(ctx: &mut Context<E>) -> Vec<u8> {
+    let long_names = ctx.args.long_section_names.unwrap_or_else(|| {
+        ctx.args.dwarf && ctx.output_sections.iter().any(|s| s.name.starts_with(b".debug_"))
+    });
+    if !long_names {
+        return Vec::new();
+    }
+    let mut table = Vec::new();
+    for out in &mut ctx.output_sections {
+        if out.name.len() <= 8 {
+            continue;
+        }
+        if table.is_empty() {
+            table.resize(4, 0);
+        }
+        out.hdr.name.fill(0);
+        write!(&mut out.hdr.name[..], "/{}", table.len())
+            .unwrap_or_else(|_| fatal!("COFF string table offset too large"));
+        table.extend_from_slice(&out.name);
+        table.push(0);
+    }
+    if !table.is_empty() {
+        let len =
+            u32::try_from(table.len()).unwrap_or_else(|_| fatal!("COFF string table too large"));
+        write_ul32(&mut table, len);
+    }
+    table
+}
+
+pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8], names: &[u8]) {
     let mut dirs = [(0, 0); 16];
     // Directories can cover just part of a chunk. In particular
     // the import directory and IAT are both in the imports chunk,
@@ -140,7 +174,13 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8]) {
     } else if ctx.args.guard_cf {
         warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
     }
-    write_headers(ctx, dirs, image);
+    let symbol_offset = if names.is_empty() {
+        0
+    } else {
+        image[ctx.file_size as usize..].copy_from_slice(names);
+        ctx.file_size
+    };
+    write_headers(ctx, dirs, symbol_offset, image);
 }
 
 fn at_address<'a, E: Target>(
@@ -162,7 +202,12 @@ fn at_address<'a, E: Target>(
     fatal!("invalid location of {name}");
 }
 
-fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf: &mut [u8]) {
+fn write_headers<E: Target>(
+    ctx: &Context<E>,
+    directories: [(u32, u32); 16],
+    symbol_offset: u32,
+    buf: &mut [u8],
+) {
     let args = &ctx.args;
     let sections = &ctx.output_sections;
     let buf = &mut buf[..header_size(sections.len()) as usize];
@@ -194,6 +239,7 @@ fn write_headers<E: Target>(ctx: &Context<E>, directories: [(u32, u32); 16], buf
         machine: U16::new(E::MACHINE),
         num_sections: U16::new(sections.len() as u16),
         timestamp: U32::new(args.timestamp),
+        symbol_offset: U32::new(symbol_offset),
         optional_header_size: U16::new(size_of::<OptionalHeader>() as u16),
         characteristics: U16::new(flags),
         ..Default::default()
@@ -373,7 +419,7 @@ mod tests {
             ctx.output_sections.push(OutputSection { hdr, name: vec![], members: vec![] });
         }
         let mut buf = [0xcc; 1024];
-        write_headers(&ctx, directories, &mut buf);
+        write_headers(&ctx, directories, 0, &mut buf);
         assert_eq!(&buf[..2], b"MZ");
         assert_eq!(read_ul32(&buf[60..]), 64);
         let pe = &buf[read_ul32(&buf[60..]) as usize..];

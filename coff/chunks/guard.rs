@@ -273,7 +273,7 @@ fn collect_file<E: Target>(ctx: &Context<E>, file_id: FileId, entries: &mut Tabl
         // Without compiler metadata, conservatively assume that any
         // relocation to a function takes its address. On x64 even REL32
         // can be used for this purpose, e.g. by a RIP-relative LEA.
-        if !guarded && sec.is_output() {
+        if !guarded && sec.is_live_code_or_data() {
             for r in sec.relocs(file) {
                 let raw = r.symbol.get();
                 if r.ty.get() == 0 || seen[raw as usize] {
@@ -378,7 +378,7 @@ fn is_function<E: Target>(ctx: &Context<E>, file: FileId, raw: u32) -> bool {
 fn section<E: Target>(ctx: &Context<E>, id: SectionId, off: u32, infer: bool) -> Option<Entry> {
     let id = ctx.section(id).replacement().unwrap_or(id);
     let sec = ctx.section(id);
-    if !sec.is_output() || (infer && sec.flags & IMAGE_SCN_MEM_EXECUTE == 0) {
+    if !sec.is_live_code_or_data() || (infer && sec.flags & IMAGE_SCN_MEM_EXECUTE == 0) {
         return None;
     }
     Some(Entry::Section(id, off))

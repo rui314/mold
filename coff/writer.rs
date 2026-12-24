@@ -171,13 +171,15 @@ fn write_map<E: Target>(ctx: &Context<E>) -> std::io::Result<()> {
 
 pub fn write<E: Target>(ctx: &mut Context<E>) {
     let t_open = ctx.timer("open_file");
-    let mut file = OutputFile::open(&ctx.args.output, u64::from(ctx.file_size), 0o777, false, true);
+    let names = headers::string_table(ctx);
+    let size = u64::from(ctx.file_size) + names.len() as u64;
+    let mut file = OutputFile::open(&ctx.args.output, size, 0o777, false, true);
     drop(t_open);
 
     let t_copy = ctx.timer("copy");
     let bytes = file.buf();
     write_sections(ctx, bytes);
-    headers::write(ctx, bytes);
+    headers::write(ctx, bytes, &names);
     error::checkpoint();
     drop(t_copy);
 

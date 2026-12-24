@@ -132,6 +132,7 @@ fn order(name: &[u8]) -> u8 {
         b".tls" => 4,
         b".rsrc" => 6,
         b".reloc" => 7,
+        _ if name.starts_with(b".debug_") => 8,
         _ => 5,
     }
 }
@@ -259,7 +260,7 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
         .flat_map_iter(|(id, file)| {
             file.sections.iter().enumerate().map(move |(j, sec)| (SectionId::new(id, j), sec))
         })
-        .filter(|(_, sec)| sec.is_output())
+        .filter(|(_, sec)| sec.is_output(&ctx.args))
         .fold(HashMap::new, |mut groups, (id, sec)| {
             let out = groups
                 .entry(sec.name)

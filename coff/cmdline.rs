@@ -136,6 +136,8 @@ pub enum OutputKind {
 #[derive(Debug, Default)]
 pub struct Args {
     pub mingw: bool,
+    pub dwarf: bool,
+    pub long_section_names: Option<bool>,
     pub auto_import: bool,
     pub export_all: Option<bool>,
     pub exclude_symbols: Vec<String>,

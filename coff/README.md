@@ -45,6 +45,9 @@ When building a DLL, pass `-Wl,--out-implib,libfoo.dll.a` to write an
 import library. Use `--exclude-symbols`, `--exclude-libs` or
 `--version-script` to filter automatic exports.
 
+MinGW links preserve DWARF information from objects compiled with `-g`
+unless you pass `-s` or `-Wl,-S`.
+
 To run the MinGW tests, install `mingw-w64-ucrt-x86_64-gcc` in MSYS2.
 In Developer PowerShell, keep the MSVC tools ahead of MSYS2's
 `link.exe` on the search path.

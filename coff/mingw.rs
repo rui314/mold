@@ -60,12 +60,15 @@ PE image
   --section-alignment N          Align sections in memory to N bytes
   --stack RESERVE[,COMMIT]       Set stack sizes in bytes
   --heap RESERVE[,COMMIT]        Set heap sizes in bytes
+  --enable-long-section-names    Keep section names longer than 8 bytes
+  --disable-long-section-names   Truncate section names to 8 bytes
   --[disable-]dynamicbase        Enable address space randomization
   --[disable-]high-entropy-va    Enable high-entropy ASLR
   --[disable-]nxcompat           Mark the image as compatible with DEP
   --support-old-code             Accepted for ARM compatibility, ignored on x64
 
 Debug information and diagnostics
+  -s, -S, --strip-debug          Omit DWARF debug information
   --verbose                      Trace input files
   --[no-]fatal-warnings          Treat warnings as errors
   --help                         Print this message
@@ -105,6 +108,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
     let mut args = Args::new();
     let mut opts = Overrides::default();
     args.mingw = true;
+    args.dwarf = true;
     args.auto_import = true;
     args.output = "a.exe".into();
     args.manifest = Manifest::No;
@@ -222,14 +226,16 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             | "--no-allow-shlib-undefined"
             | "-Bsymbolic"
             | "-Bsymbolic-functions" => (),
+            "-s" | "--strip-all" | "-S" | "--strip-debug" => args.dwarf = false,
+            "--enable-long-section-names"
+            | "-enable-long-section-names"
+            | "--disable-long-section-names" => {
+                args.long_section_names = Some(key != "--disable-long-section-names")
+            }
             "--enable-runtime-pseudo-reloc"
             | "-enable-runtime-pseudo-reloc"
             | "--enable-auto-image-base"
             | "-enable-auto-image-base"
-            | "-s"
-            | "--strip-all"
-            | "-S"
-            | "--strip-debug"
             | "-g"
             | "-O1"
             | "--start-group"
@@ -595,7 +601,9 @@ pub fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<PseudoReloc> {
     ctx.par_objects()
         .flat_map_iter(|(file_id, file)| {
             let mut out = vec![];
-            for (i, sec) in file.sections.iter().enumerate().filter(|(_, s)| s.is_output()) {
+            for (i, sec) in
+                file.sections.iter().enumerate().filter(|(_, s)| s.is_live_code_or_data())
+            {
                 for rel in sec.relocs(file) {
                     if rel.ty.get() == 0 {
                         continue;

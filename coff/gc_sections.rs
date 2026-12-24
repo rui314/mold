@@ -103,8 +103,7 @@ fn scan_relocations<E: Target>(
         if off >= sec.size {
             return Err(format!("{}+{off:#x}: relocation offset out of bounds", display(sec.name)));
         }
-        // A live .debug$S needs valid relocations for the PDB, but its
-        // references must not make any section or symbol live.
+        // Validate CodeView and DWARF relocations without following them.
         if metadata {
             continue;
         }
@@ -230,7 +229,7 @@ fn undefined_references<E: Target>(ctx: &Context<E>) -> Vec<Undefined> {
     }
     for &file_id in &ctx.object_ids {
         let file = &ctx.files[file_id.index()];
-        for (j, sec) in file.sections.iter().enumerate().filter(|(_, s)| s.is_output()) {
+        for (j, sec) in file.sections.iter().enumerate().filter(|(_, s)| s.is_live_code_or_data()) {
             for rel in sec.relocs(file) {
                 if rel.ty.get() == 0 {
                     continue;
@@ -276,7 +275,7 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
     if ctx.args.verbose {
         let n: usize = ctx
             .par_objects()
-            .map(|(_, f)| f.sections.iter().filter(|s| s.is_output()).count())
+            .map(|(_, f)| f.sections.iter().filter(|s| s.is_live_code_or_data()).count())
             .sum();
         notice!("mold: {n} live input sections");
     }

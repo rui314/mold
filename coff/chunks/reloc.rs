@@ -18,6 +18,9 @@ pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     let mut relocs: Vec<_> = ctx
         .output_sections
         .par_iter()
+        // DWARF addresses refer to the preferred image base. The
+        // debugger accounts for the load address when reading them.
+        .filter(|out| !out.name.starts_with(b".debug_"))
         .flat_map(|out| {
             out.members.par_iter().fold(Vec::new, |mut v, member| {
                 let rva = out.hdr.virtual_address.get() + member.offset;

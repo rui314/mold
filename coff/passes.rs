@@ -951,7 +951,7 @@ pub fn show_stats<E: Target>(ctx: &Context<E>) {
         if file.alive {
             selected_files += 1;
             selected_sections += file.sections.len() as i64;
-            for sec in file.sections.iter().filter(|s| s.is_output()) {
+            for sec in file.sections.iter().filter(|s| s.is_live_code_or_data()) {
                 live_sections += 1;
                 relocations += sec.relocs(file).len() as i64;
             }

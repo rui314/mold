@@ -199,18 +199,18 @@ impl InputSection {
         self.leader.is_global().then_some(self.leader)
     }
 
-    pub fn is_metadata(&self) -> bool {
+    fn is_dwarf(&self) -> bool {
+        self.name.starts_with(b".debug_")
+    }
+
+    fn is_linker_only(&self) -> bool {
         // All .debug$ subsections belong to CodeView, including those
         // the PDB writer doesn't consume. For example, clang can supply
         // a .debug$H hash for every type in .debug$T. Copying the hashes
         // into the image can add megabytes to a single DLL.
-        //
-        // We don't emit DWARF. Its relocations into the program must
-        // not keep otherwise unreachable code alive.
         self.flags & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
             || self.name == b".debug"
             || self.name.starts_with(b".debug$")
-            || self.name.starts_with(b".debug_")
             || matches!(
                 self.name,
                 b".drectve"
@@ -225,8 +225,22 @@ impl InputSection {
             )
     }
 
-    pub fn is_output(&self) -> bool {
-        !self.is_metadata() && self.is_live() && !self.icf_removed.load(Relaxed)
+    // MinGW can copy DWARF to the image, but its relocations must
+    // never keep code alive or cause imports.
+    pub fn is_metadata(&self) -> bool {
+        self.is_linker_only() || self.is_dwarf()
+    }
+
+    fn is_output_candidate(&self) -> bool {
+        self.is_live() && !self.icf_removed.load(Relaxed) && !self.is_linker_only()
+    }
+
+    pub fn is_live_code_or_data(&self) -> bool {
+        self.is_output_candidate() && !self.is_dwarf()
+    }
+
+    pub fn is_output(&self, args: &Args) -> bool {
+        self.is_output_candidate() && (!self.is_dwarf() || (args.dwarf && self.size != 0))
     }
 
     // The PE writer owns a disjoint part of the output buffer for this
@@ -279,7 +293,10 @@ impl InputSection {
             // GCC leaves jump tables in .rdata with local references
             // into discarded COMDAT functions. GNU ld clears the fields,
             // including the addends, which are specific to the lost copy.
-            None if ctx.args.mingw && ctx.files[file.index()].is_discarded_local(sym) => {
+            // DWARF may also describe functions removed by GC.
+            None if self.is_dwarf()
+                || ctx.args.mingw && ctx.files[file.index()].is_discarded_local(sym) =>
+            {
                 E::relocation_field(dest, rel.ty.get()).unwrap_or_else(|msg| fail(msg)).fill(0);
                 return;
             }
@@ -599,6 +616,25 @@ mod tests {
     use super::*;
     use crate::arch::X86_64;
     use crate::input_files::Input;
+
+    #[test]
+    fn dwarf_output() {
+        let args = Args { dwarf: true, ..Args::default() };
+        let sec = InputSection::new(b".debug_info", 8, 1, 0);
+        assert!(!sec.is_output(&args));
+
+        sec.live.store(true, Relaxed);
+        assert!(sec.is_metadata());
+        assert!(!sec.is_live_code_or_data());
+        assert!(sec.is_output(&args));
+        assert!(!sec.is_output(&Args::default()));
+
+        for (size, flags) in [(0, 0), (8, IMAGE_SCN_LNK_REMOVE), (8, IMAGE_SCN_LNK_INFO)] {
+            let sec = InputSection::new(b".debug_info", size, 1, flags);
+            sec.live.store(true, Relaxed);
+            assert!(!sec.is_output(&args));
+        }
+    }
 
     #[test]
     fn section_ranges() {
