@@ -70,6 +70,14 @@ fi
 # With a dylib that doesn't export dyld_stub_binder, an image that may
 # look symbols up dynamically binds it so too, with a flat lookup.
 link -o $t/exe5 $t/m.o $t/libfoo.tbd -no_fixup_chains -undefined dynamic_lookup
-objdump --macho --bind $t/exe5 | grep -q 'flat-namespace *dyld_stub_binder'
 link -o $t/exe6 $t/m.o $t/libfoo.tbd -no_fixup_chains -U dyld_stub_binder
-objdump --macho --bind $t/exe6 | grep -q 'flat-namespace *dyld_stub_binder'
+for exe in $t/exe5 $t/exe6; do
+  if [ "$ARCH" = arm64e ]; then
+    # A chained image binds foo eagerly and needs no binder.
+    dyld_info -fixups $exe > $t/fixups
+    grep -q '__auth_got .*auth-bind .*libfoo/_foo' $t/fixups
+    not grep -q dyld_stub_binder $t/fixups
+  else
+    objdump --macho --bind $exe | grep -q 'flat-namespace *dyld_stub_binder'
+  fi
+done

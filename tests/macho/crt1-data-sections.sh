@@ -23,11 +23,11 @@ $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o -mmacosx-version-min=11.0
 $RUN $t/exe | grep '^5$'
 otool -l $t/exe | awk '/sectname/ { s = $2 } /segname/ { if (s && $2 == "__DATA") print s; s = "" }' \
   | sort > $t/sects
-# (A simulator's objects are built for its version, which binds no stub
-# lazily.)
+# A simulator's objects target its own version. Neither it nor
+# arm64e binds a stub lazily.
 {
   printf '%s\n' __aaa __data __dyld
-  on_simulator || echo __la_symbol_ptr
+  on_simulator || [ "$ARCH" = arm64e ] || echo __la_symbol_ptr
   echo __program_vars
 } > $t/expected
 diff $t/expected $t/sects

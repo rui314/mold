@@ -15,7 +15,11 @@ $CC --ld-path=$mold -o $t/exe $t/a.o -Wl,-no_fixup_chains \
   -Wl,-sectcreate,__DATA,__blob,$t/blob
 $RUN $t/exe | grep '^x$'
 otool -s __DATA __blob $t/exe | grep -E '6c6c6568 6f 0a|68 65 6c 6c 6f 0a'
-nm -m $t/exe | grep -F '(__DATA,__data) non-external __dyld_private'
+if [ "$ARCH" = arm64e ]; then
+  dyld_info -fixups $t/exe | grep -q '__auth_got .*auth-bind .*_puts'
+else
+  nm -m $t/exe | grep -F '(__DATA,__data) non-external __dyld_private'
+fi
 
 # Or the selector names of arm64's objc_msgSend$ stubs: the stub for
 # bar absorbs the input's name "bar", so __objc_methname is only

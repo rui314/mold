@@ -16,6 +16,24 @@ cat <<EOF2 | $CC -o $t/a.o -c -xc -
 #include <unistd.h>
 int main(int argc, char **argv) { printf("%d\n", getpid() > 0 ? 4 : 0); return 0; }
 EOF2
+# Even the oldest arm64e deployment target uses authenticated,
+# eagerly bound stubs. Neither option changes that.
+if [ "$ARCH" = arm64e ]; then
+  for opt in '' -Wl,-bind_at_load -Wl,-no_fixup_chains -Wl,-no_data_const; do
+    $CC --ld-path=$mold -o $t/exe $t/a.o -mmacosx-version-min=11.0 $opt
+    $RUN $t/exe | grep '^4$'
+    otool -l $t/exe > $t/lc
+    grep -q LC_DYLD_CHAINED_FIXUPS $t/lc
+    grep -q 'sectname __auth_stubs' $t/lc
+    not grep -Eq '__la_symbol_ptr|__stub_helper' $t/lc
+    dyld_info -fixups $t/exe > $t/fixups
+    grep -q '__auth_got .*auth-bind .*_printf' $t/fixups
+    grep -q '__auth_got .*auth-bind .*_getpid' $t/fixups
+    not grep -q dyld_stub_binder $t/fixups
+  done
+  exit 0
+fi
+
 if is_arm64; then classic=11.0; else classic=12.0; fi
 $CC --ld-path=$mold -o $t/exe $t/a.o -mmacosx-version-min=$classic
 $RUN $t/exe | grep '^4$'

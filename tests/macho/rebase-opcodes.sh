@@ -37,7 +37,13 @@ EOF
 $CC --ld-path=$mold -o $t/exe $t/a.o -mmacosx-version-min=11.0
 $RUN $t/exe
 otool -l $t/exe > $t/lc
-grep -q LC_DYLD_INFO_ONLY $t/lc
+if [ "$ARCH" = arm64e ]; then
+  grep -q LC_DYLD_CHAINED_FIXUPS $t/lc
+else
+  grep -q LC_DYLD_INFO_ONLY $t/lc
+  dyld_info -opcodes $t/exe | sed -n '/^ *rebase opcodes:/,/REBASE_OPCODE_DONE/p' > $t/ops
+  grep -q 'REBASE_OPCODE_DONE' $t/ops
+fi
 s=0x$(nm $t/exe | awk '$3 == "_s" { print $1 }')
 dyld_info -fixups $t/exe | awk '$4 == "rebase" { print $3 }' | sort > $t/rebases
 {
@@ -46,8 +52,6 @@ dyld_info -fixups $t/exe | awk '$4 == "rebase" { print $3 }' | sort > $t/rebases
   done
 } | sort > $t/expected
 diff $t/expected $t/rebases
-dyld_info -opcodes $t/exe | sed -n '/^ *rebase opcodes:/,/REBASE_OPCODE_DONE/p' > $t/ops
-grep -q 'REBASE_OPCODE_DONE' $t/ops
 
 # Runs of two pointers with a word between them.
 cat <<EOF | $CC -o $t/b.o -c -xc - -mmacosx-version-min=11.0
