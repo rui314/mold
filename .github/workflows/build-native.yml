@@ -16,6 +16,7 @@ jobs:
 
     permissions:
       contents: read
+      packages: write
 
     steps:
     - name: Checkout Repository
@@ -23,6 +24,13 @@ jobs:
 
     - name: Install Podman
       run: sudo apt-get update && sudo apt-get install -y podman qemu-user-static
+
+    - name: Log in to GitHub Container Registry
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        echo "MOLD_IMAGE_CACHE=ghcr.io/${GITHUB_REPOSITORY,,}/mold-builder" >> "$GITHUB_ENV"
 
     - name: Build a tarball
       run: ./dist.sh ${{ matrix.target }}
