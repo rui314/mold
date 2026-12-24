@@ -3171,14 +3171,15 @@ fn libraries_of_kind(inputs: &[InputArg], kind: LibraryKind) -> Vec<&OsStr> {
 /// whether it is position independent, emits its initializers as
 /// offsets, or may fix up read-only segments.
 fn resolve_fixups(target: &TargetTraits, args: &mut Args, st: &ParseState) {
-    // kmutil links a kext by its relocations and slides a -kernel
-    // image by its local ones: ld-prime takes neither -fixup_chains nor
-    // -no_fixup_chains for them.
-    let fixup_chains = if args.is_kext() || args.kernel { None } else { st.fixup_chains };
+    // Kernel collections use chains on arm64e and relocations on
+    // other architectures. Neither -fixup_chains nor -no_fixup_chains
+    // changes the format kmutil expects.
+    let fixup_chains = if args.is_kernel_or_kext() { None } else { st.fixup_chains };
     args.pie = resolve_pie(target, args, st.pie, fixup_chains);
     args.fixup_chains = resolve_fixup_chains(target, args, fixup_chains);
     args.no_fixup_chains = fixup_chains == Some(false);
-    args.fixup_chains_section = st.chain_starts.is_some() && args.static_link && args.fixup_chains;
+    args.fixup_chains_section =
+        st.chain_starts.is_some() && args.static_link && !args.kernel && args.fixup_chains;
     args.chain_starts_kind = st.chain_starts.unwrap_or(0);
     // ld64 binds lazily below the chained-fixups deployment targets
     // unless -bind_at_load.
@@ -3242,13 +3243,11 @@ fn is_before_x86_64_macos_10_6(target: &TargetTraits, args: &Args) -> bool {
 /// Whether the image is laid out for chained fixups (see
 /// Args::fixup_chains).
 fn resolve_fixup_chains(target: &TargetTraits, args: &Args, fixup_chains: Option<bool>) -> bool {
-    // A static executable has no dyld: it has no chains unless
-    // -fixup_chains asks for them, which its own loader then walks
-    // (a -kernel image cannot). A kext has none either: kmutil
-    // links it into the kernel by its relocations.
-    if args.is_kext() {
-        return false;
+    if args.is_kernel_or_kext() {
+        return target.name == "arm64e";
     }
+    // A static executable has no dyld. It only gets chains when its
+    // own loader will walk them.
     if args.static_link {
         return fixup_chains == Some(true);
     }

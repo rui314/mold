@@ -5,14 +5,20 @@ source "$(dirname "$0")"/common.inc
 
 # On macOS the dynamic executable uses arm64e.v1, but dyld refuses
 # to load a dylib or bundle marked with that same ABI version.
-echo 'int main() { return 0; }' | $CC -c -xc - -o $t/a.o
+echo 'int main() { return 0; } int (*f)() = main;' | $CC -c -xc - -o $t/a.o
 $CC --ld-path=$mold -o $t/exe $t/a.o
 $CC --ld-path=$mold -shared -o $t/lib.dylib $t/a.o
 $CC --ld-path=$mold -bundle -o $t/bundle $t/a.o
 $mold -r -o $t/rel.o $t/a.o
-$mold -static -e _main -o $t/static $t/a.o
+$mold -static -e _main -o $t/static $t/a.o 2> $t/log
+grep -q 'stripped authenticated pointers .* without fixups' $t/log
+$mold -static -pie -e _main -o $t/pie $t/a.o 2> $t/log
+grep -q 'stripped authenticated pointers .* with classic relocations' $t/log
 $mold -static -kernel -e _main -o $t/kernel $t/a.o
 $mold -kext -o $t/kext $t/a.o
+for image in kernel kext; do
+  dyld_info -fixups $t/$image | grep -q 'auth-rebase .*div=0x0000 ad=0 key=IA'
+done
 
 python3 - "$t" <<'PY'
 import macho, sys

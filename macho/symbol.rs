@@ -576,8 +576,11 @@ impl Symbol {
         // XNU kernel has no stubs and an empty weak bind table). Nor
         // does a kext's but in the shared region, where it calls and
         // takes its weak definitions through the GOT as ld-prime links
-        // an arm64 kext.
-        if ctx.args.static_link || (ctx.args.is_kext() && !ctx.args.shared_region) {
+        // an arm64 kext. An arm64e kext uses weak lookup in its
+        // chained fixups regardless of -not_for_dyld_shared_cache.
+        if ctx.args.static_link
+            || (ctx.args.is_kext() && !ctx.args.shared_region && !ctx.use_chained_fixups())
+        {
             return false;
         }
         if self.is_weak_coalesced(ctx) {

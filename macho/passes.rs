@@ -3447,8 +3447,11 @@ fn first_member_flags<E: Target>(
         return S_REGULAR;
     }
     let mut input = input_section_flags(seg, sect, hdr.flags.get());
-    // A kext's pointers are plain data to ld-prime, its GOT's too.
-    if ctx.args.is_kext() && input & SECTION_TYPE == S_NON_LAZY_SYMBOL_POINTERS {
+    // A kext with classic relocations treats pointer slots as data.
+    if ctx.args.is_kext()
+        && !ctx.use_chained_fixups()
+        && input & SECTION_TYPE == S_NON_LAZY_SYMBOL_POINTERS
+    {
         input &= !SECTION_TYPE;
     }
     output_section_flags(flags_name.0, flags_name.1, input, relocatable)
@@ -3918,7 +3921,7 @@ pub fn create_synthetic_sections<E: Target>(
     // one has only the fixups -fixup_chains or -no_fixup_chains asks
     // for (chains, or rebase and weak-bind opcodes, never an export
     // trie), or under -pie local relocations to slide by; a kext has
-    // its relocations, by which kmutil links it. Legacy LINKEDIT has
+    // its relocations, or on arm64e kernel chains. Legacy LINKEDIT has
     // dyld slide an image that slides by its local relocations; ld-prime
     // writes an export trie after them, which no load command names.
     if ctx.args.legacy_linkedit {
@@ -3959,7 +3962,7 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chunks.push(ChunkId::MergeableRecord);
     }
     ctx.chunks.push(ChunkId::Symtab);
-    if ctx.args.is_kext() || ctx.args.legacy_linkedit {
+    if (ctx.args.is_kext() && !ctx.use_chained_fixups()) || ctx.args.legacy_linkedit {
         ctx.chunks.push(ChunkId::ExternRelocs);
     }
     // (Sized once the sections are in order, see assign_indices.)

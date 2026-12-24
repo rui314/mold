@@ -98,10 +98,11 @@ pub(crate) fn add_classref_stand_ins<E: Target>(ctx: &mut Context<E>, kept: Vec<
 
 pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     let seg = crate::chunks::data_seg(ctx);
-    // A kext's are plain data to ld-prime (indexed into the indirect
+    // A kext without chains has plain data here (indexed into the indirect
     // symbol table all the same), and so are a -static image's, but for
     // a PIE's - one that has an indirect symbol table.
-    let plain = ctx.args.is_kext() || (ctx.args.static_link && !ctx.args.pie);
+    let plain = (ctx.args.is_kext() && !ctx.use_chained_fixups())
+        || (ctx.args.static_link && !ctx.args.pie);
     let flags = if plain { S_REGULAR } else { S_NON_LAZY_SYMBOL_POINTERS };
     for got in [&mut ctx.got, &mut ctx.auth_got] {
         got.hdr.size = got.got_syms.len() as u64 * 8;

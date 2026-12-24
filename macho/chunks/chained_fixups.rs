@@ -365,10 +365,14 @@ fn chained_import_ordinal<E: Target>(ctx: &Context<E>, sym: &Symbol, bits: u32) 
 /// The pages the fixup chains of a segment are cut into, from its start:
 /// a chain stays in one page, which dyld takes to be 4 KiB or 16 KiB
 /// long. An arm64 image's are its segment alignment (no other is
-/// accepted with fixups), an x86-64 image's 4 KiB whatever its segment
-/// alignment.
+/// accepted with fixups). Kernel collections and x86-64 images always
+/// have 4 KiB pages.
 fn chain_page_size<E: Target>(ctx: &Context<E>) -> u64 {
-    if E::CPUTYPE == CPU_TYPE_X86_64 { 0x1000 } else { ctx.args.segment_align }
+    if E::CPUTYPE == CPU_TYPE_X86_64 || ctx.args.is_kernel_or_kext() {
+        0x1000
+    } else {
+        ctx.args.segment_align
+    }
 }
 
 /// A __chain_starts chain has 4-byte strides, with an 11-bit next
@@ -583,6 +587,18 @@ fn collect_fixups<E: Target>(ctx: &Context<E>) -> (Vec<Fixup>, Vec<(u32, u64)>) 
 /// Checks the pointers of an image with classic dyld info as
 /// check_pointer_alignment does.
 pub fn check_classic_pointers<E: Target>(ctx: &Context<E>) {
+    if E::ARM64E && ctx.args.static_link && !ctx.args.no_fixup_chains {
+        // Without chains there is nowhere to record how to sign these
+        // pointers. Diagnose only pointers in live subsections.
+        if ctx
+            .isecs
+            .par_iter()
+            .any(|s| s.is_emitted() && s.rels(&ctx.objs[s.file as usize]).iter().any(E::is_authrel))
+        {
+            let how = if ctx.args.pie { "with classic relocations" } else { "without fixups" };
+            warn!("stripped authenticated pointers as image uses -preload or -static {how}");
+        }
+    }
     if ctx.args.unaligned_pointers != Treatment::Suppress {
         let (fixups, unaligned) = collect_fixups(ctx);
         check_pointer_alignment(ctx, &fixups, unaligned, false);

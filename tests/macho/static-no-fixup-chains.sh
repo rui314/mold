@@ -54,17 +54,26 @@ $mold -arch $ARCH -static -e __start $t/a.o -o $t/exe3
 otool -l $t/exe3 > $t/lc3
 not grep -q 'cmd LC_DYLD_INFO' $t/lc3
 
-# kmutil slides a -kernel image by its local relocations and links a
-# kext by its relocations; ld-prime takes neither -no_fixup_chains nor
-# -fixup_chains for them.
+# kmutil uses arm64e kernel chains or classic relocations according
+# to the architecture, regardless of the command-line option.
+check_kernel() {
+  otool -l $1 > $t/lc
+  if [ "$ARCH" = arm64e ]; then
+    grep -q 'cmd LC_DYLD_CHAINED_FIXUPS$' $t/lc
+    grep -q 'nlocrel 0$' $t/lc
+    grep -q 'nextrel 0$' $t/lc
+    dyld_info -fixup_chains $1 > $t/chains
+    grep -Eq 'page_size: +0x1000$' $t/chains
+    grep -Eq 'pointer_format: +7 ' $t/chains
+  else
+    not grep -q 'cmd LC_DYLD_' $t/lc
+    not grep -q 'nlocrel 0$' $t/lc
+  fi
+}
+
 for opt in -no_fixup_chains -fixup_chains; do
   $mold -arch $ARCH -static -kernel -e __start $opt $t/a.o -o $t/kernel$opt
-  otool -l $t/kernel$opt > $t/lc-kernel$opt
-  not grep -q 'cmd LC_DYLD_' $t/lc-kernel$opt
-  not grep -q 'nlocrel 0$' $t/lc-kernel$opt
-
+  check_kernel $t/kernel$opt
   $mold -arch $ARCH -kext $opt $t/a.o -o $t/kext$opt
-  otool -l $t/kext$opt > $t/lc-kext$opt
-  not grep -q 'cmd LC_DYLD_' $t/lc-kext$opt
-  not grep -q 'nlocrel 0$' $t/lc-kext$opt
+  check_kernel $t/kext$opt
 done
