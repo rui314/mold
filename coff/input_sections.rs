@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering::Relaxed};
 
-use mold_common::bytes::display;
+use mold_common::bytes::{display, split_once};
 use mold_common::fatal;
 
 use crate::arch::{Address, Target};
@@ -441,6 +441,31 @@ impl InputFile {
                 // key. A local key occupies this slot too, even when an
                 // ordinary external definition follows it.
                 groups[index] = Comdat::Leader(selection, self.symbols[i]);
+            }
+        }
+        // GCC/Clang encode .pdata$F and .xdata$F as separate ANY
+        // comdats instead of MSVC-style associative sections. They
+        // never acquire a leader key (the symbol following their
+        // section definition is another section symbol), so tie
+        // them to the leader section sharing their $ suffix.
+        // Without this they are always kept and their relocations
+        // fail against the discarded .text$F.
+        for i in 0..groups.len() {
+            if !matches!(groups[i], Comdat::Unkeyed(_)) {
+                continue;
+            }
+            let Some((_, suffix)) = split_once(obj.section_name(&obj.sections[i])?, b'$') else {
+                continue;
+            };
+            for j in 0..groups.len() {
+                if j != i
+                    && matches!(groups[j], Comdat::Leader(..))
+                    && split_once(obj.section_name(&obj.sections[j])?, b'$')
+                        .is_some_and(|(_, s)| s == suffix)
+                {
+                    groups[i] = Comdat::Associative(j as u32);
+                    break;
+                }
             }
         }
         Ok(groups)
