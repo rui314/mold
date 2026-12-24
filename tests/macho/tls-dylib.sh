@@ -8,6 +8,10 @@ EOF2
 
 $CC --ld-path=$mold -shared -o $t/libfoo.dylib $t/a.o \
   -install_name $PWD/$t/libfoo.dylib
+if [ $ARCH = arm64e ]; then
+  dyld_info -fixups $t/libfoo.dylib > $t/libfixups
+  grep -q '__thread_vars .* auth-bind .*__tlv_bootstrap .*div=0x0000 ad=0 key=IA' $t/libfixups
+fi
 
 cat <<EOF2 | $CC -o $t/b.o -c -xc -
 #include <stdio.h>

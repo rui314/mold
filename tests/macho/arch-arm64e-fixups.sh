@@ -64,3 +64,28 @@ not $mold -r -o $t/b.o $t/unsigned.o 2> $t/log
 grep -q 'content should have 1 in the high bit' $t/log
 not $mold -r -o $t/b.o $t/reserved.o 2> $t/log
 grep -q "content should have 0's in bits 51..62" $t/log
+
+# Only the first word of each TLV descriptor gets implicit signing.
+# Keep explicit signing information and leave ordinary data alone.
+cat <<EOF | $CC -o $t/tlv.o -c -xassembler -
+.text
+_get: ret
+.tdata
+L_x: .quad 1
+.section __DATA,__thread_vars,thread_local_variables
+.p2align 3
+.globl _a, _b, _c
+_a: .quad __tlv_bootstrap, 0, L_x
+_b: .quad _get, 0, L_x
+_c: .quad __tlv_bootstrap@AUTH(da,123,addr), 0, L_x
+.data
+.p2align 3
+.quad __tlv_bootstrap
+.subsections_via_symbols
+EOF
+$CC --ld-path=$mold -shared -o $t/tlv.dylib $t/tlv.o
+dyld_info -fixups $t/tlv.dylib > $t/tlv
+grep -q '__thread_vars .* auth-bind .*__tlv_bootstrap .*div=0x0000 ad=0 key=IA' $t/tlv
+grep -q '__thread_vars .* auth-rebase .*div=0x0000 ad=0 key=IA' $t/tlv
+grep -q '__thread_vars .* auth-bind .*__tlv_bootstrap .*div=0x007B ad=1 key=DA' $t/tlv
+grep -q '__data .* bind .*__tlv_bootstrap' $t/tlv

@@ -535,6 +535,15 @@ fn collect_fixups<E: Target>(ctx: &Context<E>) -> (Vec<Fixup>, Vec<(u32, u64)>) 
                     _ => Fixup::rebase(addr),
                 };
                 f.auth = rel.auth::<E>(isec);
+                // Clang emits a plain pointer for the first word of
+                // each TLV descriptor, but calls it with BLRAAZ.
+                if E::ARM64E
+                    && f.auth == 0
+                    && isec.hdr(file).section_type() == S_THREAD_LOCAL_VARIABLES
+                    && (isec.offset() + rel.offset).is_multiple_of(24)
+                {
+                    f.auth = ARM64E_AUTH_TLV;
+                }
                 if !addr.is_multiple_of(8) {
                     unaligned.lock().unwrap().push((id as u32, addr));
                 }

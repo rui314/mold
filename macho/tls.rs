@@ -79,8 +79,8 @@
 //! Here is what the linker has to do for TLVs:
 //!
 //!  - The function pointer in a descriptor refers to __tlv_bootstrap,
-//!    which is defined in libSystem. We handle it as an ordinary pointer
-//!    to an imported symbol.
+//!    which is defined in libSystem. On arm64e, the chained fixup asks
+//!    dyld to sign it with the IA key and a zero modifier.
 //!
 //!  - The offset in a descriptor refers to the variable's initial value
 //!    with an ordinary 64-bit absolute relocation, but we write the
