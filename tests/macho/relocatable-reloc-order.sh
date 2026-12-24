@@ -68,6 +68,7 @@ if is_arm64; then
 fi
 
 cat <<EOF | $CC -o $t/main.o -c -xc -
+#include <ptrauth.h>
 #include <stdio.h>
 extern long g[];
 extern char h[];
@@ -77,7 +78,8 @@ int ext1, ext2;
 int ext3(void) { return 3; }
 int main() {
   printf("%d %d %d %d %d\n", g[0] == (long)&ext1, g[1] == (long)&ext2,
-         g[2] == (char *)f2 - (char *)g, hp() == h + 16, f2());
+         g[2] == (char *)ptrauth_strip(&f2, ptrauth_key_function_pointer) - (char *)g,
+         hp() == h + 16, f2());
 }
 EOF
 $CC --ld-path=$mold -o $t/exe $t/main.o $t/r.o

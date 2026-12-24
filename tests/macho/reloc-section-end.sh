@@ -34,11 +34,13 @@ EOF
 otool -rv $t/a.o | grep 'debug_info'
 
 cat <<EOF | $CC -o $t/main.o -c -xc -
+#include <ptrauth.h>
 #include <stdio.h>
 int f(void);
 extern char *end_ptr;
 int main() {
-  printf("%d %s\n", f(), end_ptr > (char *)f && end_ptr - (char *)f <= 16 ? "ok" : "bad");
+  char *start = (char *)ptrauth_strip(&f, ptrauth_key_function_pointer);
+  printf("%d %s\n", f(), end_ptr > start && end_ptr - start <= 16 ? "ok" : "bad");
 }
 EOF
 

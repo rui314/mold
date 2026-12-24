@@ -2,8 +2,8 @@
 source "$(dirname "$0")"/common.inc
 
 # A chained-fixups image lists its imports in a table the bind words
-# index: one entry per symbol and table addend (addends up to 255 ride
-# in the bind word). Each import names itself in a pool after a leading
+# index: one entry per symbol and table addend (8 fits in either
+# format's bind word, 0x40000 in neither). Each import names itself in a pool after a leading
 # NUL, padded to 8 - 8 zero bytes for no imports at all.
 cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .data
@@ -13,19 +13,21 @@ _a0: .quad _free
 .globl _a1
 _a1: .quad _puts, _abort, _strlen
 .globl _a2
-_a2: .quad _free + 0x1000, _free + 0x1000, _free + 8
+_a2: .quad _free + 0x40000, _free + 0x40000, _free + 8
 .subsections_via_symbols
 EOF
 cat <<EOF | $CC -o $t/main.o -c -xc -
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-extern void *a0, *a1[3];
-extern char *a2[3];
+// The .quad directives above hold plain addresses. Take the addresses
+// of the same symbols without forming signed function pointers.
+extern char free_addr[] __asm__("_free");
+extern char puts_addr[] __asm__("_puts");
+extern char abort_addr[] __asm__("_abort");
+extern char strlen_addr[] __asm__("_strlen");
+extern char *a0, *a1[3], *a2[3];
 int main() {
-  return !(a0 == (void *)free && a1[0] == (void *)puts && a1[1] == (void *)abort &&
-           a1[2] == (void *)strlen && a2[0] == (char *)free + 0x1000 &&
-           a2[1] == (char *)free + 0x1000 && a2[2] == (char *)free + 8);
+  return !(a0 == free_addr && a1[0] == puts_addr && a1[1] == abort_addr &&
+           a1[2] == strlen_addr && a2[0] == free_addr + 0x40000 &&
+           a2[1] == free_addr + 0x40000 && a2[2] == free_addr + 8);
 }
 EOF
 

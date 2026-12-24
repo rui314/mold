@@ -25,13 +25,11 @@ EOF
 cat <<EOF | $CC -o $t/c.o -c -xc -
 #include <stdio.h>
 
-void fn1();
-void fn2();
-void fn3();
-void fn4();
+// Compare the raw addresses of the labels, which are never called.
+extern char fn1[], fn2[], fn3[], fn4[];
 
 int main() {
-  printf("%lu %lu\n", (char *)fn2 - (char *)fn1, (char *)fn4 - (char *)fn3);
+  printf("%lu %lu\n", fn2 - fn1, fn4 - fn3);
 }
 EOF
 

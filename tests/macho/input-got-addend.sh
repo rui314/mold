@@ -60,12 +60,14 @@ fi
 $CC -o $t/a.o -c $t/a.s
 
 cat <<EOF | $CC -o $t/b.o -c -xc -
+#include <ptrauth.h>
 #include <stdio.h>
 long *get1(void);
 char *get2(void);
 long *get3(void);
 int main() {
-  printf("%ld %d %ld\n", *get1(), get2() == (char *)puts + 8, *get3());
+  char *addr = (char *)ptrauth_strip(&puts, ptrauth_key_function_pointer);
+  printf("%ld %d %ld\n", *get1(), get2() == addr + 8, *get3());
 }
 EOF
 

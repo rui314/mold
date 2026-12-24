@@ -2,12 +2,14 @@
 source "$(dirname "$0")"/common.inc
 
 cat <<EOF | $CC -o $t/a.o -c -xc -
+#include <ptrauth.h>
 #include <stdio.h>
 
 int main();
 
 void print() {
-  printf("%d\n", (char *)print < (char *)main);
+  printf("%d\n", (char *)ptrauth_strip(&print, ptrauth_key_function_pointer) <
+                 (char *)ptrauth_strip(&main, ptrauth_key_function_pointer));
 }
 
 int main() {
