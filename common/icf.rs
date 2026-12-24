@@ -72,6 +72,10 @@ impl Digest {
         hasher.update_u64(self.lo);
     }
 
+    pub fn low64(self) -> u64 {
+        self.lo
+    }
+
     fn from_ne_bytes(bytes: [u8; 16]) -> Self {
         Self {
             hi: u64::from_ne_bytes(bytes[..8].try_into().unwrap()),
@@ -105,8 +109,7 @@ pub struct DigestMap {
 }
 
 impl DigestMap {
-    /// The caller knows an upper bound on the number of candidates,
-    /// so the table never needs to grow.
+    /// Allocate space for n distinct digests at a load factor of 2/3.
     pub fn new(n: usize) -> Self {
         let len = n.saturating_add(n.div_ceil(2)).max(1);
         let mut slots = Vec::<AtomicU64>::with_capacity(len);
@@ -129,20 +132,24 @@ impl DigestMap {
     }
 
     // Find the matching slot or the first vacant slot.
-    fn probe(&self, digest: Digest, digest_at: impl Fn(u32) -> Digest) -> (usize, u64) {
+    fn probe(&self, digest: Digest, digest_at: impl Fn(u32) -> Digest) -> Option<(usize, u64)> {
         let tag = self.tag(digest);
         // Map a uniform 64-bit hash into an arbitrary number of slots
         // without rounding the table size up to a power of two.
         let len = self.slots.len();
         let mut i = ((u128::from(digest.lo) * len as u128) >> 64) as usize;
+        let start = i;
         loop {
             let x = self.slots[i].load(Relaxed);
             if x >> 48 != self.round || (x >> 32 == tag && digest_at(x as u32) == digest) {
-                return (i, x);
+                return Some((i, x));
             }
             i += 1;
             if i == len {
                 i = 0;
+            }
+            if i == start {
+                return None;
             }
         }
     }
@@ -150,6 +157,29 @@ impl DigestMap {
     /// Return a stable slot number and whether the digest was new.
     /// All insertions in one round must agree on the digest and key
     /// of each candidate. The minimum key wins, independent of order.
+    /// Return None if the table is full.
+    pub fn try_insert<K: Ord>(
+        &self,
+        digest: Digest,
+        candidate: u32,
+        digest_at: impl Fn(u32) -> Digest,
+        leader_key: impl Fn(u32) -> K,
+    ) -> Option<(usize, bool)> {
+        let value = (self.tag(digest) << 32) | u64::from(candidate);
+        loop {
+            let (i, x) = self.probe(digest, &digest_at)?;
+            let vacant = x >> 48 != self.round;
+            if !vacant && leader_key(x as u32) <= leader_key(candidate) {
+                return Some((i, false));
+            }
+            if self.slots[i].compare_exchange_weak(x, value, Relaxed, Relaxed).is_ok() {
+                return Some((i, vacant));
+            }
+        }
+    }
+
+    /// As try_insert, for callers such as ICF that allocate enough
+    /// space for every candidate to have a distinct digest.
     pub fn insert<K: Ord>(
         &self,
         digest: Digest,
@@ -157,17 +187,7 @@ impl DigestMap {
         digest_at: impl Fn(u32) -> Digest,
         leader_key: impl Fn(u32) -> K,
     ) -> (usize, bool) {
-        let value = (self.tag(digest) << 32) | u64::from(candidate);
-        loop {
-            let (i, x) = self.probe(digest, &digest_at);
-            let vacant = x >> 48 != self.round;
-            if !vacant && leader_key(x as u32) <= leader_key(candidate) {
-                return (i, false);
-            }
-            if self.slots[i].compare_exchange_weak(x, value, Relaxed, Relaxed).is_ok() {
-                return (i, vacant);
-            }
-        }
+        self.try_insert(digest, candidate, digest_at, leader_key).unwrap()
     }
 
     /// Finish grouping. The returned array can be reused to replace
@@ -178,14 +198,14 @@ impl DigestMap {
 
     // ICF looks up each digest again to avoid saving slots in every round.
     fn find(&self, digest: Digest, digest_at: impl Fn(u32) -> Digest) -> u32 {
-        let (_, x) = self.probe(digest, digest_at);
+        let (_, x) = self.probe(digest, digest_at).unwrap();
         debug_assert_eq!(x >> 48, self.round);
         x as u32
     }
 }
 
 /// A value for each group, initially its leader. The caller indexes
-/// these values by slot numbers returned by DigestMap::insert.
+/// these values by slot numbers returned by DigestMap::try_insert.
 pub struct Groups(Vec<AtomicU64>);
 
 impl Groups {
@@ -409,6 +429,18 @@ mod tests {
         assert_eq!(groups.get(slot), 2);
         groups.set(slot, 17);
         assert_eq!(groups.get(slot), 17);
+    }
+
+    #[test]
+    fn full_table_still_accepts_existing_digests() {
+        let map = DigestMap::new(1);
+        let get = |i: u32| Digest { hi: u64::from(i % 3), lo: u64::MAX };
+        let insert = |i| map.try_insert(get(i), i, get, |j| j);
+        let (slot, _) = insert(3).unwrap();
+        assert!(insert(1).unwrap().1);
+        assert_eq!(insert(2), None);
+        assert_eq!(insert(0), Some((slot, false)));
+        assert_eq!(map.find(get(0), get), 0);
     }
 
     #[test]

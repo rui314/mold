@@ -25,6 +25,7 @@ use bstr::ByteSlice;
 use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16};
+use mold_common::hyperloglog::HyperLogLog;
 use mold_common::icf::{self, Digest, finish_digest};
 use mold_common::output_file::split_at_offsets;
 use mold_common::perf::Timer;
@@ -669,16 +670,33 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
         })
         .collect();
 
+    // The same types recur in many object files. Size the table for
+    // the distinct types, which can be a small fraction of the input.
+    let estimate = sources
+        .par_iter()
+        .fold(HyperLogLog::default, |mut sketch, s| {
+            sketch.extend(s.digests.iter().map(|d| d.low64()));
+            sketch
+        })
+        .reduce(HyperLogLog::default, |a, b| a.merged(&b))
+        .cardinality() as usize;
+
     let pages: Vec<_> = sources.iter().flat_map(|s| s.digests.chunks(PAGE)).collect();
     let digest_at = |i: u32| pages[i as usize / PAGE][i as usize % PAGE];
-    let groups = icf::DigestMap::new(count);
-    sources.par_iter().zip(&mut slots).for_each(|(s, slots)| {
-        for (j, (&digest, slot)) in s.digests.iter().zip(slots).enumerate() {
-            let id = s.start + j as u32;
-            *slot = groups.insert(digest, id, digest_at, |i| i).0 as u32;
-        }
-    });
-    let groups = groups.finish();
+    let mut insert = |n| {
+        let groups = icf::DigestMap::new(n);
+        sources.par_iter().zip(&mut slots).try_for_each(|(s, slots)| {
+            for (j, (&digest, slot)) in s.digests.iter().zip(slots).enumerate() {
+                let id = s.start + j as u32;
+                *slot = groups.try_insert(digest, id, digest_at, |i| i)?.0 as u32;
+            }
+            Some(())
+        })?;
+        Some(groups.finish())
+    };
+    // An underestimate must never affect the result. Retry with the
+    // upper bound if even the spare slots were used up.
+    let groups = insert(estimate.min(count)).unwrap_or_else(|| insert(count).unwrap());
     drop(pages);
     drop(t);
 
