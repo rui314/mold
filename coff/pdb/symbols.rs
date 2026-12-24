@@ -118,13 +118,13 @@ impl Relocations<'_> {
 }
 
 #[derive(Default)]
-pub(super) struct ModuleData {
+pub(super) struct ModuleData<'a> {
     // Only the synthetic linker module has no input to read at write time.
     pub linker: Vec<u8>,
     pub sym_bytes: u32,
     pub c13_bytes: u32,
     global_records: Vec<u8>,
-    globals: Vec<Global>,
+    globals: Vec<Global<'a>>,
     segments: Vec<u16>,
     strings: StringFixups,
     num_files: usize,
@@ -155,11 +155,10 @@ impl StringFixups {
     }
 }
 
-// For a procedure the GSI needs its name and final offset, not a copy of
-// the entire symbol. Other globals can disappear from the module, so
-// keep their complete remapped records. Both share one buffer.
-enum Global {
-    Procedure { offset: u32, module: u16, kind: u16, name_offset: u32, name_len: u16 },
+// The procedure name in a reference is already in .debug$S. Only
+// the records that need relocation or remapping require a private copy.
+enum Global<'a> {
+    Procedure { offset: u32, module: u16, kind: u16, name: &'a [u8] },
     Record { offset: u32, name_offset: u16, name_len: u16 },
 }
 
@@ -291,7 +290,7 @@ fn opens_scope(kind: u16) -> bool {
     )
 }
 
-impl ModuleData {
+impl ModuleData<'_> {
     pub fn fix_strings<'a>(&'a mut self, names: &mut Names<'a>) {
         // DBI has consumed files(). Reuse each end offset for the final
         // /names offset, to be patched when the module is written.
@@ -305,9 +304,7 @@ impl ModuleData {
 
     pub fn globals(&self) -> impl ExactSizeIterator<Item = (&[u8], GlobalRecord<'_>)> {
         self.globals.iter().map(|g| match *g {
-            Global::Procedure { offset, module, kind, name_offset, name_len } => {
-                let start = name_offset as usize;
-                let name = &self.global_records[start..start + name_len as usize];
+            Global::Procedure { offset, module, kind, name } => {
                 (name, GlobalRecord::Procedure { kind, module, offset })
             }
             Global::Record { offset, name_offset, name_len } => {
@@ -379,25 +376,25 @@ impl ModuleData {
     }
 }
 
-pub(super) fn plan(
-    symbols: &[DebugSection],
+pub(super) fn plan<'a>(
+    symbols: &[DebugSection<'a>],
     module: u16,
     types: &TypeMap,
     root: Option<&Path>,
     relocate: &Relocate,
-) -> Result<ModuleData> {
+) -> Result<ModuleData<'a>> {
     let mut data = ModuleData::default();
     let mut pass = Pass::Measure { data: &mut data, module, root };
     (data.sym_bytes, data.c13_bytes) = pass.walk(symbols, types, relocate)?;
     Ok(data)
 }
 
-enum Pass<'a> {
-    Measure { data: &'a mut ModuleData, module: u16, root: Option<&'a Path> },
+enum Pass<'a, 'input> {
+    Measure { data: &'a mut ModuleData<'input>, module: u16, root: Option<&'a Path> },
     Write { out: &'a mut [u8], segments: &'a [u16], statics: &'a mut dyn Iterator<Item = &'a [u8]> },
 }
 
-impl Pass<'_> {
+impl<'input> Pass<'_, 'input> {
     // Only the segment determines whether a record survives. Resolve
     // this field once while measuring and save the final value, including
     // its addend and any synthetic segment for an absolute symbol.
@@ -425,7 +422,7 @@ impl Pass<'_> {
 
     fn symbols(
         &mut self,
-        mut data: &[u8],
+        mut data: &'input [u8],
         mut relocs: Relocations,
         types: &TypeMap,
         strings: &[u8],
@@ -521,10 +518,8 @@ impl Pass<'_> {
                             offset: offset(pos)?,
                             module: *module,
                             kind: if global { S_PROCREF } else { S_LPROCREF },
-                            name_offset: offset(data.global_records.len())?,
-                            name_len: name.len() as u16,
+                            name,
                         });
-                        data.global_records.extend_from_slice(name);
                     }
                     S_FILESTATIC => {
                         // ModuleFilename retains its spelling even when
@@ -559,7 +554,7 @@ impl Pass<'_> {
 
     fn walk(
         &mut self,
-        symbols: &[DebugSection],
+        symbols: &[DebugSection<'input>],
         types: &TypeMap,
         relocate: &Relocate,
     ) -> Result<(u32, u32)> {
@@ -696,12 +691,12 @@ mod tests {
         input.iter().map(|s| DebugSection::new(id, s, &[])).collect()
     }
 
-    fn plan(
-        input: &[Vec<u8>],
+    fn plan<'a>(
+        input: &'a [Vec<u8>],
         module: u16,
         types: &TypeMap,
         root: Option<&Path>,
-    ) -> Result<ModuleData> {
+    ) -> Result<ModuleData<'a>> {
         super::plan(&sections(input), module, types, root, &|_, _, _| unreachable!())
     }
 

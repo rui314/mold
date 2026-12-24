@@ -30,7 +30,11 @@ fn record(out: &mut Vec<u8>, kind: u16, f: impl FnOnce(&mut Vec<u8>)) {
 
 // The linker is the final module in the PDB. It has no source files.
 // Its symbols describe the linker itself and the output sections.
-pub(super) fn linker(path: &[u8], sections: &[SectionHeader], root: Option<&Path>) -> ModuleData {
+pub(super) fn linker(
+    path: &[u8],
+    sections: &[SectionHeader],
+    root: Option<&Path>,
+) -> ModuleData<'static> {
     let mut data = ModuleData::default();
     let out = &mut data.linker;
     out.u32(4); // CodeView C13 signature

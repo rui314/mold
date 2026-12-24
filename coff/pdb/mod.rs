@@ -325,7 +325,7 @@ pub struct Output<'a> {
     gsi: gsi::Gsi,
     psi: gsi::Psi,
     records: gsi::Records<'a>,
-    modules: Vec<symbols::ModuleData>,
+    modules: Vec<symbols::ModuleData<'a>>,
     inputs: Vec<ModuleInput<'a>>,
     relocate: &'a Relocate<'a>,
 }

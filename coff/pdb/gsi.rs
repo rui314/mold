@@ -22,10 +22,13 @@ struct Entry<'a> {
     bucket: u16,
 }
 
+fn bucket(name: &[u8]) -> u16 {
+    (hash_string_v1(name) as usize % BUCKETS) as u16
+}
+
 impl<'a> Entry<'a> {
     fn new(name: &'a [u8], offset: u32) -> Self {
-        let bucket = (hash_string_v1(name) as usize % BUCKETS) as u16;
-        Self { name, offset, bucket }
+        Self { name, offset, bucket: bucket(name) }
     }
 
     // A reader may stop searching a bucket early. In particular,
@@ -232,7 +235,7 @@ pub(super) fn globals<'a>(
                 continue;
             }
             flags.push(true);
-            entries.push(Entry::new(name, size));
+            entries.push(Entry { name, offset: size, bucket: 0 });
             size = size
                 .checked_add(record.size(name) as u32)
                 .ok_or("PDB symbol stream exceeds 4 GiB")?;
@@ -240,6 +243,10 @@ pub(super) fn globals<'a>(
         keep.push(flags);
     }
     drop(seen);
+
+    // Long C++ procedure names are scattered across the input files.
+    // Hash them in parallel once we know the record offsets.
+    entries.par_iter_mut().for_each(|e| e.bucket = bucket(e.name));
 
     Ok((Gsi::new(entries), Records { publics, offsets, keep, size }))
 }
