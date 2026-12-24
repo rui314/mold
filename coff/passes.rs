@@ -20,7 +20,7 @@ use crate::arch::Target;
 use crate::cmdline::{self, Args, Directives};
 use crate::coff::*;
 use crate::context::Context;
-use crate::input_files::{FileId, InputFile, par_objects_mut};
+use crate::input_files::{FileId, FileKind, InputFile, par_objects_mut};
 use crate::input_sections::{Comdat, SectionId};
 use crate::lto::Lto;
 use crate::reader::Reader;
@@ -886,6 +886,9 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     for (e, id) in ctx.args.directives.exports.iter_mut().zip(state.exports) {
         e.symbol = id;
     }
+    if ctx.args.export_all_symbols && ctx.args.dll {
+        add_auto_exports(ctx);
+    }
     if ctx.args.verbose {
         notice!(
             "mold: selected {} of {} inputs",
@@ -894,6 +897,103 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         );
     }
     error::checkpoint();
+}
+
+/// Object files whose globals are never auto-exported, following
+/// GNU ld and LLD: the CRT startup objects define names such as
+/// DllMainCRTStartup and __gcc_register_frame that are not part of
+/// the DLL's interface.
+const EXCLUDED_OBJECTS: &[&[u8]] = &[
+    b"crt0.o",
+    b"crt1.o",
+    b"crt1u.o",
+    b"dllcrt1.o",
+    b"dllcrt2.o",
+    b"gcrt0.o",
+    b"gcrt1.o",
+    b"crtbegin.o",
+    b"crtend.o",
+    b"crtbeginT.o",
+    b"crtendT.o",
+    b"crtbeginS.o",
+    b"crtendS.o",
+    b"crtbeginD.o",
+    b"crtendD.o",
+    b"dllmain.o",
+];
+
+const EXCLUDED_PREFIXES: &[&[u8]] = &[
+    b"__imp_",
+    b"__IMPORT_DESCRIPTOR_",
+    b"__nm_",
+    b"__rtti_",
+    b"__profc_",
+    b"__profd_",
+    b"__pyx_",
+    b"___pyx_",
+    b"_imp_",
+    b".",
+];
+
+/// --export-all-symbols: export every global defined by a regular
+/// (non-archive) object, except for the CRT objects and symbol
+/// shapes GNU ld excludes. The exports also become GC roots so
+/// that --gc-sections keeps them.
+fn add_auto_exports<E: Target>(ctx: &mut Context<E>) {
+    let mut taken: HashSet<Vec<u8>> =
+        ctx.args.directives.exports.iter().map(|e| e.name.as_bytes().to_vec()).collect();
+    let excluded: HashSet<Vec<u8>> =
+        ctx.args.exclude_symbols.iter().map(|s| s.as_bytes().to_vec()).collect();
+    for (index, file) in ctx.files.iter().enumerate() {
+        if !file.alive || file.input.archive.is_some() {
+            continue;
+        }
+        if !matches!(file.kind, FileKind::Object(_)) {
+            continue;
+        }
+        let name = file.input.path().file_name().unwrap_or_default();
+        if EXCLUDED_OBJECTS.contains(&name.as_encoded_bytes()) {
+            continue;
+        }
+        for (id, kind) in file.global_symbols() {
+            if !kind.is_definition() {
+                continue;
+            }
+            // Only the prevailing definition counts.
+            if ctx.symbols[id].owner().is_none_or(|owner| owner.file.index() != index) {
+                continue;
+            }
+            let sym_name = ctx.symbols[id].name;
+            if sym_name.is_empty()
+                || taken.contains(sym_name)
+                || excluded.contains(sym_name)
+                || EXCLUDED_PREFIXES.iter().any(|p| sym_name.starts_with(p))
+            {
+                continue;
+            }
+            // A __imp_ counterpart marks this as an imported name
+            // rather than a definition to export.
+            let imp_name = [b"__imp_".as_slice(), sym_name].concat();
+            if ctx.symbols.lookup(&imp_name).is_some_and(|imp| ctx.is_defined(imp)) {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(sym_name) else { continue };
+            let data = match ctx.symbols[id].origin {
+                Origin::Section(sec, _) => ctx.section(sec).flags & IMAGE_SCN_CNT_CODE == 0,
+                Origin::Common => true,
+                _ => false,
+            };
+            ctx.args.directives.exports.push(crate::cmdline::Export {
+                name: name.to_owned(),
+                target: name.to_owned(),
+                symbol: Some(id),
+                data,
+                ..Default::default()
+            });
+            taken.insert(sym_name.to_vec());
+            ctx.roots.push(id);
+        }
+    }
 }
 
 pub fn convert_common_symbols<E: Target>(ctx: &mut Context<E>) {

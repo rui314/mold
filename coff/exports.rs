@@ -154,6 +154,31 @@ impl Exports {
         Ok(())
     }
 
+    /// Write the exports as a .def file, as GNU ld's --output-def
+    /// does: an EXPORTS list with ordinals and DATA markers.
+    pub fn write_def(&self, path: &Path) -> Result<(), String> {
+        let mut out = String::from("EXPORTS\n");
+        for (e, ordinal) in self.entries.iter().zip(&self.ordinals) {
+            out.push_str(&format!("    {}", e.name));
+            if e.target != e.name || e.forward_to.is_some() {
+                out.push_str(&format!(" = {}", e.target));
+            }
+            out.push_str(&format!(" @{ordinal}"));
+            if e.noname {
+                out.push_str(" NONAME");
+            }
+            if e.data {
+                out.push_str(" DATA");
+            }
+            if e.private {
+                out.push_str(" PRIVATE");
+            }
+            out.push('\n');
+        }
+        std::fs::write(path, out).map_err(|err| format!("{err}"))?;
+        Ok(())
+    }
+
     pub fn write_implib(&self, path: &Path) -> Result<(), String> {
         let (index, data) = self.import_library().finish()?;
         let size = index.len() as u64 + data.len() as u64;
