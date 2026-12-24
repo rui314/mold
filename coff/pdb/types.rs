@@ -146,7 +146,7 @@ impl TypeMap {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Record {
     file: u16,
     from_ipi: bool,
@@ -162,7 +162,6 @@ struct Source<'a> {
     prefix: Option<usize>,
     end_pch: Option<(u32, usize)>,
     digests: Vec<Digest>,
-    offsets: Vec<u32>,
     start: u32,
     input: Input<'a>,
 }
@@ -171,7 +170,6 @@ struct Source<'a> {
 struct Input<'a> {
     data: Cow<'a, [u8]>,
     ids: Vec<u8>,
-    first_id: Option<usize>,
 }
 
 impl Input<'_> {
@@ -196,24 +194,49 @@ fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
 }
 
 impl Source<'_> {
-    fn record(&self, file: usize, i: usize) -> Record {
-        Record {
-            file: file as u16,
-            from_ipi: self.input.first_id.is_some_and(|n| i >= n),
-            offset: self.offsets[i],
+    // Revisit the record lengths checked by read() instead of saving a
+    // byte offset for every type in every file. Usually hash order and
+    // input order are the same, and we only keep offsets for the winners.
+    fn records(&self, file: usize, count: usize) -> impl Iterator<Item = Record> {
+        use rayon::iter::Either;
+        let first_id = self.indices.first_id;
+        let mut pos = 0;
+        let mut next = move |i| {
+            let from_ipi = first_id.is_some_and(|n| i >= n);
+            let data = if from_ipi { &self.input.ids[..] } else { &self.input.data[..] };
+            // Type servers supply two streams, each with its own header.
+            if first_id.is_some() && (i == 0 || first_id == Some(i)) {
+                pos = read_ul32(&data[4..]) as usize;
+            }
+            let offset = pos as u32;
+            pos += read_ul16(&data[pos..]) as usize + 2;
+            Record { file: file as u16, from_ipi, offset }
+        };
+
+        if self.indices.slots.is_empty() {
+            return Either::Left((0..count).map(next));
         }
+        // A forward reference or LF_ENDPRECOMP requires the original
+        // index map. Restore dependency order one file at a time.
+        let mut records = vec![Record::default(); count];
+        for (i, &id) in self.indices.slots.iter().enumerate() {
+            let record = next(i);
+            if id >= FIRST {
+                records[(id - FIRST) as usize] = record;
+            }
+        }
+        Either::Right(records.into_iter())
     }
 
     fn read(
         &mut self,
         mut bytes: &[u8],
-        header: usize,
         pch: Option<&Source<'_>>,
         key: &[u8; 16],
     ) -> Result<(), String> {
         let prefix = pch.map_or(&[][..], |s| &s.indices.slots[..self.indices.prefix_len]);
 
-        // All three arrays stay live until we group the types from every
+        // Both arrays stay live until we group the types from every
         // object. Count the records first so that growing the arrays
         // geometrically doesn't leave unused capacity in every file.
         let mut rest = bytes;
@@ -224,7 +247,6 @@ impl Source<'_> {
         }
         self.indices.slots.reserve_exact(count);
         self.digests.reserve_exact(count);
-        self.offsets.reserve_exact(count);
 
         let mut scratch = Vec::new();
         // Usually a record only refers backwards, so both collections
@@ -236,9 +258,7 @@ impl Source<'_> {
         // A type server restarts the numbering for IPI. A /Yu object
         // starts after the indices supplied by its precompiled header.
         let base = self.indices.first_id.unwrap_or(0);
-        let end = header + bytes.len();
         while !bytes.is_empty() {
-            let offset = (end - bytes.len()) as u32;
             let rec = next_record(&mut bytes)?;
             let slot = self.indices.slots.len();
             if read_ul16(&rec[2..]) == LF_ENDPRECOMP {
@@ -251,8 +271,8 @@ impl Source<'_> {
             }
             self.indices.slots.push(0);
 
-            let mut next = Some((slot, offset, rec));
-            while let Some((slot, offset, rec)) = next {
+            let mut next = Some((slot, rec));
+            while let Some((slot, rec)) = next {
                 let len = rec.len().next_multiple_of(4);
                 if scratch.len() < len {
                     scratch.resize(len, 0);
@@ -283,12 +303,11 @@ impl Source<'_> {
                     return Err(format!("malformed CodeView type {:#x}", read_ul16(&rec[2..])));
                 }
                 if let Some(index) = missing {
-                    waiting.entry(index).or_default().push((slot, offset, rec));
+                    waiting.entry(index).or_default().push((slot, rec));
                 } else {
                     hash.update(buf);
                     self.indices.slots[slot] = FIRST + self.digests.len() as u32;
                     self.digests.push(finish_digest(hash));
-                    self.offsets.push(offset);
                     if !waiting.is_empty() {
                         let index = FIRST + (slot - base + prefix.len()) as u32;
                         if let Some(dependents) = waiting.remove(&index) {
@@ -315,7 +334,7 @@ impl Source<'_> {
         let records =
             data.get(header..).and_then(|s| s.get(..bytes)).ok_or("truncated type stream")?;
         let first = self.indices.slots.len();
-        self.read(records, header, None, key)?;
+        self.read(records, None, key)?;
         if end.checked_sub(FIRST) != Some((self.indices.slots.len() - first) as u32) {
             return Err("type stream record count mismatch".into());
         }
@@ -439,7 +458,6 @@ impl<'a> Server<'a> {
         source.read_stream(&tpi, key)?;
         source.input.data = Cow::Owned(tpi);
         source.indices.first_id = Some(source.indices.slots.len());
-        source.input.first_id = Some(source.digests.len());
         // Some older compiler PDBs have only a type stream.
         if let Ok(ipi) = read_stream(data, 4)
             && !ipi.is_empty()
@@ -567,7 +585,7 @@ fn load_sources<'a>(
             match job {
                 Job::Object(records) => {
                     let mut source = Source::default();
-                    source.read(records, 0, None, key).map_err(|e| format!("{name}: {e}"))?;
+                    source.read(records, None, key).map_err(|e| format!("{name}: {e}"))?;
                     source.input.data = Cow::Borrowed(records);
                     Ok(source)
                 }
@@ -606,7 +624,7 @@ fn load_sources<'a>(
                 let mut source = Source { prefix: Some(i), ..Default::default() };
                 source.indices.prefix_len = user.count;
                 source
-                    .read(user.records, 0, Some(&sources[i]), key)
+                    .read(user.records, Some(&sources[i]), key)
                     .map_err(|e| format!("{name}: {e}"))?;
                 source.input.data = Cow::Borrowed(user.records);
                 Ok(source)
@@ -710,15 +728,17 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
         .flat_map_iter(|(i, (s, slots))| {
             s.digests = vec![];
             let groups = &groups;
-            slots.iter().enumerate().filter_map(move |(j, &slot)| {
-                if groups.get(slot as usize) != s.start + j as u32 {
-                    return None;
-                }
-                let record = s.record(i, j);
-                let is_id =
-                    record.from_ipi || type_records::is_id(read_ul16(&s.input.data(record)[2..]));
-                Some((record, slot, is_id))
-            })
+            let s = &*s;
+            s.records(i, slots.len()).zip(slots).enumerate().filter_map(
+                move |(j, (record, &slot))| {
+                    if groups.get(slot as usize) != s.start + j as u32 {
+                        return None;
+                    }
+                    let is_id = record.from_ipi
+                        || type_records::is_id(read_ul16(&s.input.data(record)[2..]));
+                    Some((record, slot, is_id))
+                },
+            )
         })
         .partition_map(|(record, slot, is_id)| {
             use rayon::iter::Either::{Left, Right};
@@ -957,6 +977,34 @@ mod tests {
         record(&mut obj, 0x1008, &[0x74, 0, FIRST]); // int ()
         record(&mut obj, LF_FUNC_ID, &[0, FIRST + 1, b'f' as u32]);
         obj
+    }
+
+    #[test]
+    fn type_server_record_offsets() {
+        // The first ID starts after its own stream header even when
+        // there are no TPI records.
+        for with_types in [true, false] {
+            let mut obj = if with_types { types() } else { 4u32.to_le_bytes().to_vec() };
+            record(&mut obj, 0x1605, &[0, b'x' as u32]); // LF_STRING_ID
+            let pdb = merge(&[module(&obj)]).unwrap();
+            let mut source = Source::default();
+            source.read_stream(&pdb.tpi, &[0; 16]).unwrap();
+            source.indices.first_id = Some(source.indices.slots.len());
+            source.read_stream(&pdb.ipi, &[0; 16]).unwrap();
+            source.input.data = Cow::Borrowed(&pdb.tpi);
+            source.input.ids = pdb.ipi;
+            let timer = mold_common::perf::Timers::disabled().start("group");
+            let (types, ids) = group(std::slice::from_mut(&mut source), &timer).unwrap();
+            let contents = |r: &Record| source.input.data(*r);
+            assert_eq!(
+                types.iter().flat_map(contents).copied().collect::<Vec<_>>(),
+                &pdb.tpi[HEADER..]
+            );
+            assert_eq!(
+                ids.iter().flat_map(contents).copied().collect::<Vec<_>>(),
+                &source.input.ids[HEADER..]
+            );
+        }
     }
 
     #[test]
