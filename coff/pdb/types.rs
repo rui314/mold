@@ -654,22 +654,30 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
         source.start = next;
         next += source.digests.len().next_multiple_of(PAGE) as u32;
     }
-    let pages: Vec<_> = sources.iter().flat_map(|s| s.digests.chunks(PAGE)).collect();
-    let groups = icf::DigestMap::new(count);
-    let digest_at = |i: u32| pages[i as usize / PAGE][i as usize % PAGE];
-    let slots: Vec<Vec<u32>> = sources
-        .par_iter()
+
+    // Usually records were hashed in input order, so the local-to-digest
+    // map is the identity. Reuse its storage for the hash slots. Forward
+    // references and LF_ENDPRECOMP can make the two orders differ.
+    let mut slots: Vec<_> = sources
+        .par_iter_mut()
         .map(|s| {
-            s.digests
-                .iter()
-                .enumerate()
-                .map(|(j, &digest)| {
-                    let id = s.start + j as u32;
-                    groups.insert(digest, id, digest_at, |i| i).0 as u32
-                })
-                .collect()
+            if s.indices.slots.iter().copied().eq(FIRST..FIRST + s.digests.len() as u32) {
+                std::mem::take(&mut s.indices.slots)
+            } else {
+                vec![0; s.digests.len()]
+            }
         })
         .collect();
+
+    let pages: Vec<_> = sources.iter().flat_map(|s| s.digests.chunks(PAGE)).collect();
+    let digest_at = |i: u32| pages[i as usize / PAGE][i as usize % PAGE];
+    let groups = icf::DigestMap::new(count);
+    sources.par_iter().zip(&mut slots).for_each(|(s, slots)| {
+        for (j, (&digest, slot)) in s.digests.iter().zip(slots).enumerate() {
+            let id = s.start + j as u32;
+            *slot = groups.insert(digest, id, digest_at, |i| i).0 as u32;
+        }
+    });
     let groups = groups.finish();
     drop(pages);
     drop(t);
@@ -715,11 +723,17 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
     drop(t);
 
     let _t = timer.child("resolve_type_maps");
-    sources.par_iter_mut().zip(slots).for_each(|(s, slots)| {
-        for id in &mut s.indices.slots {
-            if *id >= FIRST {
-                let slot = slots[(*id - FIRST) as usize];
-                *id = groups.get(slot as usize);
+    sources.par_iter_mut().zip(slots).for_each(|(s, mut slots)| {
+        for slot in &mut slots {
+            *slot = groups.get(*slot as usize);
+        }
+        if s.indices.slots.is_empty() {
+            s.indices.slots = slots;
+        } else {
+            for id in &mut s.indices.slots {
+                if *id >= FIRST {
+                    *id = slots[(*id - FIRST) as usize];
+                }
             }
         }
     });
