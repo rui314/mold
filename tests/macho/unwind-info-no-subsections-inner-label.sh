@@ -33,16 +33,18 @@ if is_arm64; then
 .globl _f, _inner
 .p2align 2
 _f:
+  $SIGN_LR
   stp x29, x30, [sp, #-16]!
   mov x29, sp
 _inner:
   bl _trace
   ldp x29, x30, [sp], #16
-  ret
+  $FRAME_RET
+Lfend:
 .section __LD,__compact_unwind,regular,debug
 .p2align 3
 .quad _f
-.long 20
+.long Lfend - _f
 .long 0x04000000
 .quad 0
 .quad 0

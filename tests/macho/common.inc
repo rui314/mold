@@ -103,16 +103,22 @@ if [ -z "$mold" ]; then
 fi
 
 # arm64e uses the arm64 instruction set, but its stubs and their
-# signed function pointers live in sections of their own.
+# signed function pointers live in sections of their own. Hand-written
+# frames must also sign the return address before saving it, as the
+# unwinder expects.
 is_arm64() {
   [ "$ARCH" = arm64 ] || [ "$ARCH" = arm64e ]
 }
 if [ "$ARCH" = arm64e ]; then
   STUBS=__auth_stubs
   FUNC_GOT=__auth_got
+  SIGN_LR=pacibsp
+  FRAME_RET=retab
 else
   STUBS=__stubs
   FUNC_GOT=__got
+  SIGN_LR=
+  FRAME_RET=ret
 fi
 
 # Common functions

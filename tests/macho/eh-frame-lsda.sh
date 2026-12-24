@@ -10,13 +10,15 @@ source "$(dirname "$0")"/common.inc
 # frame an exception unwinds through.
 if is_arm64; then
   ra=30 got='___gxx_personality_v0@GOT - .'
-  code='stp x29, x30, [sp, -16]!
+  code="$SIGN_LR
+  stp x29, x30, [sp, -16]!
   mov x29, sp
+Lframe:
   bl _thrower
   ldp x29, x30, [sp], 16
-  ret'
+  $FRAME_RET"
   init='.byte 0x0c, 31, 0'
-  cfa='.byte 0x40 + 8, 0x0c, 29, 16, 0x80 + 30, 1, 0x80 + 29, 2'
+  cfa='.byte 0x40 + (Lframe - _through_asm), 0x0c, 29, 16, 0x80 + 30, 1, 0x80 + 29, 2'
 else
   ra=16 got='___gxx_personality_v0@GOTPCREL'
   code='pushq %rbp
