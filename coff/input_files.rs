@@ -7,7 +7,7 @@ use std::path::Path;
 use std::{fmt, io};
 
 use mold_common::archive_file;
-use mold_common::bytes::{display, os_str, split_once};
+use mold_common::bytes::{cstr_at, display, os_str, split_once};
 use mold_common::fatal;
 use mold_common::mapped_file::read_contents;
 use mold_common::mem::leak_bytes;
@@ -123,9 +123,38 @@ pub enum FileKind {
     Object(CoffObject<'static>),
     Import(ImportObject<'static>),
     ImportTable(u16, ImportTableSymbol),
+    /// A GNU ld (BFD) style import library member. MinGW import
+    /// libraries are not made of short import records like MSVC
+    /// libraries. They contain ordinary objects: a head object defining
+    /// `_head_...` in .idata$2, one object per imported symbol defining
+    /// `__imp_<sym>` in .idata$5 (and a thunk or `__nm_<sym>`), and an
+    /// object defining `..._iname` in .idata$7 holding the DLL name.
+    /// We recognize these shapes and treat them like short imports.
+    BfdImport(u16, BfdImport),
     Bitcode(&'static [u8]),
     Resource,
     ResourceObject(CoffObject<'static>),
+}
+
+#[derive(Clone, Copy)]
+pub enum BfdImport {
+    /// The .idata$2 descriptor object. `iname` is the undefined symbol
+    /// that the companion Name object defines.
+    Head { name: &'static [u8], iname: &'static [u8] },
+    /// One imported symbol. `head` is the undefined `_head_...` symbol
+    /// of the companion Head object, which leads to the DLL name.
+    /// `import_name` is the name looked up in the DLL, which can
+    /// differ from `name` (the symbol defined by the thunk) by a
+    /// leading underscore.
+    Symbol {
+        head: &'static [u8],
+        name: &'static [u8],
+        import_name: &'static [u8],
+        hint: u16,
+        code: bool,
+    },
+    /// The object holding the DLL name in .idata$7.
+    Name { name: &'static [u8], dll: &'static [u8] },
 }
 
 /// The three ordinary COFF members that accompany the short imports in
@@ -230,6 +259,22 @@ impl InputFile {
                     self.globals.clear();
                     self.symbols.clear();
                     names.push(NamedSymbol { name, kind: Kind::Import(false) });
+                } else if let Some(bfd) = Self::bfd_import_symbol(obj, &self.globals) {
+                    self.kind = FileKind::BfdImport(obj.machine, bfd);
+                    self.globals.clear();
+                    self.symbols.clear();
+                    match bfd {
+                        BfdImport::Symbol { name, code, .. } => {
+                            let imp = leak_bytes([b"__imp_".as_slice(), name].concat());
+                            names.push(NamedSymbol { name: imp, kind: Kind::Import(false) });
+                            if code {
+                                names.push(NamedSymbol { name, kind: Kind::Import(true) });
+                            }
+                        }
+                        BfdImport::Head { name, .. } | BfdImport::Name { name, .. } => {
+                            names.push(NamedSymbol { name, kind: Kind::Import(false) });
+                        }
+                    }
                 }
             }
             FileKind::Import(imp) => {
@@ -249,7 +294,7 @@ impl InputFile {
                 names = module.symbols;
             }
             FileKind::Resource | FileKind::ResourceObject(_) => (),
-            FileKind::ImportTable(..) => unreachable!(),
+            FileKind::ImportTable(..) | FileKind::BfdImport(..) => unreachable!(),
         }
 
         // /wholearchive extracts ordinary objects even from a library
@@ -301,7 +346,10 @@ impl InputFile {
     }
 
     pub fn is_import_member(&self) -> bool {
-        matches!(self.kind, FileKind::Import(_) | FileKind::ImportTable(..))
+        matches!(
+            self.kind,
+            FileKind::Import(_) | FileKind::ImportTable(..) | FileKind::BfdImport(..)
+        )
     }
 
     fn import_table_symbol(
@@ -333,11 +381,118 @@ impl InputFile {
         Some((name, symbol))
     }
 
+    /// Recognize the three shapes GNU ld writes into a MinGW import
+    /// library (see FileKind::BfdImport). The criteria are deliberately
+    /// strict so that an ordinary object that merely has .idata
+    /// sections is not misclassified.
+    fn bfd_import_symbol(obj: CoffObject<'static>, globals: &[Global]) -> Option<BfdImport> {
+        // (name, section index, value) for each definition, and the
+        // names of undefined globals.
+        let mut defs = Vec::new();
+        let mut undefined = Vec::new();
+        for g in globals {
+            let name = obj.symbols.get(g.raw as usize)?.name().ok()?;
+            match g.kind {
+                Kind::Defined(sec, value) => defs.push((name, sec, value)),
+                Kind::Undefined => undefined.push(name),
+                _ => return None,
+            }
+        }
+        let section = |name: &[u8; 8]| {
+            obj.sections
+                .iter()
+                .find(|s| &s.name == name)
+                .map(|hdr| (hdr, obj.section_data(hdr).unwrap_or(&[])))
+        };
+        let in_section = |def: &(&[u8], u32, u32), name: &[u8]| {
+            def.2 == 0
+                && obj.sections.get(def.1 as usize).is_some_and(|s| cstr_at(&s.name, 0) == name)
+        };
+
+        // One imported symbol: __imp_<sym> in .idata$5, the name in
+        // .idata$6, and either a thunk named <sym> in .text (code) or
+        // a __nm_<sym> marker in .idata$6 (data).
+        let imp = defs.iter().find(|(name, _, _)| name.starts_with(b"__imp_"));
+        if let Some(imp) = imp
+            && let Some(symbol) = imp.0.strip_prefix(b"__imp_").filter(|s| !s.is_empty())
+            && in_section(imp, b".idata$5")
+            && defs.len() == 2
+        {
+            let (_, data6) = section(b".idata$6")?;
+            let hint = u16::from_le_bytes(data6.get(..2)?.try_into().ok()?);
+            let (named, _) = split_once(&data6[2..], 0)?;
+            // The name looked up in the DLL occasionally differs from
+            // the plain symbol by one leading underscore, a leftover
+            // of the 32-bit underscore prefix (e.g. the symbol
+            // __set_app_type is imported as _set_app_type).
+            if (named == symbol || symbol.strip_prefix(b"_") == Some(named))
+                && let Some((_, data4)) = section(b".idata$4")
+                && let Some((_, data5)) = section(b".idata$5")
+                && data4.len() == 8
+                && data5.len() == 8
+                && section(b".idata$7").is_some_and(|(hdr, _)| hdr.size.get() == 4)
+            {
+                let code = if defs.iter().any(|d| d.0 == symbol && in_section(d, b".text")) {
+                    true
+                } else if defs.iter().any(|d| {
+                    (d.0 == leak_bytes([b"__nm_".as_slice(), symbol].concat())
+                        || d.0 == leak_bytes([b"__nm_".as_slice(), named].concat()))
+                        && in_section(d, b".idata$6")
+                }) {
+                    false
+                } else {
+                    return None;
+                };
+                let head = *undefined.iter().find(|n| n.starts_with(b"_head_"))?;
+                return Some(BfdImport::Symbol {
+                    head,
+                    name: symbol,
+                    import_name: named,
+                    hint,
+                    code,
+                });
+            }
+        }
+
+        if defs.len() != 1 {
+            return None;
+        }
+        let (name, _, _) = defs[0];
+        // The descriptor object: _head_... in .idata$2.
+        if name.starts_with(b"_head_") && in_section(&defs[0], b".idata$2") {
+            let (hdr, _) = section(b".idata$2")?;
+            if hdr.size.get() != 20 {
+                return None;
+            }
+            let iname = undefined.iter().find(|n| n.ends_with(b"_iname"))?;
+            return Some(BfdImport::Head { name, iname });
+        }
+        // The name object: the defined symbol is in .idata$7, whose
+        // contents are the DLL name. Its .idata$4/.idata$5 sections
+        // are the zero terminators of the lookup and address tables.
+        if in_section(&defs[0], b".idata$7") {
+            let (_, data) = section(b".idata$7")?;
+            let (dll, _) = split_once(data, 0)?;
+            let zero_slot = |n: &[u8; 8]| {
+                section(n).is_none_or(|(_, d)| d.len() == 8 && d.iter().all(|&b| b == 0))
+            };
+            if dll.len() >= 5
+                && dll.contains(&b'.')
+                && !dll.contains(&b'/')
+                && zero_slot(b".idata$4")
+                && zero_slot(b".idata$5")
+            {
+                return Some(BfdImport::Name { name, dll });
+            }
+        }
+        None
+    }
+
     fn machine(&self) -> u16 {
         match self.kind {
             FileKind::Object(obj) | FileKind::ResourceObject(obj) => obj.machine,
             FileKind::Import(imp) => imp.machine,
-            FileKind::ImportTable(machine, _) => machine,
+            FileKind::ImportTable(machine, _) | FileKind::BfdImport(machine, _) => machine,
             FileKind::Resource | FileKind::Bitcode(_) => IMAGE_FILE_MACHINE_UNKNOWN,
         }
     }

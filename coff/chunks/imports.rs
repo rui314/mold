@@ -24,7 +24,7 @@ use super::delay_imports::DelayImports;
 use crate::arch::{Address, Target};
 use crate::coff::{IMPORT_CODE, ImportObject, dll_stem};
 use crate::context::Context;
-use crate::input_files::{FileKind, ImportTableSymbol};
+use crate::input_files::{BfdImport, FileKind, ImportTableSymbol};
 use crate::symbol::{SymbolId, SymbolTable};
 
 const DESCRIPTOR_SIZE: u32 = 20;
@@ -46,6 +46,22 @@ impl Imports {
         let mut table_symbols = vec![];
         let mut delays = vec![];
         let live = |id| !ctx.args.gc || ctx.symbols[id].referenced.load(Relaxed);
+        // Resolve the DLL name of a GNU-style import through its head
+        // and name objects, which are not live themselves.
+        let mut dll_names: HashMap<&[u8], &[u8]> = HashMap::new();
+        let mut head_dll: HashMap<&[u8], &[u8]> = HashMap::new();
+        for file in &ctx.files {
+            if let FileKind::BfdImport(_, BfdImport::Name { name, dll }) = file.kind {
+                dll_names.insert(name, dll);
+            }
+        }
+        for file in &ctx.files {
+            if let FileKind::BfdImport(_, BfdImport::Head { name, iname }) = file.kind
+                && let Some(&dll) = dll_names.get(iname)
+            {
+                head_dll.insert(name, dll);
+            }
+        }
         for file in ctx.files.iter().filter(|f| f.alive) {
             match file.kind {
                 FileKind::ImportTable(_, symbol) => {
@@ -72,6 +88,28 @@ impl Imports {
                     }
                     let imports = if delayed { &mut delays } else { &mut regular };
                     imports.push(Import::new(obj, iat, direct));
+                }
+                FileKind::BfdImport(
+                    _,
+                    BfdImport::Symbol { head, name, import_name, hint, code },
+                ) => {
+                    let iat = file.symbols[0];
+                    let direct = if code {
+                        file.symbols.get(1).copied().filter(|&id| live(id))
+                    } else {
+                        None
+                    };
+                    if !live(iat) && direct.is_none() {
+                        continue;
+                    }
+                    let Some(&dll) = head_dll.get(head) else {
+                        fatal!(
+                            "cannot determine the DLL name for the GNU import {} \
+                             (missing its head or name object in the import library)",
+                            display(name)
+                        );
+                    };
+                    regular.push(Import { dll, name: import_name, hint, code, iat, direct });
                 }
                 _ => (),
             }
