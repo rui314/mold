@@ -667,6 +667,11 @@ impl<E: Target> Synth<'_, E> {
         };
         let second = off + 4 * f.second as u32;
         match f.kind {
+            ARM64_AUTH_PTR if E::ARM64E => {
+                let word = (u64::from(f.auth) << 32) | u64::from(f.addend as u32);
+                self.put(sect, off, 8, word);
+                out.push(Self::reloc(off, sym, ARM64_RELOC_AUTHENTICATED_POINTER, 3, false));
+            }
             ARM64_B26 | ARM64_B26_ADDEND => {
                 self.set_insn(sect, off, self.insn(sect, off) & 0xfc00_0000);
                 addend(out, off);

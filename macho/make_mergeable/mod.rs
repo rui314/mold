@@ -104,7 +104,12 @@ type OutFixup = Fixup<To>;
 
 impl OutFixup {
     fn new(offset: u32, target: To, kind: u16, addend: i64) -> Self {
-        Self { offset, target, kind, addend, from: None, scale: 0, second: 0 }
+        Self { offset, target, kind, addend, from: None, auth: 0, scale: 0, second: 0 }
+    }
+
+    fn pointer(offset: u32, target: To, addend: i64, auth: u32) -> Self {
+        let kind = if auth == 0 { fk::PTR64 } else { fk::ARM64_AUTH_PTR };
+        Self { auth, ..Self::new(offset, target, kind, addend) }
     }
 }
 
@@ -763,17 +768,17 @@ impl<'a, E: Target> Builder<'a, E> {
             }
             let (target, off) = self.reloc_target(obj, r);
             let addend = r.addend(file) + off;
-            // UNSIGNED, which both targets number 0: a pointer, or a
-            // thread-local variable's offset in the template.
-            if r.ty == 0 {
-                let kind = if r.size == 4 {
-                    fk::PTR32
+            // An ordinary pointer, a signed one, or a thread-local
+            // variable's offset in the template.
+            if r.ty == E::RELOC_UNSIGNED || E::is_authrel(r) {
+                let f = if r.size == 4 {
+                    OutFixup::new(r.offset, target, fk::PTR32, addend)
                 } else if r.refers_to_tls(ctx, file) {
-                    fk::TLV_OFFSET
+                    OutFixup::new(r.offset, target, fk::TLV_OFFSET, addend)
                 } else {
-                    fk::PTR64
+                    OutFixup::pointer(r.offset, target, addend, r.auth::<E>(isec))
                 };
-                out.push(OutFixup::new(r.offset, target, kind, addend));
+                out.push(f);
                 i += 1;
                 continue;
             }
@@ -1028,9 +1033,9 @@ impl<'a, E: Target> Builder<'a, E> {
             first_fixup.push(fixups.len() as u32);
             entry.fixups.sort_by_key(|f| f.offset);
             for f in &entry.fixups {
-                let Fixup { offset, kind, addend, scale, second, .. } = *f;
+                let Fixup { offset, kind, addend, auth, scale, second, .. } = *f;
                 let (target, from) = (number(f.target), f.from.map(number));
-                fixups.push(Fixup { offset, target, kind, addend, from, scale, second });
+                fixups.push(Fixup { offset, target, kind, addend, from, auth, scale, second });
             }
         }
         MergeableRecord {

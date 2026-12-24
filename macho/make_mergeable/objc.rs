@@ -22,7 +22,7 @@ use super::{Builder, Content, OutEntry, OutFixup, To, record_size};
 use crate::arch::Target;
 use crate::input_files::DataField;
 use crate::mergeable::{ctype, fk, kind, scope, standard_content_type};
-use crate::objc::ObjcRef;
+use crate::objc::{ObjcRef, method_list_auth};
 
 impl<E: Target> Builder<'_, E> {
     /// The entries of the metadata the link made: the selector
@@ -153,9 +153,9 @@ impl<E: Target> Builder<'_, E> {
             for field in &blob.fields {
                 match field {
                     DataField::Bytes(b) => off += b.len() as u32,
-                    DataField::Ptr(r, _) => {
+                    DataField::Ptr(r, auth) => {
                         if let Some((to, addend)) = target(self, *r) {
-                            fixups.push(OutFixup::new(off, to, fk::PTR64, addend));
+                            fixups.push(OutFixup::pointer(off, to, addend, *auth));
                         }
                         off += 8;
                     }
@@ -200,23 +200,23 @@ impl<E: Target> Builder<'_, E> {
                         // class_t.data, whose low bits a Swift class
                         // uses for flags.
                         if let Some((ro, off)) = self.pointer_at(cls, 32) {
-                            self.add_placeholders((ro, off & !7), &[32, 40, 64]);
+                            self.add_placeholders((ro, off & !7), &[32], &[40, 64]);
                         }
                     }
                 }
             }
         }
         for cat in cats {
-            self.add_placeholders(cat, &[16, 24, 32, 40, 48]);
+            self.add_placeholders(cat, &[16, 24], &[32, 40, 48]);
         }
     }
 
     /// A placeholder for each null pointer field of a record.
-    fn add_placeholders(&mut self, rec: (To, i64), fields: &[i64]) {
+    fn add_placeholders(&mut self, rec: (To, i64), methods: &[i64], fields: &[i64]) {
         if !matches!(rec.0, To::Entry(_) | To::Tail(_)) {
             return;
         }
-        for &field in fields {
+        for &field in methods.iter().chain(fields) {
             let off = rec.1 + field;
             let entry = self.entry(rec.0);
             if off < 0
@@ -228,7 +228,8 @@ impl<E: Target> Builder<'_, E> {
             let mut placeholder = OutEntry::new(scope::LOCAL, kind::ANON_PLACEHOLDER, ctype::DATA);
             placeholder.size = 8;
             let to = To::Entry(self.push_entry(placeholder, None));
-            let f = OutFixup::new(off as u32, to, fk::PTR64, 0);
+            let auth = if methods.contains(&field) { method_list_auth::<E>() } else { 0 };
+            let f = OutFixup::pointer(off as u32, to, 0, auth);
             self.entry_mut(rec.0).fixups.push(f);
         }
     }
@@ -269,7 +270,7 @@ impl<E: Target> Builder<'_, E> {
         }
         let at = rec.1 + off;
         let f = (self.entry(rec.0).fixups.iter())
-            .find(|f| f.offset as i64 == at && f.kind == fk::PTR64)?;
+            .find(|f| f.offset as i64 == at && matches!(f.kind, fk::PTR64 | fk::ARM64_AUTH_PTR))?;
         Some(self.through_alias(f.target, f.addend))
     }
 }

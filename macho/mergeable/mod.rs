@@ -322,6 +322,9 @@ pub struct Fixup<T = u32> {
     pub kind: u16,
     pub addend: i64,
     pub from: Option<T>,
+    /// The signing information of an ARM64_AUTH_PTR, in the object
+    /// file representation (see Reloc::auth).
+    pub auth: u32,
     /// How many bytes a page offset's load or store moves (1 for an add).
     pub scale: u8,
     /// The second instruction's distance from the first, in instructions.
@@ -359,6 +362,14 @@ impl Fixup {
             kind,
             addend,
             from: (usage == 1).then_some(w3),
+            // In the atom record the discriminator, key and address
+            // diversity are separate fields of 16, 8 and 1 bits. The
+            // high seven bits complete the signed 28-bit addend.
+            auth: if usage == 3 {
+                0x8000_0000 | (w3 & 0xffff) | ((w3 & 0x3_0000) << 1) | ((w3 >> 8) & 0x1_0000)
+            } else {
+                0
+            },
             scale: if arm64 { (w3 >> 8) as u8 } else { 0 },
             second: if arm64 { w3 as u8 } else { 0 },
         }
@@ -371,16 +382,23 @@ impl Fixup {
         let kind = self.kind as u32;
         let addend = self.addend;
         let fits = |bits: u32| addend >= -(1 << (bits - 1)) && addend < 1 << (bits - 1);
+        let (low, high) = (addend as u32 & 0x1f_ffff, addend as u32 >> 21);
         let extras = match usage {
             1 => self.from.unwrap_or(0),
+            3 => {
+                (self.auth & 0xffff)
+                    | ((self.auth >> 1) & 0x3_0000)
+                    | ((self.auth & 0x1_0000) << 8)
+                    | high << 25
+            }
             4..=8 => (self.scale as u32) << 8 | self.second as u32,
             _ => 0,
         };
-        let (low, high) = (addend as u32 & 0x1f_ffff, addend as u32 >> 21);
         let (w2, w3) = match usage {
             2 if fits(32) => (kind, addend as u32),
             4..=8 if fits(32) => (kind | low << 11, extras | high << 16),
-            0 | 1 | 3 if fits(21) => (kind | low << 11, extras),
+            3 if fits(28) => (kind | low << 11, extras),
+            0 | 1 if fits(21) => (kind | low << 11, extras),
             _ => {
                 let i = large.iter().position(|&v| v == addend).unwrap_or_else(|| {
                     large.push(addend);
@@ -703,6 +721,7 @@ const STANDARD_SECTIONS: &[(u8, &[u8], &[u8], u32)] = &[
     // A slot of an object's GOT, which an object has as a regular
     // section (one of non-lazy pointers is refused).
     (22, b"__DATA", b"__got", 0),
+    (25, b"__DATA", b"__auth_ptr", 0),
     (26, b"__DATA", b"__const", 0),
     (27, b"__DATA", b"__data", 0),
     (28, b"__DATA", b"__cfstring", 0),
