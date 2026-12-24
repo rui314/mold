@@ -421,11 +421,12 @@ impl InputFile {
             let (_, data6) = section(b".idata$6")?;
             let hint = u16::from_le_bytes(data6.get(..2)?.try_into().ok()?);
             let (named, _) = split_once(&data6[2..], 0)?;
-            // The name looked up in the DLL occasionally differs from
-            // the plain symbol by one leading underscore, a leftover
-            // of the 32-bit underscore prefix (e.g. the symbol
-            // __set_app_type is imported as _set_app_type).
-            if (named == symbol || symbol.strip_prefix(b"_") == Some(named))
+            // The name looked up in the DLL can differ from the plain
+            // symbol by an underscore (fileno is imported as _fileno;
+            // __set_app_type as _set_app_type) or entirely (_setjmp
+            // is imported as __intrinsic_setjmp). The other shape
+            // checks identify the object, so accept any import name.
+            if !named.is_empty()
                 && let Some((_, data4)) = section(b".idata$4")
                 && let Some((_, data5)) = section(b".idata$5")
                 && data4.len() == 8
