@@ -99,6 +99,9 @@ fn selected_targets(options: &Options, linker: &Path) -> (Vec<Config>, Vec<Strin
                 }
             }
         }
+        Mode::Triple(triple) if triple == "arm64e-apple-macos" => {
+            targets = vec![host("arm64e", linker)];
+        }
         Mode::Triple(triple) => {
             let Some(sim) = Simulator::parse(triple) else {
                 eprintln!("mold-tests: {triple}: not a simulator triple");

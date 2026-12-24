@@ -42,7 +42,9 @@ grep -q PIE $t/hdr2
 dyld_info -fixups $t/exe2 > $t/fixups2
 grep -q "__data .* rebase " $t/fixups2
 grep -q "__data .* bind *<weak-def-coalesce>/_wf" $t/fixups2
-dyld_info -fixup_chains $t/exe2 | grep -q DYLD_CHAINED_PTR_64_OFFSET
+format=DYLD_CHAINED_PTR_64_OFFSET
+[ "$ARCH" = arm64e ] && format=DYLD_CHAINED_PTR_ARM64E_KERNEL
+dyld_info -fixup_chains $t/exe2 | grep -q $format
 
 $mold -arch $ARCH -static -e __start -fixup_chains -no_pie $t/a.o -o $t/exe3
 otool -l $t/exe3 > $t/lc3

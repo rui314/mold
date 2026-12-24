@@ -1,6 +1,7 @@
 //! Input sections.
 
 use mold_common::bytes::display;
+use mold_common::endian::read_ul32;
 use mold_common::error;
 use mold_common::parallel::atomic_or;
 
@@ -136,6 +137,16 @@ impl Reloc {
     /// Whether the previous record is a SUBTRACTOR paired with this one.
     pub fn is_subtracted(&self) -> bool {
         self.flags & SUBTRACTED != 0
+    }
+
+    /// The arm64e signing information in the upper half of an input
+    /// pointer, or zero for an ordinary pointer.
+    pub fn auth<E: Target>(&self, isec: &InputSection) -> u32 {
+        if E::is_authrel(self) {
+            read_ul32(&isec.contents()[self.offset as usize + 4..])
+        } else {
+            0
+        }
     }
 
     #[inline]

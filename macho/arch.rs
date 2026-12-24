@@ -97,6 +97,7 @@ pub fn bad_reloc(file: &Path, hdr: &MachSection, r: &MachRel, what: &str) -> ! {
 
 pub trait Target: Copy + Default + Send + Sync + 'static {
     const NAME: &'static str;
+    const ARM64E: bool = false;
     const CPUTYPE: u32;
     const CPUSUBTYPE: u32;
     const PAGE_SIZE: u64;
@@ -300,11 +301,19 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
     /// passes::scan_relocations then creates. Runs on all cores.
     fn scan_relocations(ctx: &Context<Self>, isec: &InputSection);
 
+    /// Whether dyld must sign the pointer at this relocation.
+    fn is_authrel(rel: &Reloc) -> bool {
+        Self::ARM64E && rel.ty == crate::macho::ARM64_RELOC_AUTHENTICATED_POINTER
+    }
+
     /// Whether a relocation has the linker write a pointer, which dyld may
     /// slide or bind: an 8-byte absolute address, not a term of a
     /// SUBTRACTOR pair's difference.
     fn is_absrel(rel: &Reloc) -> bool {
-        rel.ty == Self::RELOC_UNSIGNED && rel.size == 8 && !rel.is_pcrel() && !rel.is_subtracted()
+        (rel.ty == Self::RELOC_UNSIGNED || Self::is_authrel(rel))
+            && rel.size == 8
+            && !rel.is_pcrel()
+            && !rel.is_subtracted()
     }
 
     /// Applies the relocations of one input section to `buf`, its bytes

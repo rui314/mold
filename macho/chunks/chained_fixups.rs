@@ -25,6 +25,7 @@
 //! (see stub_helper.rs).
 
 use mold_common::bytes::display;
+use mold_common::endian::{read_ul64, write_ul64};
 use mold_common::{error, fatal, warn};
 use rayon::prelude::*;
 
@@ -34,7 +35,7 @@ use crate::cmdline::Treatment;
 use crate::context::Context;
 use crate::input_files::{FileId, data_blob_binds, data_blob_pointers};
 use crate::macho::*;
-use crate::symbol::{Symbol, SymbolId};
+use crate::symbol::{NONE, Symbol, SymbolId};
 
 #[derive(Debug)]
 pub struct ChainedFixupsSection {
@@ -79,41 +80,74 @@ impl Default for ChainedFixupsSection {
 /// import's index.
 pub type ChainedFixups = (Vec<u8>, Vec<Fixup>, Vec<(SymbolId, u64)>, ImportOrdinals);
 
-/// A fixup: its address, the symbol it binds (None for a rebase), and
-/// the addend.
-pub type Fixup = (u64, Option<SymbolId>, u64);
+/// One pointer in a chain. Keep the signing information here, not on
+/// every input relocation. This is 24 bytes on all targets.
+#[derive(Clone, Copy, Debug)]
+pub struct Fixup {
+    addr: u64,
+    sym: SymbolId, // NONE for a rebase
+    addend: u64,
+    // Upper 32 bits of an authenticated pointer in the object: the
+    // auth bit, key, address diversity and discriminator. The same
+    // bits go into the chain, for both a bind and a rebase.
+    auth: u32,
+}
 
-/// The import-table addend of a bind: addends up to 255 are carried
-/// inline in the fixup word and share the symbol's addend-0 entry.
-fn table_addend(addend: u64) -> u64 {
-    if addend <= MAX_INLINE_ADDEND { 0 } else { addend }
+impl Fixup {
+    fn rebase(addr: u64) -> Self {
+        Self { addr, sym: NONE, addend: 0, auth: 0 }
+    }
+
+    fn bind(addr: u64, sym: SymbolId, addend: u64) -> Self {
+        Self { addr, sym, addend, auth: 0 }
+    }
+
+    // Binds with an inline addend share the symbol's addend-0 entry.
+    // arm64e has a signed 19-bit field instead of an unsigned byte,
+    // but on authenticated pointers the signing data takes its place.
+    fn table_addend<E: Target>(&self) -> u64 {
+        let inline = if E::ARM64E {
+            self.auth == 0 && (-(1 << 18)..(1 << 18)).contains(&(self.addend as i64))
+        } else {
+            self.addend <= 255
+        };
+        if inline { 0 } else { self.addend }
+    }
 }
 
 /// The import table: an entry per distinct (symbol, table addend), in
 /// the order the binds first name them.
-fn import_table(fixups: &[Fixup]) -> (Vec<(SymbolId, u64)>, ImportOrdinals) {
+fn import_table<E: Target>(fixups: &[Fixup]) -> (Vec<(SymbolId, u64)>, ImportOrdinals) {
     let mut imports = Vec::new();
     let mut ordinals = ImportOrdinals::new();
-    for &(_, sym, addend) in fixups {
-        let Some(sym) = sym else { continue };
-        ordinals.entry((sym, table_addend(addend))).or_insert_with(|| {
-            imports.push((sym, table_addend(addend)));
+    for fixup in fixups {
+        if fixup.sym == NONE {
+            continue;
+        }
+        let key = (fixup.sym, fixup.table_addend::<E>());
+        ordinals.entry(key).or_insert_with(|| {
+            imports.push(key);
             imports.len() - 1
         });
     }
     (imports, ordinals)
 }
 
-/// The pointer format of the chains. A rebase target is a VM address
-/// under DYLD_CHAINED_PTR_64 and an offset from the image's load
-/// address under DYLD_CHAINED_PTR_64_OFFSET, which dyld reads from
-/// macOS 12 and iOS 15 on. ld-prime writes the latter for such a (or a
-/// firmware) target on every architecture and output kind, and for a
-/// -static image, which no dyld reads, whatever its target; the former
-/// where chains came earlier (iOS 13.4, see cmdline::is_new_os) or when
-/// -fixup_chains forces them on an older OS.
+/// From macOS 12 and iOS 15 on, rebase targets are image offsets
+/// rather than VM addresses. An authenticated rebase always holds an
+/// offset. ld-prime uses the original arm64e format if asked for
+/// -no_fixup_chains even on a newer OS.
 pub(crate) fn pointer_format<E: Target>(ctx: &Context<E>) -> u16 {
-    if ctx.args.static_link || ctx.args.targets(&crate::cmdline::VERSION_2021_FALL) {
+    let modern = ctx.args.targets(&crate::cmdline::VERSION_2021_FALL);
+    if E::ARM64E {
+        if ctx.args.without_dyld() {
+            DYLD_CHAINED_PTR_ARM64E_KERNEL
+        } else if modern && !ctx.args.no_fixup_chains {
+            DYLD_CHAINED_PTR_ARM64E_USERLAND24
+        } else {
+            DYLD_CHAINED_PTR_ARM64E
+        }
+    } else if ctx.args.static_link || modern {
         DYLD_CHAINED_PTR_64_OFFSET
     } else {
         DYLD_CHAINED_PTR_64
@@ -141,7 +175,14 @@ pub fn build_chained_fixups<E: Target>(ctx: &Context<E>) -> Option<ChainedFixups
     if !check_pointer_alignment(ctx, &fixups, unaligned, true) {
         return None;
     }
-    let (imports, ordinals) = import_table(&fixups);
+    let (imports, ordinals) = import_table::<E>(&fixups);
+    let ordinal_bits = match pointer_format(ctx) {
+        DYLD_CHAINED_PTR_ARM64E | DYLD_CHAINED_PTR_ARM64E_KERNEL => 16,
+        _ => 24,
+    };
+    if imports.len() > 1 << ordinal_bits {
+        fatal!("too many imports for chained fixups ({} entries)", imports.len());
+    }
     let format = import_format(&imports);
 
     let mut buf = Vec::new();
@@ -227,7 +268,7 @@ fn write_starts_in_image<E: Target>(ctx: &Context<E>, buf: &mut Vec<u8>, fixups:
             break;
         }
         let npages =
-            ((fx.last().unwrap().0 + 1 - seg.cmd.vmaddr.get()).div_ceil(page_size)) as usize;
+            ((fx.last().unwrap().addr + 1 - seg.cmd.vmaddr.get()).div_ceil(page_size)) as usize;
         // The record is 22 bytes of fields plus one u16 per page; its
         // size counts just those, without padding.
         push32(buf, 22 + npages as u32 * 2);
@@ -241,11 +282,11 @@ fn write_starts_in_image<E: Target>(ctx: &Context<E>, buf: &mut Vec<u8>, fixups:
         let mut j = 0;
         for i in 0..npages {
             let page_addr = seg.cmd.vmaddr.get() + i as u64 * page_size;
-            while j < fx.len() && fx[j].0 < page_addr {
+            while j < fx.len() && fx[j].addr < page_addr {
                 j += 1;
             }
-            if j < fx.len() && fx[j].0 < page_addr + page_size {
-                push16(buf, (fx[j].0 - page_addr) as u16);
+            if j < fx.len() && fx[j].addr < page_addr + page_size {
+                push16(buf, (fx[j].addr - page_addr) as u16);
             } else {
                 push16(buf, DYLD_CHAINED_PTR_START_NONE);
             }
@@ -330,9 +371,11 @@ fn chain_page_size<E: Target>(ctx: &Context<E>) -> u64 {
     if E::CPUTYPE == CPU_TYPE_X86_64 { 0x1000 } else { ctx.args.segment_align }
 }
 
-/// The farthest a fixup can be from the next one of its chain: the
-/// 12-bit `next` field counts 4-byte strides.
-const MAX_CHAIN_STRIDE: u64 = 0xfff * 4;
+/// A __chain_starts chain has 4-byte strides, with an 11-bit next
+/// field on arm64e and a 12-bit one otherwise.
+fn max_chain_stride<E: Target>() -> u64 {
+    if E::ARM64E { 0x7ff * 4 } else { 0xfff * 4 }
+}
 
 /// The chains of an image whose starts __TEXT,__chain_starts lists
 /// (-fixup_chains_section): each segment's fixups chain on from the
@@ -340,93 +383,105 @@ const MAX_CHAIN_STRIDE: u64 = 0xfff * 4;
 /// reach - none is cut at a page, as dyld would need. Returns each
 /// chain's start, an offset from the image's address.
 pub fn section_chain_starts<E: Target>(ctx: &Context<E>) -> Vec<u32> {
-    // The first fixups of the chains of those in [start, end).
-    fn chains(addrs: &[u64], start: u64, end: u64) -> impl Iterator<Item = u64> + '_ {
-        let lo = addrs.partition_point(|&a| a < start);
-        let hi = addrs.partition_point(|&a| a < end);
-        (lo..hi)
-            .filter(move |&i| i == lo || addrs[i] - addrs[i - 1] > MAX_CHAIN_STRIDE)
-            .map(|i| addrs[i])
-    }
     let (fixups, _) = collect_fixups(ctx);
-    let addrs: Vec<u64> = fixups.iter().map(|&(addr, ..)| addr).collect();
     let base = ctx.mach_header.hdr.addr;
-    (ctx.segments.iter())
-        .flat_map(|seg| {
-            chains(&addrs, seg.cmd.vmaddr.get(), seg.cmd.vmaddr.get() + seg.cmd.vmsize.get())
-        })
-        .map(|addr| addr.wrapping_sub(base) as u32)
-        .collect()
+    let mut starts = Vec::new();
+    for seg in &ctx.segments {
+        let fx = segment_fixups(&fixups, seg);
+        for (i, f) in fx.iter().enumerate() {
+            if i == 0 || f.addr - fx[i - 1].addr > max_chain_stride::<E>() {
+                starts.push(f.addr.wrapping_sub(base) as u32);
+            }
+        }
+    }
+    starts
 }
 
-/// Writes the fixup chains into the copied output: every fixup word is
-/// rewritten to encode its payload plus the 4-byte-stride distance to
-/// the next fixup of its chain, in the same page (or, under
-/// -fixup_chains_section, in its stride's reach; see
-/// section_chain_starts).
+/// Writes each fixup word: its payload, and the distance to the next
+/// pointer in the page (or chain, under -fixup_chains_section).
 pub fn write_fixup_chains<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     let page_shift = chain_page_size(ctx).trailing_zeros();
-    // What a rebase target counts from: zero for a VM address, the
-    // image's own address for an offset.
-    let target_base = match pointer_format(ctx) {
-        DYLD_CHAINED_PTR_64_OFFSET => ctx.mach_header.hdr.addr,
-        _ => 0,
+    let format = pointer_format(ctx);
+    let stride = match format {
+        DYLD_CHAINED_PTR_ARM64E | DYLD_CHAINED_PTR_ARM64E_USERLAND24 => 8,
+        _ => 4,
     };
-
+    let max_next = if E::ARM64E { 0x7ff } else { 0xfff };
     for seg in &ctx.segments {
         let fx = segment_fixups(&ctx.chained_fixups.fixups, seg);
-        // Pages count from the segment's start.
         let page = |addr: u64| (addr - seg.cmd.vmaddr.get()) >> page_shift;
-        let chains_to = |addr: u64, next: u64| {
-            if ctx.args.fixup_chains_section {
-                next - addr <= MAX_CHAIN_STRIDE
-            } else {
-                page(next) == page(addr)
+        for (i, f) in fx.iter().enumerate() {
+            let addr = f.addr;
+            if !addr.is_multiple_of(stride) {
+                fatal!("unaligned fixup at {addr:#x}");
             }
-        };
-
-        for (i, &(addr, sym, addend)) in fx.iter().enumerate() {
             let next = match fx.get(i + 1) {
-                Some(&(next_addr, _, _)) if chains_to(addr, next_addr) => (next_addr - addr) / 4,
+                None => 0,
+                Some(g) if ctx.args.fixup_chains_section => {
+                    let delta = g.addr - addr;
+                    if delta > max_chain_stride::<E>() { 0 } else { delta / stride }
+                }
+                Some(g) if page(g.addr) == page(addr) => (g.addr - addr) / stride,
                 _ => 0,
             };
-            if addr % 4 != 0 {
-                fatal!("unaligned fixup; re-link with -no_fixup_chains");
+            if next > max_next {
+                fatal!(
+                    "distance between fixups ({}) is not encodable in chain at {addr:#x}",
+                    next * stride
+                );
             }
 
             let off = (seg.cmd.fileoff.get() + (addr - seg.cmd.vmaddr.get())) as usize;
-            let word = match sym {
-                Some(sym) => {
-                    // dyld_chained_ptr_64_bind
-                    let ordinal = ctx.chained_fixups.ordinals[&(sym, table_addend(addend))] as u64;
-                    let inline_addend = if addend <= MAX_INLINE_ADDEND { addend } else { 0 };
-                    ordinal | (inline_addend << 24) | (next << 51) | (1 << 63)
-                }
-                None => {
-                    let val = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
-                    rebase_word(ctx, addr, val, target_base) | (next << 51)
-                }
+            let payload = if f.sym != NONE {
+                bind_word(ctx, f)
+            } else {
+                rebase_word(ctx, f, read_ul64(&buf[off..]), format)
             };
-            buf[off..off + 8].copy_from_slice(&word.to_le_bytes());
+            write_ul64(&mut buf[off..], payload | (next << 51));
         }
+    }
+}
+
+/// A bind encodes an import ordinal plus whatever addend is not
+/// already in the import table.
+fn bind_word<E: Target>(ctx: &Context<E>, f: &Fixup) -> u64 {
+    let table = f.table_addend::<E>();
+    let ordinal = ctx.chained_fixups.ordinals[&(f.sym, table)] as u64;
+    let inline = f.addend.wrapping_sub(table);
+    if E::ARM64E {
+        ordinal | (1 << 62) | ((u64::from(f.auth) | (inline & 0x7ffff)) << 32)
+    } else {
+        ordinal | (1 << 63) | (inline << 24)
     }
 }
 
 /// The fixups, sorted by address, that lie in a segment.
 fn segment_fixups<'a>(fixups: &'a [Fixup], seg: &OutputSegment) -> &'a [Fixup] {
-    let lo = fixups.partition_point(|&(a, _, _)| a < seg.cmd.vmaddr.get());
-    let hi = fixups.partition_point(|&(a, _, _)| a < seg.cmd.vmaddr.get() + seg.cmd.vmsize.get());
+    let lo = fixups.partition_point(|f| f.addr < seg.cmd.vmaddr.get());
+    let hi = fixups.partition_point(|f| f.addr < seg.cmd.vmaddr.get() + seg.cmd.vmsize.get());
     &fixups[lo..hi]
 }
 
-/// A rebase's dyld_chained_ptr_64_rebase word, but for the link to the
-/// next fixup: the pointer at `addr` holds `val`, the absolute target
-/// address with its top byte (high8), which the word carries apart;
-/// the target counts from `target_base`, and must fit in 36 bits.
-fn rebase_word<E: Target>(ctx: &Context<E>, addr: u64, val: u64, target_base: u64) -> u64 {
-    let high8 = val >> 56;
-    let target = (val & 0x00ff_ffff_ffff_ffff).wrapping_sub(target_base);
-    if target >> 36 != 0 {
+/// The pointer at a rebase holds the target address with its top byte
+/// (high8), which the word carries apart. An authenticated rebase
+/// instead uses all but the low 32 bits for the chain and signing data.
+fn rebase_word<E: Target>(ctx: &Context<E>, f: &Fixup, val: u64, format: u16) -> u64 {
+    let base = ctx.mach_header.hdr.addr;
+    let (target, bits, extra) = if E::ARM64E && f.auth != 0 {
+        (val.wrapping_sub(base), 32, u64::from(f.auth) << 32)
+    } else {
+        let target_base = match format {
+            DYLD_CHAINED_PTR_64 | DYLD_CHAINED_PTR_ARM64E => 0,
+            _ => base,
+        };
+        let bits = if E::ARM64E { 43 } else { 36 };
+        // Split off the top byte after computing the offset. A kernel
+        // address may already have all the high bits set.
+        let target = val.wrapping_sub(target_base);
+        (target & 0x00ff_ffff_ffff_ffff, bits, (target >> 56) << bits)
+    };
+    if target >> bits != 0 {
+        let addr = f.addr;
         let sect = ctx
             .chunks
             .iter()
@@ -439,7 +494,7 @@ fn rebase_word<E: Target>(ctx: &Context<E>, addr: u64, val: u64, target_base: u6
             display(&sect)
         );
     }
-    target | (high8 << 36)
+    target | extra
 }
 
 /// Collects the fixups, sorted by address, and those of subsections at
@@ -458,33 +513,28 @@ fn collect_fixups<E: Target>(ctx: &Context<E>) -> (Vec<Fixup>, Vec<(u32, u64)>) 
             let unaligned = &unaligned;
             let file = &ctx.objs[isec.file as usize];
             output_section::pointer_relocs(ctx, isec).filter_map(move |(addr, rel)| {
-                let fixup = match rel.sym(file) {
+                let mut f = match rel.sym(file) {
                     Some(id)
                         if ctx.symbols[id].is_absolute(ctx)
                             && !ctx.symbols[id].binds_at_runtime(ctx) =>
                     {
-                        None
-                    }
-                    Some(id)
-                        if ctx.symbols[id].is_absolute(ctx)
-                            && !ctx.symbols[id].binds_at_runtime(ctx) =>
-                    {
-                        None
+                        return None;
                     }
                     Some(id)
                         if ctx.symbols[id].binds_at_runtime(ctx)
                             || ctx.symbols[id].binds_to_self(ctx)
                             || ctx.symbols[id].is_dtrace_pointer_target() =>
                     {
-                        Some((addr, Some(id), rel.addend(file) as u64))
+                        Fixup::bind(addr, id, rel.addend(file) as u64)
                     }
-                    _ if rel.refers_to_tls(ctx, file) => None,
-                    _ => Some((addr, None, 0)),
+                    _ if rel.refers_to_tls(ctx, file) => return None,
+                    _ => Fixup::rebase(addr),
                 };
-                if fixup.is_some() && !addr.is_multiple_of(8) {
+                f.auth = rel.auth::<E>(isec);
+                if !addr.is_multiple_of(8) {
                     unaligned.lock().unwrap().push((id as u32, addr));
                 }
-                fixup
+                Some(f)
             })
         })
         .collect();
@@ -493,33 +543,32 @@ fn collect_fixups<E: Target>(ctx: &Context<E>) -> (Vec<Fixup>, Vec<(u32, u64)>) 
         if ctx.symbols[id].is_absolute(ctx) && !ctx.symbols[id].binds_at_runtime(ctx) {
             continue;
         }
-        let sym = Some(id).filter(|&id| ctx.symbols[id].binds_at_runtime(ctx));
         let slot = ctx.got.slot_addr(i);
-        fixups.push((slot, sym, 0));
+        fixups.push(if ctx.symbols[id].binds_at_runtime(ctx) {
+            Fixup::bind(slot, id, 0)
+        } else {
+            Fixup::rebase(slot)
+        });
     }
     for i in 0..ctx.objc_stubs.symbols.len() + ctx.objc_stubs.extra_selrefs.len() {
         let slot = ctx.objc_stubs.selref_addr(ctx, i);
-        fixups.push((slot, None, 0));
+        fixups.push(Fixup::rebase(slot));
     }
     for (addr, _) in data_blob_pointers(ctx) {
-        fixups.push((addr, None, 0));
+        fixups.push(Fixup::rebase(addr));
     }
     for (addr, id) in data_blob_binds(ctx) {
-        fixups.push((addr, Some(id), 0));
+        fixups.push(Fixup::bind(addr, id, 0));
     }
     // The pointers of an image nothing slides keep their addresses:
     // its chains hold only binds.
     if rebase_info::is_never_slid(ctx) {
-        fixups.retain(|&(_, sym, _)| sym.is_some());
+        fixups.retain(|f| f.sym != NONE);
     }
 
-    fixups.par_sort_unstable_by_key(|&(addr, _, _)| addr);
+    fixups.par_sort_unstable_by_key(|f| f.addr);
     (fixups, unaligned.into_inner().unwrap())
 }
-
-/// The largest addend a chained bind can carry inline; anything bigger
-/// goes into the import table.
-const MAX_INLINE_ADDEND: u64 = 255;
 
 /// Checks the pointers of an image with classic dyld info as
 /// check_pointer_alignment does.
@@ -549,7 +598,7 @@ fn check_pointer_alignment<E: Target>(
     let fallback = chained
         && E::CPUTYPE == CPU_TYPE_X86_64
         && !ctx.args.without_dyld()
-        && (!unaligned.is_empty() || fixups.iter().any(|&(addr, ..)| !addr.is_multiple_of(8)));
+        && (!unaligned.is_empty() || fixups.iter().any(|f| !f.addr.is_multiple_of(8)));
     if fallback {
         warn!("disabling chained fixups because of unaligned pointers");
     }

@@ -379,9 +379,9 @@ pub struct Args {
     /// x86-64 image still falls back to classic dyld info at an
     /// unaligned pointer (see Context::use_chained_fixups).
     pub fixup_chains: bool,
-    /// -no_fixup_chains: besides turning chained fixups off, it gives an
-    /// image no dyld loads (which has no fixups unless asked for them)
-    /// classic rebase and weak-bind opcodes.
+    /// -no_fixup_chains: requests classic rebase and bind opcodes,
+    /// even for a static image. On arm64e a dynamic image gets the
+    /// original chained pointer format instead.
     pub no_fixup_chains: bool,
     /// The libLTO to load for bitcode inputs: the last -lto_library.
     pub lto_library: Option<PathBuf>,
@@ -3247,6 +3247,14 @@ fn resolve_fixup_chains(target: &TargetTraits, args: &Args, fixup_chains: Option
     if args.static_link {
         return fixup_chains == Some(true);
     }
+    // Classic bind opcodes cannot describe how to sign a pointer.
+    // Even -no_fixup_chains gets chains on arm64e, in the older format.
+    if target.name == "arm64e" && !args.relocatable {
+        if fixup_chains == Some(false) {
+            warn!("bind opcodes are no longer supported with arm64e, switching to chained fixups");
+        }
+        return true;
+    }
     // ld-prime's defaults: chained fixups from macOS 12 on arm64 and
     // from macOS 13 on x86_64 (below that, classic dyld info with
     // lazy binding), and never under -undefined dynamic_lookup or
@@ -3271,16 +3279,20 @@ fn chained_fixups_by_default(target: &TargetTraits, args: &Args) -> bool {
 /// tvOS 14, the simulators 15 on either architecture, and every
 /// visionOS; firmware too, whatever its version.
 fn is_new_os(arch: &str, output_type: u32, platform: u32, minos: u32) -> bool {
-    let first = match platform {
+    first_chained_os(arch, output_type, platform).is_some_and(|v| minos >= v)
+}
+
+fn first_chained_os(arch: &str, output_type: u32, platform: u32) -> Option<u32> {
+    Some(match platform {
+        PLATFORM_MACOS if arch == "arm64e" => encode_version(11, 0, 0),
         PLATFORM_MACOS if arch == "x86_64" && output_type == MH_EXECUTE => encode_version(13, 0, 0),
         PLATFORM_MACOS => encode_version(12, 0, 0),
         PLATFORM_IOS => encode_version(13, 4, 0),
         PLATFORM_TVOS => encode_version(14, 0, 0),
         PLATFORM_IOSSIMULATOR | PLATFORM_TVOSSIMULATOR => encode_version(15, 0, 0),
         PLATFORM_VISIONOS | PLATFORM_VISIONOSSIMULATOR | PLATFORM_FIRMWARE => 0,
-        _ => return false,
-    };
-    minos >= first
+        _ => return None,
+    })
 }
 
 /// Whether an image dyld loads goes without LC_DYLD_INFO, the opcode

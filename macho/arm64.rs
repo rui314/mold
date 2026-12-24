@@ -252,7 +252,7 @@ impl LoadStore {
 /// takes. Only an UNSIGNED may be section-relative. An assembler writes
 /// other forms for `.short sym` or `.quad sym@GOT`.
 #[inline]
-fn is_supported(r: &MachRel) -> bool {
+fn is_supported<const AUTH: bool>(r: &MachRel) -> bool {
     let forms = match r.ty() {
         ARM64_RELOC_UNSIGNED => {
             reloc_form(false, 2, true)
@@ -270,6 +270,7 @@ fn is_supported(r: &MachRel) -> bool {
         | ARM64_RELOC_GOT_LOAD_PAGEOFF12
         | ARM64_RELOC_TLVP_LOAD_PAGEOFF12 => reloc_form(false, 2, true),
         ARM64_RELOC_ADDEND => reloc_form(false, 2, false),
+        ARM64_RELOC_AUTHENTICATED_POINTER if AUTH => reloc_form(false, 3, true),
         _ => 0,
     };
     has_reloc_form(r, forms)
@@ -285,12 +286,18 @@ fn is_supported(r: &MachRel) -> bool {
 /// or a store, and relaxing such a load to an add would compute
 /// something else.
 #[inline]
-fn check_reloc(file: &Path, hdr: &MachSection, rels: &[MachRel], i: usize, loc: &[u8]) {
+fn check_reloc<const AUTH: bool>(
+    file: &Path,
+    hdr: &MachSection,
+    rels: &[MachRel],
+    i: usize,
+    loc: &[u8],
+) {
     let r = &rels[i];
     let pointer32 = r.ty() == ARM64_RELOC_UNSIGNED
         && r.p2size() == 2
         && (i == 0 || rels[i - 1].ty() != ARM64_RELOC_SUBTRACTOR);
-    if !is_supported(r) || pointer32 {
+    if !is_supported::<AUTH>(r) || pointer32 {
         crate::arch::bad_reloc(file, hdr, r, "unsupported relocation");
     }
     let load = || parse_ldst(read_ul32(loc)).filter(|ls| !ls.is_store);
@@ -749,6 +756,7 @@ const DLOPEN_HELPER: [u32; 40] = [
 
 impl<const AUTH: bool> Target for Arm64<AUTH> {
     const NAME: &'static str = if AUTH { "arm64e" } else { "arm64" };
+    const ARM64E: bool = AUTH;
     const CPUTYPE: u32 = CPU_TYPE_ARM64;
     const CPUSUBTYPE: u32 =
         if AUTH { CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_PTRAUTH_ABI } else { CPU_SUBTYPE_ARM64_ALL };
@@ -788,13 +796,6 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
     const THREAD_STATE_SP_OFFSET: usize = 31 * 8;
     const THREAD_STATE_PC_OFFSET: usize = 32 * 8;
 
-    fn relocatable_needs_addend(ty: u8) -> bool {
-        // Instruction-patching relocations can't embed an addend; data
-        // relocations keep it in the relocated bytes.
-        !matches!(ty, ARM64_RELOC_UNSIGNED | ARM64_RELOC_SUBTRACTOR)
-    }
-
-    // No hints are applied to an image bound for the dyld shared cache
     fn image_cpusubtype(ctx: &Context<Self>) -> u32 {
         // On macOS ld-prime marks dynamic executables as arm64e.v1.
         // Their dylibs and bundles must still be arm64e.v0.
@@ -813,6 +814,16 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
         }
     }
 
+    fn relocatable_needs_addend(ty: u8) -> bool {
+        // Instruction-patching relocations can't embed an addend; data
+        // relocations keep it in the relocated bytes.
+        !matches!(
+            ty,
+            ARM64_RELOC_UNSIGNED | ARM64_RELOC_SUBTRACTOR | ARM64_RELOC_AUTHENTICATED_POINTER
+        )
+    }
+
+    // No hints are applied to an image bound for the dyld shared cache
     // (resolve_shared_region sets -ignore_optimization_hints): on arm64
     // such an image records split-seg info v2, which lets the cache
     // builder move segments apart, out of the 1 MiB reach a rewrite
@@ -1246,8 +1257,29 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
             }
 
             let r = &rels[i];
-            check_reloc(file_name, hdr, rels, i, loc);
-            if r.ty() == ARM64_RELOC_UNSIGNED {
+            check_reloc::<AUTH>(file_name, hdr, rels, i, loc);
+            if r.ty() == ARM64_RELOC_AUTHENTICATED_POINTER {
+                // The upper half goes straight into the chain. Its
+                // next and bind fields must be clear for the writer.
+                let auth = read_ul32(&loc[4..]);
+                if auth >> 31 == 0 {
+                    crate::arch::bad_reloc(
+                        file_name,
+                        hdr,
+                        r,
+                        "content should have 1 in the high bit",
+                    );
+                }
+                if auth & 0x7ff8_0000 != 0 {
+                    crate::arch::bad_reloc(
+                        file_name,
+                        hdr,
+                        r,
+                        "content should have 0's in bits 51..62",
+                    );
+                }
+                addend = read_ul32(loc) as i32 as i64;
+            } else if r.ty() == ARM64_RELOC_UNSIGNED {
                 addend = match r.p2size() {
                     2 => i32::from_le_bytes(loc[..4].try_into().unwrap()) as i64,
                     _ => i64::from_le_bytes(loc[..8].try_into().unwrap()),
@@ -1346,7 +1378,9 @@ impl<const AUTH: bool> Target for Arm64<AUTH> {
             let p = base + r.offset as u64;
 
             match r.ty {
-                ARM64_RELOC_UNSIGNED => {
+                // The chained fixup carries the authentication data.
+                // Both kinds of rebase need the same target address here.
+                ARM64_RELOC_UNSIGNED | ARM64_RELOC_AUTHENTICATED_POINTER => {
                     isec.check_text_reloc(ctx, isec_id, rels, i, p);
                     // An imported symbol's address is written by dyld,
                     // via a bind record (an interposable export's too).
