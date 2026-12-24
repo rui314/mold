@@ -231,6 +231,16 @@ pub fn detect_machine_type<E: Target>(ctx: &Context<E>, jobs: &[ReaderJob]) -> &
     fatal!("-m option is missing");
 }
 
+/// Whether any input file is explicitly marked as big-endian PPC64 ELFv2.
+/// We need to look at all files because the first one may not specify its
+/// ABI version.
+pub fn has_ppc64v2be_input<E: Target>(ctx: &Context<E>, jobs: &[ReaderJob]) -> bool {
+    jobs.iter().filter(|job| !job.is_lib).any(|job| {
+        open_file(&ctx.args.chroot, &job.name)
+            .is_some_and(|mf| filetype::get_machine_type(&ctx.args, mf) == Some("ppc64v2be"))
+    })
+}
+
 fn open_library<E: Target>(
     ctx: &Context<E>,
     rctx: &ReaderContext,

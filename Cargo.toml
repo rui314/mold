@@ -1,5 +1,5 @@
 # The ELF linker in elf/ is generic over the target. Instantiating it for
-# all twenty targets in one crate keeps the compiler on a single core for
+# all twenty-one targets in one crate keeps the compiler on a single core for
 # minutes, so each target is instantiated in a crate of its own under
 # arch/, and the executable in cli/ dispatches to them.
 [workspace]
@@ -36,6 +36,7 @@ mold-elf-riscv64be = { path = "arch/elf-riscv64be", version = "=3.1.0" }
 mold-elf-riscv32 = { path = "arch/elf-riscv32", version = "=3.1.0" }
 mold-elf-riscv32be = { path = "arch/elf-riscv32be", version = "=3.1.0" }
 mold-elf-ppc64v2 = { path = "arch/elf-ppc64v2", version = "=3.1.0" }
+mold-elf-ppc64v2be = { path = "arch/elf-ppc64v2be", version = "=3.1.0" }
 mold-elf-ppc32 = { path = "arch/elf-ppc32", version = "=3.1.0" }
 mold-elf-ppc64v1 = { path = "arch/elf-ppc64v1", version = "=3.1.0" }
 mold-elf-s390x = { path = "arch/elf-s390x", version = "=3.1.0" }

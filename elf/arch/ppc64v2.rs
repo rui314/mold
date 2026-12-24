@@ -3,6 +3,10 @@
 //! The ABI is often referred to as "ppc64le". This shouldn't be confused
 //! with "ppc64" which refers to the original, big-endian PowerPC systems.
 //!
+//! The ABI itself is defined for both endiannesses, though. Big-endian
+//! systems traditionally use ELFv1, but some of them, such as the ones
+//! based on musl, use ELFv2. The two variants differ only in byte order.
+//!
 //! PPC64 is a bit tricky to support because PC-relative load/store
 //! instructions weren't available until Power10, which debuted in 2021.
 //! Prior to Power10, it wasn't trivial for position-independent code (PIC)
@@ -87,8 +91,8 @@
 use std::sync::atomic::Ordering;
 
 use mold_common::bits::{bits, is_int};
-use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32, write_ul64};
 use mold_common::{error, fatal};
+use rayon::prelude::*;
 
 use crate::arch::{Family, Target, ThunkLayout};
 use crate::chunks::eh_frame;
@@ -100,7 +104,10 @@ use crate::symbol::{NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_TLSGD, Symbol};
 use crate::thunks::Thunk;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Ppc64V2;
+pub struct Ppc64V2Target<const LE: bool>;
+
+pub type Ppc64V2 = Ppc64V2Target<true>;
+pub type Ppc64V2Be = Ppc64V2Target<false>;
 
 fn lo(x: u64) -> u64 {
     x & 0xffff
@@ -118,50 +125,53 @@ fn higha(x: u64) -> u64 {
     ha(x) & 0xffff
 }
 
-fn or16(loc: &mut [u8], v: u64) {
-    let cur = read_ul16(loc);
-    write_ul16(loc, cur | v as u16);
-}
-
-fn or32(loc: &mut [u8], v: u32) {
-    let cur = read_ul32(loc);
-    write_ul32(loc, cur | v);
-}
-
-/// Writes the 34-bit immediate of a prefixed instruction, which is split
-/// between the prefix word and the instruction word.
-fn write34(loc: &mut [u8], x: u64) {
-    let prefix = (read_ul32(loc) & 0xfffc_0000) | bits(x, 33, 16) as u32;
-    let insn = (read_ul32(&loc[4..]) & 0xffff_0000) | bits(x, 15, 0) as u32;
-    write_ul32(loc, prefix);
-    write_ul32(&mut loc[4..], insn);
-}
-
 /// The 26-bit displacement field of a branch.
 fn branch_field(val: i64) -> u32 {
     (bits(val as u64, 25, 2) << 2) as u32
 }
 
-/// The address of the TOC pointer, `.got + 0x8000`.
-fn toc(ctx: &Context<Ppc64V2>) -> u64 {
-    ctx.symbols[ctx.syms.toc.expect("PPC64 has a .TOC. symbol")].addr(ctx)
-}
+impl<const LE: bool> Ppc64V2Target<LE> {
+    fn or16(loc: &mut [u8], v: u64) {
+        let cur = Self::read_u16(loc);
+        Self::write_u16(loc, cur | v as u16);
+    }
 
-fn is_power10(ctx: &Context<Ppc64V2>) -> bool {
-    ctx.is_power10.load(Ordering::Relaxed)
-}
+    fn or32(loc: &mut [u8], v: u32) {
+        let cur = Self::read_u32(loc);
+        Self::write_u32(loc, cur | v);
+    }
 
-/// The distance from a function's global entry point to its local one.
-fn local_entry_offset(ctx: &Context<Ppc64V2>, sym: &Symbol) -> u64 {
-    match sym.esym(ctx).ppc64_local_entry() {
-        0 | 1 => 0,
-        7 => fatal!("{sym}: local entry offset 7 is reserved"),
-        n => 1 << n,
+    /// Writes the 34-bit immediate of a prefixed instruction, which is split
+    /// between the prefix word and the instruction word. The prefix word
+    /// comes first regardless of the endianness.
+    fn write34(loc: &mut [u8], x: u64) {
+        let prefix = (Self::read_u32(loc) & 0xfffc_0000) | bits(x, 33, 16) as u32;
+        let insn = (Self::read_u32(&loc[4..]) & 0xffff_0000) | bits(x, 15, 0) as u32;
+        Self::write_u32(loc, prefix);
+        Self::write_u32(&mut loc[4..], insn);
+    }
+
+    /// The address of the TOC pointer, `.got + 0x8000`.
+    fn toc(ctx: &Context<Self>) -> u64 {
+        ctx.symbols[ctx.syms.toc.expect("PPC64 has a .TOC. symbol")].addr(ctx)
+    }
+
+    fn is_power10(ctx: &Context<Self>) -> bool {
+        ctx.is_power10.load(Ordering::Relaxed)
+    }
+
+    /// The distance from a function's global entry point to its local one.
+    fn local_entry_offset(ctx: &Context<Self>, sym: &Symbol) -> u64 {
+        match sym.esym(ctx).ppc64_local_entry() {
+            0 | 1 => 0,
+            7 => fatal!("{sym}: local entry offset 7 is reserved"),
+            n => 1 << n,
+        }
     }
 }
 
-impl Target for Ppc64V2 {
-    const IS_LITTLE: bool = true;
+impl<const LE: bool> Target for Ppc64V2Target<LE> {
+    const IS_LITTLE: bool = LE;
     type Word = U64<Self>;
     type Sym = Elf64Sym<Self>;
     type Phdr = Elf64Phdr<Self>;
@@ -170,13 +180,14 @@ impl Target for Ppc64V2 {
 
     type InputSectionExtra = ();
 
-    const NAME: &'static str = "ppc64v2";
+    const NAME: &'static str = if Self::IS_LITTLE { "ppc64v2" } else { "ppc64v2be" };
     const FAMILY: Family = Family::Ppc64V2;
     const PAGE_SIZE: u64 = 65536;
     const E_MACHINE: u32 = EM_PPC64;
     const PLTGOT_SIZE: u64 = 0;
     const THUNK: Option<ThunkLayout> = Some(ThunkLayout { header_size: 0, max_entry_size: 24 });
-    const TRAP: &'static [u8] = &[0x08, 0x00, 0xe0, 0x7f]; // trap
+    const TRAP: &'static [u8] =
+        if Self::IS_LITTLE { &[0x08, 0x00, 0xe0, 0x7f] } else { &[0x7f, 0xe0, 0x00, 0x08] }; // trap
 
     const R_COPY: u32 = R_PPC64_COPY;
     const R_GLOB_DAT: u32 = R_PPC64_GLOB_DAT;
@@ -191,6 +202,18 @@ impl Target for Ppc64V2 {
 
     fn rel_to_string(r_type: u32) -> std::borrow::Cow<'static, str> {
         ppc64_rel_to_string(r_type)
+    }
+
+    // A big-endian object file that doesn't specify its ABI version is
+    // accepted as ELFv2, but if it contains .opd, it's actually ELFv1.
+    fn rewrite_input_sections(ctx: &mut Context<Self>) {
+        if !Self::IS_LITTLE {
+            ctx.objs.par_iter().for_each(|file| {
+                if file.input_sections().any(|s| s.name(file) == ".opd") {
+                    error!("{file}: ELFv1 object file cannot be linked with ELFv2 ones");
+                }
+            });
+        }
     }
 
     fn eflags(_ctx: &Context<Self>) -> u32 {
@@ -229,13 +252,13 @@ impl Target for Ppc64V2 {
             0x4e80_0420, // bctr
         ];
         for (i, &insn) in INSN.iter().enumerate() {
-            write_ul32(&mut buf[i * 4..], insn);
+            Self::write_u32(&mut buf[i * 4..], insn);
         }
         let gotplt = ctx.gotplt.shdr.sh_addr.get();
         let plt = ctx.plt.hdr.shdr.sh_addr.get();
         let val = gotplt.wrapping_sub(plt).wrapping_sub(8);
-        or32(&mut buf[28..], higha(val) as u32);
-        or32(&mut buf[32..], lo(val) as u32);
+        Self::or32(&mut buf[28..], higha(val) as u32);
+        Self::or32(&mut buf[32..], lo(val) as u32);
     }
 
     // When control is transferred to a PLT entry, the caller has already
@@ -243,7 +266,7 @@ impl Target for Ppc64V2 {
     fn write_plt_entry(ctx: &Context<Self>, buf: &mut [u8], sym: &Symbol) {
         let plt = ctx.plt.hdr.shdr.sh_addr.get();
         let offset = plt.wrapping_sub(sym.plt_addr(ctx));
-        write_ul32(buf, 0x4b00_0000 | (offset as u32 & 0x00ff_ffff)); // b plt0
+        Self::write_u32(buf, 0x4b00_0000 | (offset as u32 & 0x00ff_ffff)); // b plt0
     }
 
     // .plt.got is not necessary on PPC64 because range extension thunks
@@ -260,7 +283,7 @@ impl Target for Ppc64V2 {
     ) {
         match rel.r_type() {
             R_NONE => {}
-            R_PPC64_ADDR64 => write_ul64(loc, val),
+            R_PPC64_ADDR64 => Self::write_u64(loc, val),
             R_PPC64_REL32 => {
                 eh_frame::check_range(
                     ctx,
@@ -270,9 +293,9 @@ impl Target for Ppc64V2 {
                     -(1 << 31),
                     1 << 31,
                 );
-                write_ul32(loc, val.wrapping_sub(p) as u32);
+                Self::write_u32(loc, val.wrapping_sub(p) as u32);
             }
-            R_PPC64_REL64 => write_ul64(loc, val.wrapping_sub(p)),
+            R_PPC64_REL64 => Self::write_u64(loc, val.wrapping_sub(p)),
             _ => eh_frame::unsupported::<Self>(rel),
         }
     }
@@ -369,7 +392,7 @@ impl Target for Ppc64V2 {
     ) {
         let file = &ctx.objs[isec.file.index()];
         let isec_addr = isec.addr(ctx);
-        let toc = toc(ctx);
+        let toc = Self::toc(ctx);
 
         for rel in rels {
             if rel.r_type() == R_NONE || Self::is_absrel(rel) {
@@ -395,34 +418,34 @@ impl Target for Ppc64V2 {
             let no_r2save_thunk = || sym.thunk_addr(ctx, p) + 8;
 
             match rel.r_type() {
-                R_PPC64_TOC16_HA => write_ul16(loc, ha(sa.wrapping_sub(toc)) as u16),
-                R_PPC64_TOC16_LO => write_ul16(loc, lo(sa.wrapping_sub(toc)) as u16),
+                R_PPC64_TOC16_HA => Self::write_u16(loc, ha(sa.wrapping_sub(toc)) as u16),
+                R_PPC64_TOC16_LO => Self::write_u16(loc, lo(sa.wrapping_sub(toc)) as u16),
                 R_PPC64_TOC16_DS => {
                     isec.check_range(ctx, rel, sa.wrapping_sub(toc) as i64, -(1 << 15), 1 << 15);
-                    or16(loc, sa.wrapping_sub(toc) & 0xfffc);
+                    Self::or16(loc, sa.wrapping_sub(toc) & 0xfffc);
                 }
-                R_PPC64_TOC16_LO_DS => or16(loc, sa.wrapping_sub(toc) & 0xfffc),
+                R_PPC64_TOC16_LO_DS => Self::or16(loc, sa.wrapping_sub(toc) & 0xfffc),
                 R_PPC64_REL24 => {
                     if sym.has_plt(&ctx.symbols) || !sym.esym(ctx).ppc64_preserves_r2() {
                         let val = r2save_thunk().wrapping_add(a).wrapping_sub(p) as i64;
-                        or32(loc, branch_field(val));
+                        Self::or32(loc, branch_field(val));
 
                         // The thunk saves %r2 to the caller's r2 save slot. We
                         // need to restore it after the function returns. To do
                         // so, there's usually a NOP as a placeholder after a
                         // BL. 0x6000_0000 is a NOP.
-                        if loc.len() >= 8 && read_ul32(&loc[4..]) == 0x6000_0000 {
-                            write_ul32(&mut loc[4..], 0xe841_0018); // ld r2, 24(r1)
+                        if loc.len() >= 8 && Self::read_u32(&loc[4..]) == 0x6000_0000 {
+                            Self::write_u32(&mut loc[4..], 0xe841_0018); // ld r2, 24(r1)
                         }
                     } else {
                         let mut val = s
-                            .wrapping_add(local_entry_offset(ctx, sym))
+                            .wrapping_add(Self::local_entry_offset(ctx, sym))
                             .wrapping_add(a)
                             .wrapping_sub(p) as i64;
                         if !is_int(val, 26) {
                             val = no_r2save_thunk().wrapping_add(a).wrapping_sub(p) as i64;
                         }
-                        or32(loc, branch_field(val));
+                        Self::or32(loc, branch_field(val));
                     }
                 }
                 R_PPC64_REL24_NOTOC => {
@@ -433,65 +456,91 @@ impl Target for Ppc64V2 {
                     {
                         val = no_r2save_thunk().wrapping_add(a).wrapping_sub(p) as i64;
                     }
-                    or32(loc, branch_field(val));
+                    Self::or32(loc, branch_field(val));
                 }
-                R_PPC64_REL14 => or32(loc, (bits(pcrel, 15, 2) << 2) as u32),
-                R_PPC64_REL32 => write_ul32(loc, pcrel as u32),
-                R_PPC64_REL64 => write_ul64(loc, pcrel),
-                R_PPC64_REL16_HA => write_ul16(loc, ha(pcrel) as u16),
-                R_PPC64_REL16_LO => write_ul16(loc, lo(pcrel) as u16),
-                R_PPC64_GOT16 => write_ul16(loc, sym.got_addr(ctx).wrapping_sub(toc) as u16),
-                R_PPC64_GOT16_LO => write_ul16(loc, lo(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
-                R_PPC64_GOT16_HI => write_ul16(loc, hi(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
-                R_PPC64_GOT16_HA => write_ul16(loc, ha(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
+                R_PPC64_REL14 => Self::or32(loc, (bits(pcrel, 15, 2) << 2) as u32),
+                R_PPC64_REL32 => Self::write_u32(loc, pcrel as u32),
+                R_PPC64_REL64 => Self::write_u64(loc, pcrel),
+                R_PPC64_REL16_HA => Self::write_u16(loc, ha(pcrel) as u16),
+                R_PPC64_REL16_LO => Self::write_u16(loc, lo(pcrel) as u16),
+                R_PPC64_GOT16 => Self::write_u16(loc, sym.got_addr(ctx).wrapping_sub(toc) as u16),
+                R_PPC64_GOT16_LO => {
+                    Self::write_u16(loc, lo(sym.got_addr(ctx).wrapping_sub(toc)) as u16)
+                }
+                R_PPC64_GOT16_HI => {
+                    Self::write_u16(loc, hi(sym.got_addr(ctx).wrapping_sub(toc)) as u16)
+                }
+                R_PPC64_GOT16_HA => {
+                    Self::write_u16(loc, ha(sym.got_addr(ctx).wrapping_sub(toc)) as u16)
+                }
                 R_PPC64_GOT16_DS => {
                     let val = sym.got_addr(ctx).wrapping_sub(toc);
                     isec.check_range(ctx, rel, val as i64, -(1 << 15), 1 << 15);
-                    or16(loc, val & 0xfffc);
+                    Self::or16(loc, val & 0xfffc);
                 }
-                R_PPC64_GOT16_LO_DS => or16(loc, sym.got_addr(ctx).wrapping_sub(toc) & 0xfffc),
-                R_PPC64_PLT16_HA => write_ul16(loc, ha(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
-                R_PPC64_PLT16_HI => write_ul16(loc, hi(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
-                R_PPC64_PLT16_LO => write_ul16(loc, lo(sym.got_addr(ctx).wrapping_sub(toc)) as u16),
-                R_PPC64_PLT16_LO_DS => or16(loc, sym.got_addr(ctx).wrapping_sub(toc) & 0xfffc),
+                R_PPC64_GOT16_LO_DS => {
+                    Self::or16(loc, sym.got_addr(ctx).wrapping_sub(toc) & 0xfffc)
+                }
+                R_PPC64_PLT16_HA => {
+                    Self::write_u16(loc, ha(sym.got_addr(ctx).wrapping_sub(toc)) as u16)
+                }
+                R_PPC64_PLT16_HI => {
+                    Self::write_u16(loc, hi(sym.got_addr(ctx).wrapping_sub(toc)) as u16)
+                }
+                R_PPC64_PLT16_LO => {
+                    Self::write_u16(loc, lo(sym.got_addr(ctx).wrapping_sub(toc)) as u16)
+                }
+                R_PPC64_PLT16_LO_DS => {
+                    Self::or16(loc, sym.got_addr(ctx).wrapping_sub(toc) & 0xfffc)
+                }
                 R_PPC64_PLT_PCREL34 | R_PPC64_PLT_PCREL34_NOTOC | R_PPC64_GOT_PCREL34 => {
-                    write34(loc, sym.got_addr(ctx).wrapping_sub(p))
+                    Self::write34(loc, sym.got_addr(ctx).wrapping_sub(p))
                 }
-                R_PPC64_PCREL34 => write34(loc, pcrel),
+                R_PPC64_PCREL34 => Self::write34(loc, pcrel),
                 R_PPC64_GOT_TPREL16_DS => {
                     let val = sym.gottp_addr(ctx).wrapping_sub(toc);
                     isec.check_range(ctx, rel, val as i64, -(1 << 15), 1 << 15);
-                    or16(loc, val & 0xfffc);
+                    Self::or16(loc, val & 0xfffc);
                 }
                 R_PPC64_GOT_TPREL16_HA => {
-                    write_ul16(loc, ha(sym.gottp_addr(ctx).wrapping_sub(toc)) as u16)
+                    Self::write_u16(loc, ha(sym.gottp_addr(ctx).wrapping_sub(toc)) as u16)
                 }
                 R_PPC64_GOT_TPREL16_LO_DS => {
-                    or16(loc, sym.gottp_addr(ctx).wrapping_sub(toc) & 0xfffc)
+                    Self::or16(loc, sym.gottp_addr(ctx).wrapping_sub(toc) & 0xfffc)
                 }
-                R_PPC64_GOT_TPREL_PCREL34 => write34(loc, sym.gottp_addr(ctx).wrapping_sub(p)),
+                R_PPC64_GOT_TPREL_PCREL34 => {
+                    Self::write34(loc, sym.gottp_addr(ctx).wrapping_sub(p))
+                }
                 R_PPC64_GOT_TLSGD16_HA => {
-                    write_ul16(loc, ha(sym.tlsgd_addr(ctx).wrapping_sub(toc)) as u16)
+                    Self::write_u16(loc, ha(sym.tlsgd_addr(ctx).wrapping_sub(toc)) as u16)
                 }
                 R_PPC64_GOT_TLSGD16_LO => {
-                    write_ul16(loc, lo(sym.tlsgd_addr(ctx).wrapping_sub(toc)) as u16)
+                    Self::write_u16(loc, lo(sym.tlsgd_addr(ctx).wrapping_sub(toc)) as u16)
                 }
-                R_PPC64_GOT_TLSGD_PCREL34 => write34(loc, sym.tlsgd_addr(ctx).wrapping_sub(p)),
+                R_PPC64_GOT_TLSGD_PCREL34 => {
+                    Self::write34(loc, sym.tlsgd_addr(ctx).wrapping_sub(p))
+                }
                 R_PPC64_GOT_TLSLD16_HA => {
-                    write_ul16(loc, ha(ctx.got.tlsld_addr().wrapping_sub(toc)) as u16)
+                    Self::write_u16(loc, ha(ctx.got.tlsld_addr().wrapping_sub(toc)) as u16)
                 }
                 R_PPC64_GOT_TLSLD16_LO => {
-                    write_ul16(loc, lo(ctx.got.tlsld_addr().wrapping_sub(toc)) as u16)
+                    Self::write_u16(loc, lo(ctx.got.tlsld_addr().wrapping_sub(toc)) as u16)
                 }
-                R_PPC64_GOT_TLSLD_PCREL34 => write34(loc, ctx.got.tlsld_addr().wrapping_sub(p)),
-                R_PPC64_DTPREL16_HA => write_ul16(loc, ha(sa.wrapping_sub(ctx.dtp_addr)) as u16),
-                R_PPC64_DTPREL16_LO => write_ul16(loc, lo(sa.wrapping_sub(ctx.dtp_addr)) as u16),
-                R_PPC64_DTPREL16_LO_DS => or16(loc, sa.wrapping_sub(ctx.dtp_addr) & 0xfffc),
-                R_PPC64_DTPREL34 => write34(loc, sa.wrapping_sub(ctx.dtp_addr)),
-                R_PPC64_TPREL16_HA => write_ul16(loc, ha(sa.wrapping_sub(ctx.tp_addr)) as u16),
-                R_PPC64_TPREL16_LO => write_ul16(loc, lo(sa.wrapping_sub(ctx.tp_addr)) as u16),
-                R_PPC64_TPREL16_LO_DS => or16(loc, sa.wrapping_sub(ctx.tp_addr) & 0xfffc),
-                R_PPC64_TPREL34 => write34(loc, sa.wrapping_sub(ctx.tp_addr)),
+                R_PPC64_GOT_TLSLD_PCREL34 => {
+                    Self::write34(loc, ctx.got.tlsld_addr().wrapping_sub(p))
+                }
+                R_PPC64_DTPREL16_HA => {
+                    Self::write_u16(loc, ha(sa.wrapping_sub(ctx.dtp_addr)) as u16)
+                }
+                R_PPC64_DTPREL16_LO => {
+                    Self::write_u16(loc, lo(sa.wrapping_sub(ctx.dtp_addr)) as u16)
+                }
+                R_PPC64_DTPREL16_LO_DS => Self::or16(loc, sa.wrapping_sub(ctx.dtp_addr) & 0xfffc),
+                R_PPC64_DTPREL34 => Self::write34(loc, sa.wrapping_sub(ctx.dtp_addr)),
+                R_PPC64_TPREL16_HA => Self::write_u16(loc, ha(sa.wrapping_sub(ctx.tp_addr)) as u16),
+                R_PPC64_TPREL16_LO => Self::write_u16(loc, lo(sa.wrapping_sub(ctx.tp_addr)) as u16),
+                R_PPC64_TPREL16_LO_DS => Self::or16(loc, sa.wrapping_sub(ctx.tp_addr) & 0xfffc),
+                R_PPC64_TPREL34 => Self::write34(loc, sa.wrapping_sub(ctx.tp_addr)),
                 R_PPC64_PLTSEQ
                 | R_PPC64_PLTSEQ_NOTOC
                 | R_PPC64_PLTCALL
@@ -520,14 +569,14 @@ impl Target for Ppc64V2 {
 
             match rel.r_type() {
                 R_PPC64_ADDR64 => match isec.tombstone(ctx, sym, frag) {
-                    Some(v) => write_ul64(loc, v),
-                    None => write_ul64(loc, sa),
+                    Some(v) => Self::write_u64(loc, v),
+                    None => Self::write_u64(loc, sa),
                 },
                 R_PPC64_ADDR32 => {
                     isec.check_range(ctx, &rel, sa as i64, 0, 1 << 32);
-                    write_ul32(loc, sa as u32);
+                    Self::write_u32(loc, sa as u32);
                 }
-                R_PPC64_DTPREL64 => write_ul64(loc, sa.wrapping_sub(ctx.dtp_addr)),
+                R_PPC64_DTPREL64 => Self::write_u64(loc, sa.wrapping_sub(ctx.dtp_addr)),
                 _ => fatal!(
                     "{}: invalid relocation for non-allocated sections: {}",
                     isec.display(file),
@@ -587,8 +636,8 @@ impl Target for Ppc64V2 {
             0x4e80_0420, // bctr
         ];
 
-        let toc = toc(ctx);
-        let power10 = is_power10(ctx);
+        let toc = Self::toc(ctx);
+        let power10 = Self::is_power10(ctx);
         let (plt, local) = if power10 {
             (&PLT_THUNK_POWER10, &LOCAL_THUNK_POWER10)
         } else {
@@ -611,13 +660,13 @@ impl Target for Ppc64V2 {
                 (local, sym.addr(ctx))
             };
             for (j, &insn) in insns.iter().enumerate() {
-                write_ul32(&mut entry[j * 4..], insn);
+                Self::write_u32(&mut entry[j * 4..], insn);
             }
             if power10 {
-                write34(&mut entry[8..], target.wrapping_sub(p).wrapping_sub(8));
+                Self::write34(&mut entry[8..], target.wrapping_sub(p).wrapping_sub(8));
             } else {
-                or32(&mut entry[8..], higha(target.wrapping_sub(toc)) as u32);
-                or32(&mut entry[12..], lo(target.wrapping_sub(toc)) as u32);
+                Self::or32(&mut entry[8..], higha(target.wrapping_sub(toc)) as u32);
+                Self::or32(&mut entry[12..], lo(target.wrapping_sub(toc)) as u32);
             }
         }
     }
