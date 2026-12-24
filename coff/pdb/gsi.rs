@@ -3,17 +3,14 @@
 
 use std::cmp::Ordering;
 
-use hashbrown::HashSet;
-use mold_common::endian::{read_ul16, write_ul16, write_ul32};
+use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::output_file::split_at_offsets;
 use rayon::prelude::*;
 
-use super::symbols::{GlobalRecord, ModuleData};
+use super::symbols::ModuleData;
 use super::{Public, hash_string_v1};
 
 const S_PUB32: u16 = 0x110e;
-const S_UDT: u16 = 0x1108;
-const S_CONSTANT: u16 = 0x1107;
 const BUCKETS: usize = 4096;
 
 struct Entry<'a> {
@@ -208,47 +205,39 @@ pub(super) fn publics(mut syms: Vec<Public<'_>>) -> Result<(Psi, Publics<'_>), S
 pub(super) struct Records<'a> {
     publics: Publics<'a>,
     offsets: Vec<u64>,
-    keep: Vec<Vec<bool>>,
     size: u32,
 }
 
 pub(super) fn globals<'a>(
-    modules: &[ModuleData],
+    modules: &mut [ModuleData],
     publics: Publics<'a>,
 ) -> Result<(Gsi, Records<'a>), String> {
-    // Assign offsets in input order. Remember which UDTs and constants
-    // survived deduplication so each module can write independently.
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
+    // Discard common UDTs and constants in parallel before combining
+    // the batches. Both passes keep the first copy in input order.
+    const MODULES_PER_BATCH: usize = 1024;
+    if modules.len() > MODULES_PER_BATCH {
+        modules.par_chunks_mut(MODULES_PER_BATCH).for_each(ModuleData::deduplicate);
+    }
+    ModuleData::deduplicate(modules);
+
+    let mut entries = Vec::with_capacity(modules.iter().map(|m| m.globals().len()).sum());
     let mut size = publics.size;
     let mut offsets = Vec::with_capacity(modules.len());
-    let mut keep = Vec::with_capacity(modules.len());
     for module in modules {
         offsets.push(u64::from(size - publics.size));
-        let mut flags = Vec::with_capacity(module.globals().len());
         for (name, record) in module.globals() {
-            if let GlobalRecord::Bytes(data) = record
-                && matches!(read_ul16(&data[2..]), S_UDT | S_CONSTANT)
-                && !seen.insert(data)
-            {
-                flags.push(false);
-                continue;
-            }
-            flags.push(true);
             entries.push(Entry { name, offset: size, bucket: 0 });
             size = size
                 .checked_add(record.size(name) as u32)
                 .ok_or("PDB symbol stream exceeds 4 GiB")?;
         }
-        keep.push(flags);
     }
-    drop(seen);
 
     // Long C++ procedure names are scattered across the input files.
     // Hash them in parallel once we know the record offsets.
     entries.par_iter_mut().for_each(|e| e.bucket = bucket(e.name));
 
-    Ok((Gsi::new(entries), Records { publics, offsets, keep, size }))
+    Ok((Gsi::new(entries), Records { publics, offsets, size }))
 }
 
 impl Records<'_> {
@@ -259,17 +248,15 @@ impl Records<'_> {
     /// Write the records into a zero-filled stream in module order.
     pub(super) fn write(self, modules: &[ModuleData], dst: &mut [u8]) {
         debug_assert_eq!(dst.len(), self.size());
-        debug_assert_eq!(modules.len(), self.keep.len());
+        debug_assert_eq!(modules.len(), self.offsets.len());
         let (pubs, rest) = dst.split_at_mut(self.publics.size as usize);
         let write_globals = || {
             let blocks = split_at_offsets(rest, &self.offsets);
-            modules.par_iter().zip(self.keep).zip(blocks).for_each(|((module, flags), mut dst)| {
-                for ((name, record), live) in module.globals().zip(flags) {
-                    if live {
-                        let (out, tail) = dst.split_at_mut(record.size(name));
-                        record.write(name, out);
-                        dst = tail;
-                    }
+            modules.par_iter().zip(blocks).for_each(|(module, mut dst)| {
+                for (name, record) in module.globals() {
+                    let (out, tail) = dst.split_at_mut(record.size(name));
+                    record.write(name, out);
+                    dst = tail;
                 }
                 debug_assert!(dst.is_empty());
             });
@@ -281,7 +268,7 @@ impl Records<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mold_common::endian::read_ul32;
+    use mold_common::endian::{read_ul16, read_ul32};
 
     #[test]
     fn hash_bucket_order() {
@@ -334,7 +321,7 @@ mod tests {
         let (plan, pubs) = publics(syms).unwrap();
         let mut psi = vec![0; plan.size()];
         plan.write(&mut psi);
-        let (_, records) = globals(&[], pubs).unwrap();
+        let (_, records) = globals(&mut [], pubs).unwrap();
         assert_eq!(records.size(), 48);
         let indices = &psi[28 + read_ul32(&psi) as usize..];
         assert_eq!(
@@ -355,7 +342,7 @@ mod tests {
             .collect();
         syms.push(Public { name: &long, section: 2, offset: 3, function: false });
         let (_, pubs) = publics(syms).unwrap();
-        let (_, plan) = globals(&[], pubs).unwrap();
+        let (_, plan) = globals(&mut [], pubs).unwrap();
         let mut records = vec![0; plan.size()];
         plan.write(&[], &mut records);
         let (first, last) = records.split_at(20 * 1024);

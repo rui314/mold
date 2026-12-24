@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use hashbrown::HashSet;
 use mold_common::bytes::split_once;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 
@@ -290,6 +291,11 @@ fn opens_scope(kind: u16) -> bool {
     )
 }
 
+fn global_record(records: &[u8], offset: u32) -> &[u8] {
+    let data = &records[offset as usize..];
+    &data[..2 + read_ul16(data) as usize]
+}
+
 impl ModuleData<'_> {
     pub fn fix_strings<'a>(&'a mut self, names: &mut Names<'a>) {
         // DBI has consumed files(). Reuse each end offset for the final
@@ -302,16 +308,28 @@ impl ModuleData<'_> {
         }
     }
 
+    // Compare the entire record after relocation and type remapping.
+    // The same name can denote different types or constant values.
+    pub fn deduplicate(modules: &mut [Self]) {
+        let mut seen = HashSet::new();
+        for m in modules {
+            m.globals.retain(|g| {
+                let Global::Record { offset, .. } = *g else { return true };
+                let data = global_record(&m.global_records, offset);
+                !matches!(read_ul16(&data[2..]), S_UDT | S_CONSTANT) || seen.insert(data)
+            });
+        }
+    }
+
     pub fn globals(&self) -> impl ExactSizeIterator<Item = (&[u8], GlobalRecord<'_>)> {
         self.globals.iter().map(|g| match *g {
             Global::Procedure { offset, module, kind, name } => {
                 (name, GlobalRecord::Procedure { kind, module, offset })
             }
             Global::Record { offset, name_offset, name_len } => {
-                let data = &self.global_records[offset as usize..];
+                let data = global_record(&self.global_records, offset);
                 let start = name_offset as usize;
-                let end = 2 + read_ul16(data) as usize;
-                (&data[start..start + name_len as usize], GlobalRecord::Bytes(&data[..end]))
+                (&data[start..start + name_len as usize], GlobalRecord::Bytes(data))
             }
         })
     }
@@ -796,8 +814,8 @@ mod tests {
         let public = Public { name: b"p", section: 1, offset: 4, function: false };
         let (_, publics) = gsi::publics(vec![public]).unwrap();
         let other = plan(&input, 9, &TypeMap::default(), None).unwrap();
-        let modules = [data, ModuleData::default(), other];
-        let (index, plan) = gsi::globals(&modules, publics).unwrap();
+        let mut modules = [data, ModuleData::default(), other];
+        let (index, plan) = gsi::globals(&mut modules, publics).unwrap();
         let mut hash = vec![0; index.size()];
         index.write(&mut hash);
         let mut records = vec![0; plan.size()];
@@ -817,6 +835,32 @@ mod tests {
             hash[16..72].as_chunks::<8>().0.iter().map(|r| read_ul32(r)).collect::<Vec<_>>();
         offsets.sort_unstable();
         assert_eq!(offsets, [17, 33, 49, 65, 81, 97, 113]);
+    }
+
+    #[test]
+    fn duplicate_udts_across_batches() {
+        // A typedef may name different types in different objects. Keep
+        // the first record for each type, even across module batches.
+        let mut syms = Vec::new();
+        for ty in [0x74, 0x75, 0x74] {
+            syms.u16(10);
+            syms.u16(S_UDT);
+            syms.u32(ty);
+            syms.cstring(b"foo");
+        }
+        let input = [section(SYMBOLS, &syms)];
+        let mut modules = vec![plan(&input, 1, &TypeMap::default(), None).unwrap()];
+        modules.resize_with(1024, ModuleData::default);
+        modules.push(plan(&input, 1025, &TypeMap::default(), None).unwrap());
+
+        use super::super::gsi;
+        let (_, publics) = gsi::publics(Vec::new()).unwrap();
+        let (_, records) = gsi::globals(&mut modules, publics).unwrap();
+        assert_eq!(modules[0].globals().len(), 2);
+        assert_eq!(modules[1024].globals().len(), 0);
+        let mut buf = vec![0; records.size()];
+        records.write(&modules, &mut buf);
+        assert_eq!(buf, syms[..24]);
     }
 
     #[test]

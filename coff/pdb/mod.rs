@@ -260,12 +260,14 @@ pub fn build<'a>(
     }
 
     // All output indices use input order, independent of worker count.
-    let t = timer.child("pdb_dbi");
-    let dbi = dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data)?;
+    // Release the GSI's temporary hash tables before building the DBI
+    // stream, which includes all section contributions.
+    let t = timer.child("pdb_globals");
+    let (gsi, records) = gsi::globals(&mut data, publics)?;
     drop(t);
 
-    let t = timer.child("pdb_globals");
-    let (gsi, records) = gsi::globals(&data, publics)?;
+    let t = timer.child("pdb_dbi");
+    let dbi = dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data)?;
     drop(t);
 
     let _t = timer.child("pdb_names");
