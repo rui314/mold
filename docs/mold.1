@@ -349,6 +349,9 @@ Put symbols matching \fIsymbol\fR in the dynamic symbol table\. \fIsymbol\fR may
 \fB\-\-export\-dynamic\-symbol\-list\fR=\fIfile\fR
 Read a list of dynamic symbols from \fIfile\fR\.
 .TP
+\fB\-\-fat\-lto\-objects\fR, \fB\-\-no\-fat\-lto\-objects\fR
+An object file that Clang creates with \fB\-ffat\-lto\-objects\fR contains both LLVM bitcode and machine code\. \fB\-\-fat\-lto\-objects\fR tells \fBmold\fR to use the bitcode for link\-time optimization, and \fB\-\-no\-fat\-lto\-objects\fR to use the machine code\. By default, \fBmold\fR uses the bitcode if LLVM's LTO plugin is given by \fB\-\-plugin\fR, as GNU ld does\. These options have no effect on FAT LTO objects created by GCC\.
+.TP
 \fB\-\-fatal\-warnings\fR, \fB\-\-no\-fatal\-warnings\fR
 Treat warnings as errors\.
 .TP
