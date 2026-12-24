@@ -993,17 +993,63 @@ const EXCLUDED_PREFIXES: &[&[u8]] = &[
     b".",
 ];
 
-/// --export-all-symbols: export every global defined by a regular
-/// (non-archive) object, except for the CRT objects and symbol
-/// shapes GNU ld excludes. The exports also become GC roots so
-/// that --gc-sections keeps them.
+/// Libraries whose members are never auto-exported, following
+/// GNU ld and LLD.
+const EXCLUDED_LIBS: &[&str] = &[
+    "libgcc",
+    "libstdc++",
+    "libmingw32",
+    "libmingwex",
+    "libsupc++",
+    "libobjc",
+    "libgcj",
+    "libclang_rt",
+    "libcygwin",
+    "libc++",
+    "libunwind",
+    "libmsvcrt",
+    "libucrt",
+    "libwinpthread",
+    "libgcc_s",
+    "libgcc_eh",
+    "libgfortran",
+    "libquadmath",
+    "libatomic",
+    "libgomp",
+    "libssp",
+];
+
+fn excluded_library(archive: &[u8]) -> bool {
+    let base = String::from_utf8_lossy(archive)
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    EXCLUDED_LIBS.iter().any(|lib| {
+        base.strip_prefix(lib).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with('.')
+                || rest.starts_with('-')
+                || rest.as_bytes().first().is_some_and(|c| c.is_ascii_digit())
+        })
+    })
+}
+
+/// --export-all-symbols: export every global defined by an object
+/// file, including archive members except those from excluded
+/// libraries, the CRT startup objects, and symbol shapes GNU ld
+/// excludes. The exports also become GC roots so that
+/// --gc-sections keeps them.
 fn add_auto_exports<E: Target>(ctx: &mut Context<E>) {
     let mut taken: HashSet<Vec<u8>> =
         ctx.args.directives.exports.iter().map(|e| e.name.as_bytes().to_vec()).collect();
     let excluded: HashSet<Vec<u8>> =
         ctx.args.exclude_symbols.iter().map(|s| s.as_bytes().to_vec()).collect();
     for (index, file) in ctx.files.iter().enumerate() {
-        if !file.alive || file.input.archive.is_some() {
+        if !file.alive {
+            continue;
+        }
+        if file.input.archive.is_some_and(excluded_library) {
             continue;
         }
         if !matches!(file.kind, FileKind::Object(_)) {
