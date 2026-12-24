@@ -9,7 +9,7 @@
 # doesn't for its own, either way).
 set -e
 cd "$(dirname "$0")"
-for target in arm64-apple-macos11.0 x86_64-apple-macos10.13; do
+for target in arm64-apple-macos11.0 arm64e-apple-macos11.0 x86_64-apple-macos10.13; do
   xcrun clang -target $target -O2 -Wall -Werror -fno-stack-protector \
     -c bundle-hook.c -o bundle-hook-${target%%-*}.o
 done

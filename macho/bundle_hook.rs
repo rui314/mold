@@ -98,6 +98,7 @@ use crate::tapi::LdSymbols;
 
 /// The hook, built by c/build-bundle-hook.sh.
 static ARM64_OBJECT: &[u8] = include_bytes!("c/bundle-hook-arm64.o");
+static ARM64E_OBJECT: &[u8] = include_bytes!("c/bundle-hook-arm64e.o");
 static X86_64_OBJECT: &[u8] = include_bytes!("c/bundle-hook-x86_64.o");
 
 /// The table the hook reads, which mold defines.
@@ -233,7 +234,13 @@ pub fn hook_object<E: Target>(ctx: &Context<E>) -> Option<&'static MappedFile> {
     if hook.merged.is_empty() && hook.reexported.is_empty() && !debug {
         return None;
     }
-    let data = if E::CPUTYPE == CPU_TYPE_ARM64 { ARM64_OBJECT } else { X86_64_OBJECT };
+    let data = if E::ARM64E {
+        ARM64E_OBJECT
+    } else if E::CPUTYPE == CPU_TYPE_ARM64 {
+        ARM64_OBJECT
+    } else {
+        X86_64_OBJECT
+    };
     let name = "bundleForClassHook.o".into();
     Some(MappedFile::from_bytes(name, data, 0))
 }
