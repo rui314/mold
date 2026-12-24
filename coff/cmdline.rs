@@ -155,7 +155,10 @@ pub struct Args {
     /// defaults that differ from link.exe, notably the runtime
     /// pseudo-relocation list symbols defined by the GNU ld script.
     pub mingw: bool,
-    pub export_all_symbols: bool,
+    /// None: frontend default (auto-export on for MinGW, off for
+    /// link.exe). Some(true/false): --export-all-symbols forced on
+    /// or off.
+    pub export_all_symbols: Option<bool>,
     pub exclude_symbols: Vec<String>,
     pub enable_auto_import: bool,
     pub enable_runtime_pseudo_reloc: bool,

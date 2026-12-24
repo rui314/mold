@@ -936,7 +936,14 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     for (e, id) in ctx.args.directives.exports.iter_mut().zip(state.exports) {
         e.symbol = id;
     }
-    if ctx.args.export_all_symbols && ctx.args.dll {
+    // GNU ld auto-exports by default, but suppresses it when the
+    // link has any explicit exports (dllexport, .def, /export).
+    // --export-all-symbols forces it on, --exclude-all-symbols off.
+    let auto_export = match ctx.args.export_all_symbols {
+        Some(forced) => forced,
+        None => ctx.args.mingw && ctx.args.directives.exports.is_empty(),
+    };
+    if auto_export && ctx.args.dll {
         add_auto_exports(ctx);
     }
     add_auto_import_aliases(ctx);

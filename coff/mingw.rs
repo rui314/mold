@@ -553,8 +553,10 @@ fn parse(argv: &[OsString]) -> Result<Args> {
                         static_mode = s;
                     }
                 }
-                "export-all-symbols" => args.export_all_symbols = true,
-                "no-export-all-symbols" | "exclude-all-symbols" => args.export_all_symbols = false,
+                "export-all-symbols" => args.export_all_symbols = Some(true),
+                "no-export-all-symbols" | "exclude-all-symbols" => {
+                    args.export_all_symbols = Some(false)
+                }
                 "enable-auto-import" => args.enable_auto_import = true,
                 "disable-auto-import" => args.enable_auto_import = false,
                 "enable-runtime-pseudo-reloc" => args.enable_runtime_pseudo_reloc = true,
@@ -923,7 +925,7 @@ mod tests {
             "main.o",
         ])
         .unwrap();
-        assert!(a.dll && a.gc && a.export_all_symbols);
+        assert!(a.dll && a.gc && a.export_all_symbols == Some(true));
         assert_eq!(a.implib.as_deref(), Some(Path::new("libfoo.dll.a")));
         assert!(!a.no_implib);
         assert_eq!(a.output_def.as_deref(), Some(Path::new("foo.def.out")));
