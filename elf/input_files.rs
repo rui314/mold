@@ -700,10 +700,10 @@ impl<R: fmt::Debug> fmt::Debug for DecodedRelocations<R> {
 }
 
 /// Whether an object is native code, plugin input, or plugin output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum ObjectOrigin {
     Regular,
-    LtoInput,
+    LtoInput(&'static mold_common::plugin::Input),
     LtoOutput,
 }
 
@@ -807,7 +807,7 @@ impl<E: Target> FileInPool for ObjectFile<E> {
 impl<E: Target> ObjectFile<E> {
     #[inline]
     pub fn is_lto_input(&self) -> bool {
-        self.origin == ObjectOrigin::LtoInput
+        matches!(self.origin, ObjectOrigin::LtoInput(_))
     }
 
     /// The section header at `shndx`, including headers synthesized for
@@ -1199,6 +1199,7 @@ impl<E: Target> ObjectFile<E> {
     /// symbols come from the plugin rather than from an ELF symbol table,
     /// and it has no sections.
     pub fn lto_input(
+        input: &'static mold_common::plugin::Input,
         mf: &'static MappedFile,
         archive_name: &'static Path,
         elf_syms: Vec<ElfSym<E>>,
@@ -1211,7 +1212,7 @@ impl<E: Target> ObjectFile<E> {
         base.symbol_strtab = strtab;
         base.first_global = 1;
         let mut file = Self::with_base(base, archive_name);
-        file.origin = ObjectOrigin::LtoInput;
+        file.origin = ObjectOrigin::LtoInput(input);
         file.lto_comdat_signatures = vec![None; comdat_keys.len()];
         file.lto_comdat_discarded = vec![false; comdat_keys.len()];
         file.lto_comdat_keys = comdat_keys;
@@ -1607,7 +1608,7 @@ impl<E: Target> ObjectFile<E> {
         let mut names = names.into_iter();
         let id = self.id();
         let priority = self.base.priority;
-        let is_lto_output = self.origin == ObjectOrigin::LtoOutput;
+        let is_lto_output = matches!(self.origin, ObjectOrigin::LtoOutput);
         for (i, group) in self.comdat_groups.iter_mut().enumerate() {
             let sig = group.signature();
             if sig == SymbolId::DISCARDED_COMDAT {

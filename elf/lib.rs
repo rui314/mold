@@ -15,10 +15,6 @@ pub(crate) mod icf;
 pub(crate) mod input_files;
 pub(crate) mod input_sections;
 pub(crate) mod linker_script;
-#[cfg(not(all(target_os = "windows", target_env = "msvc")))]
-pub(crate) mod lto;
-#[cfg(all(target_os = "windows", target_env = "msvc"))]
-#[path = "lto_win32.rs"]
 pub(crate) mod lto;
 pub(crate) mod mapfile;
 pub(crate) mod passes;

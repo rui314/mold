@@ -24,6 +24,7 @@ pub mod output_file;
 pub mod parallel;
 pub mod path;
 pub mod perf;
+pub mod plugin;
 mod prefetch;
 pub mod record;
 pub mod response_file;

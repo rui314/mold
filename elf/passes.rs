@@ -541,8 +541,10 @@ fn parse_input_sections<E: Target>(ctx: &mut Context<E>) {
     pending.into_par_iter().flatten().for_each(|(file, group_idx)| {
         let file = &objs[file.index()];
         let sig = file.comdat_groups[group_idx as usize].new_signature();
-        symbols[sig]
-            .record_comdat_owner(file.base.priority, file.origin == ObjectOrigin::LtoOutput);
+        symbols[sig].record_comdat_owner(
+            file.base.priority,
+            matches!(file.origin, ObjectOrigin::LtoOutput),
+        );
     });
 
     drop(t);
