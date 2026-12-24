@@ -454,6 +454,55 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
         file.init_sections(&ctx.args, &groups[id.index()], winner)
             .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
     });
+
+    // Record where each discarded COMDAT section went, so that
+    // relocations against a section symbol in a discarded copy
+    // (GCC jump tables in .rdata reference .text$ functions this
+    // way) resolve to the kept copy. Symbol origins still name
+    // the winning leader by its pre-compaction section here.
+    let mut winners: HashMap<(FileId, u32), SectionId> = HashMap::new();
+    for &file_id in &ctx.object_ids {
+        let groups = &groups[file_id.index()];
+        let Some(obj) = ctx.files[file_id.index()].object() else { continue };
+        for i in 0..groups.len() {
+            let mut leader = i;
+            let mut steps = 0;
+            while let Comdat::Associative(parent) = groups[leader] {
+                leader = parent as usize;
+                steps += 1;
+                if steps > groups.len() {
+                    break;
+                }
+            }
+            let Comdat::Leader(_, key) = groups[leader] else { continue };
+            if !key.is_global() {
+                continue;
+            }
+            let Origin::Comdat(winner) = ctx.symbols[key].origin else { continue };
+            if winner.file == file_id && winner.index == leader as u32 {
+                continue;
+            }
+            let winner_orig = if i == leader {
+                winner.index
+            } else {
+                let name = obj.section_name(&obj.sections[i]).unwrap_or(&[]);
+                let Some(wfile) = ctx.files[winner.file.index()].object() else { continue };
+                let Some(wj) = wfile
+                    .sections
+                    .iter()
+                    .position(|s| wfile.section_name(s).unwrap_or(&[]) == name)
+                else {
+                    continue;
+                };
+                wj as u32
+            };
+            let Some(dense) = ctx.files[winner.file.index()].section_map.get(winner_orig) else {
+                continue;
+            };
+            winners.insert((file_id, i as u32), SectionId { file: winner.file, index: dense });
+        }
+    }
+    ctx.comdat_winners = winners;
 }
 
 fn add_directives(args: &mut Args, d: Directives) {

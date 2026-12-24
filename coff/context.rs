@@ -3,6 +3,7 @@
 
 use std::marker::PhantomData;
 
+use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::fatal;
 use mold_common::perf::Timers;
@@ -71,6 +72,12 @@ pub struct Context<E: Target> {
     /// before the symbol name map is released.
     pub pseudo_reloc_list: Option<SymbolId>,
     pub pseudo_reloc_list_end: Option<SymbolId>,
+    /// Discarded COMDAT sections mapped to their kept copies:
+    /// (file, original section index) -> kept section. Relocations
+    /// against a section symbol in a discarded copy (GCC jump
+    /// tables in .rdata reference .text$ functions this way)
+    /// resolve through this map.
+    pub comdat_winners: HashMap<(FileId, u32), SectionId>,
     pub relocs: Vec<u8>,
 
     pub timers: Timers,
@@ -131,6 +138,7 @@ impl<E: Target> Context<E> {
             pseudo_relocs: vec![],
             pseudo_reloc_list: None,
             pseudo_reloc_list_end: None,
+            comdat_winners: HashMap::new(),
             relocs: vec![],
             target: PhantomData,
         }
@@ -274,6 +282,18 @@ impl<E: Target> Context<E> {
         self.symbols.lookup(name).and_then(|id| self.symbol_addr(id))
     }
 
+    /// The kept copy of the section a local symbol references, if
+    /// that section is a discarded COMDAT copy.
+    pub fn comdat_winner(&self, file: FileId, raw: u32) -> Option<SectionId> {
+        let obj = self.files[file.index()].object()?;
+        let sym = obj.symbols.get(raw as usize)?;
+        let sec = sym.section_number();
+        if sec <= 0 {
+            return None;
+        }
+        self.comdat_winners.get(&(file, sec as u32 - 1)).copied()
+    }
+
     // Base relocation collection and CodeView segment references only
     // need the section number. Do not compute a local symbol's address.
     pub fn symbol_section(&self, file: FileId, raw: u32) -> Option<u16> {
@@ -285,7 +305,7 @@ impl<E: Target> Context<E> {
         match obj.local_origin(file, raw) {
             Origin::Section(sec, _) => sec.output_section(&self.files),
             Origin::Absolute(_) => Some(0),
-            _ => None,
+            _ => self.comdat_winner(file, raw).and_then(|sec| sec.output_section(&self.files)),
         }
     }
 
@@ -299,7 +319,10 @@ impl<E: Target> Context<E> {
         match obj.local_origin(file, raw) {
             Origin::Section(sec, offset) => sec.addr(&self.files).map(|a| a.plus(offset)),
             Origin::Absolute(value) => Some(Address::absolute(value)),
-            _ => None,
+            _ => self.comdat_winner(file, raw).and_then(|sec| {
+                let sym = obj.object()?.symbols.get(raw as usize)?;
+                sec.addr(&self.files).map(|a| a.plus(sym.value()))
+            }),
         }
     }
 }

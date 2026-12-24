@@ -116,6 +116,10 @@ fn scan_relocations<E: Target>(
             && let Origin::Section(s, _) = file.local_origin(id.file, raw)
         {
             mark(s);
+        } else if ctx.args.gc
+            && let Some(s) = ctx.comdat_winner(id.file, raw)
+        {
+            mark(s);
         }
     }
     Ok(())
