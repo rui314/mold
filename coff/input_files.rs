@@ -410,13 +410,14 @@ impl InputFile {
         };
 
         // One imported symbol: __imp_<sym> in .idata$5, the name in
-        // .idata$6, and either a thunk named <sym> in .text (code) or
-        // a __nm_<sym> marker in .idata$6 (data).
+        // .idata$6, and either a thunk named <sym> in .text (code), a
+        // __nm_<sym> marker in .idata$6 (data), or nothing else (a
+        // data import referenced only through __imp_<sym>).
         let imp = defs.iter().find(|(name, _, _)| name.starts_with(b"__imp_"));
         if let Some(imp) = imp
             && let Some(symbol) = imp.0.strip_prefix(b"__imp_").filter(|s| !s.is_empty())
             && in_section(imp, b".idata$5")
-            && defs.len() == 2
+            && defs.len() <= 2
         {
             let (_, data6) = section(b".idata$6")?;
             let hint = u16::from_le_bytes(data6.get(..2)?.try_into().ok()?);
@@ -435,11 +436,13 @@ impl InputFile {
             {
                 let code = if defs.iter().any(|d| d.0 == symbol && in_section(d, b".text")) {
                     true
-                } else if defs.iter().any(|d| {
-                    (d.0 == leak_bytes([b"__nm_".as_slice(), symbol].concat())
-                        || d.0 == leak_bytes([b"__nm_".as_slice(), named].concat()))
-                        && in_section(d, b".idata$6")
-                }) {
+                } else if defs.len() == 1
+                    || defs.iter().any(|d| {
+                        (d.0 == leak_bytes([b"__nm_".as_slice(), symbol].concat())
+                            || d.0 == leak_bytes([b"__nm_".as_slice(), named].concat()))
+                            && in_section(d, b".idata$6")
+                    })
+                {
                     false
                 } else {
                     return None;
