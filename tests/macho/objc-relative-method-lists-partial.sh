@@ -20,8 +20,8 @@ int main() { return 0; }
 EOF
 $CC -S -fno-objc-arc -mmacosx-version-min=14.0 -o $t/a.s $t/a.m
 # Point the second method's name one byte into its string.
-sed -E 's/(\.quad[[:space:]]+[lL]_OBJC_METH_VAR_NAME_\.1)$/\1+1/' $t/a.s > $t/b.s
-[ "$(grep -c 'METH_VAR_NAME_\.1+1$' $t/b.s)" = 1 ]
+sed -E 's/(\.quad[[:space:]]+[lL]_OBJC_METH_VAR_NAME_\.[0-9]+)$/\1+1/' $t/a.s > $t/b.s
+[ "$(grep -c 'METH_VAR_NAME_\.[0-9]*+1$' $t/b.s)" = 1 ]
 $CC -c -o $t/b.o $t/b.s
 $CC --ld-path=$mold -o $t/exe $t/b.o -framework Foundation -mmacosx-version-min=14.0
 $RUN $t/exe

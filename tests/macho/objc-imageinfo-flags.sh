@@ -46,7 +46,13 @@ if [ -n "$simcc" ]; then
 @end
 int main(void) { return 0; }
 EOF
-  flags_are $t/sim.o 00000060
+  # arm64e also sets the signed class_ro_t bit.
+  if [ "$ARCH" = arm64e ]; then
+    input=00000070 output=00000050
+  else
+    input=00000060 output=00000040
+  fi
+  flags_are $t/sim.o $input
   $simcc --ld-path=$mold -o $t/sim $t/sim.o -framework Foundation
-  flags_are $t/sim 00000040
+  flags_are $t/sim $output
 fi

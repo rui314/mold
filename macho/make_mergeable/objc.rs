@@ -153,7 +153,7 @@ impl<E: Target> Builder<'_, E> {
             for field in &blob.fields {
                 match field {
                     DataField::Bytes(b) => off += b.len() as u32,
-                    DataField::Ptr(r) => {
+                    DataField::Ptr(r, _) => {
                         if let Some((to, addend)) = target(self, *r) {
                             fixups.push(OutFixup::new(off, to, fk::PTR64, addend));
                         }

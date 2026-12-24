@@ -33,7 +33,7 @@ use crate::arch::Target;
 use crate::chunks::{ChunkHeader, OutputSegment, output_section, rebase_info};
 use crate::cmdline::Treatment;
 use crate::context::Context;
-use crate::input_files::{FileId, data_blob_binds, data_blob_pointers};
+use crate::input_files::{FileId, data_blob_fields};
 use crate::macho::*;
 use crate::symbol::{NONE, Symbol, SymbolId};
 
@@ -559,11 +559,16 @@ fn collect_fixups<E: Target>(ctx: &Context<E>) -> (Vec<Fixup>, Vec<(u32, u64)>) 
         let slot = ctx.objc_stubs.selref_addr(ctx, i);
         fixups.push(Fixup::rebase(slot));
     }
-    for (addr, _) in data_blob_pointers(ctx) {
-        fixups.push(Fixup::rebase(addr));
-    }
-    for (addr, id) in data_blob_binds(ctx) {
-        fixups.push(Fixup::bind(addr, id, 0));
+    for (addr, r, auth) in data_blob_fields(ctx) {
+        let mut f = if let Some(id) = r.import(ctx) {
+            Fixup::bind(addr, id, 0)
+        } else if r.addr(ctx) != 0 {
+            Fixup::rebase(addr)
+        } else {
+            continue;
+        };
+        f.auth = auth;
+        fixups.push(f);
     }
     // The pointers of an image nothing slides keep their addresses:
     // its chains hold only binds.

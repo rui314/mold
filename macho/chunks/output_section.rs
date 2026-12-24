@@ -22,7 +22,7 @@ use crate::chunks::split_info::{Entry, Places, push};
 use crate::chunks::symtab::{NamedEntry, local_msym};
 use crate::chunks::{ChunkHeader, ChunkId, OutputSectionId};
 use crate::context::Context;
-use crate::input_files::{DataField, data_blob_pointers, is_listed_out};
+use crate::input_files::{DataField, data_blob_fields, is_listed_out};
 use crate::input_sections::{InputSection, InputSectionId, InputSections, Reloc};
 use crate::macho::DYLD_CACHE_ADJ_V2_POINTER_64;
 use crate::symbol_moves::MoveOption;
@@ -225,7 +225,7 @@ fn write_data_blobs<E: Target>(ctx: &Context<E>, id: OutputSectionId, buf: &mut 
                     buf[at..at + bytes.len()].copy_from_slice(bytes);
                     at += bytes.len();
                 }
-                DataField::Ptr(r) => {
+                DataField::Ptr(r, _) => {
                     // dyld fills in a pointer to an import.
                     let addr = if r.import(ctx).is_some() { 0 } else { r.addr(ctx) };
                     buf[at..at + 8].copy_from_slice(&addr.to_le_bytes());
@@ -273,8 +273,10 @@ pub fn rebase_locations<E: Target>(ctx: &Context<E>, locs: &mut Vec<u64>) {
     }
 
     // Pointer fields of the synthesized Objective-C records.
-    for (addr, _) in data_blob_pointers(ctx) {
-        locs.push(addr);
+    for (addr, r, _) in data_blob_fields(ctx) {
+        if r.import(ctx).is_none() && r.addr(ctx) != 0 {
+            locs.push(addr);
+        }
     }
 }
 
@@ -298,7 +300,7 @@ pub(crate) fn split_info_entries<E: Target>(p: &Places<'_, E>, out: &mut Vec<Ent
         for field in &blob.fields {
             match field {
                 DataField::Bytes(bytes) => at += bytes.len() as u64,
-                DataField::Ptr(r) => {
+                DataField::Ptr(r, _) => {
                     push(out, (n, at), DYLD_CACHE_ADJ_V2_POINTER_64, p.objc_ref(*r));
                     at += 8;
                 }

@@ -7,22 +7,20 @@ source "$(dirname "$0")"/common.inc
 # wherever they are: the runtime finds them by name, and their
 # no-dead-strip, literal-pointer or coalesced bits direct the linker
 # alone. (ld-prime keeps those bits for the sections in __DATA.)
-cat <<EOF | $CC -o $t/a.o -c -xassembler -
-.section __DATA_CONST,__objc_classlist,regular,no_dead_strip
-.p2align 3
-.quad _x
+# Give the runtime valid class and selector pointers. A placeholder
+# in the class list would fail pointer authentication on arm64e.
+cat <<'EOF' | $CC -o $t/a.o -c -xassembler -
 .section __FOO,__objc_nlclslist,regular,no_dead_strip
 .p2align 3
-.quad _x
+.quad _OBJC_CLASS_$_C
 .section __DATA_CONST,__objc_selrefs,regular,no_dead_strip
 .p2align 3
-.quad _x
-.data
-.globl _x
-_x: .quad 0
+.quad Lsel
+.section __TEXT,__objc_methname,cstring_literals
+Lsel: .asciz "f"
 EOF
 
-cat <<EOF | $CC -o $t/b.o -c -xobjective-c -
+cat <<EOF | $CC -S -o $t/b.s -xobjective-c -
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 @protocol P
@@ -43,7 +41,10 @@ flags() {
     $1 == "segname" && n == s && $2 == g { f = 1 } f && $1 == "flags" { print $2; f = 0 }'
 }
 
-$CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o -framework Foundation
+$CC -c -o $t/b.o $t/b.s
+sed 's/__DATA,__objc_classlist/__DATA_CONST,__objc_classlist/' $t/b.s |
+  $CC -c -o $t/c.o -xassembler -
+$CC --ld-path=$mold -o $t/exe $t/a.o $t/c.o -framework Foundation
 $RUN $t/exe | grep -q '^3 P$'
 [ "$(flags $t/exe __DATA_CONST __objc_classlist)" = 0x00000000 ]
 [ "$(flags $t/exe __FOO __objc_nlclslist)" = 0x00000000 ]

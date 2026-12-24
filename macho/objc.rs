@@ -177,26 +177,28 @@ fn objc_pointer_reloc<E: Target>(ctx: &Context<E>, isec: u32, off: u64) -> Optio
     }
     let rels = sec.rels(&ctx.objs[sec.file as usize]);
     let start = rels.partition_point(|r| (r.offset as u64) < off);
-    let k = rels[start..]
-        .iter()
-        .take_while(|r| r.offset as u64 == off)
-        .position(|r| r.size == 8 && !r.is_pcrel() && !r.is_subtracted())?;
+    let k = rels[start..].iter().take_while(|r| r.offset as u64 == off).position(E::is_absrel)?;
     Some((sec.file as usize, sec.rel_offset as usize + start + k))
 }
 
 /// The pointer stored at `off` in a subsection: the target of the
 /// 8-byte relocation there, if any.
 fn objc_pointer_at<E: Target>(ctx: &Context<E>, isec: u32, off: u64) -> Option<ObjcRef> {
+    objc_pointer_field(ctx, isec, off).map(|(r, _)| r)
+}
+
+/// The reference and its signing information, for a field copied to a
+/// new record when merging categories.
+fn objc_pointer_field<E: Target>(ctx: &Context<E>, isec: u32, off: u64) -> Option<(ObjcRef, u32)> {
     let (obj, k) = objc_pointer_reloc(ctx, isec, off)?;
-    let rel = &ctx.objs[obj].relocs[k];
-    if rel.ty != E::RELOC_UNSIGNED {
-        return None;
-    }
-    let addend = rel.addend(&ctx.objs[obj]);
-    Some(match rel.target() {
-        RelocTarget::Sym(idx) => ObjcRef::Sym(ctx.objs[obj].symbols[idx as usize], addend),
+    let file = &ctx.objs[obj];
+    let rel = &file.relocs[k];
+    let addend = rel.addend(file);
+    let r = match rel.target() {
+        RelocTarget::Sym(idx) => ObjcRef::Sym(file.symbols[idx as usize], addend),
         RelocTarget::Section(t) => ObjcRef::Isec(t, addend as u64),
-    })
+    };
+    Some((r, rel.auth::<E>(&ctx.isecs[isec as usize])))
 }
 
 /// A reference's location as (live subsection, offset), for data
@@ -1078,7 +1080,7 @@ pub fn merge_objc_categories<E: Target>(ctx: &mut Context<E>) {
             ctx,
             b"__objc_nlclslist",
             S_ATTR_NO_DEAD_STRIP,
-            vec![DataField::Ptr(ObjcRef::Isec(cls.0, cls.1))],
+            vec![DataField::Ptr(ObjcRef::Isec(cls.0, cls.1), 0)],
             None,
         );
     }
@@ -1495,8 +1497,15 @@ impl MergedListWriter {
             DataField::Bytes(24u32.to_le_bytes().to_vec()),
             DataField::Bytes((methods.len() as u32).to_le_bytes().to_vec()),
         ];
+        // A classic list stores an IMP signed with the IA key and the
+        // address of its slot. Relative entries have no such pointer.
+        let auth = if E::ARM64E { ARM64E_AUTH_FUNCTION } else { 0 };
         for m in &methods {
-            fields.extend([DataField::Ptr(m.name), DataField::Ptr(m.types), DataField::Ptr(m.imp)]);
+            fields.extend([
+                DataField::Ptr(m.name, 0),
+                DataField::Ptr(m.types, 0),
+                DataField::Ptr(m.imp, auth),
+            ]);
         }
         // ld-prime writes a merged absolute list into __objc_data (the
         // protocol and property lists stay in __objc_const).
@@ -1507,7 +1516,7 @@ impl MergedListWriter {
 /// Writes a protocol list, as read_protocol_list reads it.
 fn add_protocol_list<E: Target>(ctx: &mut Context<E>, protocols: &[ObjcRef]) -> u32 {
     let mut fields = vec![DataField::Bytes((protocols.len() as u64).to_le_bytes().to_vec())];
-    fields.extend(protocols.iter().map(|&r| DataField::Ptr(r)));
+    fields.extend(protocols.iter().map(|&r| DataField::Ptr(r, 0)));
     add_data_blob(ctx, b"__objc_const", 0, fields, None)
 }
 
@@ -1518,7 +1527,7 @@ fn add_property_list<E: Target>(ctx: &mut Context<E>, props: &[(ObjcRef, ObjcRef
         DataField::Bytes((props.len() as u32).to_le_bytes().to_vec()),
     ];
     for &(name, attrs) in props {
-        fields.extend([DataField::Ptr(name), DataField::Ptr(attrs)]);
+        fields.extend([DataField::Ptr(name, 0), DataField::Ptr(attrs, 0)]);
     }
     add_data_blob(ctx, b"__objc_const", 0, fields, None)
 }
@@ -1593,8 +1602,15 @@ fn rewrite_ro<E: Target>(
             64 => props,
             _ => None,
         };
-        let r = merged.or_else(|| objc_pointer_at(ctx, ro.0, ro.1 + field));
-        fields.push(DataField::Ptr(r.unwrap_or(ObjcRef::Null)));
+        // class_ro_t::baseMethods is signed even when only a category
+        // supplies methods and there was no pointer in the old record.
+        let (r, auth) = if let Some(r) = merged {
+            let auth = if field == 32 { method_list_auth::<E>() } else { 0 };
+            (r, auth)
+        } else {
+            objc_pointer_field(ctx, ro.0, ro.1 + field).unwrap_or((ObjcRef::Null, 0))
+        };
+        fields.push(DataField::Ptr(r, auth));
     }
 
     // The new record goes where the old one was: Swift puts a class's
@@ -1609,6 +1625,13 @@ fn rewrite_ro<E: Target>(
     // symbol names the new record too (ld64 keeps __OBJC_CLASS_RO_$_Foo).
     let replaces = (ro.1 == 0 && isec.size as u64 == len).then_some(ro.0);
     add_data_blob(ctx, sect, 0, fields, replaces)
+}
+
+/// A class or category's method list pointer uses the DA key, address
+/// diversity, and discriminator 0xc310. A merging image may supply a
+/// missing list, so its placeholder needs the same signing information.
+pub(crate) fn method_list_auth<E: Target>() -> u32 {
+    if E::ARM64E { 0x8005_c310 } else { 0 }
 }
 
 /// Points a class's data field (class_t.data, at 32) at its new ro
@@ -1646,7 +1669,7 @@ fn rebuild_category_lists<E: Target>(
         }
         let survivors: Vec<DataField> = (list.entries.iter())
             .filter(|&&(_, ci)| !merged(ci))
-            .map(|&(r, _)| DataField::Ptr(r))
+            .map(|&(r, _)| DataField::Ptr(r, 0))
             .collect();
         // The list keeps its place: ld-prime drops the merged entries
         // from it, so the categories of the objects after it still come

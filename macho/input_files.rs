@@ -556,8 +556,9 @@ pub(crate) fn add_placed_isec<E: Target>(
 pub enum DataField {
     Bytes(Vec<u8>),
     /// An 8-byte pointer, rebased at load (or null), or bound if to an
-    /// import.
-    Ptr(ObjcRef),
+    /// import. The second field holds the arm64e signing information,
+    /// or zero for a plain pointer (see Reloc::auth).
+    Ptr(ObjcRef, u32),
 }
 
 /// A synthesized data record (an Objective-C one, or the table of
@@ -577,42 +578,29 @@ impl DataBlob {
             .iter()
             .map(|f| match f {
                 DataField::Bytes(b) => b.len() as u64,
-                DataField::Ptr(_) => 8,
+                DataField::Ptr(..) => 8,
             })
             .sum()
     }
 }
 
-/// The (address, target) of every pointer field of the synthesized
-/// records (see DataBlob).
-fn data_blob_fields<E: Target>(ctx: &Context<E>) -> Vec<(u64, ObjcRef)> {
-    let mut out = Vec::new();
-    for b in &ctx.data_blobs {
+/// The address, target and signing information of every pointer field
+/// of the synthesized records (see DataBlob).
+pub fn data_blob_fields<E: Target>(ctx: &Context<E>) -> impl Iterator<Item = (u64, ObjcRef, u32)> {
+    ctx.data_blobs.iter().flat_map(move |b| {
         let mut at = ctx.isecs[b.isec as usize].addr(ctx);
-        for f in &b.fields {
-            match f {
-                DataField::Bytes(bytes) => at += bytes.len() as u64,
-                DataField::Ptr(r) => {
-                    out.push((at, *r));
-                    at += 8;
-                }
+        b.fields.iter().filter_map(move |f| match f {
+            DataField::Bytes(bytes) => {
+                at += bytes.len() as u64;
+                None
             }
-        }
-    }
-    out
-}
-
-/// The (address, target) of every non-null pointer field of the
-/// synthesized records into the image: each is a rebase.
-pub fn data_blob_pointers<E: Target>(ctx: &Context<E>) -> Vec<(u64, u64)> {
-    let fields = data_blob_fields(ctx).into_iter().filter(|(_, r)| r.import(ctx).is_none());
-    fields.map(|(at, r)| (at, r.addr(ctx))).filter(|&(_, target)| target != 0).collect()
-}
-
-/// The (address, symbol) of every pointer field of the synthesized
-/// records to an import: each is a bind.
-pub fn data_blob_binds<E: Target>(ctx: &Context<E>) -> Vec<(u64, SymbolId)> {
-    data_blob_fields(ctx).into_iter().filter_map(|(at, r)| Some((at, r.import(ctx)?))).collect()
+            DataField::Ptr(r, auth) => {
+                let addr = at;
+                at += 8;
+                Some((addr, *r, *auth))
+            }
+        })
+    })
 }
 
 /// Synthesizes a record in __DATA,`sect`, optionally replacing an

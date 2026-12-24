@@ -21,7 +21,7 @@ use mold_common::leb128::encode_uleb;
 use crate::arch::Target;
 use crate::chunks::{ChunkHeader, output_section, segment_and_offset};
 use crate::context::Context;
-use crate::input_files::data_blob_binds;
+use crate::input_files::data_blob_fields;
 use crate::macho::*;
 
 /// The bind opcode stream: every slot dyld fills with an import.
@@ -73,8 +73,10 @@ pub fn construct<E: Target>(ctx: &Context<E>) -> Vec<u8> {
             }
         }
     }
-    for (addr, id) in data_blob_binds(ctx) {
-        binds.push((addr, id, 0));
+    for (addr, r, _) in data_blob_fields(ctx) {
+        if let Some(id) = r.import(ctx) {
+            binds.push((addr, id, 0));
+        }
     }
 
     if binds.is_empty() {

@@ -270,9 +270,9 @@ fn add_table<E: Target>(ctx: &mut Context<E>, libraries: &[(Vec<u8>, Vec<ObjcRef
     let mut fields = vec![DataField::Bytes((count as u64).to_le_bytes().to_vec())];
     let mut name_off = 0;
     for (name, classes) in libraries {
-        let name_ptr = DataField::Ptr(ObjcRef::Isec(names, name_off));
+        let name_ptr = DataField::Ptr(ObjcRef::Isec(names, name_off), 0);
         for &cls in classes {
-            fields.extend([DataField::Ptr(cls), name_ptr.clone(), DataField::Bytes(vec![0; 8])]);
+            fields.extend([DataField::Ptr(cls, 0), name_ptr.clone(), DataField::Bytes(vec![0; 8])]);
         }
         name_off += name.len() as u64 + 1;
     }
