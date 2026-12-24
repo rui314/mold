@@ -7,8 +7,9 @@ on_simulator && skip
 # An executable is position independent (MH_PIE) unless -no_pie says
 # otherwise. arm64 macOS runs PIE executables only, so ld-prime ignores
 # -no_pie there with a warning, and it deprecates -no_pie from the OS
-# versions that default to chained fixups (macOS 12 on arm64, 13 on
-# x86-64). A dylib is never MH_PIE, and -no_pie on it says nothing.
+# versions that default to chained fixups (macOS 11 on arm64e, 12 on
+# arm64, 13 on x86-64). A dylib is never MH_PIE, and -no_pie on it says
+# nothing.
 echo 'int main() { return 0; }' | $CC -o $t/a.o -c -xc -
 
 flags() { otool -hv $1 | tail -1; }
@@ -20,7 +21,11 @@ flags $t/exe | grep -q ' PIE'
 
 $CC --ld-path=$mold -o $t/exe1 $t/a.o -mmacosx-version-min=$old -Wl,-no_pie 2> $t/log1
 $RUN $t/exe1
-not grep -q 'deprecated' $t/log1
+if [ $ARCH = arm64e ]; then
+  grep -q -- '-no_pie is deprecated when targeting new OS versions' $t/log1
+else
+  not grep -q 'deprecated' $t/log1
+fi
 
 $CC --ld-path=$mold -o $t/exe2 $t/a.o -mmacosx-version-min=$new -Wl,-no_pie 2> $t/log2
 $RUN $t/exe2

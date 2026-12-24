@@ -24,7 +24,12 @@ if [ $ARCH = x86_64 ]; then
   not grep -q LC_BUILD_VERSION $t/log
 else
   grep -q 'platform 1' $t/log
-  grep -q 'minos 10.9' $t/log
+  # Only the deployment target is raised for arm64e, not the SDK.
+  if [ $ARCH = arm64e ]; then
+    grep -q 'minos 11.0' $t/log
+  else
+    grep -q 'minos 10.9' $t/log
+  fi
   grep -q 'sdk 10.9' $t/log
 fi
 

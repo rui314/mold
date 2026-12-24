@@ -26,7 +26,12 @@ segs() {
 for kind in '' -dylib -bundle; do
   for version in 10.14.6 10.15.4 10.15.7; do
     segs $version 15.0 $kind > $t/segs1
-    not grep -q __DATA_CONST $t/segs1
+    if [ $ARCH = arm64e ]; then
+      # The deployment target is raised to macOS 11.
+      grep -q __DATA_CONST $t/segs1
+    else
+      not grep -q __DATA_CONST $t/segs1
+    fi
   done
   for version in 10.15 10.15.3 10.16 13.0; do
     segs $version 15.0 $kind > $t/segs2

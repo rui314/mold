@@ -62,13 +62,17 @@ if [ $ARCH = x86_64 ]; then
   [ "$(hash_types $t/exe5)" = "$sha256" ]
 fi
 
+# On arm64e the minimum OS is raised to one that checks SHA-256,
+# even for a deployment target that would otherwise require SHA-1.
+old_hashes=$sha1
+[ $ARCH = arm64e ] && old_hashes=$sha256
 sdk=$(xcrun --show-sdk-path)
 echo 'int main() { return 0; }' | $CC -o $t/d.o -c -xc -
 for v in 10.11 10.12; do
   $mold -arch $ARCH -syslibroot $sdk -platform_version macos $v 27.0 $t/d.o -lSystem \
     -o $t/exe-$v -adhoc_codesign 2> /dev/null
 done
-[ "$(hash_types $t/exe-10.11)" = "$sha1" ]
+[ "$(hash_types $t/exe-10.11)" = "$old_hashes" ]
 [ "$(hash_types $t/exe-10.12)" = "$sha256" ]
 
 # (10.11.4 already checks SHA-256 hashes.)
@@ -76,7 +80,7 @@ for v in 10.11.3 10.11.4; do
   $mold -arch $ARCH -syslibroot $sdk -platform_version macos $v 27.0 $t/d.o -lSystem \
     -o $t/exe-$v -adhoc_codesign 2> /dev/null
 done
-[ "$(hash_types $t/exe-10.11.3)" = "$sha1" ]
+[ "$(hash_types $t/exe-10.11.3)" = "$old_hashes" ]
 [ "$(hash_types $t/exe-10.11.4)" = "$sha256" ]
 
 # iOS and tvOS devices check SHA-256 hashes from 11 on. A simulator's
@@ -96,7 +100,7 @@ for p in ios:iphoneos:10.3:11.0 tvos:appletvos:10.2:11.0 ios-simulator:iphonesim
       -o $t/$name-$v -adhoc_codesign -no_encryption 2> /dev/null
   done
   if [ $name = ios ] || [ $name = tvos ]; then
-    [ "$(hash_types $t/$name-$old)" = "$sha1" ]
+    [ "$(hash_types $t/$name-$old)" = "$old_hashes" ]
   else
     [ "$(hash_types $t/$name-$old)" = "$sha256" ]
   fi

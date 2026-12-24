@@ -18,7 +18,7 @@ current-version: 0
 compatibility-version: 0
 exports:
   - targets:         [ x86_64-macos, arm64-macos ]
-    symbols:         [ '$ld$previous$/bar$$1$10.0$15.0$$', _foo ]
+    symbols:         [ '$ld$previous$/bar$$1$12.0$15.0$$', _foo ]
 ...
 EOF
 

@@ -47,19 +47,33 @@ for name in $plats; do
   link 11.4 exe1
   link 12.0 exe2
   $mold -arch $ARCH -platform_version $name 11.4 27.0 -r $d/a.o -o $d/r.o 2> /dev/null
-  if [ -n "$legacy" ]; then
-    [ "$(cmd $d/exe1)" = "cmd $legacy version 11.4 sdk 27.0 " ]
-    [ "$(cmd $d/r.o)" = "cmd $legacy version 11.4 sdk 27.0 " ]
+  old='cmd LC_BUILD_VERSION minos 11.4 sdk 27.0 '
+  [ -n "$legacy" ] && old="cmd $legacy version 11.4 sdk 27.0 "
+  [ "$(cmd $d/r.o)" = "$old" ]
+
+  # Only the final arm64e image needs an OS that supports chained fixups.
+  case $ARCH-$name in
+  arm64e-ios) min=13.4 ;;
+  arm64e-tvos) min=14.0 ;;
+  arm64e-ios-simulator|arm64e-tvos-simulator) min=15.0 ;;
+  *) min= ;;
+  esac
+  if [ -n "$min" ]; then
+    [ "$(cmd $d/exe1)" = "cmd LC_BUILD_VERSION minos $min sdk 27.0 " ]
+    [ "$(cmd $d/exe2)" = "cmd LC_BUILD_VERSION minos $min sdk 27.0 " ]
   else
-    [ "$(cmd $d/exe1)" = 'cmd LC_BUILD_VERSION minos 11.4 sdk 27.0 ' ]
-    [ "$(cmd $d/r.o)" = 'cmd LC_BUILD_VERSION minos 11.4 sdk 27.0 ' ]
+    [ "$(cmd $d/exe1)" = "$old" ]
+    [ "$(cmd $d/exe2)" = 'cmd LC_BUILD_VERSION minos 12.0 sdk 27.0 ' ]
   fi
-  [ "$(cmd $d/exe2)" = 'cmd LC_BUILD_VERSION minos 12.0 sdk 27.0 ' ]
 done
 
 # Unlike macOS's, tvOS's version 0.0 has one too.
 if is_arm64 && sdk=$(xcrun --sdk appletvos --show-sdk-path 2> /dev/null); then
   $mold -arch $ARCH -platform_version tvos 0.0 27.0 -syslibroot $sdk -lSystem \
     $t/tvos/a.o -o $t/exe3 2> /dev/null
-  [ "$(cmd $t/exe3)" = 'cmd LC_VERSION_MIN_TVOS version 0.0 sdk 27.0 ' ]
+  if [ $ARCH = arm64e ]; then
+    [ "$(cmd $t/exe3)" = 'cmd LC_BUILD_VERSION minos 14.0 sdk 27.0 ' ]
+  else
+    [ "$(cmd $t/exe3)" = 'cmd LC_VERSION_MIN_TVOS version 0.0 sdk 27.0 ' ]
+  fi
 fi
