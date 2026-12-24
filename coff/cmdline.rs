@@ -1256,14 +1256,14 @@ fn expand_pdb_path(mut value: &str, pdb: &Path, output: &Path) -> String {
         out.push_str(left);
         if name.eq_ignore_ascii_case("_PDB") {
             out.push_str(basename);
+            value = rest;
         } else if name.eq_ignore_ascii_case("_EXT") {
             out.push_str(&ext);
+            value = rest;
         } else {
             out.push('%');
-            out.push_str(name);
-            out.push('%');
+            value = tail;
         }
-        value = rest;
     }
     out.push_str(value);
     out
@@ -1343,6 +1343,20 @@ mod tests {
         assert_eq!(a.pdb.as_deref(), Some(Path::new(r"C:\Temp Dir\mold.pdb")));
         assert_eq!(a.pdb_alt_path.as_deref(), Some("mold.pdb"));
         assert_eq!(a.natvis, [Path::new("libcore.natvis")]);
+    }
+
+    #[test]
+    fn pdb_alt_path_expansion() {
+        let pdb = Path::new(r"C:\out\app.pdb");
+        let output = Path::new(r"C:\out\app.exe");
+        for (input, expected) in [
+            (r"100%\%_PDB%", r"100%\app.pdb"),
+            ("%%_PDB%", "%app.pdb"),
+            (r"%UNKNOWN%\%_PDB%.%_ext%", r"%UNKNOWN%\app.pdb.exe"),
+            ("%UNKNOWN%", "%UNKNOWN%"),
+        ] {
+            assert_eq!(expand_pdb_path(input, pdb, output), expected, "{input}");
+        }
     }
 
     #[test]
