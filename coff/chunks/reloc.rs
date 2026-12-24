@@ -43,6 +43,28 @@ pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                             v.push((rva + off, IMAGE_REL_BASED_DIR64));
                         }
                     }
+                    Piece::Synthetic(ChunkId::CtorList) => {
+                        // The ctor/dtor list copies whole input
+                        // sections into the chunk; their absolute
+                        // relocations still need base entries.
+                        let mut off = rva + 8;
+                        for sections in [&ctx.ctor_sections, &ctx.dtor_sections] {
+                            for &id in sections {
+                                let file = &ctx.files[id.file.index()];
+                                for r in ctx.section(id).relocs(file) {
+                                    if let Some(ty) = E::base_reloc(r.ty.get())
+                                        && let Some(section) =
+                                            ctx.symbol_section(id.file, r.symbol.get())
+                                        && section != 0
+                                    {
+                                        v.push((add(off, r.offset.get()), ty));
+                                    }
+                                }
+                                off += ctx.section(id).size;
+                            }
+                            off += 16;
+                        }
+                    }
                     _ => (),
                 }
                 v
