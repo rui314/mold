@@ -12,9 +12,16 @@ jobs:
       # Incremental artifacts and mold's own debug info are unused in CI.
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: 0
+      # Dogfood the latest release of mold. Unlike RUSTFLAGS, this variable
+      # doesn't override the flags in .cargo/config.toml.
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Clink-arg=-fuse-ld=mold
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
+    # Some tests need GNU ld, so keep it as the default linker.
+    - uses: rui314/setup-mold@staging
+      with:
+        make-default: false
     - name: install test dependencies
       run: |
         sudo ./install-test-deps.sh
@@ -49,8 +56,10 @@ jobs:
       cancel-in-progress: true
     env:
       CARGO_TERM_COLOR: always
+      CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: -Clink-arg=-fuse-ld=mold
     steps:
     - uses: actions/checkout@v7
+    - uses: rui314/setup-mold@staging
     - name: Install Rosetta 2
       run: |
         if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
@@ -75,9 +84,12 @@ jobs:
   test-coff:
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: mold-link.exe
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
+    - uses: rui314/setup-mold@staging
     - run: cargo test --locked --lib
     - name: test COFF with MSVC
       run: |
