@@ -48,6 +48,10 @@ import library. Use `--exclude-symbols`, `--exclude-libs` or
 MinGW links preserve DWARF information from objects compiled with `-g`
 unless you pass `-s` or `-Wl,-S`.
 
+For GCC LTO, use `-flto` both when compiling and when linking.
+GCC supplies the linker plugin. Use `gcc-ar` to create archives
+containing LTO objects. General GNU linker scripts are unsupported.
+
 To run the MinGW tests, install `mingw-w64-ucrt-x86_64-gcc` in MSYS2.
 In Developer PowerShell, keep the MSVC tools ahead of MSYS2's
 `link.exe` on the search path.

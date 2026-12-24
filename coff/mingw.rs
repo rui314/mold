@@ -37,6 +37,8 @@ Input and output
   --push-state                   Save the current input file options
   --pop-state                    Restore the saved input file options
   --[no-]gc-sections             Discard unreferenced COMDAT sections
+  -plugin FILE                   Use the GCC linker plugin for LTO
+  -plugin-opt ARG                Pass ARG to the linker plugin
   -Map FILE                      Write a link map
 
 DLLs and symbols
@@ -215,9 +217,10 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             "--verbose" | "-t" | "--trace" => args.verbose = true,
             // ARM interworking has no effect on x86-64.
             "--support-old-code" => (),
-            // GCC supplies plugin arguments even for ordinary COFF
-            // objects. The driver also supplies complete -L paths.
-            "-plugin" | "--plugin" | "-plugin-opt" | "--plugin-opt" | "--sysroot" => {
+            "-plugin" | "--plugin" => args.plugin = take()?.into(),
+            "-plugin-opt" | "--plugin-opt" => args.plugin_opt.push(take()?.as_bytes().to_vec()),
+            // The driver supplies complete -L paths.
+            "--sysroot" => {
                 take()?;
             }
             // PE import libraries have no undefined references to check,
@@ -473,7 +476,7 @@ pub fn prepare_exports<E: Target>(ctx: &mut Context<E>) {
 // Export definitions from selected archive members as well as regular
 // objects. Omit the startup files and runtime libraries added by GCC.
 fn exclude_file(input: &Input, libs: &[String]) -> bool {
-    let path = input.archive.unwrap_or(input.name);
+    let path = input.archive.unwrap_or(input).name;
     let base = path.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap();
     if input.archive.is_some()
         && libs
@@ -520,6 +523,10 @@ pub fn prepare_lto_exports(
             continue;
         }
         let excluded = exclude_file(&file.input, &args.exclude_libs);
+        // GCC already keeps potential exports via its plugin resolutions.
+        if !excluded && file.is_gcc_lto() {
+            continue;
+        }
         for (id, _) in file.global_symbols() {
             let sym = &mut symbols[id];
             if sym.owner().is_none_or(|def| def.file.index() != i) {

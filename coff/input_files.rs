@@ -10,7 +10,8 @@ use mold_common::archive_file;
 use mold_common::bytes::{display, os_str, split_once};
 use mold_common::fatal;
 use mold_common::mapped_file::read_contents;
-use mold_common::mem::leak_bytes;
+use mold_common::mem::{leak, leak_bytes};
+use mold_common::plugin;
 use mold_common::symbol_map::Bins;
 use rayon::prelude::*;
 
@@ -19,7 +20,7 @@ use crate::cmdline::Args;
 use crate::coff::*;
 use crate::input_sections::{InputSection, SectionMap};
 use crate::symbol::{Definition, Global, Kind, NamedSymbol, SymbolId};
-use crate::{llvm_lto, repro};
+use crate::{gcc_lto, llvm_lto, repro};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct FileId(pub u32);
@@ -52,7 +53,7 @@ pub fn par_objects_mut<'a, T: Send>(
 #[derive(Clone, Copy)]
 pub struct Input {
     pub name: &'static [u8],
-    pub archive: Option<&'static [u8]>,
+    pub archive: Option<&'static Input>,
     pub data: &'static [u8],
 }
 
@@ -81,14 +82,18 @@ impl Input {
         Path::new(os_str(self.name))
     }
 
+    pub fn archive_name(&self) -> Option<&'static [u8]> {
+        self.archive.map(|a| a.name)
+    }
+
     /// The header of a thin archive member has the file name but not
     /// the contents. Open it in the worker that will parse the object.
     pub fn members(self) -> impl IndexedParallelIterator<Item = Self> {
         let thin = self.data.starts_with(b"!<thin>\n");
         let path = self.path();
         let members: Vec<_> = archive_file::members(path, self.data).collect();
+        let archive = Some(leak(self));
         members.into_par_iter().map(move |m| {
-            let archive = Some(self.name);
             if thin {
                 let path = if repro::replaying() {
                     let name = crate::cmdline::host_path(m.name);
@@ -111,7 +116,7 @@ impl Input {
 impl fmt::Display for Input {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(archive) = self.archive {
-            write!(f, "{}({})", display(archive), display(self.name))
+            write!(f, "{archive}({})", display(self.name))
         } else {
             write!(f, "{}", display(self.name))
         }
@@ -120,10 +125,11 @@ impl fmt::Display for Input {
 
 #[derive(Clone, Copy)]
 pub enum FileKind {
-    Object(CoffObject<'static>),
+    Object { obj: CoffObject<'static>, has_gcc_ir: bool },
     Import(ImportObject<'static>),
     ImportTable(u16, ImportTableSymbol),
     Bitcode(&'static [u8]),
+    GccLto(u16, &'static plugin::Input),
     Resource,
     ResourceObject(CoffObject<'static>),
 }
@@ -158,12 +164,16 @@ pub struct InputFile {
 impl InputFile {
     #[cfg(test)]
     pub fn parse<E: Target>(input: Input, whole: bool) -> Result<Self, String> {
-        let mut file = Self::parse_headers(input, whole)?.expect("expected an object file");
+        let mut file = Self::parse_headers(input, whole, false)?.expect("expected an object file");
         file.register_global_symbols::<E>(FileId(0), &mut Bins::new())?;
         Ok(file)
     }
 
-    pub fn parse_headers(input: Input, whole_archive: bool) -> Result<Option<Self>, String> {
+    pub fn parse_headers(
+        input: Input,
+        whole_archive: bool,
+        has_gcc_plugin: bool,
+    ) -> Result<Option<Self>, String> {
         let mut directives: &[u8] = &[];
         let kind = match get_file_type(input.data) {
             FileType::Object => {
@@ -179,12 +189,18 @@ impl InputFile {
                     obj.symbols.check_aux_records()?;
                     FileKind::ResourceObject(obj)
                 } else {
+                    // Look for GCC IR in parallel here. The .gnu.lto_ prefix
+                    // alone is too long to fit in the section header.
+                    let mut has_gcc_ir = false;
                     for hdr in obj.sections {
                         if &hdr.name == b".drectve" {
                             directives = obj.section_data(hdr)?;
+                        } else if has_gcc_plugin && !has_gcc_ir && hdr.name[0] == b'/' {
+                            has_gcc_ir =
+                                obj.section_name(hdr).is_ok_and(|s| s.starts_with(b".gnu.lto_"));
                         }
                     }
-                    FileKind::Object(obj)
+                    FileKind::Object { obj, has_gcc_ir }
                 }
             }
             FileType::Import => FileKind::Import(ImportObject::parse(input.data)?),
@@ -222,7 +238,7 @@ impl InputFile {
     ) -> Result<Vec<Definition>, String> {
         let mut names = Vec::new();
         match self.kind {
-            FileKind::Object(obj) => {
+            FileKind::Object { obj, .. } => {
                 // An import library contains ordinary COFF objects as well
                 // as short imports. Identify them before registering any
                 // names, since only the descriptor's definition survives.
@@ -251,6 +267,7 @@ impl InputFile {
                 self.directives = module.directives;
                 names = module.symbols;
             }
+            FileKind::GccLto(_, input) => names = gcc_lto::symbols(input)?,
             FileKind::Resource | FileKind::ResourceObject(_) => (),
             FileKind::ImportTable(..) => unreachable!(),
         }
@@ -299,8 +316,13 @@ impl InputFile {
         self.globals.iter().map(|g| (self.symbols[g.raw as usize], g.kind))
     }
 
+    pub fn is_gcc_lto(&self) -> bool {
+        matches!(self.kind, FileKind::GccLto(..))
+    }
+
     pub fn is_lto_input(&self) -> bool {
-        matches!(self.kind, FileKind::Bitcode(_))
+        // Only LLVM bitcode can be recompiled for late references.
+        matches!(self.kind, FileKind::Bitcode(_)) || !self.replaced && self.is_gcc_lto()
     }
 
     pub fn is_import_member(&self) -> bool {
@@ -338,9 +360,9 @@ impl InputFile {
 
     fn machine(&self) -> u16 {
         match self.kind {
-            FileKind::Object(obj) | FileKind::ResourceObject(obj) => obj.machine,
+            FileKind::Object { obj, .. } | FileKind::ResourceObject(obj) => obj.machine,
             FileKind::Import(imp) => imp.machine,
-            FileKind::ImportTable(machine, _) => machine,
+            FileKind::ImportTable(machine, _) | FileKind::GccLto(machine, _) => machine,
             FileKind::Resource | FileKind::Bitcode(_) => IMAGE_FILE_MACHINE_UNKNOWN,
         }
     }
@@ -388,7 +410,10 @@ impl InputFile {
                     IMAGE_SYM_UNDEFINED if sym.value() == 0 => Kind::Undefined,
                     IMAGE_SYM_UNDEFINED => {
                         if sym.name()? == b"__gnu_lto_slim" {
-                            return Err("GCC LTO object is not supported".into());
+                            return Err(
+                                "GCC LTO object requires a linker plugin. Link with gcc -flto"
+                                    .into(),
+                            );
                         }
                         self.num_common_symbols += 1;
                         Kind::Common(sym.value())
@@ -418,7 +443,7 @@ impl InputFile {
     }
 
     pub fn object(&self) -> Option<CoffObject<'static>> {
-        if let FileKind::Object(obj) = self.kind { Some(obj) } else { None }
+        if let FileKind::Object { obj, .. } = self.kind { Some(obj) } else { None }
     }
 
     pub fn is_delayed(&self, args: &Args) -> bool {

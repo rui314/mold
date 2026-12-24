@@ -1,8 +1,8 @@
 //! Link-time optimization for COFF.
 //!
-//! Bitcode files participate in archive extraction and symbol
+//! GCC and LLVM inputs participate in archive extraction and symbol
 //! resolution like ordinary objects. Once we know which inputs are live,
-//! we tell LLVM which symbols must remain visible. We then
+//! we tell each compiler which symbols must remain visible. We then
 //! resolve symbols again with the generated COFF objects in place of the IR.
 
 use std::ops::Range;
@@ -17,7 +17,7 @@ use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
 use crate::input_files::Input;
 use crate::symbol::{Kind, Origin, SymbolId};
-use crate::{llvm_lto, reader};
+use crate::{gcc_lto, llvm_lto, reader};
 
 /// State retained across compilations. File and symbol IDs stay valid
 /// when later rounds add more archives or replace the generated objects.
@@ -114,7 +114,12 @@ impl Lto {
                     // Let GC diagnose a cycle if a live relocation reaches it.
                     let id = ctx.try_canonical(global)?;
                     if ir && id == global && !ctx.symbols[global].name.starts_with(b"__imp_") {
-                        return None;
+                        // Calls between GCC and LLVM modules cross the
+                        // boundary of a single LTO compilation.
+                        let owner = ctx.symbols[id].owner()?;
+                        if f.is_gcc_lto() == ctx.files[owner.file.index()].is_gcc_lto() {
+                            return None;
+                        }
                     }
                     keep(id, generated)
                 })
@@ -160,6 +165,14 @@ impl Lto {
         }
 
         let _t = ctx.timer("lto");
+        // If a link uses both compilers, resolve LLVM bitcode against
+        // GCC's output in the next round.
+        if inputs.iter().any(|f| f.is_gcc_lto()) {
+            let objs = gcc_lto::compile(ctx);
+            read_outputs(ctx, objs.into_par_iter());
+            return true;
+        }
+
         let objs = llvm_lto::compile(&inputs, &self.preserve, &ctx.args, &ctx.symbols)
             .unwrap_or_else(|e| fatal!("{e}"));
 

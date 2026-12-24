@@ -78,7 +78,7 @@ impl Kind {
     }
 }
 
-/// Imports and LLVM bitcode supply a dense list of names and bindings.
+/// Imports and LTO objects supply a dense list of names and bindings.
 pub struct NamedSymbol {
     pub name: &'static [u8],
     pub kind: Kind,

@@ -143,6 +143,8 @@ pub struct Args {
     pub exclude_symbols: Vec<String>,
     pub exclude_libs: Vec<String>,
     pub version_scripts: Vec<PathBuf>,
+    pub plugin: PathBuf,
+    pub plugin_opt: Vec<Vec<u8>>,
     pub inputs: Vec<PathBuf>,
     pub repro: Option<Vec<OsString>>,
     pub output: PathBuf,

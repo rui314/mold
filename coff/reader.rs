@@ -243,18 +243,23 @@ pub fn parse_inputs<E: Target>(
     jobs: impl ParallelIterator<Item = (Input, bool)>,
 ) {
     let first = ctx.files.len();
+    let has_gcc_plugin = !ctx.args.plugin.as_os_str().is_empty();
     // Give each file a stable slot in input order before borrowing the
     // destinations for its symbol IDs.
     ctx.files.par_extend(jobs.filter_map(|(input, whole)| {
-        InputFile::parse_headers(input, whole).unwrap_or_else(|err| fatal!("{input}: {err}"))
+        InputFile::parse_headers(input, whole, has_gcc_plugin)
+            .unwrap_or_else(|err| fatal!("{input}: {err}"))
     }));
     if first == ctx.files.len() {
         return;
     }
 
+    if has_gcc_plugin {
+        crate::gcc_lto::claim_files(&ctx.args, &mut ctx.files[first..]);
+    }
     if ctx.args.mingw {
         ctx.files[first..]
-            .par_chunk_by_mut(|a, b| a.input.archive == b.input.archive)
+            .par_chunk_by_mut(|a, b| a.input.archive_name() == b.input.archive_name())
             .filter(|files| files[0].input.archive.is_some())
             .for_each(crate::mingw::read_imports);
     }
@@ -349,7 +354,10 @@ mod tests {
         ctx.args.directives.excluded_libs.push(b.join(name).to_string_lossy().into_owned());
         assert!(reader.read_defaults(&mut ctx));
         assert_eq!(ctx.files.len(), 2);
-        assert_eq!(ctx.files[1].input.archive, Some(a.join(name).as_os_str().as_encoded_bytes()));
+        assert_eq!(
+            ctx.files[1].input.archive_name(),
+            Some(a.join(name).as_os_str().as_encoded_bytes())
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -378,10 +386,10 @@ mod tests {
         assert!(InputFile::parse::<X86_64>(member.input, true).is_err());
 
         let note = Input { name: b"note.txt", data: b"text", ..member.input };
-        assert!(InputFile::parse_headers(note, false).unwrap().is_none());
-        assert!(InputFile::parse_headers(note, true).is_err());
+        assert!(InputFile::parse_headers(note, false, false).unwrap().is_none());
+        assert!(InputFile::parse_headers(note, true, false).is_err());
         let standalone = Input { archive: None, ..note };
-        assert!(InputFile::parse_headers(standalone, false).is_err());
+        assert!(InputFile::parse_headers(standalone, false, false).is_err());
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -89,7 +89,7 @@ fn module(file: &InputFile) -> Option<Module<'static>> {
     }
     Some(Module {
         name: file.input.name,
-        archive: file.input.archive,
+        archive: file.input.archive_name(),
         types: types.map(|s| s.data(file)),
         symbols: Vec::new(),
         contributions: Vec::new(),
