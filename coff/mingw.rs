@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use hashbrown::HashMap;
 use mold_common::bytes::{display, split_once};
@@ -56,8 +57,13 @@ DLLs and symbols
 
 PE image
   --subsystem NAME[:V]           Set the subsystem and its version
+  --major-subsystem-version N    Set the subsystem major version
+  --minor-subsystem-version N    Set the subsystem minor version
+  --major-os-version N           Set the minimum OS major version
+  --minor-os-version N           Set the minimum OS minor version
   --major-image-version N        Set the image major version
   --minor-image-version N        Set the image minor version
+  --[no-]insert-timestamp        Use the current time or zero in the PE header
   --image-base ADDR              Set the preferred load address
   --file-alignment N             Align sections in the file to N bytes
   --section-alignment N          Align sections in memory to N bytes
@@ -65,9 +71,17 @@ PE image
   --heap RESERVE[,COMMIT]        Set heap sizes in bytes
   --enable-long-section-names    Keep section names longer than 8 bytes
   --disable-long-section-names   Truncate section names to 8 bytes
+  --enable-reloc-section         Emit base relocations
+  --disable-reloc-section        Omit base relocations and disable ASLR
   --[disable-]dynamicbase        Enable address space randomization
   --[disable-]high-entropy-va    Enable high-entropy ASLR
   --[disable-]nxcompat           Mark the image as compatible with DEP
+  --[disable-]forceinteg         Require code integrity checks
+  --[disable-]no-isolation       Disable side-by-side isolation
+  --[disable-]no-seh             Declare that the image uses no SEH
+  --[disable-]no-bind            Prevent binding the image
+  --[disable-]wdmdriver          Mark the image as a WDM driver
+  --[disable-]tsaware            Mark the image as Terminal Server aware
   --support-old-code             Accepted for ARM compatibility, ignored on x64
 
 Debug information and diagnostics
@@ -119,6 +133,9 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
     args.directives.alternate_names.push(("__image_base__".into(), "__ImageBase".into()));
     opts.gc = Some(false);
     opts.icf = Some(false);
+    opts.ts_aware = Some(false);
+    let mut os_version = (4, 0);
+    let mut subsystem_version = (5, 2);
     let mut whole = false;
     let mut static_only = false;
     let mut states = Vec::new();
@@ -187,6 +204,10 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             }
             "--major-image-version" => args.version.0 = sized_number(take()?)?,
             "--minor-image-version" => args.version.1 = sized_number(take()?)?,
+            "--major-os-version" => os_version.0 = sized_number(take()?)?,
+            "--minor-os-version" => os_version.1 = sized_number(take()?)?,
+            "--major-subsystem-version" => subsystem_version.0 = sized_number(take()?)?,
+            "--minor-subsystem-version" => subsystem_version.1 = sized_number(take()?)?,
             // Accept options shared with 32-bit builds. The Win64 ABI
             // has no stdcall name decoration.
             "--kill-at"
@@ -197,22 +218,60 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             "--version-script" => args.version_scripts.push(take()?.into()),
             "--out-implib" | "-out-implib" => args.implib = Some(take()?.into()),
             "--output-def" | "-output-def" => args.output_def = Some(take()?.into()),
-            "--subsystem" => args.directives.parse_subsystem(&take()?.replace(':', ","))?,
+            "--subsystem" => {
+                let spec = take()?;
+                let name = if let Some((name, version)) = spec.split_once([':', ',']) {
+                    if let Some((major, minor)) = version.split_once('.') {
+                        subsystem_version = (sized_number(major)?, sized_number(minor)?);
+                    } else {
+                        subsystem_version.0 = sized_number(version)?;
+                    }
+                    name
+                } else {
+                    spec
+                };
+                args.directives.parse_subsystem(name)?;
+            }
             "--image-base" => args.image_base = Some(number(take()?)?),
             "--stack" => args.directives.stack = Some(sizes(take()?)?),
             "--heap" => args.heap = sizes(take()?)?,
             "--file-alignment" => args.file_align = alignment(take()?)?,
             "--section-alignment" => args.section_align = alignment(take()?)?,
             "--gc-sections" | "--no-gc-sections" => opts.gc = Some(key == "--gc-sections"),
-            "--dynamicbase" | "--disable-dynamicbase" => {
-                opts.dynamic_base = Some(key == "--dynamicbase")
+            // High-entropy ASLR requires dynamic base, which in turn
+            // requires relocations. Apply the implications in option order.
+            "--enable-reloc-section" | "-enable-reloc-section" => args.fixed = false,
+            "--disable-reloc-section" | "--disable-dynamicbase" => {
+                if key == "--disable-reloc-section" {
+                    args.fixed = true;
+                }
+                opts.dynamic_base = Some(false);
+                args.high_entropy_va = false;
             }
+            "--dynamicbase" | "--high-entropy-va" => {
+                args.fixed = false;
+                opts.dynamic_base = Some(true);
+                if key == "--high-entropy-va" {
+                    args.high_entropy_va = true;
+                }
+            }
+            "--disable-high-entropy-va" => args.high_entropy_va = false,
             "--nxcompat" | "--disable-nxcompat" => args.nx_compat = key == "--nxcompat",
-            "--high-entropy-va" | "--disable-high-entropy-va" => {
-                args.high_entropy_va = key == "--high-entropy-va"
+            "--forceinteg" | "--disable-forceinteg" => args.integrity_check = key == "--forceinteg",
+            "--no-isolation" | "--disable-no-isolation" => {
+                args.allow_isolation = key != "--no-isolation"
             }
+            "--no-bind" | "--disable-no-bind" => args.allow_bind = key != "--no-bind",
+            "--no-seh" | "--disable-no-seh" => args.no_seh = key == "--no-seh",
+            "--wdmdriver" | "--disable-wdmdriver" => args.wdm_driver = key == "--wdmdriver",
+            "--tsaware" | "--disable-tsaware" => opts.ts_aware = Some(key == "--tsaware"),
             "--fatal-warnings" | "--no-fatal-warnings" => {
                 opts.fatal_warnings = key == "--fatal-warnings"
+            }
+            "--insert-timestamp" => {
+                args.timestamp =
+                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+                        as u32;
             }
             "--no-insert-timestamp" => args.timestamp = 0,
             "-Map" | "--Map" => args.map = Some(take()?.into()),
@@ -282,6 +341,8 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
         }
         args.inputs.push(path);
     }
+    args.os_version = Some(os_version);
+    args.directives.subsystem_version = Some(subsystem_version);
     args.no_implib = args.implib.is_none();
     args.directives.subsystem.get_or_insert(Some(IMAGE_SUBSYSTEM_WINDOWS_CUI));
     args.directives.entry.get_or_insert_with(|| {
@@ -693,10 +754,33 @@ mod tests {
         let a = args(&["-mi386pep", "a.o"]).unwrap();
         assert_eq!(a.output, Path::new("a.exe"));
         assert_eq!(a.entry.as_deref(), Some("mainCRTStartup"));
+        assert_eq!(a.os_version, Some((4, 0)));
+        assert_eq!(a.subsystem_version, Some((5, 2)));
+        assert!(!a.ts_aware);
         assert!(!a.dll && !a.gc && !a.icf && a.no_implib);
         let a = args(&["--subsystem=windows:6.1", "a.o"]).unwrap();
         assert_eq!(a.entry.as_deref(), Some("WinMainCRTStartup"));
         assert_eq!(a.subsystem_version, Some((6, 1)));
+    }
+
+    #[test]
+    fn pe_options() {
+        let a = args(&[
+            "--minor-subsystem-version=3",
+            "--subsystem=console:7",
+            "--subsystem=windows",
+            "--insert-timestamp",
+            "a.o",
+        ])
+        .unwrap();
+        assert_eq!(a.subsystem_version, Some((7, 3)));
+        assert_ne!(a.timestamp, 0);
+        let a = args(&["--insert-timestamp", "--no-insert-timestamp", "a.o"]).unwrap();
+        assert_eq!(a.timestamp, 0);
+        let a = args(&["--disable-reloc-section", "--enable-reloc-section", "a.o"]).unwrap();
+        assert!(!a.fixed && !a.dynamic_base && !a.high_entropy_va);
+        let a = args(&["--disable-reloc-section", "--high-entropy-va", "a.o"]).unwrap();
+        assert!(!a.fixed && a.dynamic_base && a.high_entropy_va);
     }
 
     #[test]

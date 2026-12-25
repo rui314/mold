@@ -329,11 +329,17 @@ fn dll_characteristics(args: &Args) -> u16 {
     if !args.allow_isolation {
         flags |= IMAGE_DLL_CHARACTERISTICS_NO_ISOLATION;
     }
+    if args.no_seh {
+        flags |= IMAGE_DLL_CHARACTERISTICS_NO_SEH;
+    }
     if !args.allow_bind {
         flags |= IMAGE_DLL_CHARACTERISTICS_NO_BIND;
     }
     if args.app_container {
         flags |= IMAGE_DLL_CHARACTERISTICS_APPCONTAINER;
+    }
+    if args.wdm_driver {
+        flags |= IMAGE_DLL_CHARACTERISTICS_WDM_DRIVER;
     }
     if args.guard_cf {
         flags |= IMAGE_DLL_CHARACTERISTICS_GUARD_CF;
