@@ -532,6 +532,9 @@ Turn on the \fBGNU_PROPERTY_X86_FEATURE_1_IBT\fR bit in the \fB\.note\.gnu\.prop
 \fB\-z ibtplt\fR
 Generate an Intel Indirect Branch Tracking (IBT)\-enabled PLT\. This is the default on x86\-64\.
 .TP
+\fB\-z mark\-plt\fR, \fB\-z nomark\-plt\fR
+Add \fBDT_X86_64_PLT\fR, \fBDT_X86_64_PLTSZ\fR and \fBDT_X86_64_PLTENT\fR dynamic tags and store each PLT entry's address in the \fBr_addend\fR of its \fBR_X86_64_JUMP_SLOT\fR relocation, so that glibc can rewrite PLT entries into direct branches when its \fBglibc\.cpu\.plt_rewrite\fR tunable is set\. The output does not work with a dynamic linker that does not ignore the \fBr_addend\fR of \fBR_X86_64_JUMP_SLOT\fR, such as older versions of glibc\. \fB\-z nomark\-plt\fR restores the default\. Ignored except on x86\-64\.
+.TP
 \fB\-z execstack\fR, \fB\-z noexecstack\fR
 By default, the pages for the stack area (i\.e\. the pages where local variables reside) are not executable for security reasons\. \fB\-z execstack\fR makes them executable\. \fB\-z noexecstack\fR restores the default behavior\.
 .TP
