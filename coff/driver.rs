@@ -31,7 +31,7 @@ pub fn link<E: Target>(argv: &[OsString]) {
 }
 
 pub fn link_mingw<E: Target>(argv: Vec<Cow<'_, OsStr>>) {
-    run::<E>(mingw::parse_args(argv));
+    run::<E>(mingw::parse_args::<E>(argv));
 }
 
 fn run<E: Target>(args: Args) {
@@ -55,7 +55,7 @@ fn run<E: Target>(args: Args) {
         OutputKind::Image => link_image(&mut ctx),
         OutputKind::Archive { thin } => {
             let _t = ctx.timer("write_archive");
-            archive::write(args, thin).unwrap_or_else(|e| fatal!("{e}"));
+            archive::write(args, thin, E::MACHINE).unwrap_or_else(|e| fatal!("{e}"));
         }
         // A .def file on its own describes an import library. Sorting
         // the exports also uses the thread pool configured above.
@@ -63,7 +63,7 @@ fn run<E: Target>(args: Args) {
             let _t = ctx.timer("write_import_library");
             let path = args.implib.as_ref().unwrap();
             repro::start(args, path, std::iter::empty());
-            writer::exports(args)
+            writer::exports::<E>(args)
                 .write_implib(path)
                 .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
         }

@@ -7,10 +7,15 @@ use std::collections::HashMap;
 use mold_common::endian::{read_ul16, read_ul32};
 
 use super::{Key, Resources, TAG};
-use crate::coff::{CoffObject, IMAGE_REL_AMD64_ADDR32NB};
+use crate::coff::CoffObject;
 
 impl Resources {
-    pub fn parse_coff(&mut self, obj: &CoffObject<'_>, filename: &str) -> Result<(), String> {
+    pub fn parse_coff(
+        &mut self,
+        obj: &CoffObject<'_>,
+        filename: &str,
+        addr32nb: u16,
+    ) -> Result<(), String> {
         let mut directory = None;
         let mut data = None;
         for (i, section) in obj.sections.iter().enumerate() {
@@ -27,7 +32,7 @@ impl Resources {
         // cvtres need not sort the relocations by offset.
         let mut offsets = HashMap::new();
         for rel in obj.relocations(section)? {
-            if rel.ty.get() != IMAGE_REL_AMD64_ADDR32NB {
+            if rel.ty.get() != addr32nb {
                 return Err("expected ADDR32NB relocation in .rsrc$01".to_owned());
             }
             let i = rel.symbol.get() as usize;

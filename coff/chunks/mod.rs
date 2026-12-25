@@ -34,6 +34,7 @@ pub enum ChunkId {
     CtorsEnd,
     DtorsEnd,
     PseudoRelocs,
+    AutoImportCopies,
     Reloc,
 }
 
@@ -67,6 +68,12 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::Ctors | ChunkId::Dtors => buf.fill(0xff),
         ChunkId::CtorsEnd | ChunkId::DtorsEnd => buf.fill(0),
         ChunkId::PseudoRelocs => crate::mingw::write_pseudo_relocs(ctx, buf),
+        ChunkId::AutoImportCopies => {
+            for (&(_, iat), slot) in ctx.auto_import_copies.iter().zip(buf.chunks_mut(8)) {
+                let addr = ctx.symbol_addr(iat).unwrap();
+                write_ul64(slot, ctx.image_base + u64::from(addr.rva));
+            }
+        }
         ChunkId::Reloc => buf.copy_from_slice(&ctx.relocs),
     }
 }
