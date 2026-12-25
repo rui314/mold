@@ -1,5 +1,6 @@
 //! A high-performance PE/COFF linker.
 
+mod aarch64;
 pub mod arch;
 pub(crate) mod archive;
 pub(crate) mod chunks;

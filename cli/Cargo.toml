@@ -23,6 +23,7 @@ harness = false
 [dependencies]
 mimalloc = { package = "mold-mimalloc", version = "3.7.2" }
 mold-coff-x86_64 = { workspace = true, optional = true }
+mold-coff-aarch64 = { workspace = true, optional = true }
 mold-common.workspace = true
 mold-elf.workspace = true
 mold-elf-x86_64 = { workspace = true, optional = true }
@@ -60,7 +61,7 @@ default = [
     "x86_64", "i386", "arm32", "arm32be", "arm64", "arm64be", "riscv64", "riscv64be", "riscv32", "riscv32be",
     "ppc64v2", "ppc32", "ppc64v1", "s390x", "sparc64", "m68k", "sh4", "sh4be", "loongarch64", "loongarch32",
     "macho-arm64", "macho-arm64e", "macho-x86_64",
-    "coff-x86_64",
+    "coff-x86_64", "coff-aarch64",
 ]
 system-allocator = []
 x86_64 = ["dep:mold-elf-x86_64"]
@@ -87,3 +88,4 @@ macho-arm64 = ["dep:mold-macho-arm64"]
 macho-arm64e = ["dep:mold-macho-arm64e"]
 macho-x86_64 = ["dep:mold-macho-x86_64"]
 coff-x86_64 = ["dep:mold-coff-x86_64"]
+coff-aarch64 = ["dep:mold-coff-aarch64"]

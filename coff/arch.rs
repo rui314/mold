@@ -1,5 +1,6 @@
 //! Architecture-specific operations used by the COFF linker.
 
+pub use crate::aarch64::AArch64;
 use crate::context::Context;
 pub use crate::x86_64::X86_64;
 
@@ -31,6 +32,8 @@ impl Address {
 pub trait Target: Copy + Send + Sync + 'static {
     const MACHINE: u16;
     const SECTION_RELOCATION: u16;
+    const EMULATIONS: &'static [&'static str];
+    const ADDR32NB_RELOCATION: u16;
     const IMPORT_THUNK_SIZE: u32;
     const DELAY_THUNK_SIZE: u32;
     const DELAY_STUB_SIZE: u32;

@@ -14,6 +14,8 @@ pub struct X86_64;
 impl Target for X86_64 {
     const MACHINE: u16 = IMAGE_FILE_MACHINE_AMD64;
     const SECTION_RELOCATION: u16 = IMAGE_REL_AMD64_SECTION;
+    const EMULATIONS: &'static [&'static str] = &["i386pep"];
+    const ADDR32NB_RELOCATION: u16 = IMAGE_REL_AMD64_ADDR32NB;
     const IMPORT_THUNK_SIZE: u32 = 6;
     const DELAY_THUNK_SIZE: u32 = 16;
     const DELAY_STUB_SIZE: u32 = STUB.len() as u32;
