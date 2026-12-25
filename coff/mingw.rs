@@ -351,6 +351,10 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
             "--sysroot" => {
                 take()?;
             }
+            // Only referenced imports appear in the PE import table.
+            "--as-needed" | "--no-as-needed" if value.is_none() => (),
+            // As in the ELF linker, ignore this layout hint.
+            "--sort-common" if matches!(value, None | Some("ascending" | "descending")) => (),
             // PE import libraries have no undefined references to check,
             // and references within a DLL already bind locally.
             "--allow-shlib-undefined"

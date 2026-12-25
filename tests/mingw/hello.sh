@@ -10,7 +10,7 @@ EOF
 
 # Make sure GCC actually found the linker in the build tree.
 cc -Wl,--version hello.c 2>/dev/null | grep '^mold '
-cc -o hello.exe hello.c -Wl,-Map,hello.map
+cc -o hello.exe hello.c -Wl,--as-needed,-Map,hello.map,--no-as-needed
 ./hello.exe | grep hello
 grep mainCRTStartup hello.map
 

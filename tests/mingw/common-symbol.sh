@@ -8,5 +8,5 @@ cat > main.c <<'EOF'
 extern int x;
 int main(void) { return (uintptr_t)&x % 256 != 0; }
 EOF
-cc -fcommon x.c main.c -o main.exe
+cc -fcommon x.c main.c -Wl,--sort-common -o main.exe
 ./main.exe
