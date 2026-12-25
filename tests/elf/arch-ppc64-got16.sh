@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
+is_ppc64v1 || skip
+
 cat <<EOF | $CC -c -o $t/a.o -xassembler -
   .section .opd, "aw"
   .align 3

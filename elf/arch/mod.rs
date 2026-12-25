@@ -28,7 +28,7 @@ pub use loongarch::{LoongArch32, LoongArch64};
 pub use m68k::M68k;
 pub use ppc32::Ppc32;
 pub use ppc64v1::Ppc64V1;
-pub use ppc64v2::Ppc64V2;
+pub use ppc64v2::{Ppc64V2, Ppc64V2Be};
 pub use riscv::{Riscv32, Riscv32Be, Riscv64, Riscv64Be};
 pub use s390x::S390x;
 pub use sh4::{Sh4, Sh4Be};
@@ -356,6 +356,8 @@ pub fn emulation_to_target(emulation: &str) -> Option<&'static str> {
         "elf32lriscv" => "riscv32",
         "elf32briscv" => "riscv32be",
         "elf32ppc" | "elf32ppclinux" => "ppc32",
+        // This is for both of the big-endian ABIs. We tell ELFv2 from ELFv1 by
+        // looking at input files.
         "elf64ppc" => "ppc64v1",
         "elf64lppc" => "ppc64v2",
         "elf64_s390" => "s390x",

@@ -764,6 +764,21 @@ pub fn do_lto<E: Target>(ctx: &mut Context<E>) {
     // big ELF files.
     crate::lto::run_plugin(ctx);
 
+    // LLVM bitcode doesn't say which of the two big-endian PPC64 ABIs it is
+    // for. If no other file told us that it's ELFv2, we learn it only now, so
+    // start over.
+    let outputs = ctx.objs.iter().filter(|file| matches!(file.origin, ObjectOrigin::LtoOutput));
+    for mf in outputs.map(|file| file.base.mf.unwrap()).collect::<Vec<_>>() {
+        if E::NAME == "ppc64v1"
+            && crate::filetype::get_machine_type(&ctx.args, mf) == Some("ppc64v2be")
+        {
+            ctx.args.emulation = "ppc64v2be";
+            crate::lto::cleanup();
+            crate::lto::restart_process(ctx);
+        }
+        crate::reader::check_machine_type(ctx, mf);
+    }
+
     // Redo name resolution.
     clear_symbols(ctx);
 

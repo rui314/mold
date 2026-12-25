@@ -282,6 +282,7 @@ dependencies = [
  "mold-elf-ppc32",
  "mold-elf-ppc64v1",
  "mold-elf-ppc64v2",
+ "mold-elf-ppc64v2be",
  "mold-elf-riscv32",
  "mold-elf-riscv32be",
  "mold-elf-riscv64",
@@ -434,6 +435,13 @@ dependencies = [
 
 [[package]]
 name = "mold-elf-ppc64v2"
+version = "3.1.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-ppc64v2be"
 version = "3.1.0"
 dependencies = [
  "mold-elf",

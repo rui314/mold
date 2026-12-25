@@ -35,6 +35,7 @@ mold-elf-riscv64be = { workspace = true, optional = true }
 mold-elf-riscv32 = { workspace = true, optional = true }
 mold-elf-riscv32be = { workspace = true, optional = true }
 mold-elf-ppc64v2 = { workspace = true, optional = true }
+mold-elf-ppc64v2be = { workspace = true, optional = true }
 mold-elf-ppc32 = { workspace = true, optional = true }
 mold-elf-ppc64v1 = { workspace = true, optional = true }
 mold-elf-s390x = { workspace = true, optional = true }
@@ -57,7 +58,7 @@ mold-tests = { path = "../tests" }
 [features]
 default = [
     "x86_64", "i386", "arm32", "arm32be", "arm64", "arm64be", "riscv64", "riscv64be", "riscv32", "riscv32be",
-    "ppc64v2", "ppc32", "ppc64v1", "s390x", "sparc64", "m68k", "sh4", "sh4be", "loongarch64", "loongarch32",
+    "ppc64v2", "ppc64v2be", "ppc32", "ppc64v1", "s390x", "sparc64", "m68k", "sh4", "sh4be", "loongarch64", "loongarch32",
     "macho-arm64", "macho-arm64e", "macho-x86_64",
     "coff-x86_64",
 ]
@@ -73,6 +74,7 @@ riscv64be = ["dep:mold-elf-riscv64be"]
 riscv32 = ["dep:mold-elf-riscv32"]
 riscv32be = ["dep:mold-elf-riscv32be"]
 ppc64v2 = ["dep:mold-elf-ppc64v2"]
+ppc64v2be = ["dep:mold-elf-ppc64v2be"]
 ppc32 = ["dep:mold-elf-ppc32"]
 ppc64v1 = ["dep:mold-elf-ppc64v1"]
 s390x = ["dep:mold-elf-s390x"]

@@ -90,6 +90,11 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         ctx.args.emulation = crate::reader::detect_machine_type(&ctx, &jobs);
     }
 
+    // `-m elf64ppc` is for both of the big-endian PPC64 ABIs.
+    if ctx.args.emulation == "ppc64v1" && crate::reader::is_ppc64v2be_link(&ctx, &jobs) {
+        ctx.args.emulation = "ppc64v2be";
+    }
+
     // Redo if -m does not match our speculation.
     if ctx.args.emulation != E::NAME {
         return Some(ctx.args.emulation);

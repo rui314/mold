@@ -196,7 +196,7 @@ pub fn get_file_type(args: &Args, mf: &MappedFile) -> FileType {
 
 /// Returns the target name of an ELF file, or `None` if its machine type
 /// is not one we recognize.
-pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
+fn get_elf_target(args: &Args, data: &[u8]) -> Option<&'static str> {
     if data.len() < 52 {
         return None;
     }
@@ -228,21 +228,21 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
             (false, false) => "riscv32be",
         },
         EM_PPC => "ppc32",
-        EM_PPC64 => {
-            // ELFv1 is big-endian and ELFv2 is little-endian by convention, but
-            // the correspondence is not a rule; musl for example uses ELFv2 on
-            // big-endian too. We support only the usual combinations, so treat
-            // the others as unrecognizable rather than silently linking them
-            // against the wrong ABI.
-            let abi = e_flags & EF_PPC64_ABI;
-            if !is_le && (abi == 0 || abi == 1) {
-                "ppc64v1"
-            } else if is_le && (abi == 0 || abi == 2) {
-                "ppc64v2"
-            } else {
-                return None;
-            }
-        }
+        // ELFv1 is big-endian and ELFv2 is little-endian by convention, but
+        // the correspondence is not a rule; musl for example uses ELFv2 on
+        // big-endian too. No one uses ELFv1 on little-endian, so treat it as
+        // unrecognizable rather than silently linking it against the wrong ABI.
+        //
+        // An ABI version of 0 means unspecified. Hand-written assembly files
+        // usually don't specify it, so on big-endian, such a file goes with
+        // whichever ABI the other input files use.
+        EM_PPC64 => match (is_le, e_flags & EF_PPC64_ABI) {
+            (true, 0 | 2) => "ppc64v2",
+            (false, 0) if args.emulation == "ppc64v2be" => "ppc64v2be",
+            (false, 0 | 1) => "ppc64v1",
+            (false, 2) => "ppc64v2be",
+            _ => return None,
+        },
         EM_S390X => "s390x",
         EM_SPARC64 => "sparc64",
         EM_68K => "m68k",
@@ -259,12 +259,14 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
 // (e.g. "x86_64" or "i386").
 pub fn get_machine_type(args: &Args, mf: &'static MappedFile) -> Option<&'static str> {
     match get_file_type(args, mf) {
-        FileType::ElfObj | FileType::ElfDso | FileType::ElfLtoObj => get_elf_target(mf.data()),
+        FileType::ElfObj | FileType::ElfDso | FileType::ElfLtoObj => {
+            get_elf_target(args, mf.data())
+        }
         FileType::Ar | FileType::ThinAr => archive_file::read_archive_members(&args.chroot, mf)
             .find(|child| {
                 matches!(get_file_type(args, child), FileType::ElfObj | FileType::ElfLtoObj)
             })
-            .and_then(|child| get_elf_target(child.data())),
+            .and_then(|child| get_elf_target(args, child.data())),
         _ => None,
     }
 }

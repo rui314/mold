@@ -1329,6 +1329,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.defsyms.push((name.to_vec(), parse_defsym_value(value)));
         } else if cursor.read_flag(":lto-pass2") {
             a.lto_pass2 = true;
+        } else if cursor.read_flag(":ppc64v2be") {
+            a.emulation = "ppc64v2be";
         } else if read_arg!(":ignore-ir-file", true) {
             a.ignore_ir_file.insert(raw_arg.to_os_string());
         } else if cursor.read_flag("demangle") {
