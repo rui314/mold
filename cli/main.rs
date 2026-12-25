@@ -90,6 +90,150 @@ fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
     std::process::exit(1);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoffKind {
+    X86_64,
+    Arm64,
+}
+
+fn pe_kind_of_emulation(emulation: &[u8]) -> Option<CoffKind> {
+    match emulation {
+        b"i386pep" | b"i386pe" => Some(CoffKind::X86_64),
+        b"aarch64pe" | b"arm64pe" => Some(CoffKind::Arm64),
+        _ => None,
+    }
+}
+
+fn emulation_pe_kind(args: &[impl AsRef<std::ffi::OsStr>]) -> Option<CoffKind> {
+    for (i, arg) in args.iter().enumerate().skip(1) {
+        let bytes = arg.as_ref().as_encoded_bytes();
+        if bytes == b"--" {
+            break;
+        }
+        if let Some(kind) = bytes.strip_prefix(b"-m").and_then(pe_kind_of_emulation) {
+            return Some(kind);
+        }
+        if bytes == b"-m"
+            && let Some(kind) = args
+                .get(i + 1)
+                .and_then(|next| pe_kind_of_emulation(next.as_ref().as_encoded_bytes()))
+        {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+fn argv0_pe_kind(name: &[u8]) -> Option<CoffKind> {
+    match name {
+        b"x86_64-w64-mingw32-ld" | b"mingw" => Some(CoffKind::X86_64),
+        b"aarch64-w64-mingw32-ld" => Some(CoffKind::Arm64),
+        _ => None,
+    }
+}
+
+fn pe_kind_of_machine(machine: u16) -> Option<CoffKind> {
+    match machine {
+        0x8664 => Some(CoffKind::X86_64),
+        0xaa64 => Some(CoffKind::Arm64),
+        _ => None,
+    }
+}
+
+/// The machine type of the first PE/COFF object or image at `path`,
+/// if any. Archives are walked a few members in, skipping the symbol
+/// index and string table; thin archives are not chased.
+fn peek_pe_machine(path: &Path) -> Option<u16> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn known(machine: u16) -> Option<u16> {
+        match machine {
+            0x8664 | 0xaa64 => Some(machine),
+            _ => None,
+        }
+    }
+    fn word(buf: &[u8]) -> u16 {
+        u16::from_le_bytes([buf[0], buf[1]])
+    }
+    // Short imports and big objects carry their machine in the
+    // fourth word, after a 0x0000/0xffff signature pair.
+    fn object_machine(buf: &[u8]) -> Option<u16> {
+        if word(buf) == 0 && buf.len() >= 8 && word(&buf[2..]) == 0xffff {
+            known(word(&buf[6..]))
+        } else {
+            known(word(buf))
+        }
+    }
+
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut magic = [0u8; 64];
+    let n = file.read(&mut magic).ok()?;
+    if n < 8 {
+        return None;
+    }
+    if magic.starts_with(b"!<arch>\n") || magic.starts_with(b"!<thin>\n") {
+        let thin = magic.starts_with(b"!<thin>\n");
+        let mut offset = 8u64;
+        for _ in 0..16 {
+            let mut hdr = [0u8; 60];
+            file.seek(SeekFrom::Start(offset)).ok()?;
+            file.read_exact(&mut hdr).ok()?;
+            if &hdr[58..60] != b"`\n" {
+                return None;
+            }
+            let size: u64 = std::str::from_utf8(&hdr[48..58]).ok()?.trim().parse().ok()?;
+            offset += 60 + size + (size & 1);
+            if thin || hdr[0] == b'/' {
+                continue;
+            }
+            let mut body = [0u8; 8];
+            file.read_exact(&mut body).ok()?;
+            if let Some(machine) = object_machine(&body) {
+                return Some(machine);
+            }
+            // Machine-independent alias objects have machine 0 and
+            // are skipped. A member that is not a COFF object at
+            // all ends the search.
+            if word(&body) != 0 {
+                return None;
+            }
+        }
+        return None;
+    }
+    if magic.starts_with(b"MZ") {
+        let pe = u32::from_le_bytes(magic[60..64].try_into().ok()?) as u64;
+        let mut sig = [0u8; 6];
+        file.seek(SeekFrom::Start(pe)).ok()?;
+        file.read_exact(&mut sig).ok()?;
+        if &sig[..4] != b"PE\0\0" {
+            return None;
+        }
+        return known(word(&sig[4..]));
+    }
+    object_machine(&magic[..n])
+}
+
+fn sniff_pe_kind(args: &[impl AsRef<std::ffi::OsStr>]) -> Option<CoffKind> {
+    // AArch64 MinGW collect2 passes no `-m` emulation (the BFD linker
+    // binary defaults to it), and MSVC link.exe never does. Fall back
+    // to the machine type of the first PE/COFF input file.
+    for arg in args.iter().skip(1) {
+        if arg.as_ref().as_encoded_bytes().starts_with(b"-") {
+            continue;
+        }
+        if let Some(kind) = peek_pe_machine(Path::new(arg.as_ref())).and_then(pe_kind_of_machine) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+#[cfg(not(feature = "coff-aarch64"))]
+fn no_coff_aarch64() -> ! {
+    eprintln!("mold: rebuild mold with the coff-aarch64 feature to link PE/COFF files");
+    std::process::exit(1);
+}
+
 #[cfg(not(feature = "coff-x86_64"))]
 fn no_coff() -> ! {
     eprintln!("mold: rebuild mold with the coff-x86_64 feature to link PE/COFF files");
@@ -118,13 +262,22 @@ fn main() {
         if name == b"lib" {
             args.insert(1, "/lib".into());
         }
+        // MSVC tools never pass an emulation name. Sniff the first
+        // input's machine type so ARM64 MSVC links reach the AArch64
+        // frontend; default to x86-64 when nothing is sniffable.
+        if sniff_pe_kind(&args) == Some(CoffKind::Arm64) {
+            #[cfg(feature = "coff-aarch64")]
+            return mold_coff_aarch64::link(&args);
+            #[cfg(not(feature = "coff-aarch64"))]
+            no_coff_aarch64();
+        }
         #[cfg(feature = "coff-x86_64")]
         return mold_coff_x86_64::link(&args);
         #[cfg(not(feature = "coff-x86_64"))]
         no_coff();
     }
 
-    let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld")
+    let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld" | b"aarch64-w64-mingw32-ld")
         || cfg!(windows) && matches!(name, b"ld" | b"ld.mold");
 
     // Arguments after -run belong to the command being run.
@@ -134,12 +287,21 @@ fn main() {
 
     // GCC may put even the emulation name in a response file.
     let args = mold_common::response_file::expand_response_files(args, false);
-    let mut opts = args.windows(2).map(|w| (&*w[0], &*w[1])).take_while(|&(_, s)| s != "--");
-    if mingw || opts.any(|(prev, s)| s == "-mi386pep" || prev == "-m" && s == "i386pep") {
-        #[cfg(feature = "coff-x86_64")]
-        return mold_coff_x86_64::link_mingw(args);
-        #[cfg(not(feature = "coff-x86_64"))]
-        no_coff();
+    let coff_kind =
+        emulation_pe_kind(&args).or_else(|| argv0_pe_kind(name)).or_else(|| sniff_pe_kind(&args));
+    if mingw || coff_kind.is_some() {
+        match coff_kind {
+            #[cfg(feature = "coff-aarch64")]
+            Some(CoffKind::Arm64) => return mold_coff_aarch64::link_mingw(args),
+            #[cfg(not(feature = "coff-aarch64"))]
+            Some(CoffKind::Arm64) => no_coff_aarch64(),
+            _ => {
+                #[cfg(feature = "coff-x86_64")]
+                return mold_coff_x86_64::link_mingw(args);
+                #[cfg(not(feature = "coff-x86_64"))]
+                no_coff();
+            }
+        }
     }
 
     let Some(&(initial_target, _)) = ELF_TARGETS.first() else {
