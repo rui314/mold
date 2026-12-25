@@ -77,7 +77,7 @@ fn zlib_compress_shard(input: &[u8], level: i32) -> Vec<u8> {
     // Set an output buffer. deflateBound() returns an upper bound
     // on the compression size. +16 for Z_SYNC_FLUSH.
     // SAFETY: stream is initialized and remains valid through deflateEnd.
-    let bound = unsafe { libz_rs_sys::deflateBound(&mut stream, stream.avail_in.into()) } as usize;
+    let bound = unsafe { libz_rs_sys::deflateBound(&mut stream, input.len() as _) } as usize;
     let mut out = vec![0; bound + 16];
 
     // Compress data. It writes all compressed bytes except the last

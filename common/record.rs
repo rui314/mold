@@ -43,9 +43,9 @@ pub unsafe trait FileRecord: Clone + Copy + Default + Send + Sync + 'static {
     }
 
     fn write_all(records: &[Self], buf: &mut [u8]) {
-        for (record, slot) in records.iter().zip(buf.chunks_exact_mut(size_of::<Self>())) {
-            record.write(slot);
-        }
+        let size = size_of::<Self>();
+        let n = records.len().min(buf.len() / size);
+        records_from_bytes_mut(&mut buf[..n * size]).copy_from_slice(&records[..n]);
     }
 }
 
