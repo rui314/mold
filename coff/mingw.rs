@@ -56,6 +56,7 @@ DLLs and symbols
   --enable-auto-import           Allow DLL data references without dllimport
   --disable-auto-import          Require dllimport for imported data
   --enable-runtime-pseudo-reloc  Let the CRT fix up DLL data references
+  --disable-runtime-pseudo-reloc Reject references needing runtime fixups
 
 PE image
   --subsystem NAME[:V]           Set the subsystem and its version
@@ -158,6 +159,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
     args.mingw = true;
     args.dwarf = true;
     args.auto_import = true;
+    args.runtime_pseudo_reloc = true;
     args.output = "a.exe".into();
     args.manifest = Manifest::No;
     args.stack = (2 * 1024 * 1024, 4096);
@@ -233,6 +235,11 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             }
             "--enable-auto-import" | "-enable-auto-import" | "--disable-auto-import" => {
                 args.auto_import = key != "--disable-auto-import"
+            }
+            "--enable-runtime-pseudo-reloc"
+            | "-enable-runtime-pseudo-reloc"
+            | "--disable-runtime-pseudo-reloc" => {
+                args.runtime_pseudo_reloc = key != "--disable-runtime-pseudo-reloc"
             }
             "--major-image-version" => args.version.0 = sized_number(take()?)?,
             "--minor-image-version" => args.version.1 = sized_number(take()?)?,
@@ -343,17 +350,8 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             | "--disable-long-section-names" => {
                 args.long_section_names = Some(key != "--disable-long-section-names")
             }
-            "--enable-runtime-pseudo-reloc"
-            | "-enable-runtime-pseudo-reloc"
-            | "-g"
-            | "-O1"
-            | "--start-group"
-            | "-start-group"
-            | "--end-group"
-            | "-end-group"
-            | "-("
-            | "-)"
-            | "--no-undefined" => (),
+            "-g" | "-O1" | "--start-group" | "-start-group" | "--end-group" | "-end-group"
+            | "-(" | "-)" | "--no-undefined" => (),
             // Try long options first, so -entry=foo sets the entry to
             // foo while -efoo takes the rest of the argument verbatim.
             _ => {
@@ -733,6 +731,13 @@ pub fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<PseudoReloc> {
                         continue;
                     }
                     let Origin::AutoImport(iat) = ctx.symbols[sym].origin else { continue };
+                    if !ctx.args.runtime_pseudo_reloc {
+                        fatal!(
+                            "{}: auto-import of {} requires runtime pseudo-relocations",
+                            file.input,
+                            ctx.symbols[sym]
+                        );
+                    }
                     let bits = match rel.ty.get() {
                         IMAGE_REL_AMD64_ADDR64 => 64,
                         IMAGE_REL_AMD64_ADDR32

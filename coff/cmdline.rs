@@ -145,6 +145,7 @@ pub struct Args {
     pub dwarf: bool,
     pub long_section_names: Option<bool>,
     pub auto_import: bool,
+    pub runtime_pseudo_reloc: bool,
     pub export_all: Option<bool>,
     pub exclude_symbols: Vec<String>,
     pub exclude_libs: Vec<String>,
