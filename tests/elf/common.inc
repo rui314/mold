@@ -117,6 +117,11 @@ supports_tlsdesc() {
   $QEMU $t/tlsdesc 2> /dev/null
 }
 
+# Big-endian PPC64 is usually ELFv1, but some systems use ELFv2.
+is_ppc64v1() {
+  echo | $CC -dM -E -xc - | grep '_CALL_ELF 1$' > /dev/null
+}
+
 on_qemu() {
   [ "$QEMU" != '' ]
 }

@@ -300,6 +300,31 @@ fn resolve_path<E: Target>(
     syntax_error(mf, tok, &format!("library not found: {}", display(s)));
 }
 
+/// Returns the first file name in a script that consists of `INPUT` or
+/// `GROUP`, possibly after `OUTPUT_FORMAT`, as glibc's libc.so does.
+fn first_input(mut tok: &[&'static [u8]]) -> Option<&'static [u8]> {
+    if let [b"OUTPUT_FORMAT", b"(", rest @ ..] = tok {
+        let end = rest.iter().position(|t| *t == b")")?;
+        tok = &rest[end + 1..];
+    }
+    match tok {
+        [b"INPUT" | b"GROUP", b"(", b"AS_NEEDED", b"(", path, ..]
+        | [b"INPUT" | b"GROUP", b"(", path, ..] => Some(path),
+        _ => None,
+    }
+}
+
+/// Opens the first file a script names unless it's a library given as `-l`,
+/// which can't be searched for until the target is known.
+pub fn first_input_file<E: Target>(
+    ctx: &Context<E>,
+    rctx: &ReaderContext,
+    mf: &'static MappedFile,
+) -> Option<&'static MappedFile> {
+    let path = first_input(&tokenize(mf))?;
+    (!path.starts_with(b"-l")).then(|| resolve_path(ctx, rctx, mf, path, false))
+}
+
 /// The target a script produces output for: the one `OUTPUT_FORMAT`
 /// names, or else that of the first file it names.
 pub fn output_target<E: Target>(
@@ -318,15 +343,8 @@ pub fn output_target<E: Target>(
         }
     }
 
-    if let [b"INPUT" | b"GROUP", b"(", rest @ ..] = tok {
-        let path = match rest {
-            [b"AS_NEEDED", b"(", path, ..] | [path, ..] => *path,
-            [] => return None,
-        };
-        let named = resolve_path(ctx, rctx, mf, path, false);
-        return reader::get_machine_type(ctx, rctx, named);
-    }
-    None
+    let named = resolve_path(ctx, rctx, mf, first_input(tok)?, false);
+    reader::get_machine_type(ctx, rctx, named)
 }
 
 impl<'a, E: Target> Script<'a, E> {

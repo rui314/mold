@@ -91,7 +91,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     }
 
     // `-m elf64ppc` is for both of the big-endian PPC64 ABIs.
-    if ctx.args.emulation == "ppc64v1" && crate::reader::has_ppc64v2be_input(&ctx, &jobs) {
+    if ctx.args.emulation == "ppc64v1" && crate::reader::is_ppc64v2be_link(&ctx, &jobs) {
         ctx.args.emulation = "ppc64v2be";
     }
 

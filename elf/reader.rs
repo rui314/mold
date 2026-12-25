@@ -54,7 +54,8 @@ pub fn get_machine_type<E: Target>(
     }
 }
 
-fn check_machine_type<E: Target>(ctx: &Context<E>, mf: &'static MappedFile) {
+/// Makes sure that a file is for the target we are linking for.
+pub fn check_machine_type<E: Target>(ctx: &Context<E>, mf: &'static MappedFile) {
     let target = filetype::get_machine_type(&ctx.args, mf);
     match target {
         None => fatal!("{}: unknown machine type", mf.name.display()),
@@ -231,14 +232,27 @@ pub fn detect_machine_type<E: Target>(ctx: &Context<E>, jobs: &[ReaderJob]) -> &
     fatal!("-m option is missing");
 }
 
-/// Whether any input file is explicitly marked as big-endian PPC64 ELFv2.
+/// Whether the input files are for big-endian PPC64 ELFv2 rather than ELFv1.
+///
 /// We need to look at all files because the first one may not specify its
-/// ABI version.
-pub fn has_ppc64v2be_input<E: Target>(ctx: &Context<E>, jobs: &[ReaderJob]) -> bool {
-    jobs.iter().filter(|job| !job.is_lib).any(|job| {
-        open_file(&ctx.args.chroot, &job.name)
-            .is_some_and(|mf| filetype::get_machine_type(&ctx.args, mf) == Some("ppc64v2be"))
-    })
+/// ABI version. If no file does, a library that exists only for ELFv2 tells
+/// the ABI, as we couldn't link it for ELFv1 anyway.
+pub fn is_ppc64v2be_link<E: Target>(ctx: &Context<E>, jobs: &[ReaderJob]) -> bool {
+    let is_v2 = |mf| filetype::get_machine_type(&ctx.args, mf) == Some("ppc64v2be");
+    let (libs, files): (Vec<_>, Vec<_>) = jobs.iter().partition(|job| job.is_lib);
+
+    files.iter().any(|job| open_file(&ctx.args.chroot, &job.name).is_some_and(is_v2))
+        || libs.iter().any(|job| {
+            let mut found = library_candidates(ctx, &job.rctx, job.name.as_os_str())
+                .into_iter()
+                .filter_map(|path| open_file(&ctx.args.chroot, path))
+                .map(|mf| match get_file_type(ctx, mf) {
+                    FileType::Text => crate::linker_script::first_input_file(ctx, &job.rctx, mf)
+                        .is_some_and(is_v2),
+                    _ => is_v2(mf),
+                });
+            found.next() == Some(true) && found.all(|v2| v2)
+        })
 }
 
 fn open_library<E: Target>(
@@ -260,39 +274,41 @@ fn open_library<E: Target>(
     Some(mf)
 }
 
+/// Returns the paths at which a library given to `-l` may exist, in the
+/// search order.
+fn library_candidates<E: Target>(
+    ctx: &Context<E>,
+    rctx: &ReaderContext,
+    name: &std::ffi::OsStr,
+) -> Vec<std::path::PathBuf> {
+    let filenames = if let Some(exact) = name.as_encoded_bytes().strip_prefix(b":") {
+        let exact = Path::new(mold_common::bytes::os_str(exact));
+        vec![exact.strip_prefix("/").unwrap_or(exact).as_os_str().to_owned()]
+    } else {
+        let suffixes: &[&str] = if rctx.is_static { &[".a"] } else { &[".so", ".a"] };
+        let mut stem = std::ffi::OsString::from("lib");
+        stem.push(name);
+        let filename = |suffix| {
+            let mut filename = stem.clone();
+            filename.push(suffix);
+            filename
+        };
+        suffixes.iter().map(filename).collect()
+    };
+    let dirs = ctx.args.library_paths.iter();
+    dirs.flat_map(|dir| filenames.iter().map(move |name| dir.join(name))).collect()
+}
+
 /// Finds a library given to `-l`.
 pub fn find_library<E: Target>(
     ctx: &Context<E>,
     rctx: &ReaderContext,
     name: &std::ffi::OsStr,
 ) -> &'static MappedFile {
-    if let Some(exact) = name.as_encoded_bytes().strip_prefix(b":") {
-        let exact = std::path::Path::new(mold_common::bytes::os_str(exact));
-        let exact = exact.strip_prefix("/").unwrap_or(exact);
-        for dir in &ctx.args.library_paths {
-            if let Some(mf) = open_library(ctx, rctx, &dir.join(exact)) {
-                return mf;
-            }
-        }
-    } else {
-        let mut stem = std::ffi::OsString::from("lib");
-        stem.push(name);
-        let shared = (!rctx.is_static).then(|| {
-            let mut filename = stem.clone();
-            filename.push(".so");
-            filename
-        });
-        let mut archive = stem;
-        archive.push(".a");
-        for dir in &ctx.args.library_paths {
-            for filename in shared.iter().chain(std::iter::once(&archive)) {
-                if let Some(mf) = open_library(ctx, rctx, &dir.join(filename)) {
-                    return mf;
-                }
-            }
-        }
-    }
-    fatal!("library not found: {}", name.to_string_lossy());
+    library_candidates(ctx, rctx, name)
+        .iter()
+        .find_map(|path| open_library(ctx, rctx, path))
+        .unwrap_or_else(|| fatal!("library not found: {}", name.to_string_lossy()))
 }
 
 // Reads all input files.

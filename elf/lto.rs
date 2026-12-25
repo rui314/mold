@@ -817,7 +817,10 @@ pub fn read_lto_object<E: Target>(
 ///
 /// This is an ugly hack and should be removed once we drop support for
 /// GCC versions older than 12.
-fn restart_process<E: Target>(ctx: &Context<E>) -> ! {
+///
+/// We also restart if the plugin turned out to have compiled the bitcode for
+/// big-endian PPC64 ELFv2, in which case `ctx.args.emulation` is updated.
+pub fn restart_process<E: Target>(ctx: &Context<E>) -> ! {
     let mut args: Vec<Cow<'_, OsStr>> =
         ctx.cmdline_args.iter().map(|arg| Cow::Borrowed(arg.as_ref())).collect();
     for file in &ctx.objs {
@@ -828,6 +831,9 @@ fn restart_process<E: Target>(ctx: &Context<E>) -> ! {
         }
     }
     args.push(OsStr::new("--:lto-pass2").into());
+    if ctx.args.emulation == "ppc64v2be" {
+        args.push(OsStr::new("--:ppc64v2be").into());
+    }
 
     let _ = std::io::Write::flush(&mut std::io::stdout());
     let _ = std::io::Write::flush(&mut std::io::stderr());
