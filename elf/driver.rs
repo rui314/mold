@@ -1,7 +1,7 @@
 //! The linker driver: runs the passes in order.
 
 use std::borrow::Cow;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ pub type Cmdline = Arc<[Cow<'static, OsStr>]>;
 /// target the inputs are actually for; the executable provides both, as
 /// the targets are instantiated in crates of their own.
 pub fn main(
-    argv: Vec<OsString>,
+    cmdline: Cmdline,
     initial_target: &str,
     link_for_target: impl Fn(&str, Cmdline) -> Option<&'static str>,
 ) {
@@ -41,18 +41,10 @@ pub fn main(
         libc::prctl(libc::PR_SET_THP_DISABLE, 0, 0, 0, 0);
     }
 
-    // Process -run option first. process_run_subcommand() does not return.
-    if argv.get(1).is_some_and(|a| a == "-run" || a == "--run") {
-        crate::run::process_run_subcommand(&argv);
-    }
-
     // parse_args() may chdir(2) for -C. If we end up starting over for
     // another target in the loop below, we need to re-enter from the
     // original directory so that relative paths still resolve.
     let orig_cwd = std::env::current_dir().ok();
-
-    // Expand response files
-    let cmdline: Arc<[_]> = mold_common::response_file::expand_response_files(argv, false).into();
 
     // Parse with an enabled target's defaults; if the target turns out to
     // be different, start over with the right one.

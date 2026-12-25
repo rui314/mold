@@ -1,6 +1,7 @@
 //! The PE/COFF linker driver.
 
-use std::ffi::OsString;
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 
 use mold_common::{error, fatal};
 
@@ -25,8 +26,15 @@ fn thread_count(args: &Args) -> usize {
     }
 }
 
-pub fn link<E: Target>(argv: Vec<OsString>, mingw: bool) {
-    let args = if mingw { mingw::parse_args(argv) } else { cmdline::parse_args(&argv) };
+pub fn link<E: Target>(argv: &[OsString]) {
+    run::<E>(cmdline::parse_args(argv));
+}
+
+pub fn link_mingw<E: Target>(argv: Vec<Cow<'_, OsStr>>) {
+    run::<E>(mingw::parse_args(argv));
+}
+
+fn run<E: Target>(args: Args) {
     // /wx can turn an option warning into an error even for /lib.
     error::checkpoint();
     let mut ctx = Context::<E>::new(args);

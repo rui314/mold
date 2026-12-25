@@ -90,6 +90,12 @@ fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
     std::process::exit(1);
 }
 
+#[cfg(not(feature = "coff-x86_64"))]
+fn no_coff() -> ! {
+    eprintln!("mold: rebuild mold with the coff-x86_64 feature to link PE/COFF files");
+    std::process::exit(1);
+}
+
 fn main() {
     let mut args: Vec<_> = std::env::args_os().collect();
     let name = args.first().and_then(|s| Path::new(s).file_name()).unwrap_or_default();
@@ -108,29 +114,32 @@ fn main() {
     let name = name.to_ascii_lowercase();
     let name = name.strip_suffix(b".exe").unwrap_or(&name);
     let name = name.strip_prefix(b"mold-").unwrap_or(name);
-    // MinGW GCC passes its PE emulation to ld. On Windows the
-    // entire argument list may be in a response file instead.
-    let mingw = !matches!(name, b"link" | b"lib")
-        && (name == b"mingw"
-            || name == b"x86_64-w64-mingw32-ld"
-            || cfg!(windows) && matches!(name, b"ld" | b"ld.mold")
-            || args
-                .iter()
-                .enumerate()
-                .skip(1)
-                .take_while(|(_, s)| *s != "--")
-                .any(|(i, s)| s == "-mi386pep" || s == "i386pep" && args[i - 1] == "-m"));
-    if name == b"link" || name == b"lib" || mingw {
+    if matches!(name, b"link" | b"lib") {
         if name == b"lib" {
             args.insert(1, "/lib".into());
         }
         #[cfg(feature = "coff-x86_64")]
-        return mold_coff_x86_64::link(args, mingw);
+        return mold_coff_x86_64::link(&args);
         #[cfg(not(feature = "coff-x86_64"))]
-        {
-            eprintln!("mold: rebuild mold with the coff-x86_64 feature to link PE/COFF files");
-            std::process::exit(1);
-        }
+        no_coff();
+    }
+
+    let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld")
+        || cfg!(windows) && matches!(name, b"ld" | b"ld.mold");
+
+    // Arguments after -run belong to the command being run.
+    if !mingw && args.get(1).is_some_and(|s| s == "-run" || s == "--run") {
+        mold_elf::run::process_run_subcommand(&args);
+    }
+
+    // GCC may put even the emulation name in a response file.
+    let args = mold_common::response_file::expand_response_files(args, false);
+    let mut opts = args.windows(2).map(|w| (&*w[0], &*w[1])).take_while(|&(_, s)| s != "--");
+    if mingw || opts.any(|(prev, s)| s == "-mi386pep" || prev == "-m" && s == "i386pep") {
+        #[cfg(feature = "coff-x86_64")]
+        return mold_coff_x86_64::link_mingw(args);
+        #[cfg(not(feature = "coff-x86_64"))]
+        no_coff();
     }
 
     let Some(&(initial_target, _)) = ELF_TARGETS.first() else {
@@ -138,6 +147,6 @@ fn main() {
         std::process::exit(1);
     };
     let link = |target: &str, cmdline| link_fn(ELF_TARGETS, target)(cmdline);
-    mold_elf::driver::main(args, initial_target, link);
+    mold_elf::driver::main(args.into(), initial_target, link);
     std::process::exit(0);
 }

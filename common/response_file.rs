@@ -30,14 +30,16 @@ pub fn append_argument(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(b"\"\n");
 }
 
-/// Replaces each "@path/to/some/text/file" argument with the arguments
-/// the file holds. For the Mach-O linker (`macho`), an argument starting
+/// Replaces each "@path/to/some/text/file" argument after `argv[0]` with
+/// the arguments the file holds. For Mach-O (`macho`), an argument starting
 /// with "@rpath", "@loader_path" or "@executable_path" is a dylib path,
 /// not a response file, wherever it is, even an option's argument.
 pub fn expand_response_files(argv: Vec<OsString>, macho: bool) -> Vec<Cow<'static, OsStr>> {
-    let mut args = Vec::new();
-    for arg in argv {
-        if let Some(path) = response_file(arg.as_encoded_bytes(), macho) {
+    let mut args = Vec::with_capacity(argv.len());
+    for (i, arg) in argv.into_iter().enumerate() {
+        if i != 0
+            && let Some(path) = response_file(arg.as_encoded_bytes(), macho)
+        {
             args.extend(read_response_file(path, 1, macho));
         } else {
             args.push(Cow::Owned(arg));

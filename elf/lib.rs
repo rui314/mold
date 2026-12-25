@@ -20,7 +20,7 @@ pub(crate) mod mapfile;
 pub(crate) mod passes;
 pub(crate) mod reader;
 pub(crate) mod relocatable;
-pub(crate) mod run;
+pub mod run;
 pub(crate) mod shrink_sections;
 pub(crate) mod symbol;
 pub(crate) mod thunks;

@@ -17,3 +17,6 @@ EOF
 
 echo "'$t/b.o' '$t/c.o'" > $t/rsp
 ./mold -o $t/d.so -shared $t/a.o @$t/rsp
+
+# The executable name itself isn't a response file.
+(exec -a @mold ./mold --version)

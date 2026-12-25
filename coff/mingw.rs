@@ -1,6 +1,7 @@
 //! MinGW extensions to PE/COFF.
 
-use std::ffi::OsString;
+use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -159,13 +160,12 @@ fn build_id(style: &str) -> Result<Option<BuildId>, String> {
     }
 }
 
-/// Parse the complete MinGW command line, including argv[0].
-pub fn parse_args(mut argv: Vec<OsString>) -> Args {
-    argv.remove(0);
-    parse(argv).unwrap_or_else(|e| fatal!("{e}"))
+/// Parse the expanded MinGW command line, including argv[0].
+pub fn parse_args(argv: Vec<Cow<'_, OsStr>>) -> Args {
+    parse(&argv[1..]).unwrap_or_else(|e| fatal!("{e}"))
 }
 
-fn parse(argv: Vec<OsString>) -> Result<Args, String> {
+fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
     let mut args = Args::new();
     let mut opts = Overrides::default();
     args.mingw = true;
@@ -191,8 +191,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
     // Every -L applies to every -l, including those to its left. Keep
     // each library's position and the switches in force at that point.
     let mut inputs = Vec::new();
-    let expanded = mold_common::response_file::expand_response_files(argv, false);
-    let mut iter = expanded.iter();
+    let mut iter = argv.iter();
     while let Some(os) = iter.next() {
         let arg = os.to_str().ok_or("invalid UTF-8 in MinGW command line")?;
         if positional || !arg.starts_with('-') {
@@ -215,7 +214,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
                 if key == "--help" {
                     out!("{HELP}");
                 }
-                if key != "-v" || expanded.len() == 1 {
+                if key != "-v" || argv.len() == 1 {
                     std::process::exit(0);
                 }
             }
@@ -905,7 +904,8 @@ mod tests {
     use super::*;
 
     fn args(options: &[&str]) -> Result<Args, String> {
-        parse(options.iter().map(OsString::from).collect())
+        let argv: Vec<_> = options.iter().map(|s| Cow::Borrowed(OsStr::new(s))).collect();
+        parse(&argv)
     }
 
     #[test]

@@ -20,6 +20,7 @@ EOF
 readelf -p .comment $t/exe | grep mold
 
 ./mold -run env | grep '^MOLD_PATH=.*/mold$'
+./mold -run echo @missing.rsp -m i386pep | grep '^@missing.rsp -m i386pep$'
 
 ./mold -run /usr/bin/ld --version | grep mold
 ./mold -run /usr/bin/ld.lld --version | grep mold
