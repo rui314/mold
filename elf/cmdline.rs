@@ -1872,6 +1872,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             || cursor.read_flag("no-error-execstack")
             || cursor.read_flag("long-plt")
             || cursor.read_flag("secure-plt")
+            || cursor.read_flag("no-tls-optimize")
+            || cursor.read_flag("no-tls-get-addr-optimize")
             || read_arg!("rpath-link", true)
             || cursor.read_z_flag("combreloc")
             || cursor.read_z_flag("nocombreloc")
