@@ -313,6 +313,7 @@ dependencies = [
  "msvc-demangler",
  "portable-atomic",
  "rayon",
+ "uuid",
 ]
 
 [[package]]

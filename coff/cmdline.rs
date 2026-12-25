@@ -133,6 +133,12 @@ pub enum OutputKind {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum BuildId {
+    Hash,
+    Guid([u8; 16]),
+}
+
 #[derive(Debug, Default)]
 pub struct Args {
     pub mingw: bool,
@@ -188,6 +194,7 @@ pub struct Args {
     pub checksum: bool,
 
     pub debug: bool,
+    pub build_id: Option<BuildId>,
     pub pdb: Option<PathBuf>,
     pub pdb_alt_path: Option<String>,
     pub pdb_page_size: Option<u32>,

@@ -17,7 +17,9 @@ use rayon::prelude::*;
 use crate::arch::Target;
 use crate::chunks::ChunkId;
 use crate::chunks::output_section::name_without_suffix;
-use crate::cmdline::{Args, Export, Manifest, Overrides, alignment, number, sized_number, sizes};
+use crate::cmdline::{
+    Args, BuildId, Export, Manifest, Overrides, alignment, number, sized_number, sizes,
+};
 use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::{FileKind, Input, InputFile};
@@ -89,6 +91,8 @@ PE image
 Debug information and diagnostics
   -s, -S, --strip-debug          Omit DWARF debug information
   --pdb=[FILE]                   Write CodeView debug information to a PDB
+  --build-id[=STYLE]             Write a CodeView GUID (md5, sha1, uuid, 0xHEX
+                                 or none)
   --verbose                      Trace input files
   --[no-]fatal-warnings          Treat warnings as errors
   --help                         Print this message
@@ -116,6 +120,30 @@ fn find_library(dirs: &[PathBuf], name: &str, static_only: bool) -> Result<PathB
         }
     }
     Err(format!("cannot find -l{name}"))
+}
+
+fn build_id(style: &str) -> Result<Option<BuildId>, String> {
+    match style {
+        "none" => Ok(None),
+        // As for ELF, hash styles select the size of a content hash.
+        // A CodeView GUID always has exactly 16 bytes.
+        "md5" | "sha1" => Ok(Some(BuildId::Hash)),
+        "uuid" => Ok(Some(BuildId::Guid(uuid::Uuid::new_v4().to_bytes_le()))),
+        _ => {
+            let digits = style
+                .strip_prefix("0x")
+                .or_else(|| style.strip_prefix("0X"))
+                .filter(|s| {
+                    !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|c| c.is_ascii_hexdigit())
+                })
+                .ok_or_else(|| format!("invalid build ID: {style}"))?;
+            let mut bytes = [0; 16];
+            for (dst, pair) in bytes.iter_mut().zip(digits.as_bytes().chunks(2)) {
+                *dst = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+            }
+            Ok(Some(BuildId::Guid(uuid::Uuid::from_bytes(bytes).to_bytes_le())))
+        }
+    }
 }
 
 /// Parse the complete MinGW command line, including argv[0].
@@ -222,6 +250,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             "--version-script" => args.version_scripts.push(take()?.into()),
             "--out-implib" | "-out-implib" => args.implib = Some(take()?.into()),
             "--output-def" | "-output-def" => args.output_def = Some(take()?.into()),
+            "--build-id" => args.build_id = build_id(value.unwrap_or("sha1"))?,
             "--pdb" => {
                 let path = take()?;
                 args.debug = true;

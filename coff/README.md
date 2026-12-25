@@ -49,7 +49,9 @@ To save the final export list and assigned ordinals, pass
 
 MinGW links preserve DWARF information from objects compiled with `-g`
 unless you pass `-s` or `-Wl,-S`. For CodeView debug information, compile
-with `-gcodeview` and link with `-Wl,--pdb=foo.pdb`.
+with `-gcodeview` and link with `-Wl,--pdb=foo.pdb`. Use `--build-id` to
+include a CodeView GUID without a PDB. The `md5` and `sha1` styles both
+use the same 16-byte content hash as the PDB writer.
 
 For GCC LTO, use `-flto` both when compiling and when linking.
 GCC supplies the linker plugin. Use `gcc-ar` to create archives

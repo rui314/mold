@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use crate::arch::{Address, Target};
 use crate::chunks::headers;
 use crate::chunks::{ChunkId, Location};
-use crate::cmdline::Args;
+use crate::cmdline::{Args, BuildId};
 use crate::coff::{DebugDirectory, FileRecord, Reloc, U32};
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
@@ -20,12 +20,17 @@ const ENTRY_SIZE: u32 = size_of::<DebugDirectory>() as u32;
 const CODEVIEW: u32 = 2;
 const EX_DLLCHARACTERISTICS: u32 = 20;
 
+// A standalone build ID is a CodeView record with an empty PDB name.
+fn codeview_path(args: &Args) -> Option<&str> {
+    args.pdb_alt_path.as_deref().or(args.build_id.map(|_| ""))
+}
+
 pub fn directory_size(args: &Args) -> u32 {
-    ENTRY_SIZE * (u32::from(args.debug) + u32::from(args.cet_compat))
+    ENTRY_SIZE * (u32::from(codeview_path(args).is_some()) + u32::from(args.cet_compat))
 }
 
 pub fn size(args: &Args) -> u32 {
-    let cv = args.pdb_alt_path.as_ref().map_or(0, |s| 24 + s.len() as u32 + 1);
+    let cv = codeview_path(args).map_or(0, |s| 24 + s.len() as u32 + 1);
     directory_size(args) + 4 * u32::from(args.cet_compat) + cv
 }
 
@@ -49,7 +54,7 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
         write_ul32(&mut buf[offset..], 1);
         offset += 4;
     }
-    if let Some(path) = &args.pdb_alt_path {
+    if let Some(path) = codeview_path(args) {
         add(buf, CODEVIEW, offset, 25 + path.len() as u32);
         buf[offset..offset + 4].copy_from_slice(b"RSDS");
         // Zero the field before hashing the image and PDB together.
@@ -130,8 +135,33 @@ fn publics<E: Target>(ctx: &Context<E>) -> Vec<Public<'static>> {
         .collect()
 }
 
-pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<OutputFile> {
-    let path = ctx.args.pdb.as_deref()?;
+pub fn write_build_id<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<OutputFile> {
+    let guid = match ctx.args.build_id {
+        Some(BuildId::Guid(id)) => Some(id),
+        _ => None,
+    };
+    let (guid, file) = if let Some(path) = &ctx.args.pdb {
+        let (guid, file) = write_pdb(ctx, path, image, guid);
+        (guid, Some(file))
+    } else {
+        ctx.args.build_id?;
+        (guid.unwrap_or_else(|| pdb::compute_guid(image, &[], 0)), None)
+    };
+
+    let offset = ctx.chunk_location(ChunkId::Debug).file_offset
+        + directory_size(&ctx.args)
+        + 4 * u32::from(ctx.args.cet_compat)
+        + 4;
+    image[offset as usize..][..16].copy_from_slice(&guid);
+    file
+}
+
+fn write_pdb<E: Target>(
+    ctx: &Context<E>,
+    path: &std::path::Path,
+    image: &[u8],
+    guid: Option<[u8; 16]>,
+) -> ([u8; 16], OutputFile) {
     let timer = ctx.timer("prepare_pdb");
     let inputs = timer.child("pdb_inputs");
     let (ids, modules): (Vec<_>, Vec<_>) =
@@ -165,15 +195,8 @@ pub fn write_pdb<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<Output
     let t = timer.child("open_file");
     let mut output = OutputFile::open(path, pdb.file_size(), 0o666, false, true);
     drop(t);
-    // Both mappings remain open while hashing the PE and logical PDB
-    // streams. Install their shared GUID before computing the PE checksum.
-    let offset = ctx.chunk_location(ChunkId::Debug).file_offset
-        + directory_size(&ctx.args)
-        + 4 * u32::from(ctx.args.cet_compat)
-        + 4;
     let guid = pdb
-        .write(output.buf(), image, &timer)
+        .write(output.buf(), image, guid, &timer)
         .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));
-    image[offset as usize..][..16].copy_from_slice(&guid);
-    Some(output)
+    (guid, output)
 }

@@ -337,7 +337,13 @@ impl Output<'_> {
         self.layout.file_size()
     }
 
-    pub fn write(self, out: &mut [u8], image: &[u8], timer: &Timer) -> Result<[u8; 16], String> {
+    pub fn write(
+        self,
+        out: &mut [u8],
+        image: &[u8],
+        guid: Option<[u8; 16]>,
+        timer: &Timer,
+    ) -> Result<[u8; 16], String> {
         let Self {
             layout,
             names,
@@ -398,7 +404,8 @@ impl Output<'_> {
         drop(t);
 
         let t = timer.child("pdb_guid");
-        let guid = set_guid(image, &mut buffers, layout.page_size);
+        let guid = guid.unwrap_or_else(|| compute_guid(image, &buffers, layout.page_size));
+        names::set_guid(buffers[INFO], &guid);
         drop(t);
         let _t = timer.child("finish_msf");
         layout.finish(out);
@@ -411,7 +418,7 @@ impl Output<'_> {
 /// the line numbers, the compiler PDB or a NatVis file can leave the
 /// code and data unchanged. Use the finished streams so we include
 /// exactly the debug data we will write, even for external inputs.
-fn set_guid(image: &[u8], streams: &mut [&mut [u8]], page_size: usize) -> [u8; 16] {
+pub(crate) fn compute_guid(image: &[u8], streams: &[&mut [u8]], page_size: usize) -> [u8; 16] {
     // The page size, stream lengths and contents determine the entire
     // MSF file, including the directory and padding. Hash fixed-size
     // chunks in parallel like the ELF build ID, combining them in file
@@ -430,9 +437,7 @@ fn set_guid(image: &[u8], streams: &mut [&mut [u8]], page_size: usize) -> [u8; 1
     let hashes: Vec<_> =
         chunks.into_par_iter().with_max_len(1).map(|data| *blake3::hash(data).as_bytes()).collect();
     hash.update(hashes.as_flattened());
-    let guid = hash.finalize().as_bytes()[..16].try_into().unwrap();
-    names::set_guid(streams[INFO], &guid);
-    guid
+    hash.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
 #[cfg(test)]
@@ -491,7 +496,7 @@ mod tests {
         let output =
             build(Path::new("test.pdb"), pdb, collect, &|_, _, _| unreachable!(), &timer).unwrap();
         let mut bytes = vec![0; output.file_size() as usize];
-        let guid = output.write(&mut bytes, b"image", &timer).unwrap();
+        let guid = output.write(&mut bytes, b"image", None, &timer).unwrap();
         let stream = |n| msf::read_stream(&bytes, n).unwrap();
         // Only the synthetic linker module has its own symbol stream.
         assert!(!stream(MODULES.into()).is_empty());
