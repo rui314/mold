@@ -39,7 +39,9 @@ gcc -fuse-ld=mold hello.c -o hello.exe
 ```
 
 The same option works with `g++`. You can link against GNU or Microsoft
-import libraries.
+import libraries or use a DLL directly. If `-lfoo` finds no library,
+it tries `libfoo.dll` and `foo.dll`. Pass `--dll-search-prefix=prefix-`
+to try `prefix-foo.dll` first. `-Bstatic` disables DLL lookup.
 
 When building a DLL, pass `-Wl,--out-implib,libfoo.dll.a` to write an
 import library. Use `--exclude-symbols`, `--exclude-libs` or

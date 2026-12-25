@@ -18,7 +18,7 @@ use crate::cmdline::Export;
 use crate::coff::*;
 use crate::context::Context;
 
-const DIRECTORY_SIZE: usize = 40;
+const DIRECTORY_SIZE: usize = size_of::<ExportDirectory>();
 
 #[derive(Default)]
 pub struct Exports {
@@ -112,19 +112,22 @@ impl Exports {
         let ordinals = names + self.num_names * 4;
         let mut strings = ordinals + self.num_names * 2;
 
-        // IMAGE_EXPORT_DIRECTORY and its three parallel tables. The ordinal
-        // table maps name indices to zero-based slots in the address table.
-        buf[..strings].fill(0);
-        write_ul32(&mut buf[4..], self.timestamp);
-        write_ul32(&mut buf[12..], rva + strings as u32);
-        write_ul32(&mut buf[16..], self.base.into());
-        write_ul32(&mut buf[20..], self.num_addresses as u32);
-        write_ul32(&mut buf[24..], self.num_names as u32);
-        write_ul32(&mut buf[28..], rva + addresses as u32);
-        // Some PE readers map these RVAs even when the arrays are empty.
-        write_ul32(&mut buf[32..], rva + names as u32);
-        write_ul32(&mut buf[36..], rva + ordinals as u32);
+        ExportDirectory {
+            timestamp: U32::new(self.timestamp),
+            name: U32::new(rva + strings as u32),
+            base: U32::new(self.base.into()),
+            num_addresses: U32::new(self.num_addresses as u32),
+            num_names: U32::new(self.num_names as u32),
+            addresses: U32::new(rva + addresses as u32),
+            // Some PE readers map these RVAs even when the arrays are empty.
+            names: U32::new(rva + names as u32),
+            ordinals: U32::new(rva + ordinals as u32),
+            ..Default::default()
+        }
+        .write(buf);
 
+        // Explicit ordinals can leave holes in the address table.
+        buf[addresses..names].fill(0);
         strings += write_cstr(&mut buf[strings..], &self.dll);
         let mut name_idx = 0;
         for (e, &ordinal) in self.entries.iter().zip(&self.ordinals) {
@@ -465,7 +468,9 @@ mod tests {
 
         let word = |i| read_ul32(&buf[i..]);
         let offset = |i| (word(i) - rva) as usize;
+        assert_eq!(word(0), 0);
         assert_eq!(word(4), 123);
+        assert_eq!(word(8), 0);
         assert_eq!(cstr_at(&buf, offset(12)), b"foo.dll");
         assert_eq!(word(16), 9);
         assert_eq!(word(20), 6);

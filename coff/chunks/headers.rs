@@ -32,41 +32,6 @@ pub fn header_size(num_sections: usize) -> u32 {
     (SECTIONS + num_sections * size_of::<SectionHeader>()) as u32
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct OptionalHeader {
-    magic: U16,
-    linker_version: [u8; 2],
-    code_size: U32,
-    initialized_size: U32,
-    uninitialized_size: U32,
-    entry: U32,
-    code_base: U32,
-    image_base: U64,
-    section_align: U32,
-    file_align: U32,
-    os_version: [U16; 2],
-    image_version: [U16; 2],
-    subsystem_version: [U16; 2],
-    win32_version: U32,
-    image_size: U32,
-    headers_size: U32,
-    checksum: U32,
-    subsystem: U16,
-    dll_characteristics: U16,
-    stack_reserve: U64,
-    stack_commit: U64,
-    heap_reserve: U64,
-    heap_commit: U64,
-    loader_flags: U32,
-    num_directories: U32,
-    directories: [[U32; 2]; 16],
-}
-
-const _: () = assert!(size_of::<OptionalHeader>() == 240 && align_of::<OptionalHeader>() == 1);
-// SAFETY: all fields are bytes or byte-backed integers, with no padding.
-unsafe impl FileRecord for OptionalHeader {}
-
 // PE section names are normally truncated to eight bytes. MinGW
 // tools use the COFF string table to distinguish .debug_info,
 // .debug_line, etc. The table follows the (empty) symbol table.

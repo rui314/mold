@@ -246,9 +246,15 @@ pub fn parse_inputs<E: Target>(
     let has_gcc_plugin = !ctx.args.plugin.as_os_str().is_empty();
     // Give each file a stable slot in input order before borrowing the
     // destinations for its symbol IDs.
-    ctx.files.par_extend(jobs.filter_map(|(input, whole)| {
-        InputFile::parse_headers(input, whole, has_gcc_plugin)
-            .unwrap_or_else(|err| fatal!("{input}: {err}"))
+    ctx.files.par_extend(jobs.flat_map_iter(|(input, whole)| {
+        if ctx.args.mingw && input.archive.is_none() && input.data.starts_with(b"MZ") {
+            let imports =
+                crate::mingw::read_dll(input).unwrap_or_else(|err| fatal!("{input}: {err}"));
+            return rayon::iter::Either::Left(imports.into_iter());
+        }
+        let file = InputFile::parse_headers(input, whole, has_gcc_plugin)
+            .unwrap_or_else(|err| fatal!("{input}: {err}"));
+        rayon::iter::Either::Right(file.into_iter())
     }));
     if first == ctx.files.len() {
         return;

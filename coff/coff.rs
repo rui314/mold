@@ -81,6 +81,54 @@ pub struct FileHeader {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct OptionalHeader {
+    pub magic: U16,
+    pub linker_version: [u8; 2],
+    pub code_size: U32,
+    pub initialized_size: U32,
+    pub uninitialized_size: U32,
+    pub entry: U32,
+    pub code_base: U32,
+    pub image_base: U64,
+    pub section_align: U32,
+    pub file_align: U32,
+    pub os_version: [U16; 2],
+    pub image_version: [U16; 2],
+    pub subsystem_version: [U16; 2],
+    pub win32_version: U32,
+    pub image_size: U32,
+    pub headers_size: U32,
+    pub checksum: U32,
+    pub subsystem: U16,
+    pub dll_characteristics: U16,
+    pub stack_reserve: U64,
+    pub stack_commit: U64,
+    pub heap_reserve: U64,
+    pub heap_commit: U64,
+    pub loader_flags: U32,
+    pub num_directories: U32,
+    pub directories: [[U32; 2]; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExportDirectory {
+    pub characteristics: U32,
+    pub timestamp: U32,
+    pub version: [U16; 2],
+    pub name: U32,
+    pub base: U32,
+    pub num_addresses: U32,
+    pub num_names: U32,
+    // RVAs of the three tables. The ordinal table maps name indices
+    // to zero-based slots in the address table.
+    pub addresses: U32,
+    pub names: U32,
+    pub ordinals: U32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ImportDescriptor {
     pub lookup: U32,
@@ -207,6 +255,8 @@ macro_rules! file_record {
 }
 
 file_record!(FileHeader, 20);
+file_record!(OptionalHeader, 240);
+file_record!(ExportDirectory, 40);
 file_record!(ImportDescriptor, 20);
 file_record!(DelayImportDescriptor, 32);
 file_record!(DebugDirectory, 28);
@@ -395,12 +445,12 @@ impl<'a> CoffObject<'a> {
     }
 }
 
-fn header<T: FileRecord>(data: &[u8]) -> Option<(&T, &[u8])> {
+pub(crate) fn header<T: FileRecord>(data: &[u8]) -> Option<(&T, &[u8])> {
     let (bytes, rest) = data.split_at_checked(size_of::<T>())?;
     Some((record_from_bytes(bytes), rest))
 }
 
-fn table<'a, T: FileRecord>(
+pub(crate) fn table<'a, T: FileRecord>(
     data: &'a [u8],
     off: usize,
     n: u32,

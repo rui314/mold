@@ -213,10 +213,20 @@ impl InputFile {
             _ => return Err("unknown file type (expected a COFF object or archive)".into()),
         };
 
-        Ok(Some(Self {
+        let alive = input.archive.is_none() || whole_archive;
+        Ok(Some(Self::new(input, kind, alive, directives)))
+    }
+
+    pub(crate) fn new(
+        input: Input,
+        kind: FileKind,
+        alive: bool,
+        directives: &'static [u8],
+    ) -> Self {
+        Self {
             input,
             kind,
-            alive: input.archive.is_none() || whole_archive,
+            alive,
             replaced: false,
             lto_output: false,
             features: 0,
@@ -226,7 +236,7 @@ impl InputFile {
             symbols: vec![],
             section_map: SectionMap::default(),
             sections: vec![],
-        }))
+        }
     }
 
     /// Collect the private weak references that need their own slots

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hashbrown::HashMap;
 use mold_common::bytes::{display, split_once};
 use mold_common::demangle::demangle_cpp;
-use mold_common::endian::{read_ul16, write_ul32};
+use mold_common::endian::{read_ul16, read_ul32, write_ul32};
 use mold_common::glob::{Glob, GlobBuilder};
 use mold_common::linker_script::{has_wildcard, read_version_body, tokenize};
 use mold_common::mapped_file::MappedFile;
@@ -34,6 +34,7 @@ Input and output
   -u SYMBOL                      Require SYMBOL
   -L DIR                         Add a library search directory
   -l NAME                        Search for a library
+  --dll-search-prefix STR        Try STRname.dll before libname.dll
   -Bstatic, -Bdynamic            Select static or dynamic libraries
   --whole-archive                Include all members of subsequent archives
   --no-whole-archive             Resume normal archive extraction
@@ -100,7 +101,12 @@ Debug information and diagnostics
   --version                      Print the linker version
 ";
 
-fn find_library(dirs: &[PathBuf], name: &str, static_only: bool) -> Result<PathBuf, String> {
+fn find_library(
+    dirs: &[PathBuf],
+    name: &str,
+    static_only: bool,
+    dll_prefix: Option<&str>,
+) -> Result<PathBuf, String> {
     let names = if let Some(file) = name.strip_prefix(':') {
         vec![file.to_owned()]
     } else {
@@ -110,6 +116,12 @@ fn find_library(dirs: &[PathBuf], name: &str, static_only: bool) -> Result<PathB
             names.push(format!("{name}.dll.a"));
         }
         names.extend([format!("lib{name}.a"), format!("{name}.lib"), format!("lib{name}.lib")]);
+        if !static_only {
+            if let Some(prefix) = dll_prefix {
+                names.push(format!("{prefix}{name}.dll"));
+            }
+            names.extend([format!("lib{name}.dll"), format!("{name}.dll")]);
+        }
         names
     };
     for dir in dirs {
@@ -167,6 +179,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
     opts.gc = Some(false);
     opts.icf = Some(false);
     opts.ts_aware = Some(false);
+    let mut dll_prefix = None;
     let mut low_image_base = false;
     let mut os_version = (4, 0);
     let mut subsystem_version = (5, 2);
@@ -208,6 +221,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             }
             "--output" => args.output = take()?.into(),
             "--library-path" => args.libpaths.push(take()?.into()),
+            "--dll-search-prefix" => dll_prefix = Some(take()?),
             "--library" => inputs.push((take()?, Some(static_only), whole)),
             "-Bstatic" | "-static" | "--static" => static_only = true,
             "-Bdynamic" | "-dy" => static_only = false,
@@ -376,7 +390,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
     }
     for (name, library, whole) in inputs {
         let path = match library {
-            Some(mode) => find_library(&args.libpaths, name, mode)?,
+            Some(mode) => find_library(&args.libpaths, name, mode, dll_prefix)?,
             None => PathBuf::from(name),
         };
         if whole {
@@ -405,6 +419,89 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
         args.image_base = Some(if args.dll { 0x10000000 } else { 0x400000 });
     }
     Ok(args)
+}
+
+// A DLL on the command line acts like a lazy import library. Its
+// named exports supply the same import records as short COFF imports.
+pub fn read_dll(input: Input) -> Result<Vec<InputFile>, String> {
+    let data = input.data;
+    let offset = read_ul32(data.get(60..64).ok_or("truncated DOS header")?) as usize;
+    let pe =
+        data.get(offset..).and_then(|s| s.strip_prefix(b"PE\0\0")).ok_or("invalid PE signature")?;
+    let (file, rest) = header::<FileHeader>(pe).ok_or("truncated PE header")?;
+    if file.characteristics.get() & IMAGE_FILE_DLL == 0
+        || file.machine.get() != IMAGE_FILE_MACHINE_AMD64
+    {
+        return Err("expected an x86-64 DLL".into());
+    }
+    let (optional, sections) = rest
+        .split_at_checked(file.optional_header_size.get() as usize)
+        .ok_or("truncated PE optional header")?;
+    let (hdr, _) = header::<OptionalHeader>(optional).ok_or("truncated PE32+ header")?;
+    if hdr.magic.get() != 0x20b {
+        return Err("expected a PE32+ image".into());
+    }
+    let [rva, size] = hdr.directories[IMAGE_DIRECTORY_ENTRY_EXPORT].map(|v| v.get());
+    if hdr.num_directories.get() == 0 || rva == 0 {
+        return Ok(Vec::new());
+    }
+
+    let sections = table::<SectionHeader>(sections, 0, file.num_sections.get().into(), "section")?;
+    let section = |addr: u32| {
+        sections
+            .iter()
+            .find(|s| {
+                addr.checked_sub(s.virtual_address.get())
+                    .is_some_and(|off| off < s.virtual_size.get().max(s.size.get()))
+            })
+            .ok_or("invalid RVA in DLL export table")
+    };
+    let at = |addr| {
+        let s = section(addr)?;
+        let off = (addr - s.virtual_address.get()) as usize;
+        data.get(s.data_offset.get() as usize..)
+            .and_then(|buf| buf.get(..s.size.get() as usize))
+            .and_then(|buf| buf.get(off..))
+            .ok_or("truncated DLL export table")
+    };
+    let string = |addr| {
+        split_once(at(addr)?, 0)
+            .map(|(s, _)| s)
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid string in DLL export table")
+    };
+
+    let (dir, _) = header::<ExportDirectory>(at(rva)?).ok_or("truncated export directory")?;
+    let num_names = dir.num_names.get();
+    if num_names == 0 {
+        return Ok(Vec::new());
+    }
+    let dll = string(dir.name.get())?;
+    let addresses =
+        table::<U32>(at(dir.addresses.get())?, 0, dir.num_addresses.get(), "export address")?;
+    let names = table::<U32>(at(dir.names.get())?, 0, num_names, "export name")?;
+    let ordinals = table::<U16>(at(dir.ordinals.get())?, 0, num_names, "export ordinal")?;
+
+    let mut imports = Vec::with_capacity(names.len());
+    for (i, (name, index)) in names.iter().zip(ordinals).enumerate() {
+        let import_name = string(name.get())?;
+        let index = index.get() as usize;
+        let addr = addresses.get(index).ok_or("invalid export ordinal")?.get();
+        // An address inside the export directory is a forwarder string.
+        let code = addr.wrapping_sub(rva) < size
+            || section(addr)?.characteristics.get() & IMAGE_SCN_MEM_EXECUTE != 0;
+        let imp = ImportObject {
+            machine: file.machine.get(),
+            name: import_name,
+            dll,
+            import_name,
+            ty: if code { IMPORT_CODE } else { IMPORT_DATA },
+            name_type: IMPORT_NAME,
+            hint: i as u16,
+        };
+        imports.push(InputFile::new(input, FileKind::Import(imp), false, &[]));
+    }
+    Ok(imports)
 }
 
 // GNU import libraries contain ordinary COFF objects. Each DLL
