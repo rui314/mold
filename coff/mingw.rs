@@ -88,6 +88,7 @@ PE image
 
 Debug information and diagnostics
   -s, -S, --strip-debug          Omit DWARF debug information
+  --pdb=[FILE]                   Write CodeView debug information to a PDB
   --verbose                      Trace input files
   --[no-]fatal-warnings          Treat warnings as errors
   --help                         Print this message
@@ -221,6 +222,12 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             "--version-script" => args.version_scripts.push(take()?.into()),
             "--out-implib" | "-out-implib" => args.implib = Some(take()?.into()),
             "--output-def" | "-output-def" => args.output_def = Some(take()?.into()),
+            "--pdb" => {
+                let path = take()?;
+                args.debug = true;
+                args.pdb = (!path.is_empty()).then(|| path.into());
+                args.pdb_alt_path = Some("%_PDB%".into());
+            }
             "--subsystem" => {
                 let spec = take()?;
                 let name = if let Some((name, version)) = spec.split_once([':', ',']) {

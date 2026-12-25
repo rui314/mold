@@ -48,7 +48,8 @@ To save the final export list and assigned ordinals, pass
 `-Wl,--output-def,foo.def`.
 
 MinGW links preserve DWARF information from objects compiled with `-g`
-unless you pass `-s` or `-Wl,-S`.
+unless you pass `-s` or `-Wl,-S`. For CodeView debug information, compile
+with `-gcodeview` and link with `-Wl,--pdb=foo.pdb`.
 
 For GCC LTO, use `-flto` both when compiling and when linking.
 GCC supplies the linker plugin. Use `gcc-ar` to create archives
