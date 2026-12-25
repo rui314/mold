@@ -18,16 +18,17 @@
 //! Only the stub modifies the stack. Sharing it across all functions
 //! and DLLs lets us describe the entire sequence with one unwind record.
 
-use mold_common::endian::{write_ul32, write_ul64};
+use mold_common::endian::write_ul64;
 
 use crate::arch::{Address, Target};
+use crate::coff::{DelayImportDescriptor, FileRecord, U32};
 use crate::context::Context;
 use crate::symbol::{SymbolId, SymbolTable};
 
 use super::ChunkId;
 use super::imports::{Dll, Import, Tables, checked_size};
 
-const DESCRIPTOR_SIZE: u32 = 32;
+const DESCRIPTOR_SIZE: u32 = size_of::<DelayImportDescriptor>() as u32;
 
 #[derive(Default)]
 pub struct DelayImports {
@@ -167,14 +168,17 @@ impl DelayImports {
         // The module handle lives next to the IAT so both are writable.
         let mut handle = data + t.table_size;
         for (dll, desc) in t.dlls.iter().zip(buf.chunks_mut(DESCRIPTOR_SIZE as usize)) {
-            write_ul32(desc, 1); // dlattrRva
-            write_ul32(&mut desc[4..], ro + dll.name_offset);
-            write_ul32(&mut desc[8..], handle);
-            write_ul32(&mut desc[12..], data + dll.first);
-            write_ul32(&mut desc[16..], ro + t.lookup + dll.first);
-            if self.unload != 0 {
-                write_ul32(&mut desc[24..], ro + self.unload + dll.first);
+            let unload = if self.unload == 0 { 0 } else { ro + self.unload + dll.first };
+            DelayImportDescriptor {
+                attributes: U32::new(1), // dlattrRva
+                name: U32::new(ro + dll.name_offset),
+                module_handle: U32::new(handle),
+                iat: U32::new(data + dll.first),
+                lookup: U32::new(ro + t.lookup + dll.first),
+                unload_iat: U32::new(unload),
+                ..Default::default()
             }
+            .write(desc);
             handle += 8;
         }
         buf[t.size as usize..self.size as usize].fill(0);

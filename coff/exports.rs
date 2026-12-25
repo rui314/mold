@@ -2,6 +2,7 @@
 //! Both are made from the same set of exports. NONAME suppresses an entry in
 //! the image's name table, while PRIVATE suppresses the import library member.
 
+use std::mem::offset_of;
 use std::path::Path;
 
 use mold_common::bytes::write_cstr;
@@ -255,15 +256,20 @@ impl Archive<'_> {
         let null_thunk = [b"\x7f".as_slice(), stem, b"_NULL_THUNK_DATA"].concat();
         let dll = [self.dll, b"\0"].concat();
 
-        let reloc = |offset, symbol| Reloc {
-            offset: U32::new(offset),
+        let reloc = |offset: usize, symbol| Reloc {
+            offset: U32::new(offset as u32),
             symbol: U32::new(symbol),
             ty: U16::new(IMAGE_REL_AMD64_ADDR32NB),
         };
-        let relocs = [reloc(0, 3), reloc(12, 2), reloc(16, 4)];
+        let relocs = [
+            reloc(offset_of!(ImportDescriptor, lookup), 3),
+            reloc(offset_of!(ImportDescriptor, name), 2),
+            reloc(offset_of!(ImportDescriptor, iat), 4),
+        ];
+        let empty = ImportDescriptor::default();
         let object = descriptor_object(
             &[
-                (*b".idata$2", IMAGE_SCN_ALIGN_4BYTES, &[0; 20], &relocs),
+                (*b".idata$2", IMAGE_SCN_ALIGN_4BYTES, empty.as_bytes(), &relocs),
                 (*b".idata$6", IMAGE_SCN_ALIGN_2BYTES, &dll, &[]),
             ],
             &[
@@ -280,7 +286,7 @@ impl Archive<'_> {
         self.index.symbol(b"", &descriptor);
 
         let object = descriptor_object(
-            &[(*b".idata$3", IMAGE_SCN_ALIGN_4BYTES, &[0; 20], &[])],
+            &[(*b".idata$3", IMAGE_SCN_ALIGN_4BYTES, empty.as_bytes(), &[])],
             &[(null_descriptor, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
         self.add(&[&object]);
@@ -517,7 +523,8 @@ mod tests {
 
         let obj = CoffObject::parse(member(&buf, off(0))).unwrap();
         assert_eq!(obj.section_name(&obj.sections[0]).unwrap(), b".idata$2");
-        assert_eq!(obj.relocations(&obj.sections[0]).unwrap().len(), 3);
+        let relocs = obj.relocations(&obj.sections[0]).unwrap();
+        assert!(relocs.iter().map(|r| r.offset.get()).eq([0, 12, 16]));
         assert_eq!(cstr_at(obj.section_data(&obj.sections[1]).unwrap(), 0), dll);
         for i in [1, 2] {
             CoffObject::parse(member(&buf, off(i))).unwrap();

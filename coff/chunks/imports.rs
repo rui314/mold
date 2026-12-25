@@ -16,18 +16,18 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use hashbrown::HashMap;
 use mold_common::bytes::{display, write_cstr};
-use mold_common::endian::{write_ul16, write_ul32, write_ul64};
+use mold_common::endian::{write_ul16, write_ul64};
 use mold_common::fatal;
 use rayon::prelude::*;
 
 use super::delay_imports::DelayImports;
 use crate::arch::{Address, Target};
-use crate::coff::{IMPORT_CODE, ImportObject, dll_stem};
+use crate::coff::{FileRecord, IMPORT_CODE, ImportDescriptor, ImportObject, U32, dll_stem};
 use crate::context::Context;
 use crate::input_files::{FileKind, ImportTableSymbol};
 use crate::symbol::{SymbolId, SymbolTable};
 
-const DESCRIPTOR_SIZE: u32 = 20;
+const DESCRIPTOR_SIZE: u32 = size_of::<ImportDescriptor>() as u32;
 const ORDINAL_FLAG: u64 = 1 << 63;
 
 /// The import directory, lookup tables, IAT and strings, in a single
@@ -131,9 +131,13 @@ impl Imports {
         // two parallel arrays. The timestamp and forwarder chain stay 0
         // because we leave binding to the loader.
         for (dll, desc) in t.dlls.iter().zip(buf.chunks_mut(DESCRIPTOR_SIZE as usize)) {
-            write_ul32(desc, rva + t.lookup + dll.first);
-            write_ul32(&mut desc[12..], rva + dll.name_offset);
-            write_ul32(&mut desc[16..], rva + t.iat + dll.first);
+            ImportDescriptor {
+                lookup: U32::new(rva + t.lookup + dll.first),
+                name: U32::new(rva + dll.name_offset),
+                iat: U32::new(rva + t.iat + dll.first),
+                ..Default::default()
+            }
+            .write(desc);
         }
         // The loader replaces these copies of the lookup table entries
         // with the imported addresses when it loads the image.
@@ -404,8 +408,7 @@ impl Tables {
     }
 
     /// Write the lookup entries and strings common to both formats.
-    /// Clearing the chunk also initializes the terminators and the
-    /// unused fields of the descriptors, which the caller fills next.
+    /// Clearing the chunk also initializes the terminators and padding.
     pub fn write_names(&self, buf: &mut [u8], rva: u32) {
         let buf = &mut buf[..self.size as usize];
         buf.fill(0);

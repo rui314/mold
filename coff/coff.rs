@@ -82,6 +82,29 @@ pub struct FileHeader {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct ImportDescriptor {
+    pub lookup: U32,
+    pub timestamp: U32,
+    pub forwarder_chain: U32,
+    pub name: U32,
+    pub iat: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DelayImportDescriptor {
+    pub attributes: U32,
+    pub name: U32,
+    pub module_handle: U32,
+    pub iat: U32,
+    pub lookup: U32,
+    pub bound_iat: U32,
+    pub unload_iat: U32,
+    pub timestamp: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BigObjHeader {
     pub sig1: U16,
     pub sig2: U16,
@@ -172,6 +195,8 @@ macro_rules! file_record {
 }
 
 file_record!(FileHeader, 20);
+file_record!(ImportDescriptor, 20);
+file_record!(DelayImportDescriptor, 32);
 file_record!(BigObjHeader, 56);
 file_record!(SectionHeader, 40);
 file_record!(Reloc, 10);
