@@ -65,6 +65,8 @@ PE image
   --minor-image-version N        Set the image minor version
   --[no-]insert-timestamp        Use the current time or zero in the PE header
   --image-base ADDR              Set the preferred load address
+  --default-image-base-low       Use default addresses below 4 GB
+  --default-image-base-high      Use default addresses above 4 GB
   --file-alignment N             Align sections in the file to N bytes
   --section-alignment N          Align sections in memory to N bytes
   --stack RESERVE[,COMMIT]       Set stack sizes in bytes
@@ -134,6 +136,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
     opts.gc = Some(false);
     opts.icf = Some(false);
     opts.ts_aware = Some(false);
+    let mut low_image_base = false;
     let mut os_version = (4, 0);
     let mut subsystem_version = (5, 2);
     let mut whole = false;
@@ -233,6 +236,14 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
                 args.directives.parse_subsystem(name)?;
             }
             "--image-base" => args.image_base = Some(number(take()?)?),
+            "--default-image-base-low" | "--default-image-base-high" => {
+                low_image_base = key == "--default-image-base-low"
+            }
+            // GCC passes --enable-auto-image-base for DLLs. With ASLR,
+            // Windows already chooses a load address for each DLL.
+            "--enable-auto-image-base"
+            | "-enable-auto-image-base"
+            | "--disable-auto-image-base" => (),
             "--stack" => args.directives.stack = Some(sizes(take()?)?),
             "--heap" => args.heap = sizes(take()?)?,
             "--file-alignment" => args.file_align = alignment(take()?)?,
@@ -298,8 +309,6 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             }
             "--enable-runtime-pseudo-reloc"
             | "-enable-runtime-pseudo-reloc"
-            | "--enable-auto-image-base"
-            | "-enable-auto-image-base"
             | "-g"
             | "-O1"
             | "--start-group"
@@ -356,6 +365,11 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
         .into()
     });
     args.finish(opts)?;
+
+    // An explicit base on the command line or in a .def file wins.
+    if low_image_base && args.image_base.is_none() {
+        args.image_base = Some(if args.dll { 0x10000000 } else { 0x400000 });
+    }
     Ok(args)
 }
 
@@ -802,6 +816,16 @@ mod tests {
         assert_eq!(a.implib.as_deref(), Some(Path::new("libfoo.dll.a")));
         assert_eq!(a.inputs, [Path::new("foo.a"), Path::new("bar.a")]);
         assert_eq!(a.whole_archive_files, [Path::new("foo.a")]);
+    }
+
+    #[test]
+    fn image_base() {
+        let a = args(&["--shared", "--enable-auto-image-base", "a.o"]).unwrap();
+        assert_eq!(a.image_base, None);
+        let a = args(&["--default-image-base-low", "--default-image-base-high", "a.o"]).unwrap();
+        assert_eq!(a.image_base, None);
+        let a = args(&["--image-base=0x800000", "--default-image-base-low", "a.o"]).unwrap();
+        assert_eq!(a.image_base, Some(0x800000));
     }
 
     #[test]

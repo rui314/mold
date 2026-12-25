@@ -28,3 +28,10 @@ cc main.o -Wl,--disable-reloc-section,--dynamicbase -o dynamic.exe
 objdump -p dynamic.exe | grep -E '^DllCharacteristics[[:space:]]+00000140'
 objdump -h dynamic.exe | grep '\.reloc'
 ./dynamic.exe
+
+cc main.o -Wl,--default-image-base-low -o low.exe
+objdump -p low.exe | grep -E '^ImageBase[[:space:]]+0000000000400000'
+./low.exe
+
+cc -shared main.o -Wl,--default-image-base-low,--disable-auto-image-base -o low.dll
+objdump -p low.dll | grep -E '^ImageBase[[:space:]]+0000000010000000'
