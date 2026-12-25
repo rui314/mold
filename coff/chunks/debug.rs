@@ -9,19 +9,19 @@ use crate::arch::{Address, Target};
 use crate::chunks::headers;
 use crate::chunks::{ChunkId, Location};
 use crate::cmdline::Args;
-use crate::coff::Reloc;
+use crate::coff::{DebugDirectory, FileRecord, Reloc, U32};
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
 use crate::pdb::{self, Contribution, Module, Public};
 use crate::symbol::Origin;
 
-const ENTRY: u32 = 28;
+const ENTRY_SIZE: u32 = size_of::<DebugDirectory>() as u32;
 const CODEVIEW: u32 = 2;
 const EX_DLLCHARACTERISTICS: u32 = 20;
 
 pub fn directory_size(args: &Args) -> u32 {
-    ENTRY * (u32::from(args.debug) + u32::from(args.cet_compat))
+    ENTRY_SIZE * (u32::from(args.debug) + u32::from(args.cet_compat))
 }
 
 pub fn size(args: &Args) -> u32 {
@@ -33,13 +33,16 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
     let mut offset = directory_size(args) as usize;
     let mut entry = 0;
     let mut add = |buf: &mut [u8], ty: u32, off: usize, len: u32| {
-        let e = &mut buf[entry..];
-        write_ul32(&mut e[4..], args.timestamp);
-        write_ul32(&mut e[12..], ty);
-        write_ul32(&mut e[16..], len);
-        write_ul32(&mut e[20..], loc.addr.rva + off as u32);
-        write_ul32(&mut e[24..], loc.file_offset + off as u32);
-        entry += ENTRY as usize;
+        DebugDirectory {
+            timestamp: U32::new(args.timestamp),
+            ty: U32::new(ty),
+            size: U32::new(len),
+            rva: U32::new(loc.addr.rva + off as u32),
+            file_offset: U32::new(loc.file_offset + off as u32),
+            ..Default::default()
+        }
+        .write(&mut buf[entry..]);
+        entry += ENTRY_SIZE as usize;
     };
     if args.cet_compat {
         add(buf, EX_DLLCHARACTERISTICS, offset, 4);

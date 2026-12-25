@@ -105,6 +105,18 @@ pub struct DelayImportDescriptor {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct DebugDirectory {
+    pub characteristics: U32,
+    pub timestamp: U32,
+    pub version: [U16; 2],
+    pub ty: U32,
+    pub size: U32,
+    pub rva: U32,
+    pub file_offset: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct BigObjHeader {
     pub sig1: U16,
     pub sig2: U16,
@@ -197,6 +209,7 @@ macro_rules! file_record {
 file_record!(FileHeader, 20);
 file_record!(ImportDescriptor, 20);
 file_record!(DelayImportDescriptor, 32);
+file_record!(DebugDirectory, 28);
 file_record!(BigObjHeader, 56);
 file_record!(SectionHeader, 40);
 file_record!(Reloc, 10);
