@@ -132,6 +132,7 @@ pub struct Symbol {
     pub addr: Option<Address>,
     pub referenced: AtomicBool,
     pub lto_preserved: bool,
+    pub lto_export_excluded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +158,7 @@ impl Symbol {
             addr: None,
             referenced: AtomicBool::new(false),
             lto_preserved: false,
+            lto_export_excluded: false,
         }
     }
 

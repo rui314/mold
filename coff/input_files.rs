@@ -145,6 +145,7 @@ pub struct InputFile {
     pub num_common_symbols: u32,
     /// LTO replaces a group of bitcode files with native objects.
     pub replaced: bool,
+    pub lto_output: bool,
     pub directives: &'static [u8],
     pub globals: Vec<Global>,
     /// Indexed by the original COFF symbol number, including aux slots.
@@ -201,6 +202,7 @@ impl InputFile {
             kind,
             alive: input.archive.is_none() || whole_archive,
             replaced: false,
+            lto_output: false,
             features: 0,
             num_common_symbols: 0,
             directives,

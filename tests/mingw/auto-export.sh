@@ -29,3 +29,23 @@ int main(void) { return helper() != 42 || call_helper() != 42 || common_value; }
 EOF
 cc main.c libfoo.dll.a -o main.exe
 ./main.exe
+
+# Exclude library symbols without hiding the object that calls them.
+for libs in 'unrelated.a:LIBFOO.A' ALL; do
+  cc -shared root.c libfoo.a -Wl,--exclude-libs="$libs" -o filtered.dll
+  objdump -p filtered.dll > dump
+  grep call_helper dump
+  if grep -E 'another_function|common_value' dump; then
+    exit 1
+  fi
+done
+
+# Explicit exports survive both exclusions even with --export-all-symbols.
+echo 'EXPORTS another_function' > keep.def
+cc -shared root.c libfoo.a keep.def -Wl,--export-all-symbols,--exclude-libs=ALL \
+  -Wl,--exclude-symbols=call_helper:another_function -o filtered.dll
+objdump -p filtered.dll > dump
+grep another_function dump
+if grep -E 'call_helper|common_value' dump; then
+  exit 1
+fi

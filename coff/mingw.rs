@@ -44,6 +44,8 @@ DLLs and symbols
   --out-implib FILE              Write an import library
   --export-all-symbols           Export global symbols from input objects
   --exclude-all-symbols          Disable automatic exports
+  --exclude-symbols LIST         Omit these symbols from automatic exports
+  --exclude-libs LIST            Omit exports from these archives or ALL
   --version-script FILE          Filter automatic DLL exports
   --enable-auto-import           Allow DLL data references without dllimport
   --disable-auto-import          Require dllimport for imported data
@@ -165,6 +167,14 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             | "--export-dynamic"
             | "-export-dynamic" => args.export_all = Some(true),
             "--exclude-all-symbols" | "-exclude-all-symbols" => args.export_all = Some(false),
+            "--exclude-symbols" | "-exclude-symbols" | "--exclude-libs" | "-exclude-libs" => {
+                let list = if matches!(key, "--exclude-symbols" | "-exclude-symbols") {
+                    &mut args.exclude_symbols
+                } else {
+                    &mut args.exclude_libs
+                };
+                list.extend(take()?.split([',', ':']).filter(|s| !s.is_empty()).map(str::to_owned));
+            }
             "--enable-auto-import" | "-enable-auto-import" | "--disable-auto-import" => {
                 args.auto_import = key != "--disable-auto-import"
             }
@@ -396,10 +406,15 @@ struct ExportFilter {
 }
 
 impl ExportFilter {
-    fn new(paths: &[PathBuf]) -> Self {
+    fn new(args: &Args) -> Self {
         let mut raw = GlobBuilder::default();
         let mut cpp = GlobBuilder::default();
-        for path in paths {
+        // An explicit exclusion beats even an exact global version
+        // pattern. --exclude-symbols takes literal names, not globs.
+        for name in &args.exclude_symbols {
+            raw.add_literal(name.as_bytes(), 6);
+        }
+        for path in &args.version_scripts {
             let mf = MappedFile::must_open(path);
             let tokens = tokenize(mf);
             let mut tok = tokens.as_slice();
@@ -438,18 +453,29 @@ impl ExportFilter {
     }
 }
 
+fn auto_export_enabled(args: &Args) -> bool {
+    args.export_all.unwrap_or(args.dll && args.directives.exports.is_empty())
+}
+
 pub fn prepare_exports<E: Target>(ctx: &mut Context<E>) {
-    let filter = ExportFilter::new(&ctx.args.version_scripts);
-    if ctx.args.export_all.unwrap_or(ctx.args.dll && ctx.args.directives.exports.is_empty()) {
+    let filter = ExportFilter::new(&ctx.args);
+    if auto_export_enabled(&ctx.args) {
         auto_export(ctx, &filter);
     }
 }
 
 // Export definitions from selected archive members as well as regular
 // objects. Omit the startup files and runtime libraries added by GCC.
-fn is_runtime(input: &Input) -> bool {
+fn exclude_file(input: &Input, libs: &[String]) -> bool {
     let path = input.archive.unwrap_or(input.name);
     let base = path.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap();
+    if input.archive.is_some()
+        && libs
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("ALL") || base.eq_ignore_ascii_case(s.as_bytes()))
+    {
+        return true;
+    }
     matches!(
         base,
         b"crt2.o"
@@ -471,17 +497,51 @@ fn is_runtime(input: &Input) -> bool {
     )
 }
 
+// One LTO output can combine definitions from several archives and
+// standalone objects. Check --exclude-libs while we still know which
+// input supplied each prevailing definition.
+pub fn prepare_lto_exports(
+    args: &Args,
+    files: &[InputFile],
+    symbols: &mut SymbolTable,
+    preserve: &mut Vec<&'static [u8]>,
+) {
+    if !auto_export_enabled(args) {
+        return;
+    }
+    for (i, file) in files.iter().enumerate() {
+        if !file.alive || !file.is_lto_input() {
+            continue;
+        }
+        let excluded = exclude_file(&file.input, &args.exclude_libs);
+        for (id, _) in file.global_symbols() {
+            let sym = &mut symbols[id];
+            if sym.owner().is_none_or(|def| def.file.index() != i) {
+                continue;
+            }
+            sym.lto_export_excluded = excluded;
+            // Keep LLVM from internalizing potential exports before
+            // auto_export gets to see them.
+            if !excluded && !sym.lto_preserved {
+                sym.lto_preserved = true;
+                preserve.push(sym.name);
+            }
+        }
+    }
+}
+
 fn auto_export<E: Target>(ctx: &mut Context<E>, filter: &ExportFilter) {
     let exports = &mut ctx.args.directives.exports;
     for &file_id in &ctx.object_ids {
         let file = &ctx.files[file_id.index()];
-        if is_runtime(&file.input) {
+        if exclude_file(&file.input, &ctx.args.exclude_libs) {
             continue;
         }
         for (id, _) in file.global_symbols() {
             let sym = &ctx.symbols[id];
             let Origin::Section(sec, _) = sym.origin else { continue };
             if sec.file != file_id
+                || (file.lto_output && sym.lto_export_excluded)
                 || sym.name.starts_with(b".")
                 || sym.name.starts_with(b"__imp_")
                 || matches!(sym.name, b"DllMain" | b"DllMainCRTStartup")
@@ -687,6 +747,25 @@ mod tests {
         .unwrap();
         assert_eq!(a.whole_archive_files, [Path::new("a.a"), Path::new("c.a")]);
         assert!(args(&["--pop-state", "a.o"]).unwrap_err().contains("no state pushed"));
+    }
+
+    #[test]
+    fn excluded_symbols() {
+        let a = args(&[
+            "-exclude-symbols=foo,bar",
+            "--exclude-symbols",
+            "x*:baz",
+            "-exclude-libs=ALL",
+            "a.o",
+        ])
+        .unwrap();
+        assert_eq!(a.exclude_libs, ["ALL"]);
+        assert_eq!(a.entry.as_deref(), Some("mainCRTStartup"));
+        let filter = ExportFilter::new(&a);
+        for name in ["foo", "bar", "x*", "baz"] {
+            assert!(filter.is_local(name.as_bytes()));
+        }
+        assert!(!filter.is_local(b"xyz"));
     }
 
     #[test]

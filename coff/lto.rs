@@ -885,6 +885,15 @@ impl Lto {
             return false;
         }
 
+        if ctx.args.mingw {
+            crate::mingw::prepare_lto_exports(
+                &ctx.args,
+                &ctx.files,
+                &mut ctx.symbols,
+                &mut self.preserve,
+            );
+        }
+
         let _t = ctx.timer("lto");
         let objs = compile(&inputs, &self.preserve, &ctx.args, &ctx.symbols)
             .unwrap_or_else(|e| fatal!("{e}"));
@@ -912,7 +921,11 @@ impl Lto {
         // the original symbol resolution is still available, carry
         // that size over to the generated COMMON.
         let (inputs, outputs) = ctx.files.split_at_mut(first);
-        outputs.par_iter_mut().filter(|f| f.num_common_symbols != 0).for_each(|file| {
+        outputs.par_iter_mut().for_each(|file| {
+            file.lto_output = true;
+            if file.num_common_symbols == 0 {
+                return;
+            }
             for g in &mut file.globals {
                 if let Kind::Common(size) = &mut g.kind
                     && let Some(def) = ctx.symbols[file.symbols[g.raw as usize]].owner()

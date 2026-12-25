@@ -42,7 +42,8 @@ The same option works with `g++`. You can link against GNU or Microsoft
 import libraries.
 
 When building a DLL, pass `-Wl,--out-implib,libfoo.dll.a` to write an
-import library. Use `--version-script` to filter automatic exports.
+import library. Use `--exclude-symbols`, `--exclude-libs` or
+`--version-script` to filter automatic exports.
 
 To run the MinGW tests, install `mingw-w64-ucrt-x86_64-gcc` in MSYS2.
 In Developer PowerShell, keep the MSVC tools ahead of MSYS2's
