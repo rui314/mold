@@ -553,15 +553,15 @@ pub fn read_imports(files: &mut [InputFile]) {
     // Replace each stub by the short import the MSVC linker would
     // read. The existing import writer can then build a single IAT
     // even if the link also includes Microsoft import libraries.
-    for file in files {
-        let Some(obj) = file.object() else { continue };
+    files.par_iter_mut().for_each(|file| {
+        let Some(obj) = file.object() else { return };
         let find = |name| obj.sections.iter().find(|s| &s.name == name);
-        let Some(head) = find(b".idata$7").and_then(|s| target(obj, s, 0)) else { continue };
+        let Some(head) = find(b".idata$7").and_then(|s| target(obj, s, 0)) else { return };
         let Some(&dll) = heads.get(head).and_then(|tail| tails.get(tail)) else {
             fatal!("{}: missing import descriptor or DLL name", file.input)
         };
         let Some(index) = obj.sections.iter().position(|s| &s.name == b".idata$5") else {
-            continue;
+            return;
         };
         let Some(name) = external(obj, index).and_then(|n| n.strip_prefix(b"__imp_")) else {
             fatal!("{}: missing import pointer", file.input)
@@ -595,7 +595,7 @@ pub fn read_imports(files: &mut [InputFile]) {
             name_type,
             hint,
         });
-    }
+    });
 }
 
 // libgcc and libmingw32 contain empty fallback lists. Define these
@@ -726,67 +726,74 @@ pub fn prepare_lto_exports(
     if !auto_export_enabled(args) {
         return;
     }
-    for (i, file) in files.iter().enumerate() {
-        if !file.alive || !file.is_lto_input() {
-            continue;
-        }
-        let excluded = exclude_file(&file.input, &args.exclude_libs);
-        // GCC already keeps potential exports via its plugin resolutions.
-        if !excluded && file.is_gcc_lto() {
-            continue;
-        }
-        for (id, _) in file.global_symbols() {
-            let sym = &mut symbols[id];
-            if sym.owner().is_none_or(|def| def.file.index() != i) {
-                continue;
+    let candidates: Vec<_> = files
+        .par_iter()
+        .enumerate()
+        .filter(|(_, file)| file.alive && file.is_lto_input())
+        .flat_map_iter(|(i, file)| {
+            let excluded = exclude_file(&file.input, &args.exclude_libs);
+            // GCC already keeps potential exports via its plugin resolutions.
+            let mut out = vec![];
+            if excluded || !file.is_gcc_lto() {
+                for (id, _) in file.global_symbols() {
+                    if symbols[id].owner().is_some_and(|def| def.file.index() == i) {
+                        out.push((id, excluded));
+                    }
+                }
             }
-            sym.lto_export_excluded = excluded;
-            // Keep LLVM from internalizing potential exports before
-            // auto_export gets to see them.
-            if !excluded && !sym.lto_preserved {
-                sym.lto_preserved = true;
-                preserve.push(sym.name);
-            }
+            out
+        })
+        .collect();
+
+    for (id, excluded) in candidates {
+        let sym = &mut symbols[id];
+        sym.lto_export_excluded = excluded;
+        // Keep LLVM from internalizing potential exports before
+        // auto_export gets to see them.
+        if !excluded && !sym.lto_preserved {
+            sym.lto_preserved = true;
+            preserve.push(sym.name);
         }
     }
 }
 
 fn auto_export<E: Target>(ctx: &mut Context<E>, filter: &ExportFilter) {
-    let exports = &mut ctx.args.directives.exports;
-    for &file_id in &ctx.object_ids {
-        let file = &ctx.files[file_id.index()];
-        if exclude_file(&file.input, &ctx.args.exclude_libs) {
-            continue;
-        }
-        for (id, _) in file.global_symbols() {
-            let sym = &ctx.symbols[id];
-            let Origin::Section(sec, _) = sym.origin else { continue };
-            if sec.file != file_id
-                || (file.lto_output && sym.lto_export_excluded)
-                || sym.name.starts_with(b".")
-                || sym.name.starts_with(b"__imp_")
-                || matches!(sym.name, b"DllMain" | b"DllMainCRTStartup")
-            {
-                continue;
-            }
-            // The TLS template does not hold the live value of a variable.
-            let section = &file.sections[sec.index as usize];
-            if name_without_suffix(section.name) == b".tls" || filter.is_local(sym.name) {
-                continue;
-            }
-            let name = std::str::from_utf8(sym.name)
-                .unwrap_or_else(|_| fatal!("{}: invalid UTF-8 in export name", file.input));
-            let data = section.flags & IMAGE_SCN_CNT_CODE == 0;
-            exports.push(Export {
-                name: name.into(),
-                target: name.into(),
-                symbol: Some(id),
-                data,
-                ..Default::default()
-            });
-            ctx.roots.push(id);
-        }
-    }
+    let symbols = &ctx.symbols;
+    let (exports, roots): (Vec<_>, Vec<_>) = ctx
+        .par_objects()
+        .filter(|(_, file)| !exclude_file(&file.input, &ctx.args.exclude_libs))
+        .flat_map_iter(|(file_id, file)| {
+            file.global_symbols().filter_map(move |(id, _)| {
+                let sym = &symbols[id];
+                let Origin::Section(sec, _) = sym.origin else { return None };
+                if sec.file != file_id
+                    || (file.lto_output && sym.lto_export_excluded)
+                    || sym.name.starts_with(b".")
+                    || sym.name.starts_with(b"__imp_")
+                    || matches!(sym.name, b"DllMain" | b"DllMainCRTStartup")
+                {
+                    return None;
+                }
+                // The TLS template does not hold the live value of a variable.
+                let section = &file.sections[sec.index as usize];
+                if name_without_suffix(section.name) == b".tls" || filter.is_local(sym.name) {
+                    return None;
+                }
+                let name = std::str::from_utf8(sym.name)
+                    .unwrap_or_else(|_| fatal!("{}: invalid UTF-8 in export name", file.input));
+                let export = Export {
+                    name: name.into(),
+                    target: name.into(),
+                    symbol: Some(id),
+                    data: section.flags & IMAGE_SCN_CNT_CODE == 0,
+                    ..Default::default()
+                };
+                Some((export, id))
+            })
+        })
+        .unzip();
+    ctx.args.directives.exports.extend(exports);
+    ctx.roots.extend(roots);
 }
 
 // MinGW permits references to DLL data without dllimport. Link such

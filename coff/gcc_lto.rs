@@ -4,6 +4,7 @@
 
 use mold_common::mem::leak_bytes;
 use mold_common::plugin::{self, *};
+use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::cmdline::Args;
@@ -86,7 +87,7 @@ fn resolution<E: Target>(ctx: &Context<E>, i: usize, id: SymbolId, kind: Kind) -
 }
 
 pub fn compile<E: Target>(ctx: &mut Context<E>) -> Vec<&'static [u8]> {
-    for (i, file) in ctx.files.iter().enumerate() {
+    ctx.files.par_iter().enumerate().for_each(|(i, file)| {
         if file.alive
             && let FileKind::GccLto(_, input) = file.kind
         {
@@ -94,7 +95,7 @@ pub fn compile<E: Target>(ctx: &mut Context<E>) -> Vec<&'static [u8]> {
                 file.global_symbols().map(|(id, kind)| resolution(ctx, i, id, kind)).collect(),
             );
         }
-    }
+    });
     let objects = plugin::compile();
     plugin::cleanup();
 
