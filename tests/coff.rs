@@ -13,6 +13,9 @@ use crate::{
 pub(super) fn command(script: &Path) -> Command {
     if script.extension().is_some_and(|s| s == "sh") {
         let mut cmd = Command::new("bash");
+        // Rust searches an explicit child PATH before System32, but an
+        // inherited PATH after it. Prefer MSYS2's bash.exe over WSL's.
+        cmd.env("PATH", std::env::var_os("PATH").unwrap_or_default());
         cmd.arg(script);
         return cmd;
     }
