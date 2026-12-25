@@ -195,6 +195,7 @@ pub struct Args {
     pub implib: Option<PathBuf>,
     pub no_implib: bool,
     pub def: Option<PathBuf>,
+    pub output_def: Option<PathBuf>,
     pub module_name: Option<String>,
     pub manifest: Manifest,
     pub manifest_file: Option<PathBuf>,

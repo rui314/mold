@@ -2,6 +2,7 @@
 //! Both are made from the same set of exports. NONAME suppresses an entry in
 //! the image's name table, while PRIVATE suppresses the import library member.
 
+use std::io::{self, BufWriter, Write};
 use std::mem::offset_of;
 use std::path::Path;
 
@@ -153,6 +154,59 @@ impl Exports {
         }
         debug_assert_eq!(strings, buf.len());
         Ok(())
+    }
+
+    // Use the same sorted, deduplicated exports and assigned ordinals
+    // as the PE directory, including PRIVATE and ordinal-only exports.
+    pub fn write_def<E: Target>(&self, ctx: &Context<E>, path: &Path) -> io::Result<()> {
+        fn name(out: &mut impl Write, s: &str) -> io::Result<()> {
+            if s.contains(['"', '\r', '\n']) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid name in .def file",
+                ));
+            }
+            if s.contains([' ', '\t', ';', '=', ','])
+                || matches!(
+                    s,
+                    "LIBRARY" | "NAME" | "EXPORTS" | "VERSION" | "STACKSIZE" | "HEAPSIZE"
+                )
+            {
+                write!(out, "\"{s}\"")
+            } else {
+                out.write_all(s.as_bytes())
+            }
+        }
+
+        let mut out = BufWriter::new(std::fs::File::create(path)?);
+        if let Some(module) = &ctx.args.module_name {
+            let kind = if ctx.args.dll { "LIBRARY" } else { "NAME" };
+            writeln!(out, "{kind} \"{module}\" BASE={:#x}", ctx.image_base)?;
+        }
+        if !self.entries.is_empty() {
+            writeln!(out, "EXPORTS")?;
+        }
+        for (e, ordinal) in self.entries.iter().zip(&self.ordinals) {
+            out.write_all(b"    ")?;
+            name(&mut out, &e.name)?;
+            if e.name != e.target {
+                out.write_all(b" = ")?;
+                name(&mut out, &e.target)?;
+            }
+            write!(out, " @{ordinal}")?;
+            for (set, attr) in [
+                (e.noname, "NONAME"),
+                (e.constant, "CONSTANT"),
+                (e.data, "DATA"),
+                (e.private, "PRIVATE"),
+            ] {
+                if set {
+                    write!(out, " {attr}")?;
+                }
+            }
+            writeln!(out)?;
+        }
+        out.flush()
     }
 
     pub fn write_implib(&self, path: &Path) -> Result<(), String> {

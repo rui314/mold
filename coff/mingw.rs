@@ -44,6 +44,7 @@ Input and output
 DLLs and symbols
   --shared, --dll                Create a DLL
   --out-implib FILE              Write an import library
+  --output-def FILE              Write the final exports to a .def file
   --export-all-symbols           Export global symbols from input objects
   --exclude-all-symbols          Disable automatic exports
   --exclude-symbols LIST         Omit these symbols from automatic exports
@@ -195,6 +196,7 @@ fn parse(argv: Vec<OsString>) -> Result<Args, String> {
             | "--disable-stdcall-fixup" => (),
             "--version-script" => args.version_scripts.push(take()?.into()),
             "--out-implib" | "-out-implib" => args.implib = Some(take()?.into()),
+            "--output-def" | "-output-def" => args.output_def = Some(take()?.into()),
             "--subsystem" => args.directives.parse_subsystem(&take()?.replace(':', ","))?,
             "--image-base" => args.image_base = Some(number(take()?)?),
             "--stack" => args.directives.stack = Some(sizes(take()?)?),

@@ -202,6 +202,9 @@ pub fn write<E: Target>(ctx: &mut Context<E>) {
     drop(t_close);
 
     write_import_library(&ctx.args, &ctx.exports);
+    if let Some(path) = &ctx.args.output_def {
+        ctx.exports.write_def(ctx, path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
+    }
     if let Some(pdb) = pdb {
         let _t = ctx.timer("close_pdb");
         pdb.close();

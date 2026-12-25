@@ -44,6 +44,8 @@ import libraries.
 When building a DLL, pass `-Wl,--out-implib,libfoo.dll.a` to write an
 import library. Use `--exclude-symbols`, `--exclude-libs` or
 `--version-script` to filter automatic exports.
+To save the final export list and assigned ordinals, pass
+`-Wl,--output-def,foo.def`.
 
 MinGW links preserve DWARF information from objects compiled with `-g`
 unless you pass `-s` or `-Wl,-S`.
