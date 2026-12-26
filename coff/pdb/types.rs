@@ -73,11 +73,8 @@ impl Types<'_> {
     pub fn write(self, streams: &mut [&mut [u8]]) -> Result<(), String> {
         let [tpi, ipi, tpi_hash, ipi_hash] =
             streams.get_disjoint_mut([TPI, IPI, TPI_HASH as usize, IPI_HASH as usize]).unwrap();
-        let (a, b) = rayon::join(
-            || self.tpi.write(&self.table, TPI_HASH, tpi, tpi_hash),
-            || self.ipi.write(&self.table, IPI_HASH, ipi, ipi_hash),
-        );
-        a.and(b)
+        self.tpi.write(&self.table, TPI_HASH, tpi, tpi_hash)?;
+        self.ipi.write(&self.table, IPI_HASH, ipi, ipi_hash)
     }
 }
 
@@ -857,7 +854,7 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
         extend_batches(&mut records, batches);
         records
     };
-    let pair = rayon::join(|| assign(types), || assign(ids));
+    let pair = (assign(types), assign(ids));
     drop(t);
 
     let _t = timer.child("resolve_type_maps");
@@ -1017,19 +1014,14 @@ pub(super) fn merge<'a>(
         })
         .collect();
     let table = Table { inputs, maps };
-    let (tpi, (ipi, functions)) = rayon::join(
-        || Stream::new(&table, types),
-        || {
-            let functions =
-                Arc::new(ids.par_iter().map(|&r| table.function_type(r)).collect::<Vec<_>>());
-            (Stream::new(&table, ids), functions)
-        },
-    );
+    let tpi = Stream::new(&table, types)?;
+    let functions = Arc::new(ids.par_iter().map(|&r| table.function_type(r)).collect::<Vec<_>>());
+    let ipi = Stream::new(&table, ids)?;
     let maps = module_sources
         .into_iter()
         .map(|i| TypeMap { functions: functions.clone(), ..table.maps[i].clone() })
         .collect();
-    Ok((Types { table, tpi: tpi?, ipi: ipi? }, maps))
+    Ok((Types { table, tpi, ipi }, maps))
 }
 
 #[cfg(test)]
