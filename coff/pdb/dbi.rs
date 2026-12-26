@@ -145,6 +145,8 @@ fn module_info(
     pdb_name: u32,
     root: Option<&Path>,
 ) -> Result<Vec<u8>, String> {
+    let paths: Vec<_> =
+        modules.par_iter().map(|m| absolute_path(m.archive.unwrap_or(m.name), root)).collect();
     let mut out = Vec::new();
     let mut next = MODULES;
     for (i, d) in data.iter().enumerate() {
@@ -183,9 +185,9 @@ fn module_info(
         out.u32(0);
         if let Some(m) = m {
             out.u32(0);
-            let path = absolute_path(m.archive.unwrap_or(m.name), root);
-            out.cstring(if m.archive.is_some() { m.name } else { &path });
-            out.cstring(&path);
+            let path = &paths[i];
+            out.cstring(if m.archive.is_some() { m.name } else { path });
+            out.cstring(path);
         } else {
             out.u32(pdb_name);
             out.cstring(LINKER_NAME);
