@@ -293,7 +293,10 @@ fn global_record(records: &[u8], offset: u32) -> &[u8] {
 impl ModuleData<'_> {
     // Reuse each end offset for the final /names offset. Only the
     // checksum subsection, which comes last, also refers to DBI files.
-    pub fn fix_strings<'a>(&'a mut self, mut insert: impl FnMut(&'a [u8], bool) -> u32) {
+    pub fn fix_strings<'a>(
+        &'a mut self,
+        mut insert: impl FnMut(&'a [u8], bool) -> u32,
+    ) -> &'a mut [(u32, u32)] {
         let first_file = self.strings.fixups.len() - self.num_files;
         let mut start = 0;
         for (i, (_, end)) in self.strings.fixups.iter_mut().enumerate() {
@@ -301,25 +304,25 @@ impl ModuleData<'_> {
             start = *end as usize;
             *end = insert(name, i >= first_file);
         }
+        &mut self.strings.fixups
     }
 
-    // Compare the entire record after relocation and type remapping.
-    // The same name can denote different types or constant values.
-    pub fn deduplicate(modules: &mut [Self]) {
-        const SHARDS: usize = 64;
-
-        // A module can have anything from zero to millions of globals.
-        // Aim for one batch per worker, but avoid a second pass over
-        // small inputs.
-        let mut remaining: usize = modules.iter().map(|m| m.globals.len()).sum();
-        let target = remaining.div_ceil(rayon::current_num_threads()).max(16384);
+    // Divide the work by number of records, keeping whole modules
+    // in input order. Small inputs use one batch to avoid a merge.
+    pub fn batches(
+        modules: &mut [Self],
+        minimum: usize,
+        count: impl Fn(&Self) -> usize,
+    ) -> Vec<&mut [Self]> {
+        let mut remaining: usize = modules.iter().map(&count).sum();
+        let target = remaining.div_ceil(rayon::current_num_threads()).max(minimum);
         let mut batches = Vec::new();
-        let mut rest = &mut modules[..];
+        let mut rest = modules;
         while remaining > target {
             let mut n = 0;
             let mut len = 0;
             while n < target {
-                n += rest[len].globals.len();
+                n += count(&rest[len]);
                 len += 1;
             }
             if n == remaining {
@@ -329,6 +332,15 @@ impl ModuleData<'_> {
             remaining -= n;
         }
         batches.push(rest);
+        batches
+    }
+
+    // Compare the entire record after relocation and type remapping.
+    // The same name can denote different types or constant values.
+    pub fn deduplicate(modules: &mut [Self]) {
+        const SHARDS: usize = 64;
+
+        let batches = Self::batches(modules, 16384, |m| m.globals.len());
         let multiple = batches.len() > 1;
 
         // Remove common records within each batch before distributing
@@ -949,6 +961,31 @@ mod tests {
         let lookup = |i| string(names, read_ul32(&stream[i..]) as usize).unwrap();
         assert_eq!(lookup(12), b"src.c");
         assert_eq!(lookup(28), br"Z:\src\src.c");
+    }
+
+    #[test]
+    fn file_offsets_across_batches() {
+        // The same names have different local IDs in adjacent batches.
+        // Each module starts with a non-file reference to the other name.
+        let mut modules = [b"ab", b"ab", b"ba", b"ba"].map(|pair| {
+            let mut m = ModuleData::default();
+            m.strings.push(0, &pair[..1], None).unwrap();
+            for i in 0..50000 {
+                m.strings.push(4 + 4 * i, &pair[1..], None).unwrap();
+            }
+            m.num_files = 50000;
+            m
+        });
+        let mut names = Names::new();
+        let files = names.file_info(&mut modules);
+        assert_eq!(&names.finish()[12..17], b"\0a\0b\0");
+        assert_eq!(&files[20 + 4 * 200000..], b"b\0a\0");
+        for (i, m) in modules.iter().enumerate() {
+            let offset = if i < 2 { 0 } else { 2 };
+            assert_eq!(read_ul32(&files[20 + 4 * 50000 * i..]), offset);
+            assert_eq!(m.strings.fixups[0].1, 1 + offset);
+            assert!(m.strings.fixups[1..].iter().all(|f| f.1 == 3 - offset));
+        }
     }
 
     #[test]

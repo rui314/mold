@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use hashbrown::{HashMap, HashSet};
 use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::warn;
+use rayon::prelude::*;
 
 use super::symbols::ModuleData;
 use super::{INFO, LINK_INFO, NAMES, WriteBytes, hash_string_v1, jam_crc};
@@ -115,20 +116,58 @@ impl<'a> Names<'a> {
 
         let mut files = Vec::new();
         let mut count = 0u16;
-        for m in modules {
-            m.fix_strings(|path, is_file| {
-                let entry = self.entry(path);
-                if is_file {
-                    let offset = entry.dbi.get_or_insert_with(|| {
-                        let offset = files.len() as u32;
-                        files.cstring(path);
-                        count = count.saturating_add(1);
-                        offset
-                    });
-                    out.u32(*offset);
-                }
-                entry.names
+        let mut insert = |path: &'a [u8], is_file: bool| {
+            let entry = self.entry(path);
+            let dbi = is_file.then(|| {
+                *entry.dbi.get_or_insert_with(|| {
+                    let offset = files.len() as u32;
+                    files.cstring(path);
+                    count = count.saturating_add(1);
+                    offset
+                })
             });
+            (entry.names, dbi)
+        };
+        let mut emit = |(name, dbi)| {
+            if let Some(offset) = dbi {
+                out.u32(offset);
+            }
+            name
+        };
+
+        // A second lookup only pays off for large numbers of references.
+        let batches = ModuleData::batches(modules, 131072, |m| m.num_files);
+        if batches.len() == 1 {
+            for m in batches.into_iter().flatten() {
+                m.fix_strings(|path, file| emit(insert(path, file)));
+            }
+        } else {
+            // Give repeated references a batch-local ID. A path may occur
+            // in S_FILESTATIC before it appears in the checksum table.
+            let batches: Vec<_> = batches
+                .into_par_iter()
+                .map(|batch| {
+                    let mut seen = HashMap::new();
+                    let mut paths = Vec::new();
+                    let mut local = |path, file| {
+                        *seen.entry((path, file)).or_insert_with(|| {
+                            let id = paths.len() as u32;
+                            paths.push((path, file));
+                            id
+                        })
+                    };
+                    let slots: Vec<_> =
+                        batch.iter_mut().map(|m| m.fix_strings(&mut local)).collect();
+                    (paths, slots)
+                })
+                .collect();
+            for (paths, slots) in batches {
+                let offsets: Vec<_> =
+                    paths.into_iter().map(|(path, file)| insert(path, file)).collect();
+                for (_, id) in slots.into_iter().flatten() {
+                    *id = emit(offsets[*id as usize]);
+                }
+            }
         }
         write_ul16(&mut out[2..], count);
         out.extend_from_slice(&files);
