@@ -313,15 +313,36 @@ impl ModuleData<'_> {
     // Compare the entire record after relocation and type remapping.
     // The same name can denote different types or constant values.
     pub fn deduplicate(modules: &mut [Self]) {
-        const BATCH: usize = 1024;
         const SHARDS: usize = 64;
-        let multiple = modules.len() > BATCH;
+
+        // A module can have anything from zero to millions of globals.
+        // Aim for one batch per worker, but avoid a second pass over
+        // small inputs.
+        let mut remaining: usize = modules.iter().map(|m| m.globals.len()).sum();
+        let target = remaining.div_ceil(rayon::current_num_threads()).max(16384);
+        let mut batches = Vec::new();
+        let mut rest = &mut modules[..];
+        while remaining > target {
+            let mut n = 0;
+            let mut len = 0;
+            while n < target {
+                n += rest[len].globals.len();
+                len += 1;
+            }
+            if n == remaining {
+                break;
+            }
+            batches.push(rest.split_off_mut(..len).unwrap());
+            remaining -= n;
+        }
+        batches.push(rest);
+        let multiple = batches.len() > 1;
 
         // Remove common records within each batch before distributing
         // the survivors by hash. A name always follows the record header,
         // so a zero name offset can mark a duplicate until we compact.
-        let batches: Vec<_> = modules
-            .par_chunks_mut(BATCH)
+        let batches: Vec<_> = batches
+            .into_par_iter()
             .map(|batch| {
                 let mut bins = [const { Vec::new() }; SHARDS];
                 let mut seen = HashSet::new();
@@ -894,16 +915,15 @@ mod tests {
             syms.u32(ty);
             syms.cstring(b"foo");
         }
-        let input = [section(SYMBOLS, &syms)];
-        let mut modules = vec![plan(&input, 1, &TypeMap::default(), None).unwrap()];
-        modules.resize_with(1024, ModuleData::default);
-        modules.push(plan(&input, 1025, &TypeMap::default(), None).unwrap());
+        let input = [section(SYMBOLS, &syms.repeat(128))];
+        let mut modules: Vec<_> =
+            (1..=64).map(|i| plan(&input, i, &TypeMap::default(), None).unwrap()).collect();
 
         use super::super::gsi;
         let (_, publics) = gsi::publics(Vec::new()).unwrap();
         let (_, records) = gsi::globals(&mut modules, publics).unwrap();
         assert_eq!(modules[0].globals().len(), 2);
-        assert_eq!(modules[1024].globals().len(), 0);
+        assert!(modules[1..].iter().all(|m| m.globals.is_empty()));
         let mut buf = vec![0; records.size()];
         records.write(&modules, &mut buf);
         assert_eq!(buf, syms[..24]);
