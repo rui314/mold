@@ -28,7 +28,9 @@ fn library_name(path: &Path) -> PathBuf {
 /// through /libpath. "foo" and "FOO.lib" are interchangeable, but
 /// "a/foo.lib" and "b/foo.lib" are different requests.
 fn library_key(path: &Path) -> OsString {
-    library_name(path).as_os_str().to_ascii_lowercase()
+    let mut key = library_name(path).into_os_string();
+    key.make_ascii_lowercase();
+    key
 }
 
 /// link.exe ignores repeated object files, while GNU ld processes
@@ -38,14 +40,15 @@ fn library_key(path: &Path) -> OsString {
 /// whether to extract its members. Resolve symlinks for these libraries
 /// without reopening every object file to canonicalize its path.
 fn input_key(args: &Args, path: &Path, ty: FileType) -> Option<PathBuf> {
-    let key = match ty {
+    let mut key = match ty {
         FileType::Object | FileType::Bitcode if !args.mingw => std::path::absolute(path),
         FileType::Archive | FileType::ThinArchive => path.canonicalize(),
         _ => return None,
     }
     .unwrap_or_else(|_| mold_common::path::clean_path(path));
-    #[cfg(windows)]
-    let key = PathBuf::from(key.as_os_str().to_ascii_lowercase());
+    if cfg!(windows) {
+        key.as_mut_os_str().make_ascii_lowercase();
+    }
     Some(key)
 }
 
@@ -205,6 +208,7 @@ impl Reader {
             }
         }
 
+        self.seen.reserve(opened.iter().filter(|(_, _, key)| key.is_some()).count());
         let mut inputs = Vec::with_capacity(opened.len());
         for (input, ty, key) in opened {
             let archive = matches!(ty, FileType::Archive | FileType::ThinArchive);
