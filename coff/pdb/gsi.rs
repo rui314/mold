@@ -13,6 +13,7 @@ use super::{Public, hash_string_v1};
 
 const S_PUB32: u16 = 0x110e;
 const BUCKETS: usize = 4096;
+const BATCH: usize = 1024;
 
 struct Entry<'a> {
     name: &'a [u8],
@@ -88,10 +89,12 @@ impl Gsi {
         write_ul32(&mut header[8..], records.len() as u32);
         write_ul32(&mut header[12..], table.len() as u32);
 
-        for (offset, record) in self.offsets.into_iter().zip(records.as_chunks_mut::<8>().0) {
-            write_ul32(record, offset + 1); // one based
-            write_ul32(&mut record[4..], 1); // reference count
-        }
+        records.par_chunks_exact_mut(8).zip_eq(self.offsets).with_min_len(BATCH).for_each(
+            |(record, offset)| {
+                write_ul32(record, offset + 1); // one based
+                write_ul32(&mut record[4..], 1); // reference count
+            },
+        );
 
         let (bitmap, starts) = table.split_at_mut(BITMAP_SIZE);
         for ((bucket, first), slot) in self.buckets.into_iter().zip(starts.as_chunks_mut::<4>().0) {
@@ -123,9 +126,11 @@ impl Psi {
         write_ul32(&mut header[4..], addresses.len() as u32);
         // No incremental link thunks. Leave the remaining fields zero.
         self.hash.write(hash);
-        for (offset, slot) in self.addresses.into_iter().zip(addresses.as_chunks_mut::<4>().0) {
-            write_ul32(slot, offset);
-        }
+        addresses
+            .par_chunks_exact_mut(4)
+            .zip_eq(self.addresses)
+            .with_min_len(BATCH)
+            .for_each(|(slot, offset)| write_ul32(slot, offset));
     }
 }
 
@@ -158,8 +163,6 @@ pub(super) struct Publics<'a> {
     batches: Vec<u64>,
     size: u32,
 }
-
-const BATCH: usize = 1024;
 
 impl Publics<'_> {
     fn write(self, data: &mut [u8]) {
