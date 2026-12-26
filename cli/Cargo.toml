@@ -21,7 +21,7 @@ path = "integration.rs"
 harness = false
 
 [dependencies]
-mimalloc = { package = "mold-mimalloc", version = "3.7.2" }
+mimalloc = { package = "mold-mimalloc", version = "3.7.2", optional = true }
 mold-coff-x86_64 = { workspace = true, optional = true }
 mold-common.workspace = true
 mold-elf.workspace = true
@@ -54,13 +54,14 @@ mold-macho-x86_64 = { workspace = true, optional = true }
 mold-tests = { path = "../tests" }
 
 # One feature per target. All are built by default; a build for one
-# target alone (`--no-default-features --features x86_64`) is much faster.
+# target alone (`--no-default-features --features x86_64,mimalloc`) is much faster.
 [features]
 default = [
     "x86_64", "i386", "arm32", "arm32be", "arm64", "arm64be", "riscv64", "riscv64be", "riscv32", "riscv32be",
     "ppc64v2", "ppc32", "ppc64v1", "s390x", "sparc64", "m68k", "sh4", "sh4be", "loongarch64", "loongarch32",
     "macho-arm64", "macho-arm64e", "macho-x86_64",
     "coff-x86_64",
+    "mimalloc",
 ]
 system-allocator = []
 x86_64 = ["dep:mold-elf-x86_64"]
