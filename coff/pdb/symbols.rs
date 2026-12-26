@@ -22,7 +22,6 @@ use rayon::prelude::*;
 use crate::coff::Reloc;
 use crate::input_sections::SectionId;
 
-use super::names::Names;
 use super::type_records::numeric_size;
 use super::types::TypeMap;
 use super::{Relocate, append_path};
@@ -130,7 +129,7 @@ pub(super) struct ModuleData<'a> {
     globals: Vec<Global<'a>>,
     segments: Vec<u16>,
     strings: StringFixups,
-    num_files: usize,
+    pub num_files: usize,
 }
 
 // Large C++ programs reference millions of source files across all their
@@ -148,13 +147,6 @@ impl StringFixups {
         append_path(&mut self.bytes, name, root);
         self.fixups.push((offset(pos)?, offset(self.bytes.len())?));
         Ok(())
-    }
-
-    fn iter(&self) -> impl ExactSizeIterator<Item = (u32, &[u8])> {
-        self.fixups.iter().enumerate().map(|(i, &(pos, end))| {
-            let start = if i == 0 { 0 } else { self.fixups[i - 1].1 };
-            (pos, &self.bytes[start as usize..end as usize])
-        })
     }
 }
 
@@ -299,14 +291,15 @@ fn global_record(records: &[u8], offset: u32) -> &[u8] {
 }
 
 impl ModuleData<'_> {
-    pub fn fix_strings<'a>(&'a mut self, names: &mut Names<'a>) {
-        // DBI has consumed files(). Reuse each end offset for the final
-        // /names offset, to be patched when the module is written.
+    // Reuse each end offset for the final /names offset. Only the
+    // checksum subsection, which comes last, also refers to DBI files.
+    pub fn fix_strings<'a>(&'a mut self, mut insert: impl FnMut(&'a [u8], bool) -> u32) {
+        let first_file = self.strings.fixups.len() - self.num_files;
         let mut start = 0;
-        for (_, end) in &mut self.strings.fixups {
+        for (i, (_, end)) in self.strings.fixups.iter_mut().enumerate() {
             let name = &self.strings.bytes[start..*end as usize];
             start = *end as usize;
-            *end = names.insert(name);
+            *end = insert(name, i >= first_file);
         }
     }
 
@@ -399,13 +392,6 @@ impl ModuleData<'_> {
                 (&data[start..start + name_len as usize], GlobalRecord::Bytes(data))
             }
         })
-    }
-
-    pub fn files(&self) -> impl ExactSizeIterator<Item = &[u8]> {
-        // The checksum subsection comes last, so its filename references
-        // occupy the tail of the string fixups in DBI file order.
-        let first = self.strings.fixups.len() - self.num_files;
-        self.strings.iter().skip(first).map(|(_, name)| name)
     }
 
     pub fn size(&self) -> usize {
@@ -769,6 +755,7 @@ fn remap_inlinees(data: &mut [u8], types: &TypeMap) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::super::WriteBytes;
+    use super::super::names::Names;
     use super::*;
 
     fn sections(input: &[Vec<u8>]) -> Vec<DebugSection<'_>> {
@@ -944,14 +931,21 @@ mod tests {
             section(STRING_TABLE, b"\0skip\0src.c\0"),
         ];
         let root = Some(Path::new(r"Z:\src"));
-        let mut data = plan(&input, 1, &TypeMap::default(), root).unwrap();
-        assert_eq!(data.files().collect::<Vec<_>>(), [br"Z:\src\src.c"]);
-
+        // The relative path occurs first in S_FILESTATIC and only
+        // later as a checksum. The two tables have opposite orders.
+        let mut data =
+            [root, None, root].map(|dir| plan(&input, 1, &TypeMap::default(), dir).unwrap());
         let mut names = Names::new();
-        data.fix_strings(&mut names);
+        let files = names.file_info(&mut data);
+        assert_eq!(read_ul16(&files[2..]), 2);
+        let path = |i| string(&files[28..], read_ul32(&files[i..]) as usize).unwrap();
+        assert_eq!(read_ul32(&files[16..]), 0);
+        assert_eq!(path(16), br"Z:\src\src.c");
+        assert_eq!(path(20), b"src.c");
+        assert_eq!(read_ul32(&files[24..]), 0);
         let strings = names.finish();
         let names = &strings[12..];
-        let stream = emit(&data, &input).unwrap();
+        let stream = emit(&data[0], &input).unwrap();
         let lookup = |i| string(names, read_ul32(&stream[i..]) as usize).unwrap();
         assert_eq!(lookup(12), b"src.c");
         assert_eq!(lookup(28), br"Z:\src\src.c");
@@ -974,13 +968,19 @@ mod tests {
             section(FILE_CHECKSUMS, &[1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0]),
             section(STRING_TABLE, b"\0/x.rs\0/y.rs\0"),
         ];
-        let data = plan(&input, 1, &TypeMap::default(), None).unwrap();
+        let mut data = plan(&input, 1, &TypeMap::default(), None).unwrap();
         let stream = emit(&data, &input).unwrap();
         assert_eq!(data.sym_bytes, 4);
         assert_eq!(data.c13_bytes, 64);
         assert_eq!(&stream[12..44], lines);
-        assert_eq!(data.files().collect::<Vec<_>>(), [b"/x.rs", b"/y.rs"]);
-        assert_eq!(data.strings.iter().collect::<Vec<_>>(), [(52, &b"/x.rs"[..]), (60, b"/y.rs")]);
+        assert_eq!(data.num_files, 2);
+        let mut names = Names::new();
+        names.file_info(std::slice::from_mut(&mut data));
+        let strings = names.finish();
+        let stream = emit(&data, &input).unwrap();
+        let path = |i| string(&strings[12..], read_ul32(&stream[i..]) as usize).unwrap();
+        assert_eq!(path(52), b"/x.rs");
+        assert_eq!(path(60), b"/y.rs");
     }
 
     #[test]

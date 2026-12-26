@@ -3,7 +3,6 @@
 
 use std::path::Path;
 
-use hashbrown::HashMap;
 use mold_common::bytes::cstr_at;
 use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::parallel::extend_batches;
@@ -14,7 +13,8 @@ use crate::coff::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE
 use super::names::Names;
 use super::symbols::ModuleData;
 use super::{
-    Contribution, GLOBALS, MODULES, Module, PUBLICS, SECTIONS, SYMBOLS, WriteBytes, absolute_path,
+    Contribution, GLOBALS, Input, MODULES, Module, PUBLICS, SECTIONS, SYMBOLS, WriteBytes,
+    absolute_path,
 };
 
 const LINKER_NAME: &[u8] = b"* Linker *";
@@ -176,7 +176,7 @@ fn module_info(
         out.u32(0); // no C11
         out.u32(d.c13_bytes);
         let file_count =
-            u16::try_from(d.files().len()).map_err(|_| "too many files in a PDB module")?;
+            u16::try_from(d.num_files).map_err(|_| "too many files in a PDB module")?;
         out.u16(file_count);
         out.u16(0);
         out.u32(0);
@@ -240,36 +240,6 @@ fn section_map(sections: &[SectionHeader]) -> Vec<u8> {
     out
 }
 
-fn file_info(modules: &[ModuleData]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.u16(modules.len() as u16);
-    out.u16(0);
-    for i in 0..modules.len() {
-        out.u16(i as u16);
-    }
-    for m in modules {
-        out.u16(m.files().len() as u16);
-    }
-
-    // DBI has a private string table starting at offset 0, unlike /names.
-    let mut names = Vec::new();
-    let mut offsets = HashMap::new();
-    for m in modules {
-        for path in m.files() {
-            let pos = offsets.entry(path).or_insert_with(|| {
-                let start = names.len();
-                names.cstring(path);
-                start as u32
-            });
-            out.u32(*pos);
-        }
-    }
-    write_ul16(&mut out[2..], offsets.len().min(u16::MAX as usize) as u16);
-    out.extend_from_slice(&names);
-    out.align4();
-    out
-}
-
 // Only the contribution array is large. Prepare the small substreams
 // separately so we can emit that array directly into the final PDB.
 pub(super) struct Dbi {
@@ -282,21 +252,18 @@ pub(super) struct Dbi {
 
 pub(super) fn build(
     path: &[u8],
-    machine: u16,
+    pdb: &Input<'_>,
     root: Option<&Path>,
     sections: &[SectionHeader],
-    modules: &[Module<'_>],
     data: &[ModuleData],
+    files: Vec<u8>,
 ) -> Result<Dbi, String> {
     let mut names = Names::new();
     let pdb_name = names.insert(path);
     let names = names.finish();
 
-    let (records, (info, files)) = rayon::join(
-        || contributions(modules),
-        || rayon::join(|| module_info(modules, data, pdb_name, root), || file_info(data)),
-    );
-    let info = info?;
+    let records = contributions(&pdb.modules);
+    let info = module_info(&pdb.modules, data, pdb_name, root)?;
     let map = section_map(sections);
     let size = if records.is_empty() { 0 } else { 4 + RECORD_SIZE * records.len() };
 
@@ -319,7 +286,7 @@ pub(super) fn build(
     header.u32(22); // optional debug header
     header.u32(names.len() as u32);
     header.u16(0); // flags
-    header.u16(machine);
+    header.u16(pdb.machine);
     header.u32(0);
     debug_assert_eq!(header.len(), 64);
 

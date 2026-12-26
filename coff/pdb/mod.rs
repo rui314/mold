@@ -269,12 +269,15 @@ pub fn build<'a>(
     let (gsi, records) = gsi::globals(&mut data, publics)?;
     drop(t);
 
-    let t = timer.child("pdb_dbi");
-    let dbi = dbi::build(&pdb_path, pdb.machine, root, sections, &pdb.modules, &data)?;
+    let t = timer.child("pdb_names");
+    let (names, files) = names::build(count, &mut data, pdb.natvis)?;
     drop(t);
 
-    let _t = timer.child("pdb_names");
-    let names = names::build(count, &mut data, pdb.natvis)?;
+    let t = timer.child("pdb_dbi");
+    let dbi = dbi::build(&pdb_path, &pdb, root, sections, &data, files)?;
+    drop(t);
+
+    let _t = timer.child("pdb_layout");
     let mut lengths = vec![0; count];
     names.add_sizes(&mut lengths);
     lengths[SECTIONS as usize] = pdb.section_headers.len();
