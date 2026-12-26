@@ -356,8 +356,8 @@ impl<'a> CoffObject<'a> {
         Ok(obj)
     }
 
-    // The linker and librarian already walk the symbol table. Let them
-    // check auxiliary records during that pass instead of scanning twice.
+    // Check auxiliary records while the linker walks the symbol table
+    // to avoid scanning it twice.
     pub(crate) fn parse_headers(data: &'a [u8]) -> Result<Self, String> {
         let big = data.starts_with(ANON_OBJECT);
         let (machine, timestamp, off, nsec, symoff, nsyms) = if big {

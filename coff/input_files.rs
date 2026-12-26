@@ -324,8 +324,7 @@ impl InputFile {
                 }
             }
             FileKind::Bitcode(_) => {
-                let (triple, module) =
-                    llvm_lto::parse_lazy(&self.input.to_string(), self.input.data)?;
+                let (triple, module) = llvm_lto::parse(&self.input.to_string(), self.input.data)?;
                 self.kind = FileKind::Bitcode(triple);
                 self.directives = module.directives;
                 names = module.symbols;

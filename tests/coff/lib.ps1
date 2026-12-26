@@ -6,6 +6,9 @@
 'int b(void) { return 22; }' | New-TestObject b.c /Zl /GS-
 Invoke-Mold /lib a.obj
 Invoke-Mold /lib /out:both.lib a.lib b.obj b.obj
+# The first member is the last object, with no symbol index before it.
+$first = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes('both.lib'), 8, 16)
+if ($first.TrimEnd() -ne 'b.obj/') { throw "unexpected first member $first" }
 Remove-Item a.obj, b.obj, a.lib
 
 'int a(void), b(void); int start(void) { return a() + b(); }' | New-TestObject main.c /Zl /GS-

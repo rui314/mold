@@ -1,4 +1,4 @@
-//! This file contains functions to read an archive file (.a file).
+//! This file contains functions to read and write archive files (.a files).
 //! An archive file is just a bundle of object files. It's similar to
 //! tar or zip, but the contents are not compressed.
 //!
@@ -28,6 +28,7 @@
 //! instead, and puts a symbol table in a member named __.SYMDEF. Both
 //! forms are read here.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::bytes::{cstr_at, os_str};
@@ -35,6 +36,24 @@ use crate::fatal;
 use crate::mapped_file::{MappedFile, apply_chroot};
 
 const HEADER_SIZE: usize = 60;
+
+/// Build a deterministic member header. The name includes its trailing
+/// slash or a reference to the string table.
+pub fn member_header(name: &[u8], size: usize) -> [u8; HEADER_SIZE] {
+    let mut header = [b' '; HEADER_SIZE];
+    header[..name.len()].copy_from_slice(name);
+    // The name table omits all metadata. The other members have a
+    // deterministic timestamp, owner and mode, as in llvm-lib.
+    if name != b"//" {
+        for i in [16, 28, 34] {
+            header[i] = b'0';
+        }
+        header[40..43].copy_from_slice(if name == b"/" { b"0  " } else { b"644" });
+    }
+    write!(&mut header[48..58], "{size}").unwrap();
+    header[58..].copy_from_slice(b"`\n");
+    header
+}
 
 /// A parsed archive member header.
 struct ArHeader<'a> {

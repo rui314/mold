@@ -1,8 +1,8 @@
 # Linking Windows programs with mold
 
-mold supports the Windows/x86-64 target. `mold-link.exe` and
-`mold-lib.exe` are drop-in replacements for Microsoft's `link.exe` and
-`lib.exe`, respectively.
+mold supports the Windows/x86-64 target. `mold-link.exe` replaces
+Microsoft's `link.exe`. Use `mold-lib.exe` to create static libraries
+for `mold-link.exe`.
 
 To install mold, open an x64 Developer PowerShell at the root of the
 mold repository and run the following commands.
@@ -22,6 +22,17 @@ mold-link /debug hello.obj
 
 This creates `hello.exe` and `hello.pdb`. Run `mold-link /?` for a list
 of supported options.
+
+## Static libraries
+
+`mold-lib.exe` and `mold-link.exe /lib` create the same archives.
+Use `/llvmlibthin` to store paths to the original object files, which
+must remain available until the final link.
+
+mold reads archive members directly, so `mold-lib.exe` omits the symbol
+index. Use `lib.exe` or `llvm-lib.exe` for static libraries that need
+an index for other linkers. Import libraries generated from a DLL or
+a `.def` file still contain the index.
 
 ## MinGW-w64
 
@@ -97,6 +108,5 @@ cargo rustc -- -C linker=mold-link.exe
 ## Link-time optimization
 
 For LLVM Full LTO or ThinLTO, add LLVM's `bin` directory to your `PATH`
-so both tools can find `LTO.dll`. `mold-lib.exe` uses it to index LLVM
-bitcode in static libraries. mold does not support Microsoft's `/GL`
-format.
+so `mold-link.exe` can find `LTO.dll`. `mold-lib.exe` can archive bitcode
+without loading LLVM. mold does not support Microsoft's `/GL` format.

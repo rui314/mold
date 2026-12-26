@@ -6,13 +6,13 @@ use std::io::{self, BufWriter, Write};
 use std::mem::offset_of;
 use std::path::Path;
 
+use mold_common::archive_file::member_header;
 use mold_common::bytes::write_cstr;
 use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::output_file::OutputFile;
 use rayon::prelude::*;
 
 use crate::arch::Target;
-use crate::archive::Index;
 use crate::chunks::ChunkId;
 use crate::cmdline::Export;
 use crate::coff::*;
@@ -224,8 +224,7 @@ impl Exports {
     }
 
     fn import_library(&self) -> Archive<'_> {
-        let count = 3 + self.entries.iter().filter(|e| !e.private).count();
-        let mut lib = Archive { dll: &self.dll, index: Index::new(false, count), data: Vec::new() };
+        let mut lib = Archive::new(&self.dll);
         lib.add_descriptors();
 
         // A named import's hint is its index in the PE name table. PRIVATE
@@ -274,9 +273,9 @@ impl Exports {
                 ..Default::default()
             };
             lib.add(&[header.as_bytes(), name, b"\0", &self.dll, b"\0", alias, nul]);
-            lib.index.symbol(b"__imp_", name);
+            lib.symbol(b"__imp_", name);
             if ty != IMPORT_DATA {
-                lib.index.symbol(b"", name);
+                lib.symbol(b"", name);
             }
         }
         lib
@@ -284,16 +283,35 @@ impl Exports {
 }
 
 // All import library members have the same name.
+#[derive(Default)]
 struct Archive<'a> {
     dll: &'a [u8],
-    index: Index<'a>,
+    name: Vec<u8>,
     data: Vec<u8>,
+    offsets: Vec<usize>,
+    // Pack the names of all symbols into the first index's string table.
+    // sym_members[i] is the member defining the i-th symbol there.
+    sym_members: Vec<usize>,
+    strings: Vec<u8>,
 }
 
-impl Archive<'_> {
+impl<'a> Archive<'a> {
+    fn new(dll: &'a [u8]) -> Self {
+        let name = if dll.len() >= 16 { b"/0".to_vec() } else { [dll, b"/"].concat() };
+        Self { dll, name, ..Default::default() }
+    }
+
+    fn symbol(&mut self, prefix: &[u8], name: &[u8]) {
+        self.sym_members.push(self.offsets.len() - 1);
+        self.strings.extend_from_slice(prefix);
+        self.strings.extend_from_slice(name);
+        self.strings.push(0);
+    }
+
     fn add(&mut self, parts: &[&[u8]]) {
+        self.offsets.push(self.data.len());
         let size = parts.iter().map(|s| s.len()).sum();
-        self.data.extend_from_slice(&self.index.add(self.dll, size));
+        self.data.extend_from_slice(&member_header(&self.name, size));
         for part in parts {
             self.data.extend_from_slice(part);
         }
@@ -340,14 +358,14 @@ impl Archive<'_> {
             ],
         );
         self.add(&[&object]);
-        self.index.symbol(b"", &descriptor);
+        self.symbol(b"", &descriptor);
 
         let object = descriptor_object(
             &[(*b".idata$3", IMAGE_SCN_ALIGN_4BYTES, empty.as_bytes(), &[])],
             &[(null_descriptor, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
         self.add(&[&object]);
-        self.index.symbol(b"", null_descriptor);
+        self.symbol(b"", null_descriptor);
 
         let object = descriptor_object(
             &[
@@ -357,11 +375,78 @@ impl Archive<'_> {
             &[(&null_thunk, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
         self.add(&[&object]);
-        self.index.symbol(b"", &null_thunk);
+        self.symbol(b"", &null_thunk);
     }
 
+    // The first linker member lists archive offsets and symbol names in
+    // member order, in big endian. The second uses little-endian indices
+    // into an offset array, in lexicographic order for binary search.
     fn finish(self) -> Result<(Vec<u8>, Vec<u8>), String> {
-        Ok((self.index.finish()?, self.data))
+        let n = self.sym_members.len();
+        let m = self.offsets.len();
+        let strings = self.strings.len();
+        let first = (4 + n * 4 + strings).next_multiple_of(2);
+        let second = (8 + m * 4 + n * 2 + strings).next_multiple_of(2);
+        // At the PE export limit, 16-bit indices can overflow. Retain
+        // the first (32-bit) index alone as in a GNU archive in that case.
+        let two_indices = m < u16::MAX as usize;
+        let terminator: &[u8] = if two_indices { b"\0" } else { b"/\n" };
+        let mut size = 8 + 60 + first;
+        if two_indices {
+            size += 60 + second;
+        }
+        if self.dll.len() >= 16 {
+            size += 60 + (self.dll.len() + terminator.len()).next_multiple_of(2);
+        }
+        if size as u64 + self.data.len() as u64 > u32::MAX as u64 {
+            return Err("import library is too large".into());
+        }
+
+        let offset = |i: usize| (size + self.offsets[i]) as u32;
+        let mut buf = Vec::with_capacity(size);
+        buf.extend_from_slice(b"!<arch>\n");
+        buf.extend_from_slice(&member_header(b"/", first));
+        buf.extend_from_slice(&(n as u32).to_be_bytes());
+        for &i in &self.sym_members {
+            buf.extend_from_slice(&offset(i).to_be_bytes());
+        }
+        buf.extend_from_slice(&self.strings);
+        if !buf.len().is_multiple_of(2) {
+            buf.push(0);
+        }
+
+        if two_indices {
+            let mut symbols: Vec<_> =
+                self.strings.split(|&c| c == 0).zip(self.sym_members).collect();
+            symbols.par_sort_unstable();
+            buf.extend_from_slice(&member_header(b"/", second));
+            buf.extend_from_slice(&(m as u32).to_le_bytes());
+            for i in 0..m {
+                buf.extend_from_slice(&offset(i).to_le_bytes());
+            }
+            buf.extend_from_slice(&(n as u32).to_le_bytes());
+            for &(_, i) in &symbols {
+                buf.extend_from_slice(&((i + 1) as u16).to_le_bytes());
+            }
+            for (name, _) in symbols {
+                buf.extend_from_slice(name);
+                buf.push(0);
+            }
+            if !buf.len().is_multiple_of(2) {
+                buf.push(0);
+            }
+        }
+        if self.dll.len() >= 16 {
+            let len = (self.dll.len() + terminator.len()).next_multiple_of(2);
+            buf.extend_from_slice(&member_header(b"//", len));
+            buf.extend_from_slice(self.dll);
+            buf.extend_from_slice(terminator);
+            if !buf.len().is_multiple_of(2) {
+                buf.push(b'\n');
+            }
+        }
+        debug_assert_eq!(buf.len(), size);
+        Ok((buf, self.data))
     }
 }
 

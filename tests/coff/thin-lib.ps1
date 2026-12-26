@@ -6,7 +6,8 @@ New-Item -ItemType Directory obj, lib | Out-Null
 'int f(void) { return 1; }' | New-TestObject f.c /Zl /GS- /Foobj/f.obj
 'obj/f.obj' | Set-Content -Encoding ASCII objects.rsp
 Invoke-Mold /lib /out:lib/f.lib /ignore:4221 /llvmlibthin /WX '@objects.rsp'
-if (!(Test-FileContains lib/f.lib '!<thin>')) { throw 'expected a thin archive' }
+# The name table follows the signature directly, without a symbol index.
+if (!(Test-FileContains lib/f.lib "!<thin>`n//")) { throw 'expected a thin archive' }
 if (!(Test-FileContains lib/f.lib '../obj/f.obj')) { throw 'expected an archive-relative path' }
 
 'int f(void) { return 42; }' | New-TestObject f.c /Zl /GS- /Foobj/f.obj

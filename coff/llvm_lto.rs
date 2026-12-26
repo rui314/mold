@@ -464,16 +464,9 @@ fn read_with_liblto(path: &str, data: &[u8]) -> Result<(&'static [u8], Module), 
     })
 }
 
-/// Read external symbols and the equivalent of a native .drectve section.
-pub fn parse(path: &str, data: &'static [u8]) -> Result<Module, String> {
-    let (triple, module) = parse_lazy(path, data)?;
-    check_target(triple)?;
-    Ok(module)
-}
-
 /// Archive members may target another machine. Keep the triple with the
 /// symbol table so we can check it only if the member is selected.
-pub fn parse_lazy(path: &str, data: &'static [u8]) -> Result<(&'static [u8], Module), String> {
+pub fn parse(path: &str, data: &'static [u8]) -> Result<(&'static [u8], Module), String> {
     let data = bitcode(data).ok_or_else(|| format!("{path}: invalid LLVM bitcode"))?;
     if let Some(info) = read_symtab(data) {
         return Ok(info);
