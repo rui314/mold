@@ -161,11 +161,11 @@ fn build_id(style: &str) -> Result<Option<BuildId>, String> {
 }
 
 /// Parse the expanded MinGW command line, including argv[0].
-pub fn parse_args(argv: Vec<Cow<'_, OsStr>>) -> Args {
-    parse(&argv[1..]).unwrap_or_else(|e| fatal!("{e}"))
+pub fn parse_args<E: Target>(argv: Vec<Cow<'_, OsStr>>) -> Args {
+    parse(&argv[1..], E::EMULATIONS).unwrap_or_else(|e| fatal!("{e}"))
 }
 
-fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
+fn parse(argv: &[Cow<'_, OsStr>], emulations: &[&str]) -> Result<Args, String> {
     let mut args = Args::new();
     let mut opts = Overrides::default();
     args.mingw = true;
@@ -382,7 +382,7 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
                     "-l" => inputs.push((take()?, Some(static_only), whole)),
                     "-m" => {
                         let emulation = take()?;
-                        if emulation != "i386pep" {
+                        if !emulations.contains(&emulation) {
                             return Err(format!("unsupported emulation: {emulation}"));
                         }
                     }
@@ -426,16 +426,14 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
 
 // A DLL on the command line acts like a lazy import library. Its
 // named exports supply the same import records as short COFF imports.
-pub fn read_dll(input: Input) -> Result<Vec<InputFile>, String> {
+pub fn read_dll(input: Input, machine: u16) -> Result<Vec<InputFile>, String> {
     let data = input.data;
     let offset = read_ul32(data.get(60..64).ok_or("truncated DOS header")?) as usize;
     let pe =
         data.get(offset..).and_then(|s| s.strip_prefix(b"PE\0\0")).ok_or("invalid PE signature")?;
     let (file, rest) = header::<FileHeader>(pe).ok_or("truncated PE header")?;
-    if file.characteristics.get() & IMAGE_FILE_DLL == 0
-        || file.machine.get() != IMAGE_FILE_MACHINE_AMD64
-    {
-        return Err("expected an x86-64 DLL".into());
+    if file.characteristics.get() & IMAGE_FILE_DLL == 0 || file.machine.get() != machine {
+        return Err(format!("expected a DLL for machine {machine:#x}"));
     }
     let (optional, sections) = rest
         .split_at_checked(file.optional_header_size.get() as usize)
@@ -810,19 +808,52 @@ pub fn auto_import<E: Target>(ctx: &mut Context<E>, imports: &[(SymbolId, Option
             && let Some(id) = ctx.symbols.lookup(imp.name)
             && ctx.symbols[id].origin == Origin::Undefined
         {
-            ctx.symbols[id].origin = Origin::AutoImport(iat);
+            if E::MACHINE == IMAGE_FILE_MACHINE_ARM64 {
+                // An adrp/add pair has no single field that a runtime
+                // pseudo-relocation can adjust by the IAT delta. Give
+                // the symbol a writable copy of the IAT contents
+                // instead, fixed up by one 64-bit pseudo-relocation.
+                ctx.symbols[id].origin = Origin::LocalImport(iat);
+                // Resolution rounds re-run these fallbacks after
+                // resetting origins, so push only once.
+                if !ctx.auto_import_copies.contains(&(id, iat)) {
+                    ctx.auto_import_copies.push((id, iat));
+                }
+            } else {
+                ctx.symbols[id].origin = Origin::AutoImport(iat);
+            }
         }
     }
 }
 
 pub struct PseudoReloc {
     iat: SymbolId,
-    section: SectionId,
-    offset: u32,
+    dst: PseudoDst,
     bits: u32,
 }
 
+pub enum PseudoDst {
+    Place(SectionId, u32),
+    // An AArch64 auto-import copy slot.
+    Symbol(SymbolId),
+}
+
 pub fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<PseudoReloc> {
+    if E::MACHINE == IMAGE_FILE_MACHINE_ARM64 {
+        return ctx
+            .auto_import_copies
+            .iter()
+            .map(|&(id, iat)| {
+                if !ctx.args.runtime_pseudo_reloc {
+                    fatal!(
+                        "auto-import of {} requires runtime pseudo-relocations",
+                        ctx.symbols[id]
+                    );
+                }
+                PseudoReloc { iat, dst: PseudoDst::Symbol(id), bits: 64 }
+            })
+            .collect();
+    }
     ctx.par_objects()
         .flat_map_iter(|(file_id, file)| {
             let mut out = vec![];
@@ -855,8 +886,7 @@ pub fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<PseudoReloc> {
                     };
                     out.push(PseudoReloc {
                         iat,
-                        section: SectionId::new(file_id, i),
-                        offset: rel.offset.get(),
+                        dst: PseudoDst::Place(SectionId::new(file_id, i), rel.offset.get()),
                         bits,
                     });
                 }
@@ -871,7 +901,11 @@ pub fn write_pseudo_relocs<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     write_ul32(&mut buf[8..], 1);
     for (r, dst) in ctx.pseudo_relocs.iter().zip(buf[12..].as_chunks_mut::<12>().0) {
         write_ul32(dst, ctx.symbol_addr(r.iat).unwrap().rva);
-        write_ul32(&mut dst[4..], r.section.addr(&ctx.files).unwrap().rva + r.offset);
+        let place = match r.dst {
+            PseudoDst::Place(section, offset) => section.addr(&ctx.files).unwrap().rva + offset,
+            PseudoDst::Symbol(id) => ctx.symbol_addr(id).unwrap().rva,
+        };
+        write_ul32(&mut dst[4..], place);
         write_ul32(&mut dst[8..], r.bits);
     }
 }
@@ -909,7 +943,7 @@ mod tests {
 
     fn args(options: &[&str]) -> Result<Args, String> {
         let argv: Vec<_> = options.iter().map(|s| Cow::Borrowed(OsStr::new(s))).collect();
-        parse(&argv)
+        parse(&argv, &["i386pep"])
     }
 
     #[test]

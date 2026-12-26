@@ -271,6 +271,8 @@ pub fn gc_sections<E: Target>(ctx: &mut Context<E>) {
     // Order slots by name so layout is independent of symbol table sharding.
     ctx.local_imports.retain(|&(id, _)| ctx.symbols[id].referenced.load(Relaxed));
     ctx.local_imports.par_sort_unstable_by_key(|&(id, _)| ctx.symbols[id].name);
+    ctx.auto_import_copies.retain(|&(id, _)| ctx.symbols[id].referenced.load(Relaxed));
+    ctx.auto_import_copies.par_sort_unstable_by_key(|&(id, _)| ctx.symbols[id].name);
 
     if ctx.args.verbose {
         let n: usize = ctx

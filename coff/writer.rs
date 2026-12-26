@@ -32,15 +32,21 @@ use crate::exports::Exports;
 use crate::input_files::FileKind;
 use crate::symbol::Origin;
 
-pub fn exports(args: &Args) -> Exports {
+pub fn exports<E: Target>(args: &Args) -> Exports {
     let mut dll = args.module_name.clone().unwrap_or_else(|| {
         args.output.file_name().unwrap_or_default().to_string_lossy().into_owned()
     });
     if !dll.contains('.') {
         dll.push_str(if args.dll { ".dll" } else { ".exe" });
     }
-    Exports::new(dll.as_bytes(), &args.directives.exports, args.timestamp)
-        .unwrap_or_else(|e| fatal!("{e}"))
+    Exports::new(
+        dll.as_bytes(),
+        &args.directives.exports,
+        args.timestamp,
+        E::MACHINE,
+        E::ADDR32NB_RELOCATION,
+    )
+    .unwrap_or_else(|e| fatal!("{e}"))
 }
 
 fn write_import_library(args: &Args, exports: &Exports) {
@@ -58,14 +64,16 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.pseudo_relocs = crate::mingw::collect_pseudo_relocs(ctx);
     }
     ctx.guard = GuardTables::collect(ctx);
-    ctx.exports = exports(&ctx.args);
+    ctx.exports = exports::<E>(&ctx.args);
 
     let args = &ctx.args;
     let resources = &mut ctx.resources;
     for file in ctx.files.iter().filter(|f| f.alive) {
         let result = match file.kind {
             FileKind::Resource => resources.parse(file.input.data, &file.input.to_string()),
-            FileKind::ResourceObject(obj) => resources.parse_coff(&obj, &file.input.to_string()),
+            FileKind::ResourceObject(obj) => {
+                resources.parse_coff(&obj, &file.input.to_string(), E::ADDR32NB_RELOCATION)
+            }
             _ => continue,
         };
         result.unwrap_or_else(|e| fatal!("{}: {e}", file.input));
@@ -96,6 +104,10 @@ pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
     let local_iat = ctx.chunk_location(ChunkId::LocalIat).addr;
     for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
         ctx.symbols[id].addr = Some(local_iat.plus(i as u32 * 8));
+    }
+    let copies = ctx.chunk_location(ChunkId::AutoImportCopies).addr;
+    for (i, &(id, _)) in ctx.auto_import_copies.iter().enumerate() {
+        ctx.symbols[id].addr = Some(copies.plus(i as u32 * 8));
     }
     let idata = ctx.chunk_location(ChunkId::Imports).addr;
     let thunks = ctx.chunk_location(ChunkId::Thunks).addr;

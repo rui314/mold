@@ -353,10 +353,14 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
             list.members.rotate_right(1);
             list.push(Piece::Synthetic(end), 8, 8, RDATA);
         }
-        if !ctx.pseudo_relocs.is_empty() {
-            let size = 12 * (1 + ctx.pseudo_relocs.len() as u32);
-            add_chunk(sections, C::PseudoRelocs, b".rdata", size, 4, RDATA);
-        }
+        // The CRT reads the list header even with no entries, and the
+        // list symbols must resolve inside the image for PC-relative
+        // relocations to reach them.
+        let size = 12 * (1 + ctx.pseudo_relocs.len() as u32);
+        add_chunk(sections, C::PseudoRelocs, b".rdata", size, 4, RDATA);
+        let copies = u32::try_from(ctx.auto_import_copies.len() * 8)
+            .unwrap_or_else(|_| fatal!("auto-import copy table too large"));
+        add_chunk(sections, C::AutoImportCopies, b".data", copies, 8, DATA);
     }
     let local_size = u32::try_from(ctx.local_imports.len() * 8)
         .unwrap_or_else(|_| fatal!("local import table too large"));

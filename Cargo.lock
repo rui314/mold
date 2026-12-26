@@ -269,6 +269,7 @@ dependencies = [
 name = "mold"
 version = "3.1.0"
 dependencies = [
+ "mold-coff-aarch64",
  "mold-coff-x86_64",
  "mold-common",
  "mold-elf",
@@ -315,6 +316,13 @@ dependencies = [
  "portable-atomic",
  "rayon",
  "uuid",
+]
+
+[[package]]
+name = "mold-coff-aarch64"
+version = "3.1.0"
+dependencies = [
+ "mold-coff",
 ]
 
 [[package]]

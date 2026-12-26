@@ -24,6 +24,7 @@ libc = "0.2"
 mold-common = { path = "common", version = "=3.1.0" }
 mold-coff = { path = "coff", version = "=3.1.0" }
 mold-coff-x86_64 = { path = "arch/coff-x86_64", version = "=3.1.0" }
+mold-coff-aarch64 = { path = "arch/coff-aarch64", version = "=3.1.0" }
 mold-elf = { path = "elf", version = "=3.1.0" }
 mold-elf-x86_64 = { path = "arch/elf-x86_64", version = "=3.1.0" }
 mold-elf-i386 = { path = "arch/elf-i386", version = "=3.1.0" }

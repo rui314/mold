@@ -16,7 +16,7 @@ use crate::coff::*;
 use crate::input_files::Input;
 use crate::{llvm_lto, reader, repro};
 
-pub fn write(args: &Args, thin: bool) -> Result<(), String> {
+pub fn write(args: &Args, thin: bool, machine: u16) -> Result<(), String> {
     let files: Vec<_> = args.inputs.par_iter().map(|p| reader::open(args, p, false)).collect();
 
     // lib.exe ignores repeated command-line paths but keeps all the
@@ -51,7 +51,7 @@ pub fn write(args: &Args, thin: bool) -> Result<(), String> {
     members.reverse();
     let symbols: Vec<_> = members
         .par_iter()
-        .map(|file| symbols(file).map_err(|err| format!("{file}: {err}")))
+        .map(|file| symbols(file, machine).map_err(|err| format!("{file}: {err}")))
         .collect::<Result<_, _>>()?;
 
     let mut names = Vec::new();
@@ -126,7 +126,7 @@ fn relative_path(cwd: &Path, dir: &Path, path: &Path) -> Vec<u8> {
     name
 }
 
-fn symbols(file: &Input) -> Result<Vec<&'static [u8]>, String> {
+fn symbols(file: &Input, expected: u16) -> Result<Vec<&'static [u8]>, String> {
     let data = file.data;
     let mut names = Vec::new();
     let machine = match get_file_type(data) {
@@ -171,8 +171,8 @@ fn symbols(file: &Input) -> Result<Vec<&'static [u8]>, String> {
         _ => return Err("expected a COFF object, LLVM bitcode or a resource file".into()),
     };
     // CRT libraries include machine-independent alias objects.
-    if machine != IMAGE_FILE_MACHINE_AMD64 && machine != IMAGE_FILE_MACHINE_UNKNOWN {
-        return Err(format!("incompatible machine type {machine:#x}, expected x64"));
+    if machine != expected && machine != IMAGE_FILE_MACHINE_UNKNOWN {
+        return Err(format!("incompatible machine type {machine:#x}, expected {expected:#x}"));
     }
     Ok(names)
 }

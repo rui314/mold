@@ -24,6 +24,8 @@ const DIRECTORY_SIZE: usize = size_of::<ExportDirectory>();
 pub struct Exports {
     dll: Vec<u8>,
     timestamp: u32,
+    machine: u16,
+    addr32nb_relocation: u16,
     entries: Vec<Export>,
     // Keep user-specified ordinals in Export for the import library.
     ordinals: Vec<u16>,
@@ -34,7 +36,13 @@ pub struct Exports {
 }
 
 impl Exports {
-    pub fn new(dll_name: &[u8], exports: &[Export], timestamp: u32) -> Result<Self, String> {
+    pub fn new(
+        dll_name: &[u8],
+        exports: &[Export],
+        timestamp: u32,
+        machine: u16,
+        addr32nb_relocation: u16,
+    ) -> Result<Self, String> {
         let dll = dll_name.rsplit(|c| matches!(c, b'/' | b'\\')).next().unwrap().to_vec();
         if dll.is_empty() {
             return Err("invalid DLL name".into());
@@ -98,7 +106,18 @@ impl Exports {
             u32::try_from(DIRECTORY_SIZE + 4 * num_addresses + 6 * num_names + strings)
                 .map_err(|_| "export table is too large")?
         };
-        Ok(Self { dll, timestamp, entries, ordinals, base, num_addresses, num_names, size })
+        Ok(Self {
+            dll,
+            timestamp,
+            machine,
+            addr32nb_relocation,
+            entries,
+            ordinals,
+            base,
+            num_addresses,
+            num_names,
+            size,
+        })
     }
 
     pub fn size(&self) -> u32 {
@@ -225,7 +244,13 @@ impl Exports {
 
     fn import_library(&self) -> Archive<'_> {
         let count = 3 + self.entries.iter().filter(|e| !e.private).count();
-        let mut lib = Archive { dll: &self.dll, index: Index::new(false, count), data: Vec::new() };
+        let mut lib = Archive {
+            dll: &self.dll,
+            index: Index::new(false, count),
+            data: Vec::new(),
+            machine: self.machine,
+            addr32nb_relocation: self.addr32nb_relocation,
+        };
         lib.add_descriptors();
 
         // A named import's hint is its index in the PE name table. PRIVATE
@@ -267,7 +292,7 @@ impl Exports {
             };
             let header = ImportHeader {
                 sig2: U16::new(0xffff),
-                machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+                machine: U16::new(self.machine),
                 size: U32::new((name.len() + self.dll.len() + 2 + alias.len() + nul.len()) as u32),
                 hint: U16::new(hint),
                 type_info: U16::new(name_type << 2 | ty),
@@ -288,6 +313,8 @@ struct Archive<'a> {
     dll: &'a [u8],
     index: Index<'a>,
     data: Vec<u8>,
+    machine: u16,
+    addr32nb_relocation: u16,
 }
 
 impl Archive<'_> {
@@ -316,7 +343,7 @@ impl Archive<'_> {
         let reloc = |offset: usize, symbol| Reloc {
             offset: U32::new(offset as u32),
             symbol: U32::new(symbol),
-            ty: U16::new(IMAGE_REL_AMD64_ADDR32NB),
+            ty: U16::new(self.addr32nb_relocation),
         };
         let relocs = [
             reloc(offset_of!(ImportDescriptor, lookup), 3),
@@ -325,6 +352,7 @@ impl Archive<'_> {
         ];
         let empty = ImportDescriptor::default();
         let object = descriptor_object(
+            self.machine,
             &[
                 (*b".idata$2", IMAGE_SCN_ALIGN_4BYTES, empty.as_bytes(), &relocs),
                 (*b".idata$6", IMAGE_SCN_ALIGN_2BYTES, &dll, &[]),
@@ -343,6 +371,7 @@ impl Archive<'_> {
         self.index.symbol(b"", &descriptor);
 
         let object = descriptor_object(
+            self.machine,
             &[(*b".idata$3", IMAGE_SCN_ALIGN_4BYTES, empty.as_bytes(), &[])],
             &[(null_descriptor, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
@@ -350,6 +379,7 @@ impl Archive<'_> {
         self.index.symbol(b"", null_descriptor);
 
         let object = descriptor_object(
+            self.machine,
             &[
                 (*b".idata$5", IMAGE_SCN_ALIGN_8BYTES, &[0; 8], &[]),
                 (*b".idata$4", IMAGE_SCN_ALIGN_8BYTES, &[0; 8], &[]),
@@ -370,7 +400,11 @@ type Section<'a> = ([u8; 8], u32, &'a [u8], &'a [Reloc]);
 
 // The small descriptor objects only need initialized writable sections,
 // image-relative relocations, and symbols at offset zero.
-fn descriptor_object(sections: &[Section<'_>], symbols: &[(&[u8], u16, u8)]) -> Vec<u8> {
+fn descriptor_object(
+    machine: u16,
+    sections: &[Section<'_>],
+    symbols: &[(&[u8], u16, u8)],
+) -> Vec<u8> {
     let mut buf = vec![0; size_of::<FileHeader>() + size_of::<SectionHeader>() * sections.len()];
     for (i, &(name, align, data, relocs)) in sections.iter().enumerate() {
         let mut header = SectionHeader {
@@ -394,7 +428,7 @@ fn descriptor_object(sections: &[Section<'_>], symbols: &[(&[u8], u16, u8)]) -> 
     }
 
     FileHeader {
-        machine: U16::new(IMAGE_FILE_MACHINE_AMD64),
+        machine: U16::new(machine),
         num_sections: U16::new(sections.len() as u16),
         symbol_offset: U32::new(buf.len() as u32),
         num_symbols: U32::new(symbols.len() as u32),
@@ -462,7 +496,14 @@ mod tests {
             define(&mut ctx, Export { target: "real".into(), ..export("alias") }, 0x1010),
             export("private"),
         ];
-        let exports = Exports::new(b"dir\\foo.dll", &entries, 123).unwrap();
+        let exports = Exports::new(
+            b"dir\\foo.dll",
+            &entries,
+            123,
+            IMAGE_FILE_MACHINE_AMD64,
+            IMAGE_REL_AMD64_ADDR32NB,
+        )
+        .unwrap();
         let mut buf = vec![0xcc; exports.size() as usize];
         exports.write(&ctx, &mut buf).unwrap();
 
@@ -495,13 +536,26 @@ mod tests {
     fn check_ordinals() {
         let last = Export { ordinal: Some(65535), ..export("last") };
         let duplicate = Export { ordinal: Some(65535), ..export("dup") };
-        assert!(Exports::new(b"a.dll", &[last.clone(), duplicate], 0).is_err());
+        assert!(
+            Exports::new(
+                b"a.dll",
+                &[last.clone(), duplicate],
+                0,
+                IMAGE_FILE_MACHINE_AMD64,
+                IMAGE_REL_AMD64_ADDR32NB
+            )
+            .is_err()
+        );
         let renamed = Export { import_symbol: Some("a".into()), ..export("z") };
         let entries = [last, renamed, export("b")];
-        let exports = Exports::new(b"a.dll", &entries, 0).unwrap();
+        let exports =
+            Exports::new(b"a.dll", &entries, 0, IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB)
+                .unwrap();
         assert_eq!(exports.base, 65533);
         assert_eq!(exports.ordinals, [65534, 65535, 65533]);
-        let empty = Exports::new(b"a.dll", &[], 0).unwrap();
+        let empty =
+            Exports::new(b"a.dll", &[], 0, IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB)
+                .unwrap();
         assert_eq!(empty.size(), 0);
     }
 
@@ -514,7 +568,14 @@ mod tests {
         assert!(alias.undecorate);
 
         // The decorated import symbol sorts before the plain C name.
-        let exports = Exports::new(b"a.dll", &[export("aaa"), alias], 0).unwrap();
+        let exports = Exports::new(
+            b"a.dll",
+            &[export("aaa"), alias],
+            0,
+            IMAGE_FILE_MACHINE_AMD64,
+            IMAGE_REL_AMD64_ADDR32NB,
+        )
+        .unwrap();
         assert_eq!(exports.ordinals, [2, 1]);
     }
 
@@ -524,7 +585,9 @@ mod tests {
         ctx.chunk_location_mut(ChunkId::Exports).addr.rva = 0x2000;
         let e = Export { noname: true, ordinal: Some(65535), ..export("last") };
         let e = define(&mut ctx, e, 0x1000);
-        let exports = Exports::new(b"ord.dll", &[e], 0).unwrap();
+        let exports =
+            Exports::new(b"ord.dll", &[e], 0, IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB)
+                .unwrap();
         let mut buf = vec![0xcc; exports.size() as usize];
         exports.write(&ctx, &mut buf).unwrap();
         assert_eq!(read_ul32(&buf[16..]), 65535);
@@ -552,7 +615,9 @@ mod tests {
             Export { noname: true, ordinal: Some(23), ..export("D") },
             Export { import_symbol: Some("sym".into()), ..export("E") },
         ];
-        let exports = Exports::new(dll, &entries, 0).unwrap();
+        let exports =
+            Exports::new(dll, &entries, 0, IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32NB)
+                .unwrap();
         let (index, objects) = exports.import_library().finish().unwrap();
         let buf = [index, objects].concat();
         assert_eq!(&buf[..8], b"!<arch>\n");

@@ -45,6 +45,9 @@ pub struct Context<E: Target> {
     pub roots: Vec<SymbolId>,
     /// Pairs of __imp_f and f defined in the same image.
     pub local_imports: Vec<(SymbolId, SymbolId)>,
+    /// Pairs of an auto-imported data symbol and its IAT slot. Only
+    /// AArch64 uses copies; other targets patch references in place.
+    pub auto_import_copies: Vec<(SymbolId, SymbolId)>,
     pub delay_helper: Option<SymbolId>,
     pub entry: Option<SymbolId>,
     pub image_base: u64,
@@ -107,6 +110,7 @@ impl<E: Target> Context<E> {
             syms,
             roots: vec![],
             local_imports: vec![],
+            auto_import_copies: vec![],
             delay_helper: None,
             entry: None,
             image_base,
