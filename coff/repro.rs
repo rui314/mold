@@ -252,7 +252,7 @@ pub fn start(args: &Args, output: &Path, files: impl Iterator<Item = Input>) {
     ar.append(Path::new("response.txt"), &response(args, argv, output, files));
     ar.append(Path::new("version.txt"), format!("{}\n", version_string()).as_bytes());
 
-    // The manifest tool and the PDB writer read these files separately.
+    // Include auxiliary inputs even if the link fails before we use them.
     for path in args.manifest_inputs.iter().chain(&args.natvis) {
         if let Ok(data) = crate::input_files::read(path) {
             record(path, data);

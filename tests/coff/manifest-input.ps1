@@ -7,9 +7,20 @@
 </assembly>
 '@ | Set-Content -Encoding ASCII app.manifest
 
+# The linker learns about this dependency only after extracting the member.
+@'
+#pragma comment(linker, "/manifestdependency:\"type='win32' " \
+  "name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
+  "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+int answer(void) { return 42; }
+'@ | New-TestObject dep.c /Zl
+Invoke-Mold /lib /out:dep.lib dep.obj
+
 @'
 #include <windows.h>
 #include <string.h>
+
+int answer(void);
 
 int main(void) {
   HRSRC res = FindResourceA(0, MAKEINTRESOURCEA(1), RT_MANIFEST);
@@ -19,9 +30,12 @@ int main(void) {
   char data[4096];
   memcpy(data, LockResource(LoadResource(0, res)), size);
   data[size] = 0;
-  return strstr(data, "application manifest") && strstr(data, "asInvoker") ? 42 : 3;
+  if (!strstr(data, "Microsoft.Windows.Common-Controls")) return 3;
+  return strstr(data, "application manifest") && strstr(data, "asInvoker") ? answer() : 4;
 }
 '@ | New-TestObject main.c /MD
 
-Invoke-Mold /manifest:embed /manifestinput:app.manifest /out:test.exe main.obj kernel32.lib
+# Merging must work without mt.exe on PATH.
+$env:PATH = "$env:SystemRoot\System32"
+Invoke-Mold /manifest:embed /manifestinput:app.manifest /out:test.exe main.obj dep.lib kernel32.lib
 Test-ExitCode 42

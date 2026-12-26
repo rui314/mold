@@ -22,3 +22,4 @@ msvc-demangler = "0.11"
 portable-atomic = "1"
 rayon = "1"
 uuid = { version = "1.27", default-features = false, features = ["v4"] }
+xml = "1.4"
