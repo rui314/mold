@@ -28,6 +28,7 @@ use mold_common::endian::{read_ul16, read_ul32, write_ul16};
 use mold_common::hyperloglog::HyperLogLog;
 use mold_common::icf::{self, Digest, finish_digest};
 use mold_common::output_file::split_at_offsets;
+use mold_common::parallel::extend_batches;
 use mold_common::perf::Timer;
 use mold_common::siphash::SipHash13_128;
 use mold_common::warn;
@@ -722,44 +723,49 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
     drop(pages);
     drop(t);
 
-    // Both streams use consecutive indices starting at FIRST. Keep the
-    // winners in input order in each stream, regardless of insertion order.
+    // Keep the winners in input order in each stream. Collect batches
+    // so that Rayon doesn't concatenate the records on one thread.
     let t = timer.child("assign_type_indices");
     let (types, ids): (Vec<_>, Vec<_>) = sources
         .par_iter_mut()
         .zip(&slots)
         .enumerate()
-        .flat_map_iter(|(i, (s, slots))| {
-            s.digests = vec![];
-            let groups = &groups;
-            let s = &*s;
-            s.records(i, slots.len()).zip(slots).enumerate().filter_map(
-                move |(j, (record, &slot))| {
+        .fold(
+            || (Vec::new(), Vec::new()),
+            |(mut types, mut ids), (i, (s, slots))| {
+                s.digests = vec![];
+                for (j, (record, &slot)) in s.records(i, slots.len()).zip(slots).enumerate() {
                     if groups.get(slot as usize) != s.start + j as u32 {
-                        return None;
+                        continue;
                     }
                     let is_id = record.from_ipi
                         || type_records::is_id(read_ul16(&s.input.data(record)[2..]));
-                    Some((record, slot, is_id))
-                },
-            )
-        })
-        .partition_map(|(record, slot, is_id)| {
-            use rayon::iter::Either::{Left, Right};
-            if is_id { Right((record, slot)) } else { Left((record, slot)) }
-        });
+                    if is_id {
+                        ids.push((record, slot));
+                    } else {
+                        types.push((record, slot));
+                    }
+                }
+                (types, ids)
+            },
+        )
+        .unzip();
 
-    // Each group now has exactly one owner. Reuse the hash table
-    // slots to map the local indices to final TPI and IPI indices.
-    let assign = |winners: Vec<(Record, u32)>| {
-        winners
-            .into_par_iter()
-            .enumerate()
-            .map(|(i, (r, slot))| {
-                groups.set(slot as usize, FIRST + i as u32);
-                r
+    // Give each batch its range of indices. Copy the records directly
+    // into the final array while updating the hash slots in parallel.
+    let assign = |batches: Vec<Vec<(Record, u32)>>| {
+        let mut next = FIRST;
+        let batches = batches.into_iter().map(|batch| {
+            let start = next;
+            next += batch.len() as u32;
+            (start..next).zip(batch).map(|(i, (record, slot))| {
+                groups.set(slot as usize, i);
+                record
             })
-            .collect::<Vec<_>>()
+        });
+        let mut records = Vec::new();
+        extend_batches(&mut records, batches);
+        records
     };
     let pair = rayon::join(|| assign(types), || assign(ids));
     drop(t);
