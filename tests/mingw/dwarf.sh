@@ -35,6 +35,26 @@ addr=$(awk '$2 == "foo" { print $3 }' main.map)
 addr2line -e main.exe "$addr" | grep 'foo.c:1'
 objdump -s -j .debug_test main.exe | grep '00000000 00000000'
 
+# The loader requires the sections of an image to be adjacent, so
+# strip must not leave a hole in front of .reloc.
+strip main.exe -o no-dwarf.exe
+./no-dwarf.exe
+
+# Adding .reloc moves DWARF, and the symbols defined there with it.
+cat > sym.c <<'EOF'
+__attribute__((section(".debug_sym"))) const int sym = 42;
+EOF
+
+cat > use.c <<'EOF'
+extern const int sym;
+int main(void) {
+  return sym != 42;
+}
+EOF
+
+cc sym.c use.c -o sym.exe
+./sym.exe
+
 cc main.o foo.o dead.s -Wl,--gc-sections,-S -o stripped.exe
 objdump -h stripped.exe > dump
 if grep '\.debug_' dump; then

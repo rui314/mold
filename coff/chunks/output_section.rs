@@ -451,6 +451,11 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
     // Reserve a header slot for the base relocation table. Its
     // exact size depends on the RVAs we are about to assign.
     ctx.headers_size = align_to(header_size(ctx.output_sections.len() + 1), ctx.args.file_align);
+    place_sections(ctx);
+    assign_members(ctx, 0);
+}
+
+fn place_sections<E: Target>(ctx: &mut Context<E>) {
     ctx.file_size = ctx.headers_size;
     ctx.image_size = align_to(ctx.headers_size, ctx.args.section_align);
     for out in &mut ctx.output_sections {
@@ -462,10 +467,10 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
         ctx.image_size =
             align_to(add(ctx.image_size, out.hdr.virtual_size.get()), ctx.args.section_align);
     }
-    assign_members(ctx);
 }
 
-fn assign_members<E: Target>(ctx: &mut Context<E>) {
+// Members of the sections before start keep their addresses.
+fn assign_members<E: Target>(ctx: &mut Context<E>, start: usize) {
     // Assign input addresses in parallel both across and within
     // output sections. Only the linker-created pieces and the
     // extent of the exception directory need a second pass.
@@ -480,6 +485,7 @@ fn assign_members<E: Target>(ctx: &mut Context<E>) {
         .output_sections
         .par_iter()
         .enumerate()
+        .skip(start)
         .flat_map(|(i, out)| {
             let base =
                 Address { rva: out.hdr.virtual_address.get(), section: i as u16 + 1, offset: 0 };
@@ -521,20 +527,27 @@ pub fn add_relocs<E: Target>(ctx: &mut Context<E>) {
     let mut out = OutputSection::new(b".reloc");
     out.push(Piece::Synthetic(ChunkId::Reloc), size, 4, RDATA | IMAGE_SCN_MEM_DISCARDABLE);
     out.compute_size(&ctx.args);
-    out.hdr.virtual_address.set(ctx.image_size);
-    out.hdr.data_offset.set(ctx.file_size);
-    *ctx.chunk_location_mut(ChunkId::Reloc) = Location {
-        addr: Address {
-            section: ctx.output_sections.len() as u16 + 1,
-            rva: ctx.image_size,
-            offset: 0,
-        },
-        file_offset: ctx.file_size,
-        size,
-    };
-    ctx.file_size = add(ctx.file_size, out.hdr.size.get());
-    ctx.image_size = align_to(add(ctx.image_size, size), ctx.args.section_align);
-    ctx.output_sections.push(out);
+
+    // The loader requires the sections of an image to be adjacent.
+    // Put .reloc before DWARF so that strip(1) doesn't leave a hole.
+    let i = ctx.output_sections.partition_point(|s| order(&s.name) <= order(b".reloc"));
+    ctx.output_sections.insert(i, out);
+    place_sections(ctx);
+    assign_members(ctx, i);
+
+    // Symbols defined in DWARF sections have moved with them.
+    if let [reloc, dwarf, ..] = &ctx.output_sections[i..] {
+        let delta = dwarf.hdr.virtual_address.get() - reloc.hdr.virtual_address.get();
+        ctx.symbols.update(|sym| {
+            if let Some(addr) = &mut sym.addr
+                && addr.has_section()
+                && addr.section as usize > i
+            {
+                addr.section += 1;
+                addr.rva = addr.rva.wrapping_add(delta);
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -610,6 +623,50 @@ mod tests {
                 assert_eq!(sec.assigned_addr().unwrap().offset, index * 12);
             }
         }
+    }
+
+    #[test]
+    fn relocs_precede_dwarf() {
+        use crate::arch::X86_64;
+
+        let args = Args { section_align: 4096, file_align: 512, ..Args::default() };
+        let mut ctx = Context::<X86_64>::new(args);
+        for (id, name) in [
+            (ChunkId::Imports, b".debug_info".as_slice()),
+            (ChunkId::Thunks, b".text"),
+            (ChunkId::Exports, b".foo"),
+        ] {
+            add_chunk(&mut ctx.output_sections, id, name, 5000, 1, RDATA);
+        }
+        assign_addresses(&mut ctx);
+        let foo = ctx.symbols.intern(b"foo");
+        let dwarf = ctx.symbols.intern(b"dwarf");
+        let base = ctx.symbols.intern(b"__ImageBase");
+        let image_base = Address { rva: 0, section: u16::MAX, offset: 0 };
+        ctx.symbols[foo].addr = Some(ctx.chunk_location(ChunkId::Exports).addr);
+        ctx.symbols[dwarf].addr = Some(ctx.chunk_location(ChunkId::Imports).addr);
+        ctx.symbols[base].addr = Some(image_base);
+        ctx.relocs = vec![0; 12];
+        add_relocs(&mut ctx);
+
+        let names: Vec<_> = ctx.output_sections.iter().map(|s| s.name.as_slice()).collect();
+        assert_eq!(names, [b".text".as_slice(), b".foo", b".reloc", b".debug_info"]);
+
+        let (mut rva, mut file_offset) = (4096, ctx.headers_size);
+        for (i, out) in ctx.output_sections.iter().enumerate() {
+            let Piece::Synthetic(id) = out.members[0].piece else { unreachable!() };
+            let loc = ctx.chunk_location(id);
+            assert_eq!(loc.addr, Address { rva, section: i as u16 + 1, offset: 0 });
+            assert_eq!(loc.file_offset, file_offset);
+            rva += out.hdr.virtual_size.get().next_multiple_of(4096);
+            file_offset += out.hdr.size.get();
+        }
+        assert_eq!((ctx.image_size, ctx.file_size), (rva, file_offset));
+
+        // Only the symbol defined in DWARF has moved.
+        assert_eq!(ctx.symbols[foo].addr, Some(ctx.chunk_location(ChunkId::Exports).addr));
+        assert_eq!(ctx.symbols[dwarf].addr, Some(ctx.chunk_location(ChunkId::Imports).addr));
+        assert_eq!(ctx.symbols[base].addr, Some(image_base));
     }
 
     #[test]

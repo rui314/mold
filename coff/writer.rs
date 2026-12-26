@@ -11,7 +11,8 @@
 //! and relocate each piece directly in its final position in the image.
 //! The base relocation table is an exception. It groups relocations by
 //! page, so we can only compute its size once we know their RVAs. Put
-//! .reloc last so adding it cannot move any other section.
+//! .reloc after all sections that can have base relocations, so adding
+//! it only moves DWARF.
 
 use std::io::{BufWriter, Write};
 

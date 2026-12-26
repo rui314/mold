@@ -72,8 +72,8 @@ pub struct InputSection {
     pub live: AtomicBool,
     pub address_taken: AtomicBool,
     icf_removed: AtomicBool,
-    // Layout gives each input exactly one writer. Readers run after the
-    // parallel layout pass has joined, as for ELF InputSection::offset.
+    // A layout pass gives each input at most one writer. Readers run after
+    // the parallel pass has joined, as for ELF InputSection::offset.
     // Output section numbers start at one. Zero means no output address.
     output_section: AtomicU16,
     // During ICF, offset holds the dense vertex index. A folded
@@ -181,7 +181,10 @@ impl InputSection {
 
     pub fn set_addr(&self, addr: Address) {
         debug_assert_ne!(addr.section, 0);
-        debug_assert!(self.assigned_addr().is_none() && self.replacement().is_none());
+        debug_assert!(self.replacement().is_none());
+        // Adding .reloc moves DWARF sections, but not within their
+        // output section.
+        debug_assert!(self.assigned_addr().is_none_or(|a| a.offset == addr.offset));
         self.offset.store(addr.offset, Relaxed);
         self.rva.store(addr.rva, Relaxed);
         self.output_section.store(addr.section, Relaxed);
