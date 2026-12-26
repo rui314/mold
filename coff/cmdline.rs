@@ -101,6 +101,7 @@ pub struct Directives {
     pub alternate_names: Vec<(String, String)>,
     pub fail_if_mismatch: Vec<(String, String)>,
     pub exports: Vec<Export>,
+    pub exclude_symbols: Vec<String>,
     pub merges: HashMap<Vec<u8>, Vec<u8>>,
     pub common_alignments: Vec<(String, u32)>,
     pub section_flags: HashMap<Vec<u8>, u32>,
@@ -797,6 +798,13 @@ fn directive(data: &[u8], d: &mut Directives, exports: &mut HashSet<String>) -> 
             d.exports.push(Export::parse(arg)?);
             exports.insert(arg.to_owned());
         }
+    } else if key.eq_ignore_ascii_case("exclude-symbols") {
+        // LLVM (e.g. Rust) emits this MinGW directive to keep a symbol
+        // out of the automatic exports of a DLL. It is not an MSVC
+        // command-line option, so handle it here rather than in parse().
+        d.exclude_symbols.extend(
+            required(value)?.split([',', ':']).filter(|s| !s.is_empty()).map(str::to_owned),
+        );
     } else if key.eq_ignore_ascii_case("subsystem") {
         // Unlike repeated CLI options, a directive can change the
         // subsystem while keeping the previous directive's version.
@@ -1492,6 +1500,7 @@ mod tests {
         let data = br#" /DEFAULTLIB:"My CRT.lib" /DisallowLib:other
             -alternatename:weak=Strong /INCLUDE:Force /failifmismatch:"RuntimeLibrary=MD"
             /EXPORT:Alias=KERNEL32.Sleep,@7,NONAME /export:Value,DATA,PRIVATE
+            -exclude-symbols:hidden_one,hidden_two:hidden_three
             /merge:.CRT=.rdata /merge:.CRT=.other /section:.custom,w /section:.custom,er
             /manifestdependency:"type='win32' name='myAssembly'""#;
         let (d, errors) = parse_directives(data, "input.obj", &mut HashSet::new()).unwrap();
@@ -1506,6 +1515,7 @@ mod tests {
         assert_eq!(d.exports[0].ordinal, Some(7));
         assert!(d.exports[0].noname);
         assert!(d.exports[1].data && d.exports[1].private);
+        assert_eq!(d.exclude_symbols, ["hidden_one", "hidden_two", "hidden_three"]);
         assert_eq!(d.merges[b".CRT".as_slice()], b".rdata");
         assert_eq!(
             d.section_flags[b".custom".as_slice()],
@@ -1564,6 +1574,7 @@ mod tests {
             "/kernel",
             "/force:unresolved",
             "/dependentloadflag:0x800",
+            "/exclude-symbols:foo",
         ] {
             assert!(options(&["a.obj", bad]).is_err(), "{bad}");
         }
