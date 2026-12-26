@@ -61,6 +61,8 @@ Symbols and layout
                               Hide the symbols listed in FILE
   -dead_strip                 Remove unreachable code and data
   -dead_strip_dylibs          Remove unused dynamic library dependencies
+  -O<level>                   Fold identical functions at nonzero levels
+  -deduplicate                Enable identical function folding
   -no_deduplicate             Disable identical function folding
   -order_file FILE            Lay out symbols in the order given by FILE
   -S                          Strip debug information
@@ -429,8 +431,7 @@ pub struct Args {
     pub version_details: bool,
     /// -x: strip non-global symbols from the output symbol table.
     pub strip_locals: bool,
-    /// Fold identical functions (on by default; -no_deduplicate turns
-    /// it off and a later -deduplicate back on).
+    /// Fold identical functions.
     pub deduplicate: bool,
     /// Describe the image's DTrace probe sites in DOF sections (on by
     /// default; -no_dtrace_dof turns it off, and with it what makes the
@@ -1482,6 +1483,8 @@ struct ParseState {
     dylib_subtype_list: Option<Vec<u8>>,
     /// Whether -e names the entry point.
     explicit_entry: bool,
+    optimize: bool,
+    deduplicate: Option<bool>,
     pie: Option<bool>,
     fixup_chains: Option<bool>,
     /// -fixup_chains_section's kind (see Args::chain_starts_kind), unless
@@ -1875,8 +1878,7 @@ fn read_api_list(path: &Path) -> ApiList {
 
 /// An option no other arm of parse_args names: one with its argument
 /// joined to its name (-lfoo, -weak-lfoo, -L<dir>, -F<dir>),
-/// -debug_snapshot with its mode, a thread count, an optimization
-/// level, or an unknown one.
+/// -debug_snapshot with its mode, a thread count, or an unknown one.
 fn read_joined_option(cur: &mut ArgCursor, args: &mut Args, raw: &[u8]) {
     if let Some(&(prefix, kind)) =
         JOINED_LIBRARY_OPTIONS.iter().find(|(prefix, _)| raw.starts_with(prefix.as_bytes()))
@@ -1907,12 +1909,6 @@ fn read_joined_option(cur: &mut ArgCursor, args: &mut Args, raw: &[u8]) {
             .parse::<usize>()
             .unwrap_or_else(|_| fatal!("invalid argument for {}", display(opt)))
             .max(1);
-    } else if raw.starts_with(b"-O") {
-        // An optimization level, which clang passes on from its own
-        // command line (-O2, -Ofast, -Og, ...). ld-prime takes -O
-        // followed by anything; it only switches function
-        // deduplication, which here is on unless -no_deduplicate,
-        // whatever the level.
     } else {
         fatal!("unknown command line option: {}", display(raw));
     }
@@ -1940,7 +1936,6 @@ fn initial_args() -> Args {
     Args {
         output: PathBuf::from("a.out"),
         entry: b"_main".to_vec(),
-        deduplicate: true,
         dtrace_dof: true,
         objc_category_merging: true,
         uuid: true,
@@ -2306,8 +2301,8 @@ pub fn parse_args(
             // Dead stripping, folding and ordering of the contents, and the
             // rewriting of the code (optimization hints, branch islands).
             b"-dead_strip" => args.dead_strip = true,
-            b"-deduplicate" => args.deduplicate = true,
-            b"-no_deduplicate" => args.deduplicate = false,
+            b"-deduplicate" => st.deduplicate = Some(true),
+            b"-no_deduplicate" => st.deduplicate = Some(false),
             b"-verbose_deduplicate" => args.verbose_deduplicate = true,
             // ld-prime folds identical functions in passes, each folding
             // the callers of those the one before folded, up to this
@@ -2736,6 +2731,9 @@ pub fn parse_args(
             // ld-prime skips an empty argument, which names no file: a
             // build system's empty variable, or '' in a response file.
             b"" => {}
+            // After matching -ObjC above, ld-prime takes any -O spelling
+            // other than -O0 (even a bare -O) as an optimized link.
+            raw if raw.starts_with(b"-O") => st.optimize = raw != b"-O0",
             raw if raw.starts_with(b"-") => read_joined_option(&mut cur, &mut args, raw),
             _ => args.inputs.push(input_file(opt)),
         }
@@ -3047,6 +3045,8 @@ impl SymbolLists {
 /// Resolves the options whose values depend on one another, on the
 /// target and on the kind of output, each after those it needs.
 fn resolve_options(target: &TargetTraits, args: &mut Args, st: &mut ParseState) {
+    // Explicit folding options override the optimization level in either order.
+    args.deduplicate = st.deduplicate.unwrap_or(st.optimize);
     args.segaddrs = resolve_segaddrs(std::mem::take(&mut args.segaddrs));
     resolve_lazy_load(args);
     resolve_delay_init(args);

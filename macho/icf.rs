@@ -1,8 +1,7 @@
 //! This file implements identical code folding: it merges functions whose
 //! code is identical into one copy, as mold's ELF linker does with --icf.
-//! On macOS, folding is part of an ordinary link. The macOS linker folds
-//! functions at -O1 and above or with -deduplicate, and this linker folds
-//! them unless -no_deduplicate is given.
+//! As in Apple's linker, folding is off by default and enabled at -O1
+//! and above. -deduplicate and -no_deduplicate override the level.
 //!
 //! Only functions in __TEXT,__text, the code section, are folded. Two of
 //! them can share one copy when their bytes, relocations and unwind

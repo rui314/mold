@@ -6,8 +6,7 @@
 # hides (C++ inline functions with unnamed_addr), even if their address
 # is taken, and any other unexported one only if nothing but branches
 # refers to it. An exported function, weak or not, keeps an address of
-# its own. ld-prime deduplicates at -O1 and up or with -deduplicate;
-# mold always unless -no_deduplicate.
+# its own.
 if is_arm64; then
   body() { echo "mov w0, #$1"; echo ret; }
   call() { echo "bl $1"; }

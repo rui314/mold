@@ -10,7 +10,7 @@ template <int N> __attribute__((noinline)) int leaf(int x) { return x + 1; }
 template <int N> __attribute__((noinline)) int mid(int x) { return leaf<N>(x) * 2; }
 int main() { return mid<1>(1) + mid<2>(2) != 10; }
 EOF
-$CXX --ld-path=$mold -o $t/exe $t/a.o
+$CXX --ld-path=$mold -o $t/exe $t/a.o -Wl,-deduplicate
 $RUN $t/exe
 
 # A difference at a leaf must propagate through every caller, including
