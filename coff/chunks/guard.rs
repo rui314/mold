@@ -132,11 +132,11 @@ impl GuardTables {
         // The CFG bitmap can distinguish a 16-byte aligned entry point
         // from an arbitrary address within the same 16-byte block. Align
         // code contributions now, before the layout pass packs them.
-        for &entry in &entries[FIDS] {
+        entries[FIDS].par_iter().for_each(|&entry| {
             if let Entry::Section(id, _) = entry {
                 ctx.section(id).update_alignment(16);
             }
-        }
+        });
 
         let count = entries.iter().map(Vec::len).sum::<usize>();
         let size = u32::try_from(4 * count)
