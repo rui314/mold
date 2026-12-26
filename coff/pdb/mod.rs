@@ -94,13 +94,15 @@ pub struct Module<'a> {
     /// Clang's precomputed global type hashes (.debug$H).
     pub hashes: Option<&'a [u8]>,
     pub symbols: Vec<DebugSection<'a>>,
-    pub contributions: Vec<Contribution>,
+    pub first_contribution: Option<Contribution>,
 }
 
 /// A live input section's range in a PE section. The debugger uses these
 /// ranges to decide which module has the line records for a given address.
 #[derive(Clone, Copy)]
 pub struct Contribution {
+    /// Zero-based module number.
+    pub module: u16,
     /// One-based output section number.
     pub section: u16,
     pub offset: u32,
@@ -217,7 +219,7 @@ pub(super) fn append_path(out: &mut Vec<u8>, name: &[u8], source_path: Option<&P
 pub fn build<'a>(
     path: &Path,
     mut pdb: Input<'a>,
-    collect: impl FnOnce(&mut [Module<'a>]) -> Vec<Public<'a>>,
+    collect: impl FnOnce(&mut [Module<'a>]) -> (Vec<Public<'a>>, Vec<Contribution>),
     relocate: &'a Relocate<'a>,
     timer: &Timer,
 ) -> Result<Output<'a>, String> {
@@ -231,7 +233,7 @@ pub fn build<'a>(
 
     let (types, maps) = types::merge(&pdb.modules, path, &timer.child("pdb_types"))?;
     let t = timer.child("pdb_symbols");
-    let publics = collect(&mut pdb.modules);
+    let (publics, contributions) = collect(&mut pdb.modules);
     drop(t);
 
     let t = timer.child("pdb_publics");
@@ -263,8 +265,6 @@ pub fn build<'a>(
     }
 
     // All output indices use input order, independent of worker count.
-    // Release the GSI's temporary hash tables before building the DBI
-    // stream, which includes all section contributions.
     let t = timer.child("pdb_globals");
     let (gsi, records) = gsi::globals(&mut data, publics)?;
     drop(t);
@@ -274,7 +274,7 @@ pub fn build<'a>(
     drop(t);
 
     let t = timer.child("pdb_dbi");
-    let dbi = dbi::build(&pdb_path, &pdb, root, sections, &data, files)?;
+    let dbi = dbi::build(&pdb_path, &pdb, root, sections, &data, files, contributions)?;
     drop(t);
 
     let _t = timer.child("pdb_layout");
@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn dbi_orders_contributions_by_address() {
+    fn dbi_preserves_contribution_order() {
         use crate::coff::{FileRecord, IMAGE_FILE_MACHINE_AMD64, U32};
 
         let header = SectionHeader {
@@ -475,7 +475,7 @@ mod tests {
             types: None,
             hashes: None,
             symbols: vec![],
-            contributions: vec![],
+            first_contribution: None,
         };
         let pdb = Input {
             machine: IMAGE_FILE_MACHINE_AMD64,
@@ -486,15 +486,18 @@ mod tests {
             modules: vec![module(b"b.obj"), module(b"empty.obj"), module(b"a.obj")],
         };
         let collect = |modules: &mut [Module<'_>]| {
-            for (i, offset, size) in [(0, 16, 32), (2, 0, 16)] {
-                modules[i].contributions.push(Contribution {
+            let records = [(2, 0, 16), (0, 16, 32)].map(|(module, offset, size)| {
+                let c = Contribution {
+                    module,
                     section: 1,
                     offset,
                     size: NonZeroU32::new(size).unwrap(),
                     characteristics: 0x60000020,
-                });
-            }
-            vec![]
+                };
+                modules[module as usize].first_contribution = Some(c);
+                c
+            });
+            (vec![], records.into())
         };
         let timer = mold_common::perf::Timers::disabled().start("prepare_pdb");
         let output =

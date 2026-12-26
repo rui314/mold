@@ -5,7 +5,6 @@ use std::path::Path;
 
 use mold_common::bytes::cstr_at;
 use mold_common::endian::{write_ul16, write_ul32};
-use mold_common::parallel::extend_batches;
 use rayon::prelude::*;
 
 use crate::coff::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, SectionHeader};
@@ -107,32 +106,11 @@ pub(super) fn has_stream(data: &ModuleData) -> bool {
 
 const RECORD_SIZE: usize = 28;
 
-// Keep the owning module number alongside each section number until
-// we write the 28-byte record to the DBI stream. Sorting these compact
-// records doesn't require keeping the input modules alive.
-struct Record {
-    section: u16,
-    module: u16,
-    offset: u32,
-    size: u32,
-    characteristics: u32,
-}
-
-impl Record {
-    fn new(c: &Contribution, module: u16) -> Self {
-        Self {
-            section: c.section,
-            module,
-            offset: c.offset,
-            size: c.size.get(),
-            characteristics: c.characteristics,
-        }
-    }
-
+impl Contribution {
     fn write(self, buf: &mut [u8]) {
         write_ul16(buf, self.section);
         write_ul32(&mut buf[4..], self.offset);
-        write_ul32(&mut buf[8..], self.size);
+        write_ul32(&mut buf[8..], self.size.get());
         write_ul32(&mut buf[12..], self.characteristics);
         write_ul16(&mut buf[16..], self.module);
         // Leave the padding and the two CRCs for incremental links zero.
@@ -151,18 +129,14 @@ fn module_info(
     let mut next = MODULES;
     for (i, d) in data.iter().enumerate() {
         let m = modules.get(i);
-        let first = m.and_then(|m| m.contributions.first());
         out.u32(i as u32);
-        let record = match first {
-            Some(c) => Record::new(c, i as u16),
-            None => Record {
-                section: u16::MAX,
-                module: u16::MAX,
-                offset: 0,
-                size: u32::MAX,
-                characteristics: 0,
-            },
-        };
+        let record = m.and_then(|m| m.first_contribution).unwrap_or(Contribution {
+            section: u16::MAX,
+            module: u16::MAX,
+            offset: 0,
+            size: std::num::NonZeroU32::MAX,
+            characteristics: 0,
+        });
         let pos = out.len();
         out.resize(pos + RECORD_SIZE, 0);
         record.write(&mut out[pos..]);
@@ -196,19 +170,6 @@ fn module_info(
         out.align4();
     }
     Ok(out)
-}
-
-fn contributions(modules: &[Module<'_>]) -> Vec<Record> {
-    let batches = modules
-        .iter()
-        .enumerate()
-        .map(|(i, m)| m.contributions.iter().map(move |c| Record::new(c, i as u16)));
-    let mut records = Vec::new();
-    extend_batches(&mut records, batches);
-
-    // The debugger locates a module given an address by binary search.
-    records.par_sort_unstable_by_key(|r| (r.section, r.offset, r.module));
-    records
 }
 
 fn section_map(sections: &[SectionHeader]) -> Vec<u8> {
@@ -248,7 +209,7 @@ pub(super) struct Dbi {
     size: usize,
     header: Vec<u8>,
     info: Vec<u8>,
-    records: Vec<Record>,
+    records: Vec<Contribution>,
     tail: [Vec<u8>; 3],
 }
 
@@ -259,12 +220,12 @@ pub(super) fn build(
     sections: &[SectionHeader],
     data: &[ModuleData],
     files: Vec<u8>,
+    records: Vec<Contribution>,
 ) -> Result<Dbi, String> {
     let mut names = Names::new();
     let pdb_name = names.insert(path);
     let names = names.finish();
 
-    let records = contributions(&pdb.modules);
     let info = module_info(&pdb.modules, data, pdb_name, root)?;
     let map = section_map(sections);
     let size = if records.is_empty() { 0 } else { 4 + RECORD_SIZE * records.len() };

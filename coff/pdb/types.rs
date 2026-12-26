@@ -1065,7 +1065,7 @@ mod tests {
             types: Some(data),
             hashes: None,
             symbols: vec![],
-            contributions: Vec::new(),
+            first_contribution: None,
         }
     }
 

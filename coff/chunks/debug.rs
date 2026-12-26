@@ -10,6 +10,7 @@ use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
 use crate::chunks::headers;
+use crate::chunks::output_section::{Member, Piece};
 use crate::chunks::{ChunkId, Location};
 use crate::cmdline::{Args, BuildId};
 use crate::coff::{DebugDirectory, FileRecord, Reloc, U32};
@@ -67,13 +68,14 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
     }
 }
 
-fn contribution(sec: &InputSection) -> Option<Contribution> {
+fn contribution(sec: &InputSection, module: u16) -> Option<Contribution> {
     let size = NonZeroU32::new(sec.size)?;
     // Only sections placed in the image have their own address.
     // An ICF duplicate must not contribute its leader's range again.
     let addr = sec.assigned_addr()?;
     Some(Contribution {
         section: addr.section,
+        module,
         offset: addr.offset,
         size,
         characteristics: sec.flags,
@@ -88,8 +90,9 @@ fn module(file: &InputFile, ghash: bool) -> Option<Module<'static>> {
     // A compiler can pass the linker a temporary object containing
     // only symbol references, e.g. rustc's symbols.o. Recording its
     // random path would change the PDB and its GUID on every build.
-    let has_data =
-        |s: &InputSection| (s.name == b".debug$S" && s.is_live()) || contribution(s).is_some();
+    let has_data = |s: &InputSection| {
+        (s.name == b".debug$S" && s.is_live()) || (s.size != 0 && s.assigned_addr().is_some())
+    };
     if types.is_none() && !file.sections.iter().any(has_data) {
         return None;
     }
@@ -104,11 +107,11 @@ fn module(file: &InputFile, ghash: bool) -> Option<Module<'static>> {
         types: types.map(|s| s.data(file)),
         hashes: hashes.map(|s| s.data(file)),
         symbols: Vec::new(),
-        contributions: Vec::new(),
+        first_contribution: None,
     })
 }
 
-fn collect_symbols(module: &mut Module<'_>, id: FileId, file: &InputFile) {
+fn collect_symbols(module: &mut Module<'_>, index: u16, id: FileId, file: &InputFile) {
     for (i, sec) in file.sections.iter().enumerate() {
         if sec.name == b".debug$S" && sec.is_live() {
             module.symbols.push(pdb::DebugSection::new(
@@ -116,8 +119,9 @@ fn collect_symbols(module: &mut Module<'_>, id: FileId, file: &InputFile) {
                 sec.data(file),
                 sec.relocs(file),
             ));
-        } else if let Some(c) = contribution(sec) {
-            module.contributions.push(c);
+        } else if module.first_contribution.is_none() {
+            // ModuleInfo uses the first contribution in object order.
+            module.first_contribution = contribution(sec, index);
         }
     }
 }
@@ -146,15 +150,17 @@ fn publics<E: Target>(ctx: &Context<E>) -> Vec<Public<'static>> {
     symbols
 }
 
-pub fn write_build_id<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<OutputFile> {
+pub fn write_build_id<E: Target>(ctx: &mut Context<E>, image: &mut [u8]) -> Option<OutputFile> {
+    let members = ctx.output_sections.iter_mut().map(|s| std::mem::take(&mut s.members)).collect();
     let guid = match ctx.args.build_id {
         Some(BuildId::Guid(id)) => Some(id),
         _ => None,
     };
     let (guid, file) = if let Some(path) = &ctx.args.pdb {
-        let (guid, file) = write_pdb(ctx, path, image, guid);
+        let (guid, file) = write_pdb(ctx, path, image, guid, members);
         (guid, Some(file))
     } else {
+        drop(members);
         ctx.args.build_id?;
         (guid.unwrap_or_else(|| pdb::compute_guid(image, &[], 0)), None)
     };
@@ -172,6 +178,7 @@ fn write_pdb<E: Target>(
     path: &std::path::Path,
     image: &[u8],
     guid: Option<[u8; 16]>,
+    members: Vec<Vec<Member>>,
 ) -> ([u8; 16], OutputFile) {
     let timer = ctx.timer("prepare_pdb");
     let inputs = timer.child("pdb_inputs");
@@ -179,6 +186,17 @@ fn write_pdb<E: Target>(
         .par_objects()
         .filter_map(|(id, file)| module(file, ctx.args.debug_ghash).map(|m| (id, m)))
         .unzip();
+    // The debugger looks up section contributions by address. Layout
+    // already put the members in that order. Keep only their IDs across
+    // type merging and release the member arrays now.
+    let order = members
+        .into_par_iter()
+        .flatten()
+        .filter_map(|m| match m.piece {
+            Piece::Input(id) if m.size != 0 => Some(id),
+            _ => None,
+        })
+        .collect_vec_list();
     drop(inputs);
 
     let relocate = |id: SectionId, rel: &Reloc, dst: &mut [u8]| {
@@ -195,10 +213,22 @@ fn write_pdb<E: Target>(
         modules,
     };
     let collect = |modules: &mut [Module<'_>]| {
+        let mut numbers = vec![0; ctx.files.len()];
+        for (i, id) in ids.iter().enumerate() {
+            numbers[id.index()] = i as u16;
+        }
         modules.par_iter_mut().zip_eq(ids).for_each(|(m, id)| {
-            collect_symbols(m, id, &ctx.files[id.index()]);
+            collect_symbols(m, numbers[id.index()], id, &ctx.files[id.index()]);
         });
-        publics(ctx)
+
+        let mut records = Vec::new();
+        let batches = order.into_iter().map(|batch| {
+            batch
+                .into_iter()
+                .map(|id| contribution(id.get(&ctx.files), numbers[id.file.index()]).unwrap())
+        });
+        extend_batches(&mut records, batches);
+        (publics(ctx), records)
     };
     let pdb = pdb::build(path, input, collect, &relocate, &timer)
         .unwrap_or_else(|e| mold_common::fatal!("{}: {e}", path.display()));

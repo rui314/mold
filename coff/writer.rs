@@ -188,11 +188,6 @@ pub fn write<E: Target>(ctx: &mut Context<E>) -> Image {
     error::checkpoint();
     drop(t_copy);
 
-    // Only the section headers are needed for the PDB and map file.
-    for section in &mut ctx.output_sections {
-        section.members = Vec::new();
-    }
-
     let pdb = debug::write_build_id(ctx, bytes);
     // /WX can turn a PDB warning into an error. Check before replacing
     // either the image or its matching PDB.
