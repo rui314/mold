@@ -3,6 +3,7 @@
 //! determine its priority even if the jobs finish out of order.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use hashbrown::{HashMap, HashSet};
@@ -49,16 +50,21 @@ fn input_key(args: &Args, path: &Path, ty: FileType) -> Option<PathBuf> {
 
 // Try opening the file directly. On the usual successful path this
 // saves a separate file system query for every command line argument.
-fn try_open(path: &Path) -> Option<Input> {
-    match Input::open(path) {
+fn try_open<T>(path: &Path, open: fn(&Path) -> io::Result<T>) -> Option<T> {
+    match open(path) {
         Ok(input) => Some(input),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound || !path.is_file() => None,
         Err(e) => fatal!("cannot open {}: {e}", path.display()),
     }
 }
 
-fn find_file(libpaths: &[PathBuf], path: &Path, search_cwd: bool) -> Input {
-    if search_cwd && let Some(input) = try_open(path) {
+fn find_file<T>(
+    libpaths: &[PathBuf],
+    path: &Path,
+    search_cwd: bool,
+    open: fn(&Path) -> io::Result<T>,
+) -> T {
+    if search_cwd && let Some(input) = try_open(path, open) {
         return input;
     }
     // During replay, the original working directory is the first
@@ -69,7 +75,7 @@ fn find_file(libpaths: &[PathBuf], path: &Path, search_cwd: bool) -> Input {
         if search_cwd { p } else { mold_common::path::clean_path(&p) }
     };
     for dir in libpaths {
-        if let Some(input) = try_open(&join(dir)) {
+        if let Some(input) = try_open(&join(dir), open) {
             return input;
         }
     }
@@ -84,7 +90,7 @@ fn find_file(libpaths: &[PathBuf], path: &Path, search_cwd: bool) -> Input {
                 && let Ok(entries) = std::fs::read_dir(parent)
                 && let Some(entry) =
                     entries.flatten().find(|e| e.file_name().eq_ignore_ascii_case(name))
-                && let Some(input) = try_open(&entry.path())
+                && let Some(input) = try_open(&entry.path(), open)
             {
                 return input;
             }
@@ -93,24 +99,32 @@ fn find_file(libpaths: &[PathBuf], path: &Path, search_cwd: bool) -> Input {
     fatal!("cannot open {}", path.display());
 }
 
-pub(crate) fn open(libpaths: &[PathBuf], path: &Path, default: bool) -> Input {
-    // link.exe assumes .obj for a positional input and .lib for a
-    // default library. Keep accepting literal extensionless Unix paths.
-    if default {
-        let path = library_name(path);
-        if let Some(path) = repro::rooted(&path) {
-            return find_file(libpaths, &path, true);
-        }
-        return find_file(libpaths, &path, !repro::replaying());
-    }
+// link.exe and lib.exe assume .obj for a positional input. Keep
+// accepting literal extensionless Unix paths.
+pub(crate) fn find_input<T>(
+    libpaths: &[PathBuf],
+    path: &Path,
+    open: fn(&Path) -> io::Result<T>,
+) -> T {
     if path.extension().is_some() {
-        return find_file(libpaths, path, true);
+        return find_file(libpaths, path, true, open);
     }
     #[cfg(not(windows))]
-    if let Some(input) = try_open(path) {
+    if let Some(input) = try_open(path, open) {
         return input;
     }
-    find_file(libpaths, &path.with_extension("obj"), true)
+    find_file(libpaths, &path.with_extension("obj"), true, open)
+}
+
+fn open(libpaths: &[PathBuf], path: &Path, default: bool) -> Input {
+    if !default {
+        return find_input(libpaths, path, Input::open);
+    }
+    let path = library_name(path);
+    if let Some(path) = repro::rooted(&path) {
+        return find_file(libpaths, &path, true, Input::open);
+    }
+    find_file(libpaths, &path, !repro::replaying(), Input::open)
 }
 
 /// Keep library lookup separate from the parallel parsing pass. The

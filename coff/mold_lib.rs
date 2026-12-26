@@ -3,18 +3,19 @@
 //! name relative to the archive, so even short names go in the name table.
 
 use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use hashbrown::HashSet;
-use mold_common::archive_file::member_header;
-use mold_common::output_file::{OutputFile, split_at_offsets};
+use mold_common::archive_file::{self, member_header};
+use mold_common::bytes::os_str;
 use mold_common::path::clean_path;
 use mold_common::perf::Timers;
 use mold_common::{error, fatal, out};
 use rayon::prelude::*;
 
 use crate::cmdline::{self, Export, host_path, option};
-use crate::coff::{FileType, get_file_type};
 use crate::{driver, reader, writer};
 
 const HELP: &str = "Usage: mold-lib [options] file...
@@ -76,25 +77,23 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
     let mut args = Args::default();
     let mut empty = false;
     let mut use_env = true;
-    let mut positional = false;
-    for arg in argv {
-        if !positional && arg == "--" {
-            positional = true;
-            continue;
+    let mut iter = argv.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            args.inputs.extend(iter.map(|s| host_path(s.as_encoded_bytes())));
+            break;
         }
-        let Some((key, raw)) = (if positional { None } else { option(arg) }) else {
+        let Some((key, raw)) = option(arg) else {
             args.inputs.push(host_path(arg.as_encoded_bytes()));
             continue;
         };
-        let key = key.to_ascii_lowercase();
-        let key = key.as_slice();
         let value = || {
             raw.filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("{}: missing argument", arg.to_string_lossy()))
         };
         let text =
             || std::str::from_utf8(value()?).map_err(|_| "invalid UTF-8 in option".to_string());
-        match key {
+        match key.to_ascii_lowercase().as_slice() {
             b"?" | b"??" | b"help" => {
                 out!("{HELP}");
                 std::process::exit(0);
@@ -114,7 +113,10 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
             b"no-threads" => args.threads = Some(1),
             b"time" | b"perf" => args.perf = true,
             b"machine" => cmdline::check_machine(text()?)?,
-            b"wx" => error::set_fatal_warnings(cmdline::boolean(raw.map(|_| text()).transpose()?)?),
+            b"wx" => {
+                let fatal = raw.is_none() || cmdline::boolean(Some(text()?))?;
+                error::set_fatal_warnings(fatal);
+            }
             b"lib" | b"nologo" | b"ltcg" | b"brepro" if raw.is_none() => (),
             b"ignore" | b"errorreport" => (),
             _ => return Err(format!("unsupported option {}", arg.to_string_lossy())),
@@ -159,25 +161,72 @@ fn write_import_library(args: &Args, path: &Path) -> Result<(), String> {
     writer::exports(&def).write_implib(&output).map_err(|e| format!("{}: {e}", output.display()))
 }
 
+// A member either lives in its own file or is a slice of an input library.
+struct Member {
+    path: PathBuf,
+    size: usize,
+    data: Option<&'static [u8]>,
+}
+
+impl Member {
+    fn open(path: &Path) -> io::Result<Self> {
+        let meta = fs::metadata(path)?;
+        if meta.is_dir() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        let size = usize::try_from(meta.len()).map_err(|_| io::ErrorKind::FileTooLarge)?;
+        // For an object file a thin archive needs only the size. Map
+        // libraries so we can flatten them without buffering their bodies.
+        let data = if path
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("obj") || s.eq_ignore_ascii_case("o"))
+        {
+            None
+        } else {
+            Some(mold_common::mapped_file::read_contents(&File::open(path)?, &meta, path))
+        };
+        Ok(Self { path: path.to_owned(), size, data })
+    }
+}
+
 fn write_archive(args: &Args) -> Result<(), String> {
-    let thin = args.thin;
-    let files: Vec<_> =
-        args.inputs.par_iter().map(|p| reader::open(&args.libpaths, p, false)).collect();
+    let files: Vec<_> = args
+        .inputs
+        .par_iter()
+        .map(|p| reader::find_input(&args.libpaths, p, Member::open))
+        .collect();
 
     // lib.exe ignores repeated command-line paths but keeps all the
     // members of an input library, even if their names coincide.
     let mut seen = HashSet::new();
     let mut members = Vec::new();
     for file in files {
-        if !seen.insert(file.name) {
+        if !seen.insert(file.path.as_os_str().to_owned()) {
             continue;
         }
-        match get_file_type(file.data) {
-            FileType::Archive if thin => {
-                return Err(format!("{file}: cannot reference embedded objects in a thin archive"));
+        let path = &file.path;
+        match file.data {
+            Some(data) if data.starts_with(b"!<arch>\n") => {
+                if args.thin {
+                    return Err(format!(
+                        "{}: cannot reference embedded objects in a thin archive",
+                        path.display()
+                    ));
+                }
+                for m in archive_file::members(path, data) {
+                    members.push(Member {
+                        path: os_str(m.name).into(),
+                        size: m.data.len(),
+                        data: Some(m.data),
+                    });
+                }
             }
-            FileType::Archive | FileType::ThinArchive => {
-                members.par_extend(file.members());
+            Some(data) if data.starts_with(b"!<thin>\n") => {
+                for m in archive_file::members(path, data) {
+                    let path = path.with_file_name(os_str(m.name));
+                    members
+                        .push(Member::open(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+                }
             }
             _ => members.push(file),
         }
@@ -185,7 +234,7 @@ fn write_archive(args: &Args) -> Result<(), String> {
 
     let output = if args.output.as_os_str().is_empty() {
         let first = members.first().ok_or("cannot infer output name for an empty archive")?;
-        first.path().with_extension("lib")
+        first.path.with_extension("lib")
     } else {
         args.output.clone()
     };
@@ -193,72 +242,89 @@ fn write_archive(args: &Args) -> Result<(), String> {
     // MSVC stores members in reverse command-line order. When several
     // objects define the same symbol, the first one stored wins.
     members.reverse();
+    write_members(&output, &members, args.thin).map_err(|e| format!("{}: {e}", output.display()))
+}
 
-    // mold reads the members directly and never consults an archive
-    // symbol index. This also lets us archive bitcode without LLVM.
-    let mut longnames = Vec::new();
+fn write_members(output: &Path, members: &[Member], thin: bool) -> io::Result<()> {
+    let mut names = Vec::new();
     let mut headers = Vec::with_capacity(members.len());
-    let mut offsets = Vec::with_capacity(members.len());
-    let mut size = 0;
-    let base = if thin {
-        let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-        let path = clean_path(&cwd.join(&output));
-        let dir = path.parent().ok_or("invalid output path")?;
-        Some((cwd, dir.to_owned()))
-    } else {
-        None
-    };
-    for file in &members {
-        let len = file.data.len();
-        if len as u64 > 9_999_999_999 {
-            return Err(format!("{file}: archive member is too large"));
+    let cwd = if thin { std::env::current_dir()? } else { PathBuf::new() };
+    let directory = clean_path(&cwd.join(output));
+    let dir = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    for m in members {
+        if m.size as u64 > 9_999_999_999 {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("{}: archive member is too large", m.path.display()),
+            ));
         }
-        let header = if thin || file.name.len() >= 16 || file.name.contains(&b'/') {
-            let offset = longnames.len();
-            if let Some((cwd, dir)) = &base {
-                longnames.extend_from_slice(&relative_path(cwd, dir, file.path()));
+        let name = m.path.as_os_str().as_encoded_bytes();
+        let header = if thin || name.len() >= 16 || name.contains(&b'/') {
+            let offset = names.len();
+            if thin {
+                names.extend_from_slice(&relative_path(&cwd, dir, &m.path));
             } else {
-                longnames.extend_from_slice(file.name);
+                names.extend_from_slice(name);
             }
-            longnames.extend_from_slice(b"/\n");
-            member_header(format!("/{offset}").as_bytes(), len)
+            names.extend_from_slice(b"/\n");
+            member_header(format!("/{offset}").as_bytes(), m.size)
         } else {
-            let mut header = member_header(file.name, len);
-            header[file.name.len()] = b'/';
+            let mut header = member_header(name, m.size);
+            header[name.len()] = b'/';
             header
         };
         headers.push(header);
-        offsets.push(size);
-        size += 60;
-        if !thin {
-            size += (len as u64).next_multiple_of(2);
-        }
     }
 
-    let mut head = if thin { b"!<thin>\n" } else { b"!<arch>\n" }.to_vec();
-    if !longnames.is_empty() {
-        if !longnames.len().is_multiple_of(2) {
-            longnames.push(b'\n');
+    // The output may itself be one of the inputs.
+    let mut tmp = None;
+    let sink: Box<dyn Write> = if output == Path::new("-") {
+        Box::new(io::stdout().lock())
+    } else if (cfg!(windows) && output.as_os_str().eq_ignore_ascii_case("nul"))
+        || fs::metadata(output).is_ok_and(|m| !m.is_file())
+    {
+        Box::new(File::create(output)?)
+    } else {
+        let path = output.with_added_extension(format!("{}.tmp", std::process::id()));
+        let file = File::create_new(&path)?;
+        mold_common::output_file::set_tmpfile(Some(&path));
+        tmp = Some(path);
+        Box::new(file)
+    };
+    let mut out = BufWriter::with_capacity(256 * 1024, sink);
+    out.write_all(if thin { b"!<thin>\n" } else { b"!<arch>\n" })?;
+    if !names.is_empty() {
+        if !names.len().is_multiple_of(2) {
+            names.push(b'\n');
         }
-        head.extend_from_slice(&member_header(b"//", longnames.len()));
-        head.extend_from_slice(&longnames);
+        out.write_all(&member_header(b"//", names.len()))?;
+        out.write_all(&names)?;
     }
-    let mut out = OutputFile::open(&output, head.len() as u64 + size, 0o666, false, true);
-    let (buf, body) = out.buf().split_at_mut(head.len());
-    buf.copy_from_slice(&head);
-    split_at_offsets(body, &offsets).into_par_iter().zip(headers).zip(members).for_each(
-        |((buf, header), file)| {
-            let (buf, data) = buf.split_at_mut(60);
-            buf.copy_from_slice(&header);
-            if !thin {
-                data[..file.data.len()].copy_from_slice(file.data);
-                if data.len() != file.data.len() {
-                    data[file.data.len()] = b'\n';
-                }
+    for (m, header) in members.iter().zip(headers) {
+        out.write_all(&header)?;
+        if thin {
+            continue;
+        }
+        if let Some(data) = m.data {
+            out.write_all(data)?;
+        } else {
+            let mut file = File::open(&m.path).map_err(|e| {
+                io::Error::new(e.kind(), format!("cannot open {}: {e}", m.path.display()))
+            })?;
+            if io::copy(&mut file, &mut out)? != m.size as u64 {
+                return Err(io::Error::other(format!("{}: file size changed", m.path.display())));
             }
-        },
-    );
-    out.close();
+        }
+        if !m.size.is_multiple_of(2) {
+            out.write_all(b"\n")?;
+        }
+    }
+    out.flush()?;
+    drop(out);
+    if let Some(tmp) = tmp {
+        fs::rename(tmp, output)?;
+        mold_common::output_file::set_tmpfile(None);
+    }
     Ok(())
 }
 
