@@ -427,7 +427,7 @@ mod tests {
         // has the same initial digest as 10 but eight direct edges to 10.
         let edges = Edges {
             values: (1..=10).chain([10; 9]).collect(),
-            indices: (0..=11).chain([19]).collect(),
+            indices: std::array::from_fn(|i| if i <= 11 { i as u32 } else { 19 }),
         };
         let mut digests = vec![Digest::default(); 12];
         digests[10].lo = 1;
