@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use hashbrown::{HashMap, HashSet};
 use mold_common::fatal;
+use mold_common::parallel::extend_batches;
 use mold_common::symbol_map::Bins;
 use mold_common::worker_local::WorkerLocal;
 use rayon::prelude::*;
@@ -260,7 +261,7 @@ pub fn parse_inputs<E: Target>(
     let has_gcc_plugin = !ctx.args.plugin.as_os_str().is_empty();
     // Give each file a stable slot in input order before borrowing the
     // destinations for its symbol IDs.
-    ctx.files.par_extend(jobs.flat_map_iter(|(input, whole)| {
+    let files = jobs.flat_map_iter(|(input, whole)| {
         if ctx.args.mingw && input.archive.is_none() && input.data.starts_with(b"MZ") {
             let imports =
                 crate::mingw::read_dll(input).unwrap_or_else(|err| fatal!("{input}: {err}"));
@@ -269,7 +270,15 @@ pub fn parse_inputs<E: Target>(
         let file = InputFile::parse_headers(input, whole, has_gcc_plugin)
             .unwrap_or_else(|err| fatal!("{input}: {err}"));
         rayon::iter::Either::Right(file.into_iter())
-    }));
+    });
+    let batches = files.collect_vec_list();
+    // Leave room for /defaultlib so that adding a small library doesn't
+    // double the capacity and copy every file on the command line.
+    if first == 0 {
+        let count: usize = batches.iter().map(Vec::len).sum();
+        ctx.files.reserve(count + count / 16);
+    }
+    extend_batches(&mut ctx.files, batches);
     if first == ctx.files.len() {
         return;
     }
