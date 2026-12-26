@@ -6,7 +6,7 @@ use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::fatal;
 use mold_common::layout::{GROUP_SIZE, Group, group_offsets};
-use mold_common::parallel::for_each_range_mut;
+use mold_common::parallel::{extend_batches, for_each_range_mut};
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
@@ -303,13 +303,18 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
         .map(|parts| {
             let mut iter = parts.into_iter();
             let mut out = iter.next().unwrap();
+            let mut count = 0;
             let mut flags = out.hdr.characteristics.get();
-            out.members.reserve(iter.as_slice().iter().map(|p| p.members.len()).sum());
-            for mut part in iter {
+            for part in iter.as_slice() {
+                count += part.members.len();
                 flags |= part.hdr.characteristics.get();
-                out.members.append(&mut part.members);
             }
             out.hdr.characteristics.set(flags);
+
+            // Leave room for synthetic chunks so adding a single thunk
+            // table doesn't reallocate and copy all of .text's members.
+            out.members.reserve(count + ctx.chunk_locations.len());
+            extend_batches(&mut out.members, iter.map(|p| p.members));
             out
         })
         .collect()
