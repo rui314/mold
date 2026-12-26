@@ -255,6 +255,12 @@ struct Edges {
     indices: Vec<u32>,
 }
 
+impl Edges {
+    fn targets(&self, i: usize) -> &[u32] {
+        &self.values[self.indices[i] as usize..self.indices[i + 1] as usize]
+    }
+}
+
 // Gather candidate edges while hashing the relocations so each
 // target is looked up just once. The propagation rounds use the
 // blocks directly, without copying the edges into a single array.
@@ -288,18 +294,33 @@ fn compute_digests<C: Icf>(
 // already included all of its references.
 fn propagate(key: &[u8; 16], cur: &mut Vec<Digest>, next: &mut Vec<Digest>, edges: &[Edges]) {
     next.par_chunks_mut(BLOCK_SIZE).zip(cur.par_chunks(BLOCK_SIZE)).zip(edges).for_each(
-        |((out, block), edges)| {
+        |((out, block), local)| {
             for (i, digest) in out.iter_mut().enumerate() {
-                let begin = edges.indices[i] as usize;
-                let end = edges.indices[i + 1] as usize;
-                if begin == end {
+                let targets = local.targets(i);
+                if targets.is_empty() {
                     *digest = block[i];
                     continue;
                 }
                 let mut h = SipHash13_128::new(key);
                 block[i].update(&mut h);
-                for &j in &edges.values[begin..end] {
+                // Distinguish a chain from several direct references.
+                h.update_u64(targets.len() as u64);
+                for &j in targets {
                     cur[j as usize].update(&mut h);
+                }
+
+                // Propagate differences up to eight steps per round along
+                // chains of functions that each call the next. Stop at a
+                // branch or a leaf. The bound also handles cycles.
+                if let &[first] = targets {
+                    let mut j = first as usize;
+                    for _ in 1..8 {
+                        let &[target] = edges[j / BLOCK_SIZE].targets(j % BLOCK_SIZE) else {
+                            break;
+                        };
+                        j = target as usize;
+                        cur[j].update(&mut h);
+                    }
                 }
                 *digest = finish_digest(h);
             }
@@ -397,6 +418,73 @@ pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn look_ahead_eight_edges() {
+        // 0 -> 1 -> ... -> 10, where 10 refers to itself. Vertex 11
+        // has the same initial digest as 10 but eight direct edges to 10.
+        let edges = Edges {
+            values: (1..=10).chain([10; 9]).collect(),
+            indices: (0..=11).chain([19]).collect(),
+        };
+        let mut digests = vec![Digest::default(); 12];
+        digests[10].lo = 1;
+        digests[11].lo = 1;
+        let mut scratch = vec![Digest::default(); digests.len()];
+        propagate(&[0; 16], &mut digests, &mut scratch, &[edges]);
+
+        // Vertex 2 can see 10 in one round. Vertices 0 and 1 cannot.
+        // The self-loop and the eight direct edges must remain distinct.
+        assert_eq!(digests[0], digests[1]);
+        assert_ne!(digests[1], digests[2]);
+        assert_ne!(digests[10], digests[11]);
+    }
+
+    #[test]
+    fn chains_ending_at_branches_and_cycles() {
+        // Each vertex lists its outgoing edges and its expected leader.
+        struct Graph(Vec<(Vec<u32>, u32)>);
+
+        impl Icf for Graph {
+            type Section = u32;
+
+            fn compute_digest(&self, _: &[u8; 16], i: u32, edges: &mut Vec<u32>) -> Digest {
+                let targets = &self.0[i as usize].0;
+                edges.extend_from_slice(targets);
+                Digest { hi: 0, lo: targets.len() as u64 }
+            }
+
+            fn leader_key(&self, i: u32) -> impl Ord {
+                i
+            }
+
+            fn set_leader(&self, i: u32, leader: u32) {
+                assert_eq!(leader, self.0[i as usize].1, "vertex {i}");
+            }
+        }
+
+        // A self-loop and a two-vertex cycle unfold to the same tree.
+        // The three branches point to a cycle and a leaf in two orders.
+        let mut graph = Graph(vec![
+            (vec![0], 0),
+            (vec![2], 0),
+            (vec![1], 0),
+            (vec![], 3),
+            (vec![0, 3], 4),
+            (vec![3, 1], 5),
+            (vec![2, 3], 4),
+        ]);
+
+        // Extend all three branches with chains spanning several blocks.
+        for _ in 0..128 {
+            let i = graph.0.len() as u32;
+            graph.0.push((vec![i - 3], i));
+            graph.0.push((vec![i - 2], i + 1));
+            graph.0.push((vec![i - 1], i));
+        }
+        let sections: Vec<_> = (0..graph.0.len() as u32).collect();
+        assert_eq!(find_leaders(&graph, &Timers::new(), &sections), 4 + 2 * 128);
+    }
 
     #[test]
     fn collect_sections_in_file_order() {
