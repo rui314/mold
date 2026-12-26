@@ -3,6 +3,7 @@
 use mold_common::bytes::write_cstr;
 use mold_common::endian::write_ul32;
 use mold_common::output_file::OutputFile;
+use mold_common::parallel::extend_batches;
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
@@ -116,7 +117,8 @@ fn collect_symbols(module: &mut Module<'_>, id: FileId, file: &InputFile) {
 }
 
 fn publics<E: Target>(ctx: &Context<E>) -> Vec<Public<'static>> {
-    ctx.symbols
+    let batches = ctx
+        .symbols
         .par_iter()
         .filter_map(|sym| {
             let addr = sym.addr?;
@@ -132,7 +134,10 @@ fn publics<E: Target>(ctx: &Context<E>) -> Vec<Public<'static>> {
             };
             Some(Public { name: sym.name, section: addr.section, offset: addr.offset, function })
         })
-        .collect()
+        .collect_vec_list();
+    let mut symbols = Vec::new();
+    extend_batches(&mut symbols, batches);
+    symbols
 }
 
 pub fn write_build_id<E: Target>(ctx: &Context<E>, image: &mut [u8]) -> Option<OutputFile> {
