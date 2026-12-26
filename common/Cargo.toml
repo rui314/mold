@@ -24,6 +24,7 @@ memmap2 = "0.9"
 portable-atomic = "1"
 rayon = "1"
 rustc-demangle = "0.1"
+serde_json = "1.0.151"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 zlib-rs = { version = "0.6.8", default-features = false }
 zstd = "0.13"

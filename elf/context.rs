@@ -296,7 +296,8 @@ impl<E: Target> Context<E> {
             fini: symbols.intern(mold_common::mem::leak_bytes(std::mem::take(&mut args.fini))),
             ..SyntheticSymbols::default()
         };
-        let timers = if args.perf { Timers::new() } else { Timers::disabled() };
+        let timers =
+            if args.perf || args.time_trace.is_some() { Timers::new() } else { Timers::disabled() };
 
         Self {
             reldyn: RelDynSection::<E>::new(&args),
@@ -494,9 +495,18 @@ impl<E: Target> Context<E> {
         self.chunks.iter().copied().find(|&c| self.chunk_header(c).name == name)
     }
 
-    /// Starts a `--perf` timer for a pass.
+    /// Starts a timer for a pass.
     pub fn timer(&self, name: &str) -> mold_common::perf::Timer {
         self.timers.start(name)
+    }
+
+    pub fn report_timings(&self) {
+        if self.args.perf {
+            self.timers.print(&mut std::io::stdout());
+        }
+        if let Some(output) = &self.args.time_trace {
+            output.with_writer("--time-trace", |out| self.timers.write_trace(out));
+        }
     }
 }
 

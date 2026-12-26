@@ -144,6 +144,7 @@ Options:
   --package-metadata=PERCENT_ENCODED_STRING
                               Set a given string to .note.package
   --perf                      Print performance statistics
+  --time-trace[=FILE]         Write a JSON time trace (default: OUTPUT.time-trace.json)
   --pie, --pic-executable     Create a position-independent executable
     --no-pie, --no-pic-executable
   --pop-state                 Restore the state of flags governing input file handling
@@ -555,6 +556,7 @@ pub struct Args {
     pub physical_image_base: Option<u64>,
     pub ttext_segment: Option<u64>,
     pub map: Option<ReportOutput>,
+    pub time_trace: Option<ReportOutput>,
     pub audit: Vec<u8>,
     pub chroot: PathBuf,
     pub depaudit: Vec<u8>,
@@ -705,6 +707,7 @@ impl Default for Args {
             physical_image_base: None,
             ttext_segment: None,
             map: None,
+            time_trace: None,
             audit: Vec::new(),
             chroot: PathBuf::new(),
             depaudit: Vec::new(),
@@ -1169,6 +1172,7 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
     // An explicit seed survives intervening --reverse-sections options.
     let mut shuffle_sections_seed: Option<u64> = None;
     let mut map_path: Option<PathBuf> = None;
+    let mut trace_path = None;
     let mut rpaths: HashSet<&OsStr> = HashSet::new();
 
     // We generally don't need to write addends to relocated places if the
@@ -1443,6 +1447,10 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.relocatable_merge_sections = true;
         } else if cursor.read_flag("perf") {
             a.perf = true;
+        } else if cursor.read_flag("time-trace") {
+            trace_path = Some(OsStr::new(""));
+        } else if read_eq!("time-trace", true) {
+            trace_path = Some(raw_arg);
         } else if cursor.read_flag("pack-dyn-relocs=relr")
             || cursor.read_z_flag("pack-relative-relocs")
         {
@@ -1951,6 +1959,11 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
         a.dependency_file =
             a.chroot.join(a.dependency_file.strip_prefix("/").unwrap_or(&a.dependency_file));
     }
+
+    a.time_trace = trace_path.map(|path| {
+        parse_report_output(path)
+            .unwrap_or_else(|| ReportOutput::File(a.output.with_added_extension("time-trace.json")))
+    });
 
     a.map = map_path.map(|mut path| {
         // Keep the raw spelling until after chroot: "-" names a file there,

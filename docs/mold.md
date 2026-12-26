@@ -170,6 +170,12 @@ point symbol in a script.
 * `--perf`:
   Print the time spent in each pass of the link.
 
+* `--time-trace`[=`file`]:
+  Write a JSON timeline of the linker's passes in Chrome Trace Event Format.
+  Open it in a trace viewer such as Perfetto to see which passes overlap.
+  By default, `mold` appends `.time-trace.json` to the output filename.
+  Use `--time-trace=-` to write the trace to standard output.
+
 * `--print-dependencies`:
   Print out dependency information for input files.
 

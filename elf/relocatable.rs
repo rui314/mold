@@ -270,9 +270,7 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) {
     if ctx.args.stats {
         passes::show_stats(ctx);
     }
-    if ctx.args.perf {
-        ctx.timers.print(&mut std::io::stdout());
-    }
+    ctx.report_timings();
     if ctx.args.quick_exit {
         mold_common::error::exit_after_cleanup(0);
     }

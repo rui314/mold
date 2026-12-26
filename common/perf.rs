@@ -63,6 +63,7 @@ impl Counter {
 #[derive(Debug)]
 struct Record {
     name: String,
+    thread: std::thread::ThreadId,
     start: Instant,
     end: Option<Instant>,
     user_start: f64,
@@ -172,8 +173,8 @@ impl Timers {
         Self { records: Some(Arc::new(Mutex::new(Vec::new()))) }
     }
 
-    /// Skips clock reads, system calls and shared recording when --perf (or
-    /// the Mach-O linker's -print_statistics) is off.
+    /// Skips clock reads, system calls and shared recording when no timing
+    /// report is requested.
     pub fn disabled() -> Self {
         Self { records: None }
     }
@@ -196,6 +197,7 @@ impl Timers {
         let index = records.len();
         records.push(Record {
             name: name.to_string(),
+            thread: std::thread::current().id(),
             start: Instant::now(),
             end: None,
             user_start: user,
@@ -217,6 +219,35 @@ impl Timers {
             record.user = user - record.user_start;
             record.sys = sys - record.sys_start;
         }
+    }
+
+    /// Write complete events in Chrome Trace Event Format. Give each worker
+    /// its own track so overlapping passes don't appear nested.
+    pub fn write_trace(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        let Some(records) = &self.records else {
+            return Ok(());
+        };
+        let records = records.lock().unwrap();
+        let now = Instant::now();
+        let mut threads = std::collections::HashMap::new();
+        out.write_all(br#"{"traceEvents":["#)?;
+        for (i, record) in records.iter().enumerate() {
+            if i != 0 {
+                out.write_all(b",")?;
+            }
+            let next = threads.len();
+            let tid = *threads.entry(record.thread).or_insert(next);
+            let event = serde_json::json!({
+                "name": record.name,
+                "ph": "X",
+                "pid": std::process::id(),
+                "tid": tid,
+                "ts": record.start.duration_since(records[0].start).as_micros(),
+                "dur": record.end.unwrap_or(now).duration_since(record.start).as_micros(),
+            });
+            serde_json::to_writer(&mut *out, &event)?;
+        }
+        out.write_all(b"]}\n")
     }
 
     /// Prints the timer tree to `out`: stdout for the ELF linker, as C++
@@ -297,6 +328,29 @@ impl Drop for Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_trace_separates_workers_and_escapes_names() {
+        let timers = Timers::new();
+        let root = timers.start("link");
+        let handle = root.handle();
+        std::thread::spawn(move || drop(handle.child("copy \".text\""))).join().unwrap();
+        drop(root);
+
+        let mut buf = Vec::new();
+        timers.write_trace(&mut buf).unwrap();
+        let trace: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        let events = trace["traceEvents"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["ts"], 0);
+        assert_eq!(events[1]["name"], "copy \".text\"");
+        assert_ne!(events[0]["tid"], events[1]["tid"]);
+        for event in events {
+            assert_eq!(event["ph"], "X");
+            assert_eq!(event["pid"], std::process::id());
+            assert!(event["dur"].is_u64());
+        }
+    }
 
     #[test]
     fn implicit_timer_parents_follow_completed_intervals() {

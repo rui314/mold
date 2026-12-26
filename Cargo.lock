@@ -341,6 +341,7 @@ dependencies = [
  "portable-atomic",
  "rayon",
  "rustc-demangle",
+ "serde_json",
  "xxhash-rust",
  "zlib-rs",
  "zstd",
