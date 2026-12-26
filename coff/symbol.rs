@@ -356,7 +356,14 @@ impl SymbolTable {
     /// Gather reserves space for every occurrence of a global name.
     /// Once all inputs are known we only need one slot per symbol.
     pub fn finish_gather(&mut self) {
-        self.symbols.shrink_to_fit();
+        // mimalloc copies the allocation when shrinking it to less than
+        // half its size. Move large tables in parallel, preserving symbol IDs.
+        let len = self.symbols.len();
+        if len >= 16384 && len * 2 < self.symbols.capacity() {
+            self.symbols = self.symbols.par_drain(..).collect();
+        } else {
+            self.symbols.shrink_to_fit();
+        }
     }
 
     pub fn bind_weak_references(&mut self, bind: impl Fn(SymbolId, &Symbol, Definition) -> Origin) {
