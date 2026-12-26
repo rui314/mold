@@ -56,8 +56,8 @@ L16: .long 0
 
 .loh AdrpAdrp L5, L7
 .loh AdrpLdr L7, L8
-.loh AdrpLdr L5, L6
 .loh AdrpAdd L13, L14
+.loh AdrpLdr L5, L6
 .loh AdrpAdd L3, L4
 .loh AdrpAdd L1, L2
 .loh AdrpLdr L9, L10

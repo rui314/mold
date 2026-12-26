@@ -326,7 +326,6 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     if ctx.chunks.contains(&ChunkId::ExternRelocs) {
         chunks::extern_relocs::write(&ctx, &mut buf);
     }
-    timed!("apply_optimization_hints", E::apply_optimization_hints(&ctx, &mut buf));
 
     timed!("copy_symtab", chunks::symtab::copy_symtab(&ctx, &mut buf));
     chunks::write_mach_header(&ctx, &mut buf);

@@ -71,7 +71,7 @@ pub(crate) fn section_desc<E: Target>(ctx: &Context<E>, isec: usize) -> u16 {
 /// The payload of the output's LC_LINKER_OPTIMIZATION_HINT, or None
 /// for no command. ld64 carries the arm64 hints through -r for the
 /// final link to apply: each hint it takes (see
-/// ObjectFile::hint_subsec) moves with its subsection, and goes with a
+/// StagedObject::hint_subsec) moves with its subsection, and goes with a
 /// coalesced-away weak copy. As in ld64's output, the hints are
 /// written subsection by subsection in address order, each
 /// subsection's in input order: ULEB128 kind, count and addresses,
@@ -80,13 +80,13 @@ fn optimization_hints<E: Target>(ctx: &Context<E>) -> Option<Vec<u8>> {
     // The subsection's new and input addresses, and the hint.
     let mut hints = Vec::new();
     for obj in ctx.objs.iter().filter(|o| o.is_reachable) {
-        for hint in obj.optimization_hints() {
-            let Some(id) = obj.hint_subsec(&ctx.isecs, hint.addrs()) else {
-                continue;
-            };
-            let isec = &ctx.isecs[id];
+        for range in &obj.loh {
+            let isec = &ctx.isecs[range.isec];
             if isec.is_emitted() {
-                hints.push((isec.addr(ctx), isec.input_addr as u64, hint));
+                let addr = isec.addr(ctx);
+                for hint in range.hints(obj) {
+                    hints.push((addr, isec.input_addr as u64, hint));
+                }
             }
         }
     }

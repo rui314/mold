@@ -326,10 +326,6 @@ pub trait Target: Copy + Default + Send + Sync + 'static {
         base: u64,
         buf: &mut [u8],
     );
-
-    /// Applies LC_LINKER_OPTIMIZATION_HINT rewrites after relocation.
-    /// Only arm64 defines hints; the default does nothing.
-    fn apply_optimization_hints(_ctx: &Context<Self>, _buf: &mut [u8]) {}
 }
 
 /// The canonical name of a target named on the command line, if mold

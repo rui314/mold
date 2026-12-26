@@ -27,7 +27,6 @@ _add:
 L1: adrp x0, _v@PAGE
 L2: add x0, x0, _v@PAGEOFF
   ret
-.loh AdrpAdd L1, L2
 _ldr:
 L3: adrp x8, _v@PAGE
 L4: ldr x0, [x8, _v@PAGEOFF]
@@ -100,7 +99,9 @@ Lsecond: adrp x8, _v@PAGE
 Lload: ldr x1, [x8, _v@PAGEOFF]
   add x0, x0, x1
   ret
+// Interleave another function's hint with the two that share Lsecond.
 .loh AdrpAdrp Lfirst, Lsecond
+.loh AdrpAdd L1, L2
 .loh AdrpLdr Lsecond, Lload
 _far_add_ldr:
 L32: adrp x8, _far@PAGE
