@@ -59,16 +59,18 @@ impl Gsi {
     }
 
     fn from_sorted(entries: Vec<Entry<'_>>) -> Self {
-        let mut offsets = Vec::with_capacity(entries.len());
-        let mut buckets = Vec::new();
-        let mut previous = None;
-        for entry in entries {
-            if previous != Some(entry.bucket) {
-                buckets.push((entry.bucket, offsets.len() as u32));
-                previous = Some(entry.bucket);
-            }
-            offsets.push(entry.offset);
-        }
+        let mut offsets = vec![0; entries.len()];
+        let buckets = entries
+            .par_iter()
+            .zip(&mut offsets)
+            .enumerate()
+            .with_min_len(BATCH)
+            .filter_map(|(i, (entry, offset))| {
+                *offset = entry.offset;
+                (i == 0 || entries[i - 1].bucket != entry.bucket)
+                    .then_some((entry.bucket, i as u32))
+            })
+            .collect();
         Self { offsets, buckets }
     }
 
