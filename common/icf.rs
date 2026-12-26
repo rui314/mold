@@ -403,6 +403,9 @@ pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) -
         }
     };
 
+    // Free the blocks' edge lists in parallel after propagation.
+    edges.into_par_iter().with_min_len(128).for_each(drop);
+
     // The last counting round also elected a leader for each digest.
     let _t = timers.start("group");
     sections.par_iter().zip(&digests).for_each(|(&r, &digest)| {
