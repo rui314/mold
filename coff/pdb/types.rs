@@ -38,6 +38,7 @@ use super::type_records::{
     self, FIRST, LF_ENDPRECOMP, LF_FUNC_ID, LF_MFUNC_ID, LF_PRECOMP, LF_TYPESERVER2, Remap, Space,
 };
 use super::{IPI, IPI_HASH, Module, TPI, TPI_HASH, WriteBytes};
+use crate::input_files::read_for_scan;
 use crate::repro;
 
 const NOT_TRANSLATED: u32 = 7;
@@ -200,10 +201,11 @@ impl Source<'_> {
     fn records(&self, file: usize, count: usize) -> impl Iterator<Item = Record> {
         use rayon::iter::Either;
         let first_id = self.indices.first_id;
+        let types = read_for_scan(&self.input.data);
         let mut pos = 0;
         let mut next = move |i| {
             let from_ipi = first_id.is_some_and(|n| i >= n);
-            let data = if from_ipi { &self.input.ids[..] } else { &self.input.data[..] };
+            let data = if from_ipi { &self.input.ids[..] } else { &types[..] };
             // Type servers supply two streams, each with its own header.
             if first_id.is_some() && (i == 0 || first_id == Some(i)) {
                 pos = read_ul32(&data[4..]) as usize;
@@ -230,10 +232,12 @@ impl Source<'_> {
 
     fn read(
         &mut self,
-        mut bytes: &[u8],
+        bytes: &[u8],
         pch: Option<&Source<'_>>,
         key: &[u8; 16],
     ) -> Result<(), String> {
+        let data = read_for_scan(bytes);
+        let mut bytes = &data[..];
         let prefix = pch.map_or(&[][..], |s| &s.indices.slots[..self.indices.prefix_len]);
 
         // Both arrays stay live until we group the types from every
@@ -902,6 +906,8 @@ pub(super) fn merge<'a>(
     let (mut sources, module_sources) = load_sources(modules, output, &icf::new_key())?;
     drop(t);
     let (types, ids) = group(&mut sources, timer)?;
+    #[cfg(windows)]
+    crate::input_files::close_files();
     let _t = timer.child("layout_types");
     let (inputs, source_maps): (Vec<_>, Vec<_>) =
         sources.into_par_iter().map(|s| (s.input, (Arc::new(s.indices), s.prefix))).unzip();

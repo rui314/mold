@@ -99,6 +99,11 @@ fn run<E: Target>(args: Args) {
 }
 
 fn link_image<E: Target>(ctx: &mut Context<E>) -> writer::Image {
+    // /repro already reads every page of the inputs into the archive.
+    #[cfg(windows)]
+    if ctx.args.pdb.is_some() && ctx.args.repro.is_none() {
+        crate::input_files::keep_files_open();
+    }
     let mut reader = Reader::default();
     reader.read_inputs(ctx);
 

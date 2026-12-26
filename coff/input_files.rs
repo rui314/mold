@@ -2,6 +2,7 @@
 //! distinct steps. We can read all the symbol tables in parallel, even
 //! for a link in which very few archive members are ultimately used.
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::path::Path;
 use std::{fmt, io};
@@ -57,17 +58,69 @@ pub struct Input {
     pub data: &'static [u8],
 }
 
+// Keep the original handles until the PDB writer has merged the types.
+// Members of an archive share one mapping and one handle.
+#[cfg(windows)]
+type OpenFiles = std::collections::BTreeMap<usize, (usize, File)>;
+#[cfg(windows)]
+static OPEN_FILES: std::sync::RwLock<Option<OpenFiles>> = std::sync::RwLock::new(None);
+
+#[cfg(windows)]
+const MIN_READ: usize = 256 * 1024;
+
+#[cfg(windows)]
+pub fn keep_files_open() {
+    *OPEN_FILES.write().unwrap() = Some(OpenFiles::new());
+}
+
+#[cfg(windows)]
+pub fn close_files() {
+    let files = OPEN_FILES.write().unwrap().take().unwrap_or_default();
+    files.into_par_iter().for_each(drop);
+}
+
 pub fn read(path: &Path) -> io::Result<&'static [u8]> {
     let file = File::open(path)?;
     let metadata = file.metadata()?;
     if metadata.is_dir() {
         return Err(io::ErrorKind::IsADirectory.into());
     }
-    Ok(read_contents(&file, &metadata, path))
+    let data = read_contents(&file, &metadata, path);
+    #[cfg(windows)]
+    if data.len() >= MIN_READ
+        && let Some(files) = &mut *OPEN_FILES.write().unwrap()
+    {
+        files.insert(data.as_ptr().addr(), (data.len(), file));
+    }
+    Ok(data)
 }
 
 pub fn must_read(path: &Path) -> &'static [u8] {
     read(path).unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()))
+}
+
+/// On Windows a bulk read can be much cheaper than faulting in every
+/// page of a mapping and trimming it from the working set on exit.
+/// Limit the temporary space per worker and fall back to the original
+/// slice if we cannot read it all in one go.
+pub fn read_for_scan(data: &[u8]) -> Cow<'_, [u8]> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+
+        let addr = data.as_ptr().addr();
+        if (MIN_READ..=8 * 1024 * 1024).contains(&data.len())
+            && let Some(files) = &*OPEN_FILES.read().unwrap()
+            && let Some((&start, (len, file))) = files.range(..=addr).next_back()
+            && addr - start + data.len() <= *len
+        {
+            let mut buf = vec![0; data.len()];
+            if file.seek_read(&mut buf, (addr - start) as u64).ok() == Some(buf.len()) {
+                return Cow::Owned(buf);
+            }
+        }
+    }
+    Cow::Borrowed(data)
 }
 
 impl Input {
