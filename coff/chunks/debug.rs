@@ -81,7 +81,7 @@ fn contribution(sec: &InputSection) -> Option<Contribution> {
 }
 
 // Use the last live type stream. It is often near the end of the object.
-fn module(file: &InputFile) -> Option<Module<'static>> {
+fn module(file: &InputFile, ghash: bool) -> Option<Module<'static>> {
     let types =
         file.sections.iter().rfind(|s| matches!(s.name, b".debug$T" | b".debug$P") && s.is_live());
 
@@ -93,10 +93,16 @@ fn module(file: &InputFile) -> Option<Module<'static>> {
     if types.is_none() && !file.sections.iter().any(has_data) {
         return None;
     }
+    let hashes = if ghash && types.is_some_and(|s| s.name == b".debug$T") {
+        file.sections.iter().rfind(|s| s.name == b".debug$H" && s.is_live())
+    } else {
+        None
+    };
     Some(Module {
         name: file.input.name,
         archive: file.input.archive_name(),
         types: types.map(|s| s.data(file)),
+        hashes: hashes.map(|s| s.data(file)),
         symbols: Vec::new(),
         contributions: Vec::new(),
     })
@@ -169,8 +175,10 @@ fn write_pdb<E: Target>(
 ) -> ([u8; 16], OutputFile) {
     let timer = ctx.timer("prepare_pdb");
     let inputs = timer.child("pdb_inputs");
-    let (ids, modules): (Vec<_>, Vec<_>) =
-        ctx.par_objects().filter_map(|(id, file)| module(file).map(|m| (id, m))).unzip();
+    let (ids, modules): (Vec<_>, Vec<_>) = ctx
+        .par_objects()
+        .filter_map(|(id, file)| module(file, ctx.args.debug_ghash).map(|m| (id, m)))
+        .unzip();
     drop(inputs);
 
     let relocate = |id: SectionId, rel: &Reloc, dst: &mut [u8]| {

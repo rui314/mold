@@ -184,6 +184,7 @@ pub struct Args {
     pub checksum: bool,
 
     pub debug: bool,
+    pub debug_ghash: bool,
     pub build_id: Option<BuildId>,
     pub pdb: Option<PathBuf>,
     pub pdb_alt_path: Option<String>,
@@ -972,6 +973,7 @@ impl Args {
             large_address_aware: true,
             allow_bind: true,
             allow_isolation: true,
+            debug_ghash: true,
             manifest_uac: Some(("asInvoker".into(), "false".into())),
             lto_opt_level: 2,
             ..Self::default()
@@ -1067,10 +1069,12 @@ impl Args {
                 for kind in value.unwrap_or("full").to_ascii_lowercase().split(',') {
                     match kind {
                         "none" => self.debug = false,
-                        "full" | "ghash" | "noghash" => self.debug = true,
-                        "fastlink" => {
-                            opts.warnings.push("using /debug:full for /debug:fastlink".into());
+                        "full" | "ghash" | "noghash" | "fastlink" => {
+                            if kind == "fastlink" {
+                                opts.warnings.push("using /debug:full for /debug:fastlink".into());
+                            }
                             self.debug = true;
+                            self.debug_ghash = kind != "noghash";
                         }
                         "nosymtab" | "nodwarf" => (),
                         _ => return Err(format!("unsupported debug option: {kind}")),
@@ -1400,6 +1404,9 @@ mod tests {
             assert_eq!((a.debug, a.gc, a.icf), expected, "{flags:?}");
             assert_eq!(a.pdb.is_some(), a.debug);
         }
+        assert!(options(&["a.obj", "/debug"]).unwrap().debug_ghash);
+        assert!(!options(&["a.obj", "/debug:ghash", "/debug:noghash"]).unwrap().debug_ghash);
+        assert!(options(&["a.obj", "/debug:noghash", "/debug:full"]).unwrap().debug_ghash);
     }
 
     #[test]

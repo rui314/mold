@@ -8,13 +8,13 @@
 //! and give all objects that chose it the same type index map.
 //!
 //! Each file is a DAG, even when the source language has recursive types.
-//! A forward declaration is its own CodeView record. Compute digests in
-//! dependency order, then group them in parallel as in ICF. Pick the
+//! A forward declaration is its own CodeView record. Read Clang's global
+//! type hashes from .debug$H, or compute the same hashes in dependency
+//! order. Like lld we assume that equal 64-bit hashes identify equal
+//! records. Group the records in parallel as in ICF and pick the
 //! earliest occurrence in input order, with PCH producers before their
 //! users and dependencies before their users within each file. A type
 //! picked this way can only refer to a type that was picked earlier.
-//! As in ICF, we assume that identical 128-bit digests identify equal
-//! records. Neither the hash key nor insertion order affects numbering.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -24,13 +24,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 use bstr::ByteSlice;
 use hashbrown::HashMap;
 use mold_common::bytes::display;
-use mold_common::endian::{read_ul16, read_ul32, write_ul16};
+use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 use mold_common::hyperloglog::HyperLogLog;
-use mold_common::icf::{self, Digest, finish_digest};
+use mold_common::icf::{self, Digest};
 use mold_common::output_file::split_at_offsets;
 use mold_common::parallel::extend_batches;
 use mold_common::perf::Timer;
-use mold_common::siphash::SipHash13_128;
 use mold_common::warn;
 use rayon::prelude::*;
 
@@ -39,7 +38,8 @@ use super::type_records::{
     self, FIRST, LF_ENDPRECOMP, LF_FUNC_ID, LF_MFUNC_ID, LF_PRECOMP, LF_TYPESERVER2, Remap, Space,
 };
 use super::{IPI, IPI_HASH, Module, TPI, TPI_HASH, WriteBytes};
-use crate::input_files::read_for_scan;
+use crate::coff::{FileRecord, U64, records_from_bytes};
+use crate::input_files::{MIN_READ, read_for_scan};
 use crate::repro;
 
 const NOT_TRANSLATED: u32 = 7;
@@ -163,7 +163,7 @@ struct Source<'a> {
     indices: Indices,
     prefix: Option<usize>,
     end_pch: Option<(u32, usize)>,
-    digests: Vec<Digest>,
+    digests: Cow<'a, [U64]>,
     start: u32,
     input: Input<'a>,
 }
@@ -195,16 +195,46 @@ fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
     Ok(record)
 }
 
+// Clang emits one 8-byte BLAKE3 hash per record. Version 1 appends a
+// bit per record to distinguish IDs from types. We get that information
+// from the type records when collecting the winners.
+fn debug_hashes(data: &[u8]) -> Option<Cow<'_, [U64]>> {
+    let hashes = data.get(8..)?;
+    if read_ul32(data) != 0x0133_c9c5 || read_ul16(&data[6..]) != 2 {
+        return None;
+    }
+    let len = match read_ul16(&data[4..]) {
+        0 if hashes.len().is_multiple_of(8) => hashes.len(),
+        1 => {
+            let n = (hashes.len() as u64 * 8 / 65) as usize;
+            if hashes.len() != n * 8 + n.div_ceil(8) {
+                return None;
+            }
+            n * 8
+        }
+        _ => return None,
+    };
+    // Hashes are much smaller than the corresponding type records.
+    Some(match read_for_scan(&hashes[..len], 32 * 1024) {
+        Cow::Borrowed(bytes) => Cow::Borrowed(records_from_bytes(bytes)),
+        Cow::Owned(bytes) => Cow::Owned(records_from_bytes(&bytes).to_vec()),
+    })
+}
+
 impl Source<'_> {
-    // Revisit the record lengths checked by read() instead of saving a
-    // byte offset for every type in every file. Usually hash order and
-    // input order are the same, and we only keep offsets for the winners.
-    fn records(&self, file: usize, count: usize) -> impl Iterator<Item = Record> {
-        use rayon::iter::Either;
+    // When .debug$H is present this is the only sequential scan of
+    // .debug$T. Check the record boundaries here and keep offsets just
+    // for the winners.
+    fn for_each_record(
+        &self,
+        file: usize,
+        count: usize,
+        mut visit: impl FnMut(usize, Record),
+    ) -> Result<(), String> {
         let first_id = self.indices.first_id;
-        let types = read_for_scan(&self.input.data);
+        let types = read_for_scan(&self.input.data, MIN_READ);
         let mut pos = 0;
-        let mut next = move |i| {
+        let mut next = |i| -> Result<Record, String> {
             let from_ipi = first_id.is_some_and(|n| i >= n);
             let data = if from_ipi { &self.input.ids[..] } else { &types[..] };
             // Type servers supply two streams, each with its own header.
@@ -212,47 +242,54 @@ impl Source<'_> {
                 pos = read_ul32(&data[4..]) as usize;
             }
             let offset = pos as u32;
-            pos += read_ul16(&data[pos..]) as usize + 2;
-            Record { file: file as u16, from_ipi, offset }
+            let rec = next_record(&mut &data[pos..])?;
+            pos += rec.len();
+            Ok(Record { file: file as u16, from_ipi, offset })
         };
 
         if self.indices.slots.is_empty() {
-            return Either::Left((0..count).map(next));
-        }
-        // A forward reference or LF_ENDPRECOMP requires the original
-        // index map. Restore dependency order one file at a time.
-        let mut records = vec![Record::default(); count];
-        for (i, &id) in self.indices.slots.iter().enumerate() {
-            let record = next(i);
-            if id >= FIRST {
-                records[(id - FIRST) as usize] = record;
+            for i in 0..count {
+                visit(i, next(i)?);
+            }
+        } else {
+            // A forward reference or LF_ENDPRECOMP requires the original
+            // index map. Restore dependency order one file at a time.
+            let mut records = vec![Record::default(); count];
+            for (i, &id) in self.indices.slots.iter().enumerate() {
+                let record = next(i)?;
+                if id >= FIRST {
+                    records[(id - FIRST) as usize] = record;
+                }
+            }
+            for (i, record) in records.into_iter().enumerate() {
+                visit(i, record);
             }
         }
-        Either::Right(records.into_iter())
+        if first_id.is_none() && pos != types.len() {
+            return Err(".debug$H and .debug$T record counts differ".into());
+        }
+        Ok(())
     }
 
-    fn read(
-        &mut self,
-        bytes: &[u8],
-        pch: Option<&Source<'_>>,
-        key: &[u8; 16],
-    ) -> Result<(), String> {
-        let data = read_for_scan(bytes);
+    fn read(&mut self, bytes: &[u8], pch: Option<&Source<'_>>) -> Result<(), String> {
+        let data = read_for_scan(bytes, MIN_READ);
         let mut bytes = &data[..];
         let prefix = pch.map_or(&[][..], |s| &s.indices.slots[..self.indices.prefix_len]);
 
-        // Both arrays stay live until we group the types from every
-        // object. Count the records first so that growing the arrays
-        // geometrically doesn't leave unused capacity in every file.
         let mut rest = bytes;
         let mut count = 0;
         while !rest.is_empty() {
             next_record(&mut rest)?;
             count += 1;
         }
-        self.indices.slots.reserve_exact(count);
-        self.digests.reserve_exact(count);
 
+        // Both arrays stay live until we group the types from every
+        // object. Avoid leaving unused capacity in every file.
+        self.indices.slots.reserve_exact(count);
+        let digests = self.digests.to_mut();
+        digests.reserve_exact(count);
+
+        let mut aligned = Vec::new();
         let mut scratch = Vec::new();
         // Usually a record only refers backwards, so both collections
         // stay empty. For a forward reference, defer the original bytes
@@ -278,31 +315,34 @@ impl Source<'_> {
 
             let mut next = Some((slot, rec));
             while let Some((slot, rec)) = next {
-                let len = rec.len().next_multiple_of(4);
-                if scratch.len() < len {
-                    scratch.resize(len, 0);
-                }
-                let buf = &mut scratch[..len];
-                copy_record(buf, rec);
-
-                // References to non-primitive types contribute their full
-                // digest in field order. Mark the field in the record too,
-                // so the argument lists (0,T) and (T,0) stay distinct.
+                // Match LLVM's GloballyHashedType. Hash the whole record
+                // with each non-primitive index replaced in place by the
+                // referenced record's 8-byte hash.
+                let data = if rec.len().is_multiple_of(4) {
+                    rec
+                } else {
+                    aligned.resize(rec.len().next_multiple_of(4), 0);
+                    copy_record(&mut aligned, rec);
+                    &aligned
+                };
                 let mut missing = None;
-                let mut hash = SipHash13_128::new(key);
-                hash.update_u64(len as u64);
-                let ok = type_records::remap(buf, |index, space| {
+                let mut pos = 0;
+                scratch.clear();
+                let ok = type_records::visit(data, |offset, index, space| {
                     let Some(child) = self.indices.lookup(prefix, index, space) else {
                         missing = Some(index & 0x7fff_ffff);
-                        return 0;
+                        return;
                     };
+                    scratch.extend_from_slice(&data[pos..offset]);
                     if child < FIRST {
-                        return child;
+                        scratch.extend_from_slice(&child.to_le_bytes());
+                    } else {
+                        let i = ((index & 0x7fff_ffff) - FIRST) as usize;
+                        let hashes =
+                            if i < prefix.len() { &pch.unwrap().digests[..] } else { &digests[..] };
+                        scratch.extend_from_slice(hashes[(child - FIRST) as usize].as_bytes());
                     }
-                    let i = ((index & 0x7fff_ffff) - FIRST) as usize;
-                    let source = if i < prefix.len() { pch.unwrap() } else { &*self };
-                    source.digests[(child - FIRST) as usize].update(&mut hash);
-                    FIRST
+                    pos = offset + 4;
                 });
                 if ok.is_none() {
                     return Err(format!("malformed CodeView type {:#x}", read_ul16(&rec[2..])));
@@ -310,9 +350,14 @@ impl Source<'_> {
                 if let Some(index) = missing {
                     waiting.entry(index).or_default().push((slot, rec));
                 } else {
-                    hash.update(buf);
-                    self.indices.slots[slot] = FIRST + self.digests.len() as u32;
-                    self.digests.push(finish_digest(hash));
+                    let bytes = if pos == 0 {
+                        data
+                    } else {
+                        scratch.extend_from_slice(&data[pos..]);
+                        &scratch
+                    };
+                    self.indices.slots[slot] = FIRST + digests.len() as u32;
+                    digests.push(U64::parse(blake3::hash(bytes).as_bytes()));
                     if !waiting.is_empty() {
                         let index = FIRST + (slot - base + prefix.len()) as u32;
                         if let Some(dependents) = waiting.remove(&index) {
@@ -329,7 +374,7 @@ impl Source<'_> {
         Ok(())
     }
 
-    fn read_stream(&mut self, data: &[u8], key: &[u8; 16]) -> Result<(), String> {
+    fn read_stream(&mut self, data: &[u8]) -> Result<(), String> {
         if data.len() < 20 || read_ul32(&data[8..]) != FIRST {
             return Err("invalid type stream header".into());
         }
@@ -339,7 +384,7 @@ impl Source<'_> {
         let records =
             data.get(header..).and_then(|s| s.get(..bytes)).ok_or("truncated type stream")?;
         let first = self.indices.slots.len();
-        self.read(records, None, key)?;
+        self.read(records, None)?;
         if end.checked_sub(FIRST) != Some((self.indices.slots.len() - first) as u32) {
             return Err("type stream record count mismatch".into());
         }
@@ -457,17 +502,17 @@ impl<'a> Server<'a> {
         Err(error.unwrap_or_else(|| format!("{} not found", display(self.name))))
     }
 
-    fn load(data: &[u8], key: &[u8; 16]) -> Result<Source<'static>, String> {
+    fn load(data: &[u8]) -> Result<Source<'static>, String> {
         let mut source = Source::default();
         let tpi = read_stream(data, 2)?;
-        source.read_stream(&tpi, key)?;
+        source.read_stream(&tpi)?;
         source.input.data = Cow::Owned(tpi);
         source.indices.first_id = Some(source.indices.slots.len());
         // Some older compiler PDBs have only a type stream.
         if let Ok(ipi) = read_stream(data, 4)
             && !ipi.is_empty()
         {
-            source.read_stream(&ipi, key)?;
+            source.read_stream(&ipi)?;
             source.input.ids = ipi;
         }
         Ok(source)
@@ -492,7 +537,6 @@ struct Precomp<'a> {
 fn load_sources<'a>(
     modules: &[Module<'a>],
     output: &Path,
-    key: &[u8; 16],
 ) -> Result<(Vec<Source<'a>>, Vec<usize>), String> {
     let mut jobs = Vec::<(usize, Job<'_>)>::new();
     let mut module_sources = vec![0; modules.len()];
@@ -590,13 +634,20 @@ fn load_sources<'a>(
             match job {
                 Job::Object(records) => {
                     let mut source = Source::default();
-                    source.read(records, None, key).map_err(|e| format!("{name}: {e}"))?;
+                    if let Some(hashes) = modules[i].hashes.and_then(debug_hashes) {
+                        if hashes.len() > records.len() / 4 {
+                            return Err(format!("{name}: too many hashes in .debug$H"));
+                        }
+                        source.digests = hashes;
+                    } else {
+                        source.read(records, None).map_err(|e| format!("{name}: {e}"))?;
+                    }
                     source.input.data = Cow::Borrowed(records);
                     Ok(source)
                 }
                 Job::Server(id) => match resolved[id] {
                     None => Ok(Source::default()),
-                    Some((_, data)) => Ok(Server::load(data, key).unwrap_or_else(|e| {
+                    Some((_, data)) => Ok(Server::load(data).unwrap_or_else(|e| {
                         warn!("{name}: unable to load type server PDB: {e}");
                         Source::default()
                     })),
@@ -628,9 +679,7 @@ fn load_sources<'a>(
                 };
                 let mut source = Source { prefix: Some(i), ..Default::default() };
                 source.indices.prefix_len = user.count;
-                source
-                    .read(user.records, Some(&sources[i]), key)
-                    .map_err(|e| format!("{name}: {e}"))?;
+                source.read(user.records, Some(&sources[i])).map_err(|e| format!("{name}: {e}"))?;
                 source.input.data = Cow::Borrowed(user.records);
                 Ok(source)
             })
@@ -655,7 +704,7 @@ impl Table<'_> {
         if !matches!(read_ul16(&record[2..]), LF_FUNC_ID | LF_MFUNC_ID) {
             return NOT_TRANSLATED;
         }
-        self.maps[r.file as usize].ty(read_ul32(&record[8..]))
+        record.get(8..12).map_or(NOT_TRANSLATED, |n| self.maps[r.file as usize].ty(read_ul32(n)))
     }
 }
 
@@ -698,20 +747,21 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
     let estimate = sources
         .par_iter()
         .fold(HyperLogLog::default, |mut sketch, s| {
-            sketch.extend(s.digests.iter().map(|d| d.low64()));
+            sketch.extend(s.digests.iter().map(U64::get));
             sketch
         })
         .reduce(HyperLogLog::default, |a, b| a.merged(&b))
         .cardinality() as usize;
 
     let pages: Vec<_> = sources.iter().flat_map(|s| s.digests.chunks(PAGE)).collect();
-    let digest_at = |i: u32| pages[i as usize / PAGE][i as usize % PAGE];
+    let digest_at = |i: u32| Digest::from_u64(pages[i as usize / PAGE][i as usize % PAGE].get());
     let mut insert = |n| {
         let groups = icf::DigestMap::new(n);
         sources.par_iter().zip(&mut slots).try_for_each(|(s, slots)| {
             for (j, (&digest, slot)) in s.digests.iter().zip(slots).enumerate() {
                 let id = s.start + j as u32;
-                *slot = groups.try_insert(digest, id, digest_at, |i| i)?.0 as u32;
+                let hash = Digest::from_u64(digest.get());
+                *slot = groups.try_insert(hash, id, digest_at, |i| i)?.0 as u32;
             }
             Some(())
         })?;
@@ -730,26 +780,26 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
         .par_iter_mut()
         .zip(&slots)
         .enumerate()
-        .fold(
+        .try_fold(
             || (Vec::new(), Vec::new()),
             |(mut types, mut ids), (i, (s, slots))| {
-                s.digests = vec![];
-                for (j, (record, &slot)) in s.records(i, slots.len()).zip(slots).enumerate() {
-                    if groups.get(slot as usize) != s.start + j as u32 {
-                        continue;
+                s.digests = Cow::default();
+                s.for_each_record(i, slots.len(), |j, record| {
+                    let slot = slots[j];
+                    if groups.get(slot as usize) == s.start + j as u32 {
+                        if record.from_ipi
+                            || type_records::is_id(read_ul16(&s.input.data(record)[2..]))
+                        {
+                            ids.push((record, slot));
+                        } else {
+                            types.push((record, slot));
+                        }
                     }
-                    let is_id = record.from_ipi
-                        || type_records::is_id(read_ul16(&s.input.data(record)[2..]));
-                    if is_id {
-                        ids.push((record, slot));
-                    } else {
-                        types.push((record, slot));
-                    }
-                }
-                (types, ids)
+                })?;
+                Ok((types, ids))
             },
         )
-        .unzip();
+        .collect::<Result<_, String>>()?;
 
     // Give each batch its range of indices. Copy the records directly
     // into the final array while updating the hash slots in parallel.
@@ -882,11 +932,11 @@ impl Stream {
                     dst = rest;
                     copy_record(record, src);
                     let map = &table.maps[id.file as usize];
-                    // Hashing already validated the record. Report unknown
-                    // leaves only here, once per kind across all objects.
-                    if let Remap::Unknown(leaf) =
-                        type_records::remap(record, |n, space| map.lookup(n, space))
-                            .expect("validated CodeView record")
+                    // Report unknown leaves once per kind across all objects.
+                    if let Remap::Unknown(leaf) = type_records::visit(src, |off, n, space| {
+                        write_ul32(&mut record[off..], map.lookup(n, space));
+                    })
+                    .ok_or("malformed CodeView type record")?
                     {
                         unknown.lock().unwrap().insert(leaf);
                     }
@@ -909,7 +959,7 @@ pub(super) fn merge<'a>(
     timer: &Timer,
 ) -> Result<(Types<'a>, Vec<TypeMap>), String> {
     let t = timer.child("hash_types");
-    let (mut sources, module_sources) = load_sources(modules, output, &icf::new_key())?;
+    let (mut sources, module_sources) = load_sources(modules, output)?;
     drop(t);
     let (types, ids) = group(&mut sources, timer)?;
     #[cfg(windows)]
@@ -970,6 +1020,7 @@ mod tests {
             name: b"source.obj",
             archive: None,
             types: Some(data),
+            hashes: None,
             symbols: vec![],
             contributions: Vec::new(),
         }
@@ -991,6 +1042,47 @@ mod tests {
         obj
     }
 
+    // LLVM's GloballyHashedType::hashType for the three records in types().
+    #[rustfmt::skip]
+    const HASHES: &[u8] = &[
+        0xc5, 0xc9, 0x33, 0x01, 0, 0, 2, 0,
+        0xaf, 0xf8, 0x1b, 0x6a, 0xe4, 0x60, 0xd9, 0x08,
+        0x59, 0xc8, 0x00, 0xb0, 0x20, 0x5b, 0xf3, 0xf8,
+        0x50, 0xd3, 0xa3, 0xc8, 0x27, 0x31, 0x9d, 0xd4,
+    ];
+
+    #[test]
+    fn clang_global_hashes() {
+        let data = types();
+        let mut source = Source::default();
+        source.read(&data[4..], None).unwrap();
+        let hashes = debug_hashes(HASHES).unwrap();
+        assert_eq!(source.digests, hashes);
+
+        let mut v1 = HASHES.to_vec();
+        v1[4] = 1;
+        assert!(debug_hashes(&v1).is_none());
+        v1.push(4); // Only the last record is an ID.
+        assert_eq!(debug_hashes(&v1), Some(hashes));
+        for i in [0, 4, 6] {
+            let mut invalid = HASHES.to_vec();
+            invalid[i] ^= 0xff;
+            assert!(debug_hashes(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn mismatched_hash_count() {
+        let data = types();
+        let mut m = module(&data);
+        m.hashes = Some(&HASHES[..24]);
+        assert!(merge(&[m]).is_err());
+
+        let mut m = module(&data[..28]);
+        m.hashes = Some(HASHES);
+        assert!(merge(&[m]).is_err());
+    }
+
     #[test]
     fn type_server_record_offsets() {
         // The first ID starts after its own stream header even when
@@ -1000,9 +1092,9 @@ mod tests {
             record(&mut obj, 0x1605, &[0, b'x' as u32]); // LF_STRING_ID
             let pdb = merge(&[module(&obj)]).unwrap();
             let mut source = Source::default();
-            source.read_stream(&pdb.tpi, &[0; 16]).unwrap();
+            source.read_stream(&pdb.tpi).unwrap();
             source.indices.first_id = Some(source.indices.slots.len());
-            source.read_stream(&pdb.ipi, &[0; 16]).unwrap();
+            source.read_stream(&pdb.ipi).unwrap();
             source.input.data = Cow::Borrowed(&pdb.tpi);
             source.input.ids = pdb.ipi;
             let timer = mold_common::perf::Timers::disabled().start("group");
@@ -1027,7 +1119,9 @@ mod tests {
         record(&mut b, 0x1201, &[0]);
         record(&mut b, 0x1008, &[0x74, 0, FIRST + 1]);
         record(&mut b, LF_FUNC_ID, &[0, FIRST + 2, b'f' as u32]);
-        let merged = merge(&[module(&a), module(&b)]).unwrap();
+        let mut first = module(&a);
+        first.hashes = Some(HASHES);
+        let merged = merge(&[first, module(&b)]).unwrap();
         assert_eq!(&merged.tpi[HEADER..], &a[4..28]);
         assert_eq!(read_ul32(&merged.ipi[12..]), FIRST + 2);
         assert_eq!(merged.maps[1].ty(FIRST + 2), FIRST + 1);

@@ -65,8 +65,7 @@ type OpenFiles = std::collections::BTreeMap<usize, (usize, File)>;
 #[cfg(windows)]
 static OPEN_FILES: std::sync::RwLock<Option<OpenFiles>> = std::sync::RwLock::new(None);
 
-#[cfg(windows)]
-const MIN_READ: usize = 256 * 1024;
+pub const MIN_READ: usize = 256 * 1024;
 
 #[cfg(windows)]
 pub fn keep_files_open() {
@@ -103,14 +102,16 @@ pub fn must_read(path: &Path) -> &'static [u8] {
 /// page of a mapping and trimming it from the working set on exit.
 /// Limit the temporary space per worker and fall back to the original
 /// slice if we cannot read it all in one go.
-pub fn read_for_scan(data: &[u8]) -> Cow<'_, [u8]> {
+pub fn read_for_scan(data: &[u8], min_size: usize) -> Cow<'_, [u8]> {
+    if !(min_size..=8 * 1024 * 1024).contains(&data.len()) {
+        return Cow::Borrowed(data);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileExt;
 
         let addr = data.as_ptr().addr();
-        if (MIN_READ..=8 * 1024 * 1024).contains(&data.len())
-            && let Some(files) = &*OPEN_FILES.read().unwrap()
+        if let Some(files) = &*OPEN_FILES.read().unwrap()
             && let Some((&start, (len, file))) = files.range(..=addr).next_back()
             && addr - start + data.len() <= *len
         {

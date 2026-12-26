@@ -114,35 +114,20 @@ pub(super) enum Space {
     Id,
 }
 
-fn patch(
-    data: &mut [u8],
-    at: usize,
-    count: usize,
-    space: Space,
-    map: &mut impl FnMut(u32, Space) -> u32,
-) -> Option<()> {
-    let slots = data.get_mut(at..)?.get_mut(..count.checked_mul(4)?)?;
-    for slot in slots.as_chunks_mut::<4>().0 {
-        let index = read_ul32(slot);
-        if index >= FIRST {
-            *slot = map(index, space).to_le_bytes();
-        }
-    }
-    Some(())
-}
-
 pub(super) enum Remap {
     Complete,
     Unknown(u16),
 }
 
-fn fields(mut data: &mut [u8], map: &mut impl FnMut(u32, Space) -> u32) -> Option<Remap> {
-    while !data.is_empty() {
+fn fields(data: &[u8], mut refs: impl FnMut(usize, usize, Space) -> Option<()>) -> Option<Remap> {
+    let mut pos = 4;
+    while pos < data.len() {
+        let data = &data[pos..];
         let leaf = read_ul16(data.get(..2)?);
         let (mut size, named) = match leaf {
             LF_ENUMERATE => (after_numeric(data, 4)?, true),
             LF_VBCLASS | LF_IVBCLASS => {
-                patch(data, 4, 2, Space::Type, map)?;
+                refs(pos + 4, 2, Space::Type)?;
                 (after_numeric(data, after_numeric(data, 12)?)?, false)
             }
             _ => {
@@ -158,7 +143,7 @@ fn fields(mut data: &mut [u8], map: &mut impl FnMut(u32, Space) -> u32) -> Optio
                     // the list intact if we cannot find the next field.
                     _ => return Some(Remap::Unknown(leaf)),
                 };
-                patch(data, 4, 1, Space::Type, map)?;
+                refs(pos + 4, 1, Space::Type)?;
                 field
             }
         };
@@ -167,68 +152,78 @@ fn fields(mut data: &mut [u8], map: &mut impl FnMut(u32, Space) -> u32) -> Optio
         }
         // Both the subrecords and their enclosing LF_FIELDLIST are
         // padded to a 4-byte boundary.
-        data = data.get_mut(size.next_multiple_of(4)..)?;
+        data.get(..size)?;
+        pos += size.next_multiple_of(4);
     }
     Some(Remap::Complete)
 }
 
-/// Replace references in a single aligned record. Type servers have
-/// separate type and ID spaces. Object files number all records together.
-/// Leave unknown records intact. Only malformed records return None.
-pub(super) fn remap(data: &mut [u8], mut map: impl FnMut(u32, Space) -> u32) -> Option<Remap> {
+/// Visit non-primitive references in byte order, with offsets relative
+/// to the start of the record. Only malformed records return None.
+pub(super) fn visit(data: &[u8], mut visit: impl FnMut(usize, u32, Space)) -> Option<Remap> {
     use Space::*;
+    let mut refs = |at: usize, count: usize, space| {
+        let slots = data.get(at..)?.get(..count.checked_mul(4)?)?;
+        for (i, slot) in slots.as_chunks::<4>().0.iter().enumerate() {
+            let index = read_ul32(slot);
+            if index >= FIRST {
+                visit(at + i * 4, index, space);
+            }
+        }
+        Some(())
+    };
     let leaf = read_ul16(data.get(2..4)?);
     match leaf {
         LF_LABEL | LF_VTSHAPE => {}
         LF_POINTER => {
             let attr = read_ul32(data.get(8..12)?);
-            patch(data, 4, 1, Type, &mut map)?;
+            refs(4, 1, Type)?;
             // Pointer to a data or function member, or based on a type.
             if matches!((attr >> 5) & 7, 2 | 3) || attr & 31 == 8 {
-                patch(data, 12, 1, Type, &mut map)?;
+                refs(12, 1, Type)?;
             }
         }
         LF_FUNC_ID | LF_UDT_SRC_LINE => {
             let (a, b) = if leaf == LF_FUNC_ID { (Id, Type) } else { (Type, Id) };
-            patch(data, 4, 1, a, &mut map)?;
-            patch(data, 8, 1, b, &mut map)?;
+            refs(4, 1, a)?;
+            refs(8, 1, b)?;
         }
-        LF_STRING_ID => patch(data, 4, 1, Id, &mut map)?,
+        LF_STRING_ID => refs(4, 1, Id)?,
         LF_SUBSTR_LIST | LF_ARGLIST | LF_DERIVED | LF_VFTPATH => {
             let count = read_ul32(data.get(4..8)?) as usize;
             let space = if leaf == LF_SUBSTR_LIST { Id } else { Type };
-            patch(data, 8, count, space, &mut map)?;
+            refs(8, count, space)?;
         }
         LF_BUILDINFO => {
             let count = read_ul16(data.get(4..6)?) as usize;
-            patch(data, 6, count, Id, &mut map)?;
+            refs(6, count, Id)?;
         }
         LF_PROCEDURE => {
-            patch(data, 4, 1, Type, &mut map)?;
-            patch(data, 12, 1, Type, &mut map)?;
+            refs(4, 1, Type)?;
+            refs(12, 1, Type)?;
         }
         LF_MFUNCTION => {
-            patch(data, 4, 3, Type, &mut map)?;
-            patch(data, 20, 1, Type, &mut map)?;
+            refs(4, 3, Type)?;
+            refs(20, 1, Type)?;
         }
         LF_CLASS | LF_STRUCTURE | LF_INTERFACE | LF_CLASS2 | LF_STRUCTURE2 | LF_INTERFACE2 => {
-            patch(data, 8, 3, Type, &mut map)?;
+            refs(8, 3, Type)?;
         }
-        LF_UNION | LF_UNION2 => patch(data, 8, 1, Type, &mut map)?,
-        LF_ENUM => patch(data, 8, 2, Type, &mut map)?,
+        LF_UNION | LF_UNION2 => refs(8, 1, Type)?,
+        LF_ENUM => refs(8, 2, Type)?,
         LF_ARRAY | LF_DIMARRAY | LF_STRIDED_ARRAY | LF_VFTABLE | LF_MFUNC_ID => {
-            patch(data, 4, 2, Type, &mut map)?;
+            refs(4, 2, Type)?;
         }
         LF_MODIFIER | LF_MODIFIER_EX | LF_BARRAY | LF_BITFIELD | LF_ALIAS | LF_DEFARG
-        | LF_VECTOR | LF_MATRIX | LF_UDT_MOD_SRC_LINE => patch(data, 4, 1, Type, &mut map)?,
-        LF_FIELDLIST => return fields(&mut data[4..], &mut map),
+        | LF_VECTOR | LF_MATRIX | LF_UDT_MOD_SRC_LINE => refs(4, 1, Type)?,
+        LF_FIELDLIST => return fields(data, refs),
         LF_METHODLIST => {
-            let mut methods = &mut data[4..];
-            while !methods.is_empty() {
-                patch(methods, 4, 1, Type, &mut map)?;
-                let size = method_size(read_ul16(methods));
-                methods = methods.get_mut(size..)?;
+            let mut pos = 4;
+            while pos < data.len() {
+                refs(pos + 4, 1, Type)?;
+                pos += method_size(read_ul16(&data[pos..]));
             }
+            data.get(..pos)?;
         }
         _ => return Some(Remap::Unknown(leaf)),
     }

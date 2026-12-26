@@ -67,13 +67,15 @@ pub struct Digest {
 
 impl Digest {
     #[inline]
-    pub fn update(self, hasher: &mut SipHash13_128) {
+    fn update(self, hasher: &mut SipHash13_128) {
         hasher.update_u64(self.hi);
         hasher.update_u64(self.lo);
     }
 
-    pub fn low64(self) -> u64 {
-        self.lo
+    /// CodeView global hashes have only 64 bits. Use the high bits
+    /// for the slot number and the low bits for the tag.
+    pub fn from_u64(hash: u64) -> Self {
+        Self { hi: hash << 48, lo: hash }
     }
 
     fn from_ne_bytes(bytes: [u8; 16]) -> Self {
@@ -353,7 +355,7 @@ fn count_num_classes<C: Icf>(
 
 /// Use a fresh SipHash key for each graph. Only equality of digests,
 /// never their numerical order, affects the choice of representatives.
-pub fn new_key() -> [u8; 16] {
+fn new_key() -> [u8; 16] {
     let mut key = [0u8; 16];
     getrandom::fill(&mut key).unwrap_or_else(|err| fatal!("cannot get random bytes: {err}"));
     key

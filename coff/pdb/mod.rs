@@ -91,6 +91,8 @@ pub struct Module<'a> {
     pub archive: Option<&'a [u8]>,
     /// .debug$T (or .debug$P for a precompiled header).
     pub types: Option<&'a [u8]>,
+    /// Clang's precomputed global type hashes (.debug$H).
+    pub hashes: Option<&'a [u8]>,
     pub symbols: Vec<DebugSection<'a>>,
     pub contributions: Vec<Contribution>,
 }
@@ -471,6 +473,7 @@ mod tests {
             name,
             archive: None,
             types: None,
+            hashes: None,
             symbols: vec![],
             contributions: vec![],
         };

@@ -205,9 +205,7 @@ impl InputSection {
 
     fn is_linker_only(&self) -> bool {
         // All .debug$ subsections belong to CodeView, including those
-        // the PDB writer doesn't consume. For example, clang can supply
-        // a .debug$H hash for every type in .debug$T. Copying the hashes
-        // into the image can add megabytes to a single DLL.
+        // the PDB writer doesn't consume.
         self.flags & (IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_LNK_INFO) != 0
             || self.name == b".debug"
             || self.name.starts_with(b".debug$")
