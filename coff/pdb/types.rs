@@ -149,8 +149,20 @@ impl TypeMap {
 #[derive(Clone, Copy, Default)]
 struct Record {
     file: u16,
-    from_ipi: bool,
+    // The padded length is at most 64 KiB, so a count of four-byte
+    // words leaves room for the type server's stream selector.
+    words_and_ipi: u16,
     offset: u32,
+}
+
+impl Record {
+    fn is_from_ipi(self) -> bool {
+        self.words_and_ipi & 0x8000 != 0
+    }
+
+    fn size(self) -> u32 {
+        u32::from(self.words_and_ipi & 0x7fff) * 4
+    }
 }
 
 // Each file has a local type graph. A PCH's records are in a separate
@@ -174,7 +186,7 @@ struct Input<'a> {
 
 impl Input<'_> {
     fn data(&self, record: Record) -> &[u8] {
-        let bytes = if record.from_ipi { &self.ids[..] } else { &self.data[..] };
+        let bytes = if record.is_from_ipi() { &self.ids[..] } else { &self.data[..] };
         let bytes = &bytes[record.offset as usize..];
         &bytes[..read_ul16(bytes) as usize + 2]
     }
@@ -266,7 +278,8 @@ impl Source<'_> {
             let offset = pos as u32;
             let rec = next_record(&mut &data[pos..])?;
             pos += rec.len();
-            Ok(Record { file: file as u16, from_ipi, offset })
+            let words_and_ipi = rec.len().div_ceil(4) as u16 | (u16::from(from_ipi) << 15);
+            Ok(Record { file: file as u16, words_and_ipi, offset })
         };
 
         if self.indices.slots.is_empty() {
@@ -824,7 +837,7 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
                 s.for_each_record(i, slots.len(), |j, record| {
                     let slot = slots[j];
                     if groups.get(slot as usize) == s.start + j as u32 {
-                        if record.from_ipi
+                        if record.is_from_ipi()
                             || type_records::is_id(read_ul16(&s.input.data(record)[2..]))
                         {
                             ids.push((record, slot));
@@ -894,12 +907,10 @@ const HEADER: usize = 56;
 const NUM_BUCKETS: u32 = 0x3ffff;
 
 impl Stream {
-    fn new(table: &Table<'_>, records: Vec<Record>) -> Result<Self, String> {
-        let sizes: Vec<_> =
-            records.par_iter().map(|&id| table.data(id).len().next_multiple_of(4) as u32).collect();
+    fn new(records: Vec<Record>) -> Result<Self, String> {
         let mut stream = Stream { records, ..Default::default() };
         let mut last_page = u32::MAX;
-        for (i, len) in sizes.into_iter().enumerate() {
+        for (i, record) in stream.records.iter().enumerate() {
             if i.is_multiple_of(BATCH_SIZE) {
                 stream.batches.push(stream.size.into());
             }
@@ -909,7 +920,8 @@ impl Stream {
                 stream.index_offsets.u32(FIRST + i as u32);
                 stream.index_offsets.u32(stream.size);
             }
-            stream.size = stream.size.checked_add(len).ok_or("type stream exceeds 4 GiB")?;
+            stream.size =
+                stream.size.checked_add(record.size()).ok_or("type stream exceeds 4 GiB")?;
         }
         Ok(stream)
     }
@@ -964,8 +976,7 @@ impl Stream {
             .try_for_each(|((ids, mut dst), keys)| -> Result<(), String> {
                 for (&id, key) in ids.iter().zip(keys.as_chunks_mut::<4>().0) {
                     let src = table.data(id);
-                    let len = src.len().next_multiple_of(4);
-                    let (record, rest) = dst.split_at_mut(len);
+                    let (record, rest) = dst.split_at_mut(id.size() as usize);
                     dst = rest;
                     copy_record(record, src);
                     let map = &table.maps[id.file as usize];
@@ -1014,9 +1025,9 @@ pub(super) fn merge<'a>(
         })
         .collect();
     let table = Table { inputs, maps };
-    let tpi = Stream::new(&table, types)?;
+    let tpi = Stream::new(types)?;
     let functions = Arc::new(ids.par_iter().map(|&r| table.function_type(r)).collect::<Vec<_>>());
-    let ipi = Stream::new(&table, ids)?;
+    let ipi = Stream::new(ids)?;
     let maps = module_sources
         .into_iter()
         .map(|i| TypeMap { functions: functions.clone(), ..table.maps[i].clone() })
@@ -1290,6 +1301,25 @@ mod tests {
         assert_eq!(indices(0), [2, 1, 0, 3]);
         assert_eq!(indices(1), [0, 2, 3, 1]);
         assert_eq!(indices(2), [4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn maximum_padded_record_size() {
+        let mut obj = 4u32.to_le_bytes().to_vec();
+        obj.u16(65532);
+        obj.u16(0x1605); // LF_STRING_ID
+        obj.u32(0);
+        obj.resize(4 + 65533, b'x');
+        obj.push(0);
+        let pdb = merge(&[module(&obj)]).unwrap();
+        let record = &pdb.ipi[HEADER..];
+        assert_eq!(record.len(), 65536);
+        assert_eq!(read_ul16(record), 65534);
+        assert_eq!(&record[65534..], &[0xf2, 0xf1]);
+
+        write_ul16(&mut obj[4..], u16::MAX);
+        obj.resize(4 + 65537, 0);
+        assert!(merge(&[module(&obj)]).is_err());
     }
 
     #[test]
