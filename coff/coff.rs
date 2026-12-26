@@ -153,6 +153,34 @@ pub struct DelayImportDescriptor {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDirectory {
+    pub characteristics: U32,
+    pub timestamp: U32,
+    pub version: [U16; 2],
+    pub num_names: U16,
+    pub num_ids: U16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDirectoryEntry {
+    // The high bit distinguishes a string from an ID in name, and
+    // a subdirectory from a data entry in offset.
+    pub name: U32,
+    pub offset: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDataEntry {
+    pub rva: U32,
+    pub size: U32,
+    pub codepage: U32,
+    pub reserved: U32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct DebugDirectory {
     pub characteristics: U32,
     pub timestamp: U32,
@@ -259,6 +287,9 @@ file_record!(OptionalHeader, 240);
 file_record!(ExportDirectory, 40);
 file_record!(ImportDescriptor, 20);
 file_record!(DelayImportDescriptor, 32);
+file_record!(ResourceDirectory, 16);
+file_record!(ResourceDirectoryEntry, 8);
+file_record!(ResourceDataEntry, 16);
 file_record!(DebugDirectory, 28);
 file_record!(BigObjHeader, 56);
 file_record!(SectionHeader, 40);

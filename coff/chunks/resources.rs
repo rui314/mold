@@ -9,14 +9,19 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
+use mold_common::endian::{read_ul16, read_ul32, write_ul16};
 use mold_common::fatal;
 
 use crate::arch::Target;
-use crate::coff::{CoffObject, FileType, IMAGE_REL_AMD64_ADDR32NB, get_file_type};
+use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::FileKind;
 use crate::manifest;
+
+const DIRECTORY_SIZE: usize = size_of::<ResourceDirectory>();
+const ENTRY_SIZE: usize = size_of::<ResourceDirectoryEntry>();
+const DATA_ENTRY_SIZE: usize = size_of::<ResourceDataEntry>();
+const TAG: u32 = 1 << 31;
 
 // Keys in PE directories are ordered with strings first, then numeric
 // IDs. Keep strings as UTF-16 throughout, including when comparing them.
@@ -65,8 +70,6 @@ struct Sizes {
     data: u64,
 }
 
-const TAG: u32 = 1 << 31;
-
 impl Sizes {
     fn descriptors_offset(&self) -> u64 {
         (self.tables + self.strings).next_multiple_of(4)
@@ -80,11 +83,11 @@ impl Sizes {
 impl<T> Directory<T> {
     fn entry(&mut self, key: Key, sizes: &mut Sizes) -> Result<Entry<'_, Key, T>, String> {
         if self.children.is_empty() {
-            sizes.tables += 16;
+            sizes.tables += DIRECTORY_SIZE as u64;
         }
         let entry = self.children.entry(key);
         if let Entry::Vacant(v) = &entry {
-            sizes.tables += 8;
+            sizes.tables += ENTRY_SIZE as u64;
             let count = match v.key() {
                 Key::Name(s) => {
                     sizes.strings += 2 * (1 + s.len() as u64);
@@ -155,7 +158,7 @@ impl Resources {
         let languages = names.entry(name, &mut self.sizes)?.or_default();
         let entry = languages.entry(language, &mut self.sizes)?;
 
-        self.sizes.descriptors += 16;
+        self.sizes.descriptors += DATA_ENTRY_SIZE as u64;
         self.sizes.data += (data.len() as u64).next_multiple_of(8);
         if self.sizes.data_offset() > u64::from(TAG)
             || self.sizes.data_offset() + self.sizes.data > u64::from(u32::MAX)
@@ -226,26 +229,22 @@ impl Resources {
             offsets.insert(rel.offset.get(), sym.value());
         }
 
-        for (ty, names) in entries(tree, TAG)? {
-            let ty = key(tree, ty)?;
-            for (name, languages) in entries(tree, names)? {
-                let name = key(tree, name)?;
-                for (language, entry) in entries(tree, languages)? {
-                    if entry & TAG != 0 {
-                        return Err("expected a resource data entry".to_owned());
-                    }
-                    let desc = slice(tree, entry, 16)?;
+        for type_entry in entries(tree, TAG)? {
+            let ty = key(tree, type_entry.name.get())?;
+            for name_entry in entries(tree, type_entry.offset.get())? {
+                let name = key(tree, name_entry.name.get())?;
+                for lang in entries(tree, name_entry.offset.get())? {
+                    let entry = lang.offset.get();
+                    let desc = data_entry(tree, entry)?;
                     let symbol = offsets.remove(&entry).ok_or("missing resource relocation")?;
-                    let offset =
-                        symbol.checked_add(read_ul32(desc)).ok_or("bad resource offset")?;
-                    let bytes = slice(data, offset, read_ul32(&desc[4..]) as usize)?;
-                    let codepage = read_ul32(&desc[8..]);
+                    let offset = symbol.checked_add(desc.rva.get()).ok_or("bad resource offset")?;
+                    let bytes = slice(data, offset, desc.size.get() as usize)?;
                     self.insert(
                         ty.clone(),
                         name.clone(),
-                        key(tree, language)?,
+                        key(tree, lang.name.get())?,
                         bytes,
-                        codepage,
+                        desc.codepage.get(),
                         filename,
                     )?;
                 }
@@ -342,18 +341,21 @@ fn slice(bytes: &[u8], pos: u32, size: usize) -> Result<&[u8], &'static str> {
     bytes.get(pos as usize..).and_then(|b| b.get(..size)).ok_or("invalid resource range")
 }
 
-fn entries(
-    tree: &[u8],
-    offset: u32,
-) -> Result<impl Iterator<Item = (u32, u32)> + '_, &'static str> {
+fn entries(tree: &[u8], offset: u32) -> Result<&[ResourceDirectoryEntry], &'static str> {
     if offset & TAG == 0 {
         return Err("expected a resource subdirectory");
     }
     let pos = offset & !TAG;
-    let header = slice(tree, pos, 16)?;
-    let count = read_ul16(&header[12..]) as usize + read_ul16(&header[14..]) as usize;
-    let entries = slice(tree, pos + 16, count * 8)?;
-    Ok(entries.as_chunks::<8>().0.iter().map(|e| (read_ul32(e), read_ul32(&e[4..]))))
+    let dir = record_from_bytes::<ResourceDirectory>(slice(tree, pos, DIRECTORY_SIZE)?);
+    let count = dir.num_names.get() as usize + dir.num_ids.get() as usize;
+    Ok(records_from_bytes(slice(tree, pos + DIRECTORY_SIZE as u32, count * ENTRY_SIZE)?))
+}
+
+fn data_entry(tree: &[u8], offset: u32) -> Result<&ResourceDataEntry, &'static str> {
+    if offset & TAG != 0 {
+        return Err("expected a resource data entry");
+    }
+    Ok(record_from_bytes(slice(tree, offset, DATA_ENTRY_SIZE)?))
 }
 
 fn key(tree: &[u8], field: u32) -> Result<Key, &'static str> {
@@ -376,14 +378,19 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    // All offsets except IMAGE_RESOURCE_DATA_ENTRY's data RVA are relative
+    // All offsets except ResourceDataEntry's data RVA are relative
     // to the beginning of the resource directory. Reserve a directory in
     // full before laying out its children.
     fn directory<T>(&mut self, dir: &Directory<T>, child: impl Fn(&mut Self, &T) -> u32) -> u32 {
         let pos = self.table;
-        self.table += 16 + dir.children.len() * 8;
-        write_ul16(&mut self.buf[pos + 12..], dir.num_names);
-        write_ul16(&mut self.buf[pos + 14..], dir.num_ids);
+        let entries = pos + DIRECTORY_SIZE;
+        self.table = entries + dir.children.len() * ENTRY_SIZE;
+        ResourceDirectory {
+            num_names: U16::new(dir.num_names),
+            num_ids: U16::new(dir.num_ids),
+            ..Default::default()
+        }
+        .write(&mut self.buf[pos..]);
 
         for (i, (key, value)) in dir.children.iter().enumerate() {
             let name = match key {
@@ -399,20 +406,23 @@ impl Writer<'_> {
                     TAG | offset as u32
                 }
             };
-            let target = child(self, value);
-            let p = pos + 16 + i * 8;
-            write_ul32(&mut self.buf[p..], name);
-            write_ul32(&mut self.buf[p + 4..], target);
+            let offset = child(self, value);
+            ResourceDirectoryEntry { name: U32::new(name), offset: U32::new(offset) }
+                .write(&mut self.buf[entries + i * ENTRY_SIZE..]);
         }
         TAG | pos as u32
     }
 
     fn resource(&mut self, res: &Resource) -> u32 {
         let pos = self.descriptor;
-        self.descriptor += 16;
-        write_ul32(&mut self.buf[pos..], self.rva + self.data as u32);
-        write_ul32(&mut self.buf[pos + 4..], res.data.len() as u32);
-        write_ul32(&mut self.buf[pos + 8..], res.codepage);
+        self.descriptor += DATA_ENTRY_SIZE;
+        ResourceDataEntry {
+            rva: U32::new(self.rva + self.data as u32),
+            size: U32::new(res.data.len() as u32),
+            codepage: U32::new(res.codepage),
+            ..Default::default()
+        }
+        .write(&mut self.buf[pos..]);
         self.buf[self.data..self.data + res.data.len()].copy_from_slice(&res.data);
         self.data += res.data.len().next_multiple_of(8);
         pos as u32
@@ -465,25 +475,27 @@ mod tests {
         }
         let bytes = write(&a);
         assert_eq!(bytes, write(&b));
-        assert_eq!(read_ul16(&bytes[12..]), 1);
-        assert_eq!(read_ul16(&bytes[14..]), 1);
-        let ty = read_ul32(&bytes[16..]);
-        assert_ne!(ty & TAG, 0);
-        let p = (ty & !TAG) as usize;
-        assert_eq!(&bytes[p..p + 4], &[1, 0, 0x2e, 0x7a]);
-        let names = &bytes[(read_ul32(&bytes[20..]) & !TAG) as usize..];
-        let langs = &bytes[(read_ul32(&names[20..]) & !TAG) as usize..];
-        assert_eq!(read_ul32(&langs[16..]), 0x411);
-        assert_eq!(read_ul32(&bytes[24..]), 10);
-        let names = &bytes[(read_ul32(&bytes[28..]) & !TAG) as usize..];
-        assert_eq!(read_ul32(&names[16..]), 7);
-        let langs = &bytes[(read_ul32(&names[20..]) & !TAG) as usize..];
-        assert_eq!(read_ul32(&langs[16..]), 0x409);
-        assert_eq!(read_ul32(&langs[24..]), 0x40c);
-        let data = &bytes[read_ul32(&langs[20..]) as usize..];
-        let off = (read_ul32(data) - BASE) as usize;
+        let dir = record_from_bytes::<ResourceDirectory>(&bytes);
+        assert_eq!(dir.num_names.get(), 1);
+        assert_eq!(dir.num_ids.get(), 1);
+
+        let types = entries(&bytes, TAG).unwrap();
+        assert_eq!(key(&bytes, types[0].name.get()).unwrap(), Key::Name(Box::new([0x7a2e])));
+        let names = entries(&bytes, types[0].offset.get()).unwrap();
+        assert_eq!(key(&bytes, names[0].name.get()).unwrap(), Key::Name(Box::new([65, 66])));
+        let langs = entries(&bytes, names[0].offset.get()).unwrap();
+        assert_eq!(langs[0].name.get(), 0x411);
+
+        assert_eq!(types[1].name.get(), 10);
+        let names = entries(&bytes, types[1].offset.get()).unwrap();
+        assert_eq!(names[0].name.get(), 7);
+        let langs = entries(&bytes, names[0].offset.get()).unwrap();
+        assert_eq!(langs[0].name.get(), 0x409);
+        assert_eq!(langs[1].name.get(), 0x40c);
+        let data = data_entry(&bytes, langs[0].offset.get()).unwrap();
+        let off = (data.rva.get() - BASE) as usize;
         assert_eq!(off % 8, 0);
-        assert_eq!(read_ul32(&data[4..]), 5);
+        assert_eq!(data.size.get(), 5);
         assert_eq!(&bytes[off..off + 8], b"hello\0\0\0");
 
         let err = a.parse(&english, "dup.res").unwrap_err();
@@ -504,6 +516,14 @@ mod tests {
     }
 
     #[test]
+    fn truncated_directory() {
+        let dir = ResourceDirectory { num_ids: U16::new(1), ..Default::default() };
+        assert!(entries(&[], TAG).is_err());
+        assert!(entries(dir.as_bytes(), TAG).is_err());
+        assert!(data_entry(&[0; DATA_ENTRY_SIZE - 1], 0).is_err());
+    }
+
+    #[test]
     fn manifest() {
         let dep = "type='win32' name='Example' version='1.0.0.0'".to_owned();
         let mut args = Args {
@@ -518,11 +538,15 @@ mod tests {
         ctx.args.manifest = Manifest::Embed(2);
         ctx.args.directives.manifest_dependencies.push(dep);
         let bytes = write(&Resources::collect(&ctx));
-        assert_eq!(read_ul32(&bytes[16..]), 24);
-        assert_eq!(read_ul32(&bytes[40..]), 2);
-        assert_eq!(read_ul32(&bytes[64..]), 0x409);
-        let start = (read_ul32(&bytes[72..]) - BASE) as usize;
-        let len = read_ul32(&bytes[76..]) as usize;
+        let types = entries(&bytes, TAG).unwrap();
+        assert_eq!(types[0].name.get(), 24);
+        let names = entries(&bytes, types[0].offset.get()).unwrap();
+        assert_eq!(names[0].name.get(), 2);
+        let langs = entries(&bytes, names[0].offset.get()).unwrap();
+        assert_eq!(langs[0].name.get(), 0x409);
+        let data = data_entry(&bytes, langs[0].offset.get()).unwrap();
+        let start = (data.rva.get() - BASE) as usize;
+        let len = data.size.get() as usize;
         let xml = std::str::from_utf8(&bytes[start..start + len]).unwrap();
         assert_eq!(xml.matches("<dependency>").count(), 1);
         assert!(xml.contains("level=\"asInvoker\""));
