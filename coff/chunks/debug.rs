@@ -1,5 +1,7 @@
 //! PE debug directory and the CodeView data that refers to the PDB.
 //! Type 20 carries the extended DLL characteristics (/cetcompat).
+use std::num::NonZeroU32;
+
 use mold_common::bytes::write_cstr;
 use mold_common::endian::write_ul32;
 use mold_common::output_file::OutputFile;
@@ -66,16 +68,14 @@ pub fn write(args: &Args, loc: Location, buf: &mut [u8]) {
 }
 
 fn contribution(sec: &InputSection) -> Option<Contribution> {
-    if sec.size == 0 {
-        return None;
-    }
+    let size = NonZeroU32::new(sec.size)?;
     // Only sections placed in the image have their own address.
     // An ICF duplicate must not contribute its leader's range again.
     let addr = sec.assigned_addr()?;
     Some(Contribution {
         section: addr.section,
         offset: addr.offset,
-        size: sec.size,
+        size,
         characteristics: sec.flags,
     })
 }

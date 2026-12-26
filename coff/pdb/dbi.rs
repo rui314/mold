@@ -6,6 +6,7 @@ use std::path::Path;
 use hashbrown::HashMap;
 use mold_common::bytes::cstr_at;
 use mold_common::endian::{write_ul16, write_ul32};
+use mold_common::parallel::extend_batches;
 use rayon::prelude::*;
 
 use crate::coff::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, SectionHeader};
@@ -123,7 +124,7 @@ impl Record {
             section: c.section,
             module,
             offset: c.offset,
-            size: c.size,
+            size: c.size.get(),
             characteristics: c.characteristics,
         }
     }
@@ -148,7 +149,7 @@ fn module_info(
     let mut next = MODULES;
     for (i, d) in data.iter().enumerate() {
         let m = modules.get(i);
-        let first = m.and_then(|m| m.contributions.iter().find(|c| c.size > 0));
+        let first = m.and_then(|m| m.contributions.first());
         out.u32(i as u32);
         let record = match first {
             Some(c) => Record::new(c, i as u16),
@@ -196,13 +197,13 @@ fn module_info(
 }
 
 fn contributions(modules: &[Module<'_>]) -> Vec<Record> {
-    let total = modules.iter().map(|m| m.contributions.len()).sum();
-    let mut records = Vec::with_capacity(total);
-    for (i, m) in modules.iter().enumerate() {
-        records.extend(
-            m.contributions.iter().filter(|c| c.size > 0).map(|c| Record::new(c, i as u16)),
-        );
-    }
+    let batches = modules
+        .iter()
+        .enumerate()
+        .map(|(i, m)| m.contributions.iter().map(move |c| Record::new(c, i as u16)));
+    let mut records = Vec::new();
+    extend_batches(&mut records, batches);
+
     // The debugger locates a module given an address by binary search.
     records.par_sort_unstable_by_key(|r| (r.section, r.offset, r.module));
     records

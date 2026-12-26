@@ -27,6 +27,7 @@
 //! ready. We assign all externally visible numbers and offsets in input
 //! order, regardless of which worker finishes first.
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use mold_common::bytes::display;
@@ -101,7 +102,7 @@ pub struct Contribution {
     /// One-based output section number.
     pub section: u16,
     pub offset: u32,
-    pub size: u32,
+    pub size: NonZeroU32,
     pub characteristics: u32,
 }
 
@@ -482,11 +483,11 @@ mod tests {
             modules: vec![module(b"b.obj"), module(b"empty.obj"), module(b"a.obj")],
         };
         let collect = |modules: &mut [Module<'_>]| {
-            for (m, (offset, size)) in modules.iter_mut().zip([(16, 32), (0, 0), (0, 16)]) {
-                m.contributions.push(Contribution {
+            for (i, offset, size) in [(0, 16, 32), (2, 0, 16)] {
+                modules[i].contributions.push(Contribution {
                     section: 1,
                     offset,
-                    size,
+                    size: NonZeroU32::new(size).unwrap(),
                     characteristics: 0x60000020,
                 });
             }
