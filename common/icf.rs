@@ -252,7 +252,7 @@ const BLOCK_SIZE: usize = 64;
 // ith candidate are values[indices[i]..indices[i + 1]].
 struct Edges {
     values: Vec<u32>,
-    indices: Vec<u32>,
+    indices: [u32; BLOCK_SIZE + 1],
 }
 
 impl Edges {
@@ -275,13 +275,10 @@ fn compute_digests<C: Icf>(
         .zip(candidates.par_chunks(BLOCK_SIZE))
         .map(|(block, ids)| {
             let mut values = Vec::new();
-            let mut indices = Vec::with_capacity(ids.len() + 1);
-            indices.push(0);
-            for (digest, &id) in block.iter_mut().zip(ids) {
+            let mut indices = [0; BLOCK_SIZE + 1];
+            for ((digest, &id), end) in block.iter_mut().zip(ids).zip(&mut indices[1..]) {
                 *digest = ctx.compute_digest(key, id, &mut values);
-                indices.push(
-                    u32::try_from(values.len()).unwrap_or_else(|_| fatal!("too many ICF edges")),
-                );
+                *end = u32::try_from(values.len()).unwrap_or_else(|_| fatal!("too many ICF edges"));
             }
             Edges { values, indices }
         })
