@@ -355,7 +355,7 @@ fn count_num_classes<C: Icf>(
 
 /// Use a fresh SipHash key for each graph. Only equality of digests,
 /// never their numerical order, affects the choice of representatives.
-fn new_key() -> [u8; 16] {
+pub fn new_key() -> [u8; 16] {
     let mut key = [0u8; 16];
     getrandom::fill(&mut key).unwrap_or_else(|err| fatal!("cannot get random bytes: {err}"));
     key

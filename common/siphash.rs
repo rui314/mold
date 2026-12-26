@@ -134,6 +134,7 @@ impl<const C_ROUNDS: usize, const D_ROUNDS: usize, const OUTLEN: usize>
     }
 }
 
+pub type SipHash13_64 = SipHashTmpl<1, 3, 64>;
 pub type SipHash13_128 = SipHashTmpl<1, 3, 128>;
 
 #[cfg(test)]

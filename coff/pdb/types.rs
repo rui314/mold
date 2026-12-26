@@ -9,7 +9,7 @@
 //!
 //! Each file is a DAG, even when the source language has recursive types.
 //! A forward declaration is its own CodeView record. Read Clang's global
-//! type hashes from .debug$H, or compute the same hashes in dependency
+//! type hashes from .debug$H and compute missing hashes in dependency
 //! order. Like lld we assume that equal 64-bit hashes identify equal
 //! records. Group the records in parallel as in ICF and pick the
 //! earliest occurrence in input order, with PCH producers before their
@@ -30,6 +30,7 @@ use mold_common::icf::{self, Digest};
 use mold_common::output_file::split_at_offsets;
 use mold_common::parallel::extend_batches;
 use mold_common::perf::Timer;
+use mold_common::siphash::SipHash13_64;
 use mold_common::warn;
 use rayon::prelude::*;
 
@@ -198,7 +199,7 @@ fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
 // Clang emits one 8-byte BLAKE3 hash per record. Version 1 appends a
 // bit per record to distinguish IDs from types. We get that information
 // from the type records when collecting the winners.
-fn debug_hashes(data: &[u8]) -> Option<Cow<'_, [U64]>> {
+fn hash_data(data: &[u8]) -> Option<&[u8]> {
     let hashes = data.get(8..)?;
     if read_ul32(data) != 0x0133_c9c5 || read_ul16(&data[6..]) != 2 {
         return None;
@@ -214,11 +215,35 @@ fn debug_hashes(data: &[u8]) -> Option<Cow<'_, [U64]>> {
         }
         _ => return None,
     };
+    Some(&hashes[..len])
+}
+
+fn debug_hashes(data: &[u8]) -> Option<Cow<'_, [U64]>> {
     // Hashes are much smaller than the corresponding type records.
-    Some(match read_for_scan(&hashes[..len], 32 * 1024) {
+    Some(match read_for_scan(hash_data(data)?, 32 * 1024) {
         Cow::Borrowed(bytes) => Cow::Borrowed(records_from_bytes(bytes)),
         Cow::Owned(bytes) => Cow::Owned(records_from_bytes(&bytes).to_vec()),
     })
+}
+
+enum TypeHasher {
+    Blake3,
+    SipHash([u8; 16]),
+}
+
+impl TypeHasher {
+    fn hash(&self, bytes: &[u8]) -> U64 {
+        match self {
+            Self::Blake3 => U64::parse(blake3::hash(bytes).as_bytes()),
+            Self::SipHash(key) => {
+                let mut hash = SipHash13_64::new(key);
+                hash.update(bytes);
+                let mut buf = [0; 8];
+                hash.finish(&mut buf);
+                U64::parse(&buf)
+            }
+        }
+    }
 }
 
 impl Source<'_> {
@@ -271,7 +296,12 @@ impl Source<'_> {
         Ok(())
     }
 
-    fn read(&mut self, bytes: &[u8], pch: Option<&Source<'_>>) -> Result<(), String> {
+    fn read(
+        &mut self,
+        bytes: &[u8],
+        pch: Option<&Source<'_>>,
+        hasher: &TypeHasher,
+    ) -> Result<(), String> {
         let data = read_for_scan(bytes, MIN_READ);
         let mut bytes = &data[..];
         let prefix = pch.map_or(&[][..], |s| &s.indices.slots[..self.indices.prefix_len]);
@@ -357,7 +387,7 @@ impl Source<'_> {
                         &scratch
                     };
                     self.indices.slots[slot] = FIRST + digests.len() as u32;
-                    digests.push(U64::parse(blake3::hash(bytes).as_bytes()));
+                    digests.push(hasher.hash(bytes));
                     if !waiting.is_empty() {
                         let index = FIRST + (slot - base + prefix.len()) as u32;
                         if let Some(dependents) = waiting.remove(&index) {
@@ -374,7 +404,7 @@ impl Source<'_> {
         Ok(())
     }
 
-    fn read_stream(&mut self, data: &[u8]) -> Result<(), String> {
+    fn read_stream(&mut self, data: &[u8], hasher: &TypeHasher) -> Result<(), String> {
         if data.len() < 20 || read_ul32(&data[8..]) != FIRST {
             return Err("invalid type stream header".into());
         }
@@ -384,7 +414,7 @@ impl Source<'_> {
         let records =
             data.get(header..).and_then(|s| s.get(..bytes)).ok_or("truncated type stream")?;
         let first = self.indices.slots.len();
-        self.read(records, None)?;
+        self.read(records, None, hasher)?;
         if end.checked_sub(FIRST) != Some((self.indices.slots.len() - first) as u32) {
             return Err("type stream record count mismatch".into());
         }
@@ -502,17 +532,17 @@ impl<'a> Server<'a> {
         Err(error.unwrap_or_else(|| format!("{} not found", display(self.name))))
     }
 
-    fn load(data: &[u8]) -> Result<Source<'static>, String> {
+    fn load(data: &[u8], hasher: &TypeHasher) -> Result<Source<'static>, String> {
         let mut source = Source::default();
         let tpi = read_stream(data, 2)?;
-        source.read_stream(&tpi)?;
+        source.read_stream(&tpi, hasher)?;
         source.input.data = Cow::Owned(tpi);
         source.indices.first_id = Some(source.indices.slots.len());
         // Some older compiler PDBs have only a type stream.
         if let Ok(ipi) = read_stream(data, 4)
             && !ipi.is_empty()
         {
-            source.read_stream(&ipi)?;
+            source.read_stream(&ipi, hasher)?;
             source.input.ids = ipi;
         }
         Ok(source)
@@ -627,6 +657,14 @@ fn load_sources<'a>(
         });
     }
 
+    // All sources must agree on the hash of a type. If no object
+    // supplies hashes, use SipHash for these short records.
+    let has_ghash = jobs.iter().any(|(i, job)| {
+        matches!(job, Job::Object(_))
+            && modules[*i].hashes.and_then(hash_data).is_some_and(|h| !h.is_empty())
+    });
+    let hasher = if has_ghash { TypeHasher::Blake3 } else { TypeHasher::SipHash(icf::new_key()) };
+
     let mut sources = jobs
         .into_par_iter()
         .map(|(i, job)| -> Result<Source<'a>, String> {
@@ -640,14 +678,14 @@ fn load_sources<'a>(
                         }
                         source.digests = hashes;
                     } else {
-                        source.read(records, None).map_err(|e| format!("{name}: {e}"))?;
+                        source.read(records, None, &hasher).map_err(|e| format!("{name}: {e}"))?;
                     }
                     source.input.data = Cow::Borrowed(records);
                     Ok(source)
                 }
                 Job::Server(id) => match resolved[id] {
                     None => Ok(Source::default()),
-                    Some((_, data)) => Ok(Server::load(data).unwrap_or_else(|e| {
+                    Some((_, data)) => Ok(Server::load(data, &hasher).unwrap_or_else(|e| {
                         warn!("{name}: unable to load type server PDB: {e}");
                         Source::default()
                     })),
@@ -679,7 +717,9 @@ fn load_sources<'a>(
                 };
                 let mut source = Source { prefix: Some(i), ..Default::default() };
                 source.indices.prefix_len = user.count;
-                source.read(user.records, Some(&sources[i])).map_err(|e| format!("{name}: {e}"))?;
+                source
+                    .read(user.records, Some(&sources[i]), &hasher)
+                    .map_err(|e| format!("{name}: {e}"))?;
                 source.input.data = Cow::Borrowed(user.records);
                 Ok(source)
             })
@@ -1055,7 +1095,7 @@ mod tests {
     fn clang_global_hashes() {
         let data = types();
         let mut source = Source::default();
-        source.read(&data[4..], None).unwrap();
+        source.read(&data[4..], None, &TypeHasher::Blake3).unwrap();
         let hashes = debug_hashes(HASHES).unwrap();
         assert_eq!(source.digests, hashes);
 
@@ -1092,9 +1132,10 @@ mod tests {
             record(&mut obj, 0x1605, &[0, b'x' as u32]); // LF_STRING_ID
             let pdb = merge(&[module(&obj)]).unwrap();
             let mut source = Source::default();
-            source.read_stream(&pdb.tpi).unwrap();
+            let hasher = TypeHasher::SipHash([0; 16]);
+            source.read_stream(&pdb.tpi, &hasher).unwrap();
             source.indices.first_id = Some(source.indices.slots.len());
-            source.read_stream(&pdb.ipi).unwrap();
+            source.read_stream(&pdb.ipi, &hasher).unwrap();
             source.input.data = Cow::Borrowed(&pdb.tpi);
             source.input.ids = pdb.ipi;
             let timer = mold_common::perf::Timers::disabled().start("group");
@@ -1194,6 +1235,14 @@ mod tests {
         assert_eq!(pdb.maps[0].function_type(FIRST + 2), FIRST + 1);
         assert_eq!(read_ul32(&pdb.tpi[12..]), FIRST + 3);
         assert_eq!(read_ul16(&pdb.tpi[HEADER + 26..]), 0x1002);
+
+        // A later object with .debug$H must also match the PCH's types.
+        let obj = types();
+        let mut clang = module(&obj);
+        clang.hashes = Some(HASHES);
+        let mixed = merge(&[module(&user), module(&header), clang]).unwrap();
+        assert_eq!(mixed.tpi, pdb.tpi);
+        assert_eq!(mixed.ipi, pdb.ipi);
     }
 
     #[test]
