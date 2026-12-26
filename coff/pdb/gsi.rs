@@ -5,6 +5,7 @@ use std::cmp::Ordering;
 
 use mold_common::endian::{write_ul16, write_ul32};
 use mold_common::output_file::split_at_offsets;
+use mold_common::parallel::extend_batches;
 use rayon::prelude::*;
 
 use super::symbols::ModuleData;
@@ -214,23 +215,30 @@ pub(super) fn globals<'a>(
 ) -> Result<(Gsi, Records<'a>), String> {
     ModuleData::deduplicate(modules);
 
-    let mut entries = Vec::with_capacity(modules.iter().map(|m| m.globals().len()).sum());
-    let mut size = publics.size;
-    let mut offsets = Vec::with_capacity(modules.len());
-    for module in modules {
-        offsets.push(u64::from(size - publics.size));
-        for (name, record) in module.globals() {
-            entries.push(Entry { name, offset: size, bucket: 0 });
-            size = size
-                .checked_add(record.size(name) as u32)
-                .ok_or("PDB symbol stream exceeds 4 GiB")?;
-        }
+    // Only the prefix sum of the module sizes needs to run in sequence.
+    let mut offsets: Vec<u64> = modules
+        .par_iter()
+        .map(|m| m.globals().map(|(name, record)| record.size(name) as u64).sum())
+        .collect();
+    let mut total = 0;
+    for offset in &mut offsets {
+        let size = *offset;
+        *offset = total;
+        total += size;
     }
+    let size = u32::try_from(u64::from(publics.size) + total)
+        .map_err(|_| "PDB symbol stream exceeds 4 GiB")?;
 
-    // Long C++ procedure names are scattered across the input files.
-    // Hash them in parallel once we know the record offsets.
-    entries.par_iter_mut().for_each(|e| e.bucket = bucket(e.name));
-
+    let batches = modules.iter().zip(&offsets).map(|(m, &base)| {
+        let mut pos = publics.size + base as u32;
+        m.globals().map(move |(name, record)| {
+            let entry = Entry::new(name, pos);
+            pos += record.size(name) as u32;
+            entry
+        })
+    });
+    let mut entries = Vec::new();
+    extend_batches(&mut entries, batches);
     Ok((Gsi::new(entries), Records { publics, offsets, size }))
 }
 
