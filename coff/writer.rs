@@ -24,12 +24,12 @@ use crate::arch::{Address, Target};
 use crate::chunks::ChunkId;
 use crate::chunks::guard::GuardTables;
 use crate::chunks::imports::Imports;
+use crate::chunks::resources::Resources;
 use crate::chunks::{debug, headers};
 use crate::cmdline::Args;
 use crate::coff::IMAGE_SCN_CNT_CODE;
 use crate::context::Context;
 use crate::exports::Exports;
-use crate::input_files::FileKind;
 use crate::symbol::Origin;
 
 pub fn exports(args: &Args) -> Exports {
@@ -59,20 +59,7 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
     }
     ctx.guard = GuardTables::collect(ctx);
     ctx.exports = exports(&ctx.args);
-
-    let args = &ctx.args;
-    let resources = &mut ctx.resources;
-    for file in ctx.files.iter().filter(|f| f.alive) {
-        let result = match file.kind {
-            FileKind::Resource => resources.parse(file.input.data, &file.input.to_string()),
-            FileKind::ResourceObject(obj) => resources.parse_coff(&obj, &file.input.to_string()),
-            _ => continue,
-        };
-        result.unwrap_or_else(|e| fatal!("{}: {e}", file.input));
-    }
-    resources
-        .add_manifest(args, &args.directives.manifest_dependencies)
-        .unwrap_or_else(|e| fatal!("{e}"));
+    ctx.resources = Resources::collect(ctx);
 }
 
 pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {

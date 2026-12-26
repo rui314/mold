@@ -7,47 +7,38 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{Key, Resources};
+use mold_common::fatal;
+
 use crate::cmdline::{Args, Manifest};
 
-impl Resources {
-    /// /manifestdependency can come from a live object's .drectve section,
-    /// so defer generation until after archive extraction.
-    pub fn add_manifest(&mut self, args: &Args, dependencies: &[String]) -> Result<(), String> {
-        match args.manifest {
-            Manifest::No => return Ok(()),
-            Manifest::Default if dependencies.is_empty() => return Ok(()),
-            _ => {}
-        }
-
-        let mut xml = manifest_xml(args, dependencies);
-        if !args.manifest_inputs.is_empty() {
-            xml = merge_manifests(&xml, &args.manifest_inputs)?;
-        }
-
-        if let Manifest::Embed(id) = args.manifest {
-            const RT_MANIFEST: u32 = 24;
-            const EN_US: u32 = 0x0409;
-            self.insert(
-                Key::Id(RT_MANIFEST),
-                Key::Id(id.into()),
-                Key::Id(EN_US),
-                &xml,
-                0,
-                "<generated manifest>",
-            )
-        } else {
-            let path = args.manifest_file.clone().unwrap_or_else(|| {
-                let mut name = args.output.as_os_str().to_owned();
-                name.push(".manifest");
-                PathBuf::from(name)
-            });
-            fs::write(&path, xml).map_err(|e| format!("{}: {e}", path.display()))
-        }
+/// Write a side-by-side manifest or return the resource ID and XML to
+/// embed. A live archive member can supply /manifestdependency, so we
+/// can only generate the manifest after archive extraction.
+pub fn create(args: &Args) -> Option<(u16, Vec<u8>)> {
+    match args.manifest {
+        Manifest::No => return None,
+        Manifest::Default if args.directives.manifest_dependencies.is_empty() => return None,
+        _ => {}
     }
+
+    let mut xml = manifest_xml(args);
+    if !args.manifest_inputs.is_empty() {
+        xml = merge_manifests(&xml, &args.manifest_inputs).unwrap_or_else(|e| fatal!("{e}"));
+    }
+
+    if let Manifest::Embed(id) = args.manifest {
+        return Some((id, xml));
+    }
+    let path = args.manifest_file.clone().unwrap_or_else(|| {
+        let mut name = args.output.as_os_str().to_owned();
+        name.push(".manifest");
+        PathBuf::from(name)
+    });
+    fs::write(&path, xml).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
+    None
 }
 
-fn manifest_xml(args: &Args, dependencies: &[String]) -> Vec<u8> {
+fn manifest_xml(args: &Args) -> Vec<u8> {
     let mut xml = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -70,7 +61,7 @@ fn manifest_xml(args: &Args, dependencies: &[String]) -> Vec<u8> {
     // A library can put identical /manifestdependency directives in
     // every member. Keep each distinct one in first-occurrence order.
     let mut seen = HashSet::new();
-    for dep in dependencies {
+    for dep in &args.directives.manifest_dependencies {
         if seen.insert(dep) {
             writeln!(
                 xml,
@@ -144,21 +135,22 @@ fn run_mt(tool: &Path, dir: &Path, xml: &[u8], inputs: &[PathBuf]) -> Result<Vec
 
 #[test]
 fn side_by_side() {
-    let dir = temp_dir().unwrap();
+    let dir = std::env::temp_dir().join(format!("mold-manifest-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
     let mut args = Args { output: dir.join("app.exe"), ..Default::default() };
-    let mut resources = Resources::default();
-    resources.add_manifest(&args, &[]).unwrap();
+    assert!(create(&args).is_none());
     let path = dir.join("app.exe.manifest");
     assert!(!path.exists());
-    resources.add_manifest(&args, &["name='Example'".to_owned()]).unwrap();
+    args.directives.manifest_dependencies.push("name='Example'".to_owned());
+    assert!(create(&args).is_none());
     let xml = fs::read_to_string(path).unwrap();
     assert!(xml.contains("name='Example'"));
     assert!(!xml.contains("trustInfo"));
 
     args.manifest = Manifest::SideBySide;
+    args.directives.manifest_dependencies.clear();
     args.manifest_file = Some(dir.join("custom.manifest"));
-    resources.add_manifest(&args, &[]).unwrap();
+    assert!(create(&args).is_none());
     assert!(dir.join("custom.manifest").exists());
-    assert_eq!(resources.size(), 0);
     fs::remove_dir_all(dir).unwrap();
 }

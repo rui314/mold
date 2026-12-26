@@ -9,6 +9,7 @@ pub mod headers;
 pub mod imports;
 pub mod output_section;
 pub mod reloc;
+pub mod resources;
 
 use mold_common::endian::write_ul64;
 use mold_common::fatal;

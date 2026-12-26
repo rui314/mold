@@ -13,12 +13,12 @@ use crate::chunks::delay_imports::DelayImports;
 use crate::chunks::guard::GuardTables;
 use crate::chunks::imports::Imports;
 use crate::chunks::output_section::OutputSection;
+use crate::chunks::resources::Resources;
 use crate::chunks::{ChunkId, Location};
 use crate::cmdline::Args;
 use crate::exports::Exports;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
-use crate::resources::Resources;
 use crate::symbol::{MangledNames, Origin, Symbol, SymbolId, SymbolTable};
 
 /// Symbols shared by symbol resolution, layout and the PE data directories.
