@@ -55,6 +55,7 @@ pub mod unwind_info;
 pub mod weak_bind_info;
 
 use std::num::NonZeroU32;
+use std::ops::Range;
 
 use rayon::prelude::*;
 
@@ -120,6 +121,10 @@ impl ChunkHeader {
         let mut hdr = Self::new(b"__LINKEDIT", b"");
         hdr.is_sect = false;
         hdr
+    }
+
+    pub fn file_range(&self) -> Range<u64> {
+        self.fileoff..self.fileoff + self.size
     }
 
     pub fn is_zerofill(&self) -> bool {
@@ -348,20 +353,14 @@ pub fn populate_symtab<E: Target>(ctx: &Context<E>, id: ChunkId, out: &mut Vec<N
     }
 }
 
-/// Writes a chunk's bytes into its own slice of the output. The mach
-/// header, the symbol and string tables, the relocations (the local
-/// ones read the pointers they describe, the external ones the symbol
-/// indices) and the code signature are written
-/// serially after the parallel copy (see copy_chunks), so they have
-/// nothing to do here.
+/// Writes a chunk's bytes into its own slice of the output. The driver
+/// gives the symbol table two slices and defers the local relocations
+/// and code signature until the sections have been written.
 pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
     match id {
-        ChunkId::MachHeader
-        | ChunkId::Symtab
-        | ChunkId::Strtab
-        | ChunkId::LocalRelocs
-        | ChunkId::ExternRelocs
-        | ChunkId::CodeSignature => {}
+        ChunkId::Symtab | ChunkId::Strtab | ChunkId::LocalRelocs | ChunkId::CodeSignature => {}
+        ChunkId::MachHeader => write_mach_header(ctx, buf),
+        ChunkId::ExternRelocs => extern_relocs::copy_buf(ctx, buf),
         ChunkId::Output(id) => output_section::copy_buf(ctx, id, buf),
         ChunkId::Stubs => stubs::copy_buf(ctx, buf),
         ChunkId::StubHelper => stub_helper::copy_buf(ctx, buf),
@@ -1024,7 +1023,7 @@ fn header_pad<E: Target>(ctx: &Context<E>) -> u64 {
 }
 
 /// Writes the mach header and the load commands.
-pub fn write_mach_header<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
+fn write_mach_header<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     let cmds = create_load_commands(ctx);
     let hdr = MachHeader {
         magic: U32::new(MH_MAGIC_64),

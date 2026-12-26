@@ -18,7 +18,7 @@
 //! after the local symbols, before the external ones.
 //!
 //! The table is laid out before addresses are known; its entries get their
-//! values as it is written (see copy_symtab), and their names are written
+//! values as it is written (see copy_buf), and their names are written
 //! into the string table (strtab.rs) at the same time.
 
 use std::path::{Path, PathBuf};
@@ -49,13 +49,13 @@ pub struct SymtabSection {
     /// which follow the notes in the table.
     pub entries: Vec<(MachSym, Option<SymbolId>)>,
     /// The string table's total size (bytes, padded to 8). The bytes
-    /// themselves are not materialized here: copy_symtab writes each
+    /// themselves are not materialized here: copy_buf writes each
     /// entry's name at its stroff straight into the output.
     pub strtab_size: usize,
     /// Each entry's name, empty for one that has no string of its own
     /// (it names nothing, or shares another entry's).
     pub names: Vec<&'static [u8]>,
-    /// The debug notes, one plan per object, which copy_symtab writes
+    /// The debug notes, one plan per object, which copy_buf writes
     /// straight into the output as mold-rust's populate_symtab writes a
     /// file's symbols: entries [stabs_start, stabs_start + nstabs) of the
     /// table, each object's run after the previous one's, and each run's
@@ -852,7 +852,7 @@ pub fn create_output_symtab<E: Target>(
     // Every range's size is known now: the entries and their names are
     // allocated once, and each range is filled in parallel. The names
     // are the strings layout_strings lays out below. The debug notes
-    // are not among them: copy_symtab writes them from their plans.
+    // are not among them: copy_buf writes them from their plans.
     let nstabs: usize = planned.iter().map(|plan| plan.len()).sum();
     let nglobals = sorted_globals.len();
     let total = locals.len() + ast_paths(ctx).len() + sorted_globals.len() + undefs.len();
@@ -1060,7 +1060,7 @@ fn msym_library_ordinal<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u8 {
 /// Makes each alias of an imported or undefined symbol an N_INDR
 /// entry. Its value is the string-table offset of its target's name,
 /// shared with the target's own entry. Detach the slot from the
-/// symbol so copy_symtab leaves `value` alone.
+/// symbol so copy_buf leaves `value` alone.
 pub(crate) fn make_indirect_aliases<E: Target>(
     ctx: &Context<E>,
     data: &mut SymtabSection,
@@ -1085,21 +1085,6 @@ pub(crate) fn make_indirect_aliases<E: Target>(
         ent.0.value.set(target_strx.get() as u64);
         ent.1 = None;
     }
-}
-
-pub fn copy_symtab<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
-    let symtab = &ctx.symtab;
-    let symoff = symtab.hdr.fileoff as usize;
-    let stroff = ctx.strtab.hdr.fileoff as usize;
-    let symsize = symtab.len() * size_of::<MachSym>();
-    let (syms, strtab) = if symoff + symsize <= stroff {
-        let (lo, hi) = buf.split_at_mut(stroff);
-        (&mut lo[symoff..symoff + symsize], &mut hi[..symtab.strtab_size])
-    } else {
-        let (lo, hi) = buf.split_at_mut(symoff);
-        (&mut hi[..symsize], &mut lo[stroff..stroff + symtab.strtab_size])
-    };
-    copy_buf(ctx, symtab, syms, strtab);
 }
 
 /// Writes a symbol table's entries into `syms` and their strings into

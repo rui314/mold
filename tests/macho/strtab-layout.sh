@@ -17,7 +17,11 @@ int main(void) { return helper(); }
 EOF
 $CC --ld-path=$mold -o $t/exe $t/a.o $t/b.o
 
-python3 - $t/exe <<'EOF2'
+# An empty symbol table can share its offset with the string table.
+# The latter still needs its leading space and NUL.
+echo '.text' | $CC --ld-path=$mold -shared -Wl,-x,-S -o $t/empty.dylib -xassembler -
+
+python3 - $t/exe $t/empty.dylib <<'EOF2'
 import sys, macho
 m = macho.MachO(sys.argv[1])
 _, _, stroff, _ = m.symtab()
@@ -34,4 +38,9 @@ for strx, _, name in funs:
     assert strx in strx_of, (name, strx)
 dirs = [e[0] for e in stabs if e[1] == 0x64 and e[2].endswith('/')]
 assert len(dirs) == 2 and dirs[0] != dirs[1], dirs
+
+m = macho.MachO(sys.argv[2])
+symoff, nsyms, stroff, _ = m.symtab()
+assert nsyms == 0 and symoff == stroff
+assert m.data[stroff:stroff + 2] == b' \0'
 EOF2

@@ -91,7 +91,7 @@ pub fn construct<E: Target>(ctx: &mut Context<E>) {
 /// order: the pointers, then the calls, each by symbol and address. An
 /// address counts from the start of a kext, and in legacy LINKEDIT as
 /// a local relocation's does.
-pub fn write<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
+pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     let index = |id: SymbolId| ctx.symtab.output_sym_indices[id as usize];
     let mut relocs: Vec<(bool, u32, u64)> =
         ctx.extern_relocs.relocs.iter().map(|&(addr, id, call)| (call, index(id), addr)).collect();
@@ -100,8 +100,9 @@ pub fn write<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         true => crate::chunks::local_relocs::relocation_base(ctx),
         false => ctx.mach_header.hdr.addr,
     };
-    let mut off = ctx.extern_relocs.hdr.fileoff as usize;
-    for (call, sym, addr) in relocs {
+    for ((call, sym, addr), slot) in
+        relocs.into_iter().zip(buf.chunks_exact_mut(size_of::<MachRel>()))
+    {
         // A pointer: 8-byte UNSIGNED. A call: 4-byte pc-relative
         // BRANCH (x86-64's).
         let bits = if call {
@@ -111,7 +112,6 @@ pub fn write<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         };
         let rel =
             MachRel { offset: U32::new(addr.wrapping_sub(base) as u32), bits: U32::new(bits) };
-        rel.write(&mut buf[off..]);
-        off += size_of::<MachRel>();
+        rel.write(slot);
     }
 }

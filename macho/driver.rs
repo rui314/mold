@@ -318,12 +318,6 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     if ctx.chunks.contains(&ChunkId::LocalRelocs) {
         chunks::local_relocs::write(&ctx, &mut buf);
     }
-    if ctx.chunks.contains(&ChunkId::ExternRelocs) {
-        chunks::extern_relocs::write(&ctx, &mut buf);
-    }
-
-    timed!("copy_symtab", chunks::symtab::copy_symtab(&ctx, &mut buf));
-    chunks::write_mach_header(&ctx, &mut buf);
 
     let sig_start = if ctx.chunks.contains(&ChunkId::CodeSignature) {
         ctx.code_signature.hdr.fileoff as usize
@@ -359,37 +353,53 @@ fn finish<E: Target>(ctx: &Context<E>) {
 /// Copy and relocate each chunk and encode its chained pointers while
 /// the worker still owns the chunk's slice of the output.
 fn copy_chunks<E: Target>(ctx: &Context<E>, buf: &mut [u8]) -> Result<(), String> {
-    let mut jobs = Vec::new();
-    let mut ranges = Vec::new();
+    // The header has no chained pointers and in a -preload image
+    // belongs to no segment.
+    let mut jobs = vec![(ChunkId::MachHeader, None)];
     for seg in &ctx.segments {
+        let fixup_seg = ctx.use_chained_fixups().then_some(seg);
         for &id in &seg.chunks {
-            if matches!(
-                id,
-                ChunkId::MachHeader | ChunkId::Symtab | ChunkId::Strtab | ChunkId::CodeSignature
-            ) {
-                continue;
+            match id {
+                ChunkId::MachHeader | ChunkId::Symtab | ChunkId::Strtab => continue,
+                // Local relocations read the relocated pointers, and
+                // the signature covers the completed image.
+                ChunkId::LocalRelocs | ChunkId::CodeSignature => continue,
+                _ => {}
             }
             let hdr = ctx.chunk_header(id);
             // An empty section may share its file offset with its neighbor.
             if hdr.is_zerofill() || hdr.size == 0 {
                 continue;
             }
-            jobs.push((seg, id));
-            ranges.push(hdr.fileoff..hdr.fileoff + hdr.size);
+            jobs.push((id, fixup_seg));
         }
     }
-    let slices = output_file::split_ranges(buf, &ranges);
 
-    let _t = ctx.timer("copy_chunks");
-    jobs.par_iter()
-        .zip(slices)
-        .map(|(&(seg, id), slice)| {
-            chunks::copy_buf(ctx, id, slice);
-            if ctx.use_chained_fixups() {
-                chunks::chained_fixups::write_fixup_chains(ctx, seg, ctx.chunk_header(id), slice)?;
-            }
-            Ok(())
-        })
-        // Finish every chunk so we get all the relocation diagnostics.
-        .reduce(|| Ok(()), Result::and)
+    // The symbol table writes its strings too. Give it both slices,
+    // even when there are no symbols.
+    let mut ranges = vec![ctx.symtab.hdr.file_range(), ctx.strtab.hdr.file_range()];
+    ranges.extend(jobs.iter().map(|&(id, _)| ctx.chunk_header(id).file_range()));
+    let mut slices = output_file::split_ranges(buf, &ranges);
+    let [syms, strs, slices @ ..] = slices.as_mut_slice() else { unreachable!() };
+
+    let copy = || {
+        let _t = ctx.timer("copy_chunks");
+        jobs.into_par_iter()
+            .zip(slices)
+            .map(|((id, fixup_seg), slice)| {
+                chunks::copy_buf(ctx, id, slice);
+                if let Some(seg) = fixup_seg {
+                    let hdr = ctx.chunk_header(id);
+                    chunks::chained_fixups::write_fixup_chains(ctx, seg, hdr, slice)?;
+                }
+                Ok(())
+            })
+            // Finish every chunk so we get all the relocation diagnostics.
+            .reduce(|| Ok(()), Result::and)
+    };
+    let copy_symtab = || {
+        let _t = ctx.timer("copy_symtab");
+        chunks::symtab::copy_buf(ctx, &ctx.symtab, syms, strs);
+    };
+    rayon::join(copy, copy_symtab).0
 }
