@@ -69,12 +69,16 @@ pub fn strip_dead_code<E: Target>(ctx: &mut Context<E>) {
     let mut why = (!ctx.args.why_live.is_empty()).then(|| vec![Why::Dead; ctx.isecs.len()]);
     let is_root = |_, sym: &Symbol| is_symbol_root(ctx, sym);
     let roots = collect_root_set(ctx, redirects, is_root, why.as_deref_mut());
+
+    // Recompute symbol uses as we follow live relocations. The walk
+    // before LTO must leave the symbol flags alone.
+    ctx.symbols.syms.par_iter_mut().for_each(|sym| sym.set_used(false));
     match why.as_deref_mut() {
-        None => mark(ctx, redirects, &roots),
-        Some(why) => walk(ctx, redirects, roots, Some(why)),
+        None => mark::<_, true>(ctx, redirects, &roots),
+        Some(why) => walk::<_, true>(ctx, redirects, roots, Some(why)),
     }
 
-    mark_live_support(ctx, redirects, why.as_deref_mut());
+    mark_live_support::<_, true>(ctx, redirects, why.as_deref_mut());
     sweep(ctx);
     if let Some(why) = &why {
         print_why_live(ctx, redirects, why);
@@ -313,8 +317,8 @@ pub fn native_refs_before_lto<E: Target>(
             enqueue(target);
         }
     }
-    mark(ctx, &redirects, &roots);
-    mark_live_support(ctx, &redirects, None);
+    mark::<_, false>(ctx, &redirects, &roots);
+    mark_live_support::<_, false>(ctx, &redirects, None);
 
     ctx.isecs.par_iter().enumerate().for_each(|(id, isec)| {
         if !isec.is_visited() {
@@ -348,13 +352,22 @@ pub fn keeps_export<E: Target>(ctx: &Context<E>, name: &[u8]) -> bool {
 /// its LSDAs and personality routine, so a live function keeps them
 /// alive.
 #[inline]
-fn for_each_edge<E: Target>(ctx: &Context<E>, id: usize, mut f: impl FnMut(usize)) {
+fn for_each_edge<E: Target, const MARK_USED: bool>(
+    ctx: &Context<E>,
+    id: usize,
+    mut f: impl FnMut(usize),
+) {
     let isec = &ctx.isecs[id];
     let file = &ctx.objs[isec.file as usize];
+    let mark_used = MARK_USED && isec.is_emitted();
     for rel in isec.rels(file) {
         match rel.target() {
             RelocTarget::Sym(idx) => {
-                if let Some(target) = ctx.symbols[file.symbols[idx as usize]].input_section() {
+                let sym = &ctx.symbols[file.symbols[idx as usize]];
+                if mark_used {
+                    sym.mark_used();
+                }
+                if let Some(target) = sym.input_section() {
                     f(target as usize);
                 }
             }
@@ -401,7 +414,7 @@ const GC_BATCH: usize = 16;
 /// Marks what subsection `id` references. Recurses for a few levels
 /// before queueing more work in `next` so that we do not create a
 /// rayon task for every edge.
-fn visit_section<E: Target>(
+fn visit_section<E: Target, const MARK_USED: bool>(
     ctx: &Context<E>,
     redirects: &[usize],
     id: usize,
@@ -412,12 +425,12 @@ fn visit_section<E: Target>(
     // through the relocations evicts them and costs a few percent more
     // CPU on a large link.
     let mut targets = Vec::new();
-    for_each_edge(ctx, id, |target| targets.push(target));
+    for_each_edge::<_, MARK_USED>(ctx, id, |target| targets.push(target));
     for target in targets {
         let target = redirects[target];
         if ctx.isecs[target].visit() {
             if depth < 3 {
-                visit_section(ctx, redirects, target, depth + 1, next);
+                visit_section::<_, MARK_USED>(ctx, redirects, target, depth + 1, next);
             } else {
                 next.push(target);
             }
@@ -428,7 +441,7 @@ fn visit_section<E: Target>(
 /// Visits marked sections and publishes newly found work in batches.
 /// Batching preserves dynamic load balancing while amortizing rayon
 /// task allocation.
-fn visit_batch<'s, E: Target>(
+fn visit_batch<'s, E: Target, const MARK_USED: bool>(
     ctx: &'s Context<E>,
     redirects: &'s [usize],
     batch: &[usize],
@@ -436,14 +449,14 @@ fn visit_batch<'s, E: Target>(
 ) {
     let mut next = Vec::with_capacity(GC_BATCH);
     for &id in batch {
-        visit_section(ctx, redirects, id, 0, &mut next);
+        visit_section::<_, MARK_USED>(ctx, redirects, id, 0, &mut next);
         if next.len() >= GC_BATCH {
             let found = std::mem::replace(&mut next, Vec::with_capacity(GC_BATCH));
-            scope.spawn(move |scope| visit_batch(ctx, redirects, &found, scope));
+            scope.spawn(move |scope| visit_batch::<_, MARK_USED>(ctx, redirects, &found, scope));
         }
     }
     if !next.is_empty() {
-        scope.spawn(move |scope| visit_batch(ctx, redirects, &next, scope));
+        scope.spawn(move |scope| visit_batch::<_, MARK_USED>(ctx, redirects, &next, scope));
     }
 }
 
@@ -454,9 +467,11 @@ fn visit_batch<'s, E: Target>(
 /// than TBB feeder items, so batches of 16 amortize them). Unoptimized
 /// debug code has deep call chains, which starve round-based marking;
 /// dynamic tasks keep every core fed regardless of graph depth.
-fn mark<E: Target>(ctx: &Context<E>, redirects: &[usize], roots: &[usize]) {
+fn mark<E: Target, const MARK_USED: bool>(ctx: &Context<E>, redirects: &[usize], roots: &[usize]) {
     rayon::scope(|scope| {
-        roots.par_chunks(GC_BATCH).for_each(|batch| visit_batch(ctx, redirects, batch, scope));
+        roots
+            .par_chunks(GC_BATCH)
+            .for_each(|batch| visit_batch::<_, MARK_USED>(ctx, redirects, batch, scope));
     });
 }
 
@@ -464,7 +479,7 @@ fn mark<E: Target>(ctx: &Context<E>, redirects: &[usize], roots: &[usize]) {
 /// for what a live-support subsection keeps, and under -why_live for
 /// everything, noting in `why` the subsection that first reaches each
 /// one.
-fn walk<E: Target>(
+fn walk<E: Target, const MARK_USED: bool>(
     ctx: &Context<E>,
     redirects: &[usize],
     queue: Vec<usize>,
@@ -472,7 +487,7 @@ fn walk<E: Target>(
 ) {
     let mut queue = VecDeque::from(queue);
     while let Some(id) = queue.pop_front() {
-        for_each_edge(ctx, id, |target| {
+        for_each_edge::<_, MARK_USED>(ctx, id, |target| {
             let target = redirects[target];
             if ctx.isecs[target].visit() {
                 if let Some(why) = why.as_deref_mut() {
@@ -489,7 +504,7 @@ fn walk<E: Target>(
 /// They are checked once, in input order, after what the roots reach
 /// is marked, so one that only a later live-support subsection would
 /// make live stays dead, as with ld64.
-fn mark_live_support<E: Target>(
+fn mark_live_support<E: Target, const MARK_USED: bool>(
     ctx: &Context<E>,
     redirects: &[usize],
     mut why: Option<&mut [Why]>,
@@ -507,7 +522,8 @@ fn mark_live_support<E: Target>(
 
     for id in live_support {
         let mut references_live = false;
-        for_each_edge(ctx, id, |target| {
+        // A probe alone must not keep an import alive.
+        for_each_edge::<_, false>(ctx, id, |target| {
             references_live |= ctx.isecs[redirects[target]].is_visited();
         });
         let id = redirects[id];
@@ -515,29 +531,17 @@ fn mark_live_support<E: Target>(
             if let Some(why) = why.as_deref_mut() {
                 why[id] = Why::Root(Root::LiveSupport);
             }
-            walk(ctx, redirects, vec![id], why.as_deref_mut());
+            walk::<_, MARK_USED>(ctx, redirects, vec![id], why.as_deref_mut());
         }
     }
 }
 
-/// Kill unreachable subsections and record which symbols the surviving
-/// relocations reference. Only these references and the roots below
-/// count for undefined symbol errors and dynamic imports.
+/// Kill unreachable subsections and record the symbol uses that do
+/// not come from ordinary relocations.
 fn sweep<E: Target>(ctx: &mut Context<E>) {
-    ctx.symbols.syms.par_iter_mut().for_each(|sym| sym.set_used(false));
     ctx.isecs.par_iter_mut().for_each(|isec| {
         if !isec.take_visited() {
             isec.kill();
-            return;
-        }
-        if !isec.is_emitted() {
-            return;
-        }
-        let file = &ctx.objs[isec.file as usize];
-        for rel in isec.rels(file) {
-            if let Some(id) = rel.sym(file) {
-                ctx.symbols[id].mark_used();
-            }
         }
     });
 

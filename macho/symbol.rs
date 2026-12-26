@@ -284,7 +284,7 @@ impl Symbol {
         self.flags.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Records a live reference while sweeping subsections in parallel.
+    /// Records a live reference from any worker thread.
     #[inline]
     pub fn mark_used(&self) {
         if !self.is_used() {
