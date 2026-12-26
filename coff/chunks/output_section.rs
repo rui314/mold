@@ -403,30 +403,42 @@ fn add_chunk(
 fn merge_sections(sections: &mut Vec<OutputSection>, args: &Args) {
     let mut groups = std::mem::take(sections);
 
-    let mut indices = HashMap::new();
+    let mut merged = HashMap::new();
     for group in &mut groups {
         let name = output_name(args, &group.name);
-        let index = *indices.entry(name).or_insert_with(|| {
-            sections.push(OutputSection::new(name));
-            sections.len() - 1
-        });
-        let out = &mut sections[index];
+        let (out, parts) =
+            merged.entry(name).or_insert_with(|| (OutputSection::new(name), Vec::new()));
+
         // /merge keeps the permissions of the destination. A writable
         // TLS template merged into .rdata must not make the CRT's
         // callback pointers writable. Collect the content bits from
         // every source so that we can still move BSS to the end.
         let old = out.hdr.characteristics.get();
         let new = group.hdr.characteristics.get();
-        let attrs = if out.members.is_empty() || group.name == name { new } else { old };
+        let attrs = if parts.is_empty() || group.name == name { new } else { old };
         out.hdr.characteristics.set((attrs & ATTRS) | ((old | new) & CONTENTS));
 
         // TLS accesses use SECREL from the output section's start.
         // The loader copies the template from _tls_start, so prepend
         // .tls even when other groups have already joined this section.
-        if out.members.is_empty() || group.name == b".tls" {
-            std::mem::swap(&mut out.members, &mut group.members);
+        let members = std::mem::take(&mut group.members);
+        if group.name == b".tls" {
+            parts.insert(0, members);
+        } else {
+            parts.push(members);
         }
-        out.members.append(&mut group.members);
+    }
+
+    // Avoid repeatedly growing the member array when e.g. .xdata
+    // is merged into .rdata. Reuse the first array when it fits.
+    for (mut out, mut parts) in merged.into_values() {
+        let len = parts.iter().map(Vec::len).sum();
+        out.members =
+            if parts[0].capacity() >= len { parts.remove(0) } else { Vec::with_capacity(len) };
+        for part in parts {
+            out.members.par_extend(part.into_par_iter().with_min_len(GROUP_SIZE));
+        }
+        sections.push(out);
     }
 }
 
