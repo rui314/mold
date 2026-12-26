@@ -1,7 +1,6 @@
 //! The linker driver: runs the passes in order.
 
 use std::ffi::OsString;
-use std::ops::Range;
 
 use rayon::prelude::*;
 
@@ -306,20 +305,16 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     let mut buf = vec![0; output_file::buffer_len(&ctx.args.output, ctx.output_size)];
     let out = output_file::OutputFile::open(&ctx.args.output, 0o777, buf.len());
 
-    // Copy input sections to the output file and apply relocations.
-    copy_chunks(&ctx, &mut buf);
+    let chains = copy_chunks(&ctx, &mut buf);
 
-    // Relocations that failed to apply fail the link before the fixups
-    // are written.
+    // Report relocation errors before any error encoding the relocated
+    // pointers, whose values may be invalid if relocation failed.
     passes::report_text_relocs(&ctx);
     mold_common::error::checkpoint();
-
-    // The fixups, the symbol table (which also fills the string table),
-    // the mach header, the UUID and the code signature follow serially,
-    // in that order, since each depends on the bytes before it.
-    if ctx.use_chained_fixups() {
-        timed!("write_fixup_chains", chunks::chained_fixups::write_fixup_chains(&ctx, &mut buf));
+    if let Err(msg) = chains {
+        mold_common::fatal!("{msg}");
     }
+
     if ctx.chunks.contains(&ChunkId::LocalRelocs) {
         chunks::local_relocs::write(&ctx, &mut buf);
     }
@@ -361,31 +356,40 @@ fn finish<E: Target>(ctx: &Context<E>) {
     mold_common::jobs::release_global_lock();
 }
 
-/// Copies all chunks to the output buffer and applies relocations, in
-/// parallel: the buffer is carved into disjoint per-chunk slices, and
-/// every chunk writes only within its own.
-pub(crate) fn copy_chunks<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
-    let jobs: Vec<(ChunkId, Range<u64>)> = ctx
-        .chunks
-        .iter()
-        .map(|&id| (id, ctx.chunk_header(id)))
-        .filter(|(id, hdr)| {
-            !matches!(
+/// Copy and relocate each chunk and encode its chained pointers while
+/// the worker still owns the chunk's slice of the output.
+fn copy_chunks<E: Target>(ctx: &Context<E>, buf: &mut [u8]) -> Result<(), String> {
+    let mut jobs = Vec::new();
+    let mut ranges = Vec::new();
+    for seg in &ctx.segments {
+        for &id in &seg.chunks {
+            if matches!(
                 id,
                 ChunkId::MachHeader | ChunkId::Symtab | ChunkId::Strtab | ChunkId::CodeSignature
-            ) && !hdr.is_zerofill()
-                // An empty section (every subsection of a coverage
-                // section dead, say) shares its file offset with its
-                // neighbor; it has nothing to copy, and its range would
-                // start inside the neighbor's.
-                && hdr.size != 0
-        })
-        .map(|(id, hdr)| (id, hdr.fileoff..hdr.fileoff + hdr.size))
-        .collect();
-    let ranges: Vec<Range<u64>> = jobs.iter().map(|(_, range)| range.clone()).collect();
+            ) {
+                continue;
+            }
+            let hdr = ctx.chunk_header(id);
+            // An empty section may share its file offset with its neighbor.
+            if hdr.is_zerofill() || hdr.size == 0 {
+                continue;
+            }
+            jobs.push((seg, id));
+            ranges.push(hdr.fileoff..hdr.fileoff + hdr.size);
+        }
+    }
     let slices = output_file::split_ranges(buf, &ranges);
 
-    let t = ctx.timer("copy_chunks");
-    jobs.par_iter().zip(slices).for_each(|(&(id, _), slice)| chunks::copy_buf(ctx, id, slice));
-    drop(t);
+    let _t = ctx.timer("copy_chunks");
+    jobs.par_iter()
+        .zip(slices)
+        .map(|(&(seg, id), slice)| {
+            chunks::copy_buf(ctx, id, slice);
+            if ctx.use_chained_fixups() {
+                chunks::chained_fixups::write_fixup_chains(ctx, seg, ctx.chunk_header(id), slice)?;
+            }
+            Ok(())
+        })
+        // Finish every chunk so we get all the relocation diagnostics.
+        .reduce(|| Ok(()), Result::and)
 }

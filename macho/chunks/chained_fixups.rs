@@ -401,9 +401,18 @@ pub fn section_chain_starts<E: Target>(ctx: &Context<E>) -> Vec<u32> {
     starts
 }
 
-/// Writes each fixup word: its payload, and the distance to the next
-/// pointer in the page (or chain, under -fixup_chains_section).
-pub fn write_fixup_chains<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
+/// Encode the pointers in this chunk. The last one can link to a
+/// pointer in another chunk, so look ahead in the segment's sorted
+/// fixups. Only the next address is needed, never the other chunk's bytes.
+pub fn write_fixup_chains<E: Target>(
+    ctx: &Context<E>,
+    seg: &OutputSegment,
+    hdr: &ChunkHeader,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    let fx = segment_fixups(&ctx.chained_fixups.fixups, seg);
+    let start = fx.partition_point(|f| f.addr < hdr.addr);
+    let end = hdr.addr + hdr.size;
     let page_shift = chain_page_size(ctx).trailing_zeros();
     let format = pointer_format(ctx);
     let stride = match format {
@@ -411,39 +420,49 @@ pub fn write_fixup_chains<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         _ => 4,
     };
     let max_next = if E::ARM64E { 0x7ff } else { 0xfff };
-    for seg in &ctx.segments {
-        let fx = segment_fixups(&ctx.chained_fixups.fixups, seg);
-        let page = |addr: u64| (addr - seg.cmd.vmaddr.get()) >> page_shift;
-        for (i, f) in fx.iter().enumerate() {
-            let addr = f.addr;
-            if !addr.is_multiple_of(stride) {
-                fatal!("unaligned fixup at {addr:#x}");
-            }
-            let next = match fx.get(i + 1) {
-                None => 0,
-                Some(g) if ctx.args.fixup_chains_section => {
-                    let delta = g.addr - addr;
-                    if delta > max_chain_stride::<E>() { 0 } else { delta / stride }
-                }
-                Some(g) if page(g.addr) == page(addr) => (g.addr - addr) / stride,
-                _ => 0,
-            };
-            if next > max_next {
-                fatal!(
-                    "distance between fixups ({}) is not encodable in chain at {addr:#x}",
-                    next * stride
-                );
-            }
-
-            let off = (seg.cmd.fileoff.get() + (addr - seg.cmd.vmaddr.get())) as usize;
-            let payload = if f.sym != NONE {
-                bind_word(ctx, f)
-            } else {
-                rebase_word(ctx, f, read_ul64(&buf[off..]), format)
-            };
-            write_ul64(&mut buf[off..], payload | (next << 51));
+    let page = |addr: u64| (addr - seg.cmd.vmaddr.get()) >> page_shift;
+    for i in start..fx.len() {
+        let f = &fx[i];
+        let addr = f.addr;
+        if addr >= end {
+            break;
         }
+        if !addr.is_multiple_of(stride) {
+            return Err(format!("unaligned fixup at {addr:#x}"));
+        }
+        let next = match fx.get(i + 1) {
+            None => 0,
+            Some(g) if ctx.args.fixup_chains_section => {
+                let delta = g.addr - addr;
+                if delta > max_chain_stride::<E>() { 0 } else { delta / stride }
+            }
+            Some(g) if page(g.addr) == page(addr) => (g.addr - addr) / stride,
+            _ => 0,
+        };
+        if next > max_next {
+            return Err(format!(
+                "distance between fixups ({}) is not encodable in chain at {addr:#x}",
+                next * stride
+            ));
+        }
+
+        let off = (addr - hdr.addr) as usize;
+        let payload = if f.sym != NONE {
+            bind_word(ctx, f)
+        } else {
+            let val = read_ul64(&buf[off..]);
+            let Some(word) = rebase_word(ctx, f, val, format) else {
+                return Err(format!(
+                    "rebase target unencodable at {addr:#x} in {},{} (value {val:#x}); re-link with -no_fixup_chains",
+                    display(hdr.segname),
+                    display(hdr.sectname)
+                ));
+            };
+            word
+        };
+        write_ul64(&mut buf[off..], payload | (next << 51));
     }
+    Ok(())
 }
 
 /// A bind encodes an import ordinal plus whatever addend is not
@@ -469,7 +488,7 @@ fn segment_fixups<'a>(fixups: &'a [Fixup], seg: &OutputSegment) -> &'a [Fixup] {
 /// The pointer at a rebase holds the target address with its top byte
 /// (high8), which the word carries apart. An authenticated rebase
 /// instead uses all but the low 32 bits for the chain and signing data.
-fn rebase_word<E: Target>(ctx: &Context<E>, f: &Fixup, val: u64, format: u16) -> u64 {
+fn rebase_word<E: Target>(ctx: &Context<E>, f: &Fixup, val: u64, format: u16) -> Option<u64> {
     let base = ctx.mach_header.hdr.addr;
     let (target, bits, extra) = if E::ARM64E && f.auth != 0 {
         (val.wrapping_sub(base), 32, u64::from(f.auth) << 32)
@@ -484,21 +503,7 @@ fn rebase_word<E: Target>(ctx: &Context<E>, f: &Fixup, val: u64, format: u16) ->
         let target = val.wrapping_sub(target_base);
         (target & 0x00ff_ffff_ffff_ffff, bits, (target >> 56) << bits)
     };
-    if target >> bits != 0 {
-        let addr = f.addr;
-        let sect = ctx
-            .chunks
-            .iter()
-            .map(|&id| ctx.chunk_header(id))
-            .find(|hdr| hdr.addr <= addr && addr < hdr.addr + hdr.size)
-            .map(|hdr| [hdr.segname, b",", hdr.sectname].concat())
-            .unwrap_or_default();
-        fatal!(
-            "rebase target unencodable at {addr:#x} in {} (value {val:#x}); re-link with -no_fixup_chains",
-            display(&sect)
-        );
-    }
-    target | extra
+    (target >> bits == 0).then_some(target | extra)
 }
 
 /// Collects the fixups, sorted by address, and those of subsections at

@@ -21,6 +21,7 @@ datasize() {
 echo 'int main() { return 0; }' | $CC -o $t/main.o -c -xc -
 
 # A two-page record: 26 bytes at 0x38, so the imports start at 0x54.
+# The second page's chain runs from __data into a separate chunk.
 cat <<EOF | $CC -o $t/a.o -c -xassembler -
 .data
 .p2align 3
@@ -28,10 +29,14 @@ cat <<EOF | $CC -o $t/a.o -c -xassembler -
 _a: .quad _free
 .space $page
 .quad _a
+.section __DATA,__ptrs
+.p2align 3
+.quad _a
 EOF
 
 $CC --ld-path=$mold -o $t/exe1 $t/main.o $t/a.o -mmacosx-version-min=13.0
 $RUN $t/exe1
+dyld_info -fixups $t/exe1 | grep -q '__ptrs .* rebase '
 [ $(header $t/exe1 size) = 0x0000001A ]
 [ $(header $t/exe1 imports_offset) = 0x00000054 ]
 [ $(datasize $t/exe1) = 96 ]
