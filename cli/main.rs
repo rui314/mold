@@ -15,7 +15,7 @@ use std::path::Path;
 
 // A Rust executable can define only one global allocator, so select mimalloc
 // here rather than in the linker library.
-#[cfg(not(feature = "system-allocator"))]
+#[cfg(all(feature = "mimalloc", not(feature = "system-allocator")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
