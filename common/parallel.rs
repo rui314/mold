@@ -32,6 +32,36 @@ impl<T: Send + 'static> Background<T> {
     }
 }
 
+/// Append batches in input order, filling each batch's range in parallel.
+/// This avoids both a serial copy and a zero-fill of the destination.
+pub fn extend_batches<T: Send, I: IntoIterator<Item = T>>(
+    dst: &mut Vec<T>,
+    batches: impl IntoIterator<Item = I>,
+) where
+    I::IntoIter: ExactSizeIterator + Send,
+{
+    // Read each length once. ExactSizeIterator is a safe trait, so we
+    // still check the number of items written before setting the length.
+    let batches: Vec<_> =
+        batches.into_iter().map(IntoIterator::into_iter).map(|iter| (iter.len(), iter)).collect();
+    let len = batches
+        .iter()
+        .try_fold(dst.len(), |len, (n, _)| len.checked_add(*n))
+        .expect("capacity overflow");
+    dst.reserve(len - dst.len());
+    let mut spare = dst.spare_capacity_mut();
+    let ranges: Vec<_> = batches.iter().map(|(n, _)| spare.split_off_mut(..*n).unwrap()).collect();
+    batches.into_par_iter().zip_eq(ranges).for_each(|((_, batch), mut slots)| {
+        for item in batch {
+            slots.split_off_first_mut().expect("too many items in batch").write(item);
+        }
+        assert!(slots.is_empty(), "too few items in batch");
+    });
+    // SAFETY: The disjoint ranges cover the slots from the old length
+    // to len. Each worker checked that it initialized its whole range.
+    unsafe { dst.set_len(len) };
+}
+
 /// Applies `f` to each item and its part of `buf` in parallel. Offsets
 /// start at zero and are in nondecreasing order. Each range extends to
 /// the next offset or to the end of the buffer.
@@ -197,6 +227,52 @@ pub fn atomic_or(atomic: &std::sync::atomic::AtomicU8, bits: u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn append_batches() {
+        let mut dst = vec![String::from("a")];
+        let batches = [vec!["b", "c"], vec![], vec!["d"]];
+        extend_batches(&mut dst, batches.map(|b| b.into_iter().map(String::from)));
+        assert_eq!(dst, ["a", "b", "c", "d"]);
+
+        let mut empty = vec![()];
+        extend_batches(&mut empty, [vec![], vec![(), ()]]);
+        assert_eq!(empty.len(), 3);
+    }
+
+    struct WrongLen(usize, Option<u32>);
+
+    impl Iterator for WrongLen {
+        type Item = u32;
+
+        fn next(&mut self) -> Option<u32> {
+            self.1.take()
+        }
+    }
+
+    impl ExactSizeIterator for WrongLen {
+        fn len(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "too few items in batch")]
+    fn short_batch() {
+        extend_batches(&mut Vec::new(), [WrongLen(2, Some(1))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "too many items in batch")]
+    fn long_batch() {
+        extend_batches(&mut Vec::new(), [WrongLen(0, Some(1))]);
+    }
+
+    #[test]
+    #[should_panic(expected = "capacity overflow")]
+    fn batch_length_overflow() {
+        extend_batches(&mut vec![()], [std::iter::repeat_n((), usize::MAX)]);
+    }
 
     #[test]
     fn range_slices() {
