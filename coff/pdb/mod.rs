@@ -370,12 +370,9 @@ impl Output<'_> {
         drop(t);
 
         let t = timer.child("write_indices");
-        let [globals, publics, debug] =
-            buffers.get_disjoint_mut([GLOBALS as usize, PUBLICS as usize, DBI]).unwrap();
-        rayon::join(
-            || dbi.write(debug),
-            || rayon::join(|| gsi.write(globals), || psi.write(publics)),
-        );
+        dbi.write(buffers[DBI]);
+        gsi.write(buffers[GLOBALS as usize]);
+        psi.write(buffers[PUBLICS as usize]);
         drop(t);
 
         let t = timer.child("write_symbols");

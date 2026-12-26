@@ -254,18 +254,16 @@ impl Records<'_> {
         debug_assert_eq!(dst.len(), self.size());
         debug_assert_eq!(modules.len(), self.offsets.len());
         let (pubs, rest) = dst.split_at_mut(self.publics.size as usize);
-        let write_globals = || {
-            let blocks = split_at_offsets(rest, &self.offsets);
-            modules.par_iter().zip(blocks).for_each(|(module, mut dst)| {
-                for (name, record) in module.globals() {
-                    let (out, tail) = dst.split_at_mut(record.size(name));
-                    record.write(name, out);
-                    dst = tail;
-                }
-                debug_assert!(dst.is_empty());
-            });
-        };
-        rayon::join(|| self.publics.write(pubs), write_globals);
+        self.publics.write(pubs);
+        let blocks = split_at_offsets(rest, &self.offsets);
+        modules.par_iter().zip(blocks).for_each(|(module, mut dst)| {
+            for (name, record) in module.globals() {
+                let (out, tail) = dst.split_at_mut(record.size(name));
+                record.write(name, out);
+                dst = tail;
+            }
+            debug_assert!(dst.is_empty());
+        });
     }
 }
 
