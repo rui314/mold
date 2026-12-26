@@ -182,14 +182,16 @@ pub struct OutputFile {
 /// block allocation out of the page-fault handler. On tmpfs, it instead
 /// makes things much slower: the kernel allocates and zeroes every page of
 /// the range inside the syscall, on one thread, which takes ~1.8 s for a
-/// 5 GiB file.
+/// 5 GiB file. btrfs doesn't compress data written to preallocated space,
+/// so with compression enabled, much more data has to go to the disk.
 #[cfg(any(target_os = "android", target_os = "linux"))]
 fn preallocate(file: &File, offset: u64, size: u64) {
     // SAFETY: fstatfs and fallocate only inspect and act on a valid open
     // descriptor; the statfs buffer is fully written before it is read.
     unsafe {
         let mut fs: libc::statfs = std::mem::zeroed();
-        if libc::fstatfs(file.as_raw_fd(), &raw mut fs) != 0 || fs.f_type != libc::TMPFS_MAGIC as _
+        if libc::fstatfs(file.as_raw_fd(), &raw mut fs) != 0
+            || (fs.f_type != libc::TMPFS_MAGIC as _ && fs.f_type != libc::BTRFS_SUPER_MAGIC as _)
         {
             libc::fallocate(file.as_raw_fd(), 0, offset as libc::off_t, size as libc::off_t);
         }
