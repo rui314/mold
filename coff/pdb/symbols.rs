@@ -15,7 +15,9 @@ use std::path::Path;
 
 use hashbrown::HashSet;
 use mold_common::bytes::split_once;
+use mold_common::cityhash;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
+use rayon::prelude::*;
 
 use crate::coff::Reloc;
 use crate::input_sections::SectionId;
@@ -311,14 +313,58 @@ impl ModuleData<'_> {
     // Compare the entire record after relocation and type remapping.
     // The same name can denote different types or constant values.
     pub fn deduplicate(modules: &mut [Self]) {
-        let mut seen = HashSet::new();
-        for m in modules {
-            m.globals.retain(|g| {
-                let Global::Record { offset, .. } = *g else { return true };
-                let data = global_record(&m.global_records, offset);
-                !matches!(read_ul16(&data[2..]), S_UDT | S_CONSTANT) || seen.insert(data)
+        const BATCH: usize = 1024;
+        const SHARDS: usize = 64;
+        let multiple = modules.len() > BATCH;
+
+        // Remove common records within each batch before distributing
+        // the survivors by hash. A name always follows the record header,
+        // so a zero name offset can mark a duplicate until we compact.
+        let batches: Vec<_> = modules
+            .par_chunks_mut(BATCH)
+            .map(|batch| {
+                let mut bins = [const { Vec::new() }; SHARDS];
+                let mut seen = HashSet::new();
+                for m in batch {
+                    for g in &mut m.globals {
+                        let Global::Record { offset, name_offset, .. } = g else { continue };
+                        let data = global_record(&m.global_records, *offset);
+                        if !matches!(read_ul16(&data[2..]), S_UDT | S_CONSTANT) {
+                            continue;
+                        }
+                        if !seen.insert(data) {
+                            *name_offset = 0;
+                        } else if multiple {
+                            bins[cityhash::hash(data) as usize % SHARDS].push((data, name_offset));
+                        }
+                    }
+                }
+                bins
+            })
+            .collect();
+
+        // Move just the vector headers. Each shard visits its batches in
+        // input order, so the first copy wins regardless of thread count.
+        if multiple {
+            let mut shards: [_; SHARDS] =
+                std::array::from_fn(|_| Vec::with_capacity(batches.len()));
+            for batch in batches {
+                for (shard, bin) in shards.iter_mut().zip(batch) {
+                    shard.push(bin);
+                }
+            }
+            shards.into_par_iter().for_each(|shard| {
+                let mut seen = HashSet::new();
+                for (data, name_offset) in shard.into_iter().flatten() {
+                    if !seen.insert(data) {
+                        *name_offset = 0;
+                    }
+                }
             });
         }
+        modules.par_iter_mut().for_each(|m| {
+            m.globals.retain(|g| !matches!(g, Global::Record { name_offset: 0, .. }));
+        });
     }
 
     pub fn globals(&self) -> impl ExactSizeIterator<Item = (&[u8], GlobalRecord<'_>)> {

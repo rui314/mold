@@ -212,12 +212,6 @@ pub(super) fn globals<'a>(
     modules: &mut [ModuleData],
     publics: Publics<'a>,
 ) -> Result<(Gsi, Records<'a>), String> {
-    // Discard common UDTs and constants in parallel before combining
-    // the batches. Both passes keep the first copy in input order.
-    const MODULES_PER_BATCH: usize = 1024;
-    if modules.len() > MODULES_PER_BATCH {
-        modules.par_chunks_mut(MODULES_PER_BATCH).for_each(ModuleData::deduplicate);
-    }
     ModuleData::deduplicate(modules);
 
     let mut entries = Vec::with_capacity(modules.iter().map(|m| m.globals().len()).sum());
