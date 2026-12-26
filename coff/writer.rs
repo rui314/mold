@@ -169,7 +169,12 @@ fn write_map<E: Target>(ctx: &Context<E>) -> std::io::Result<()> {
     out.flush()
 }
 
-pub fn write<E: Target>(ctx: &mut Context<E>) {
+pub struct Image {
+    file: OutputFile,
+    pdb: Option<OutputFile>,
+}
+
+pub fn write<E: Target>(ctx: &mut Context<E>) -> Image {
     let t_open = ctx.timer("open_file");
     let names = headers::string_table(ctx);
     let size = u64::from(ctx.file_size) + names.len() as u64;
@@ -197,17 +202,23 @@ pub fn write<E: Target>(ctx: &mut Context<E>) {
         headers::write_checksum(bytes);
     }
 
-    let t_close = ctx.timer("close_file");
-    file.close();
-    drop(t_close);
-
-    write_import_library(&ctx.args, &ctx.exports);
-    if let Some(path) = &ctx.args.output_def {
-        ctx.exports.write_def(ctx, path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
-    }
-    if let Some(pdb) = pdb {
-        let _t = ctx.timer("close_pdb");
-        pdb.close();
-    }
     write_map(ctx).unwrap_or_else(|e| fatal!("cannot write map file: {e}"));
+    Image { file, pdb }
+}
+
+impl Image {
+    pub fn close<E: Target>(self, ctx: &Context<E>) {
+        let t_close = ctx.timer("close_file");
+        self.file.close();
+        drop(t_close);
+
+        write_import_library(&ctx.args, &ctx.exports);
+        if let Some(path) = &ctx.args.output_def {
+            ctx.exports.write_def(ctx, path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
+        }
+        if let Some(pdb) = self.pdb {
+            let _t = ctx.timer("close_pdb");
+            pdb.close();
+        }
+    }
 }

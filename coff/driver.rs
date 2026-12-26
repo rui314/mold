@@ -51,11 +51,12 @@ fn run<E: Target>(args: Args) {
         .build_global()
         .unwrap_or_else(|err| fatal!("failed to build linker thread pool: {err}"));
 
-    match args.output_kind {
-        OutputKind::Image => link_image(&mut ctx),
+    let image = match args.output_kind {
+        OutputKind::Image => Some(link_image(&mut ctx)),
         OutputKind::Archive { thin } => {
             let _t = ctx.timer("write_archive");
             archive::write(args, thin).unwrap_or_else(|e| fatal!("{e}"));
+            None
         }
         // A .def file on its own describes an import library. Sorting
         // the exports also uses the thread pool configured above.
@@ -66,17 +67,27 @@ fn run<E: Target>(args: Args) {
             writer::exports(args)
                 .write_implib(path)
                 .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
+            None
         }
-    }
+    };
     // Type server PDBs are opened while writing the output PDB.
     repro::flush();
     error::checkpoint();
-    mold_common::jobs::release_global_lock();
 
-    {
-        let _t = ctx.timer("drop_mappings");
-        mold_common::mapped_file::drop_mappings();
-    }
+    // Unmapping a large PDB can take hundreds of milliseconds on
+    // Windows. The outputs no longer need the input file contents.
+    rayon::join(
+        || {
+            if let Some(image) = image {
+                image.close(&ctx);
+            }
+            mold_common::jobs::release_global_lock();
+        },
+        || {
+            let _t = ctx.timer("drop_mappings");
+            mold_common::mapped_file::drop_mappings();
+        },
+    );
     drop(t_all);
     if ctx.args.perf {
         ctx.timers.print(&mut std::io::stdout());
@@ -87,7 +98,7 @@ fn run<E: Target>(args: Args) {
     error::exit_after_cleanup(0)
 }
 
-fn link_image<E: Target>(ctx: &mut Context<E>) {
+fn link_image<E: Target>(ctx: &mut Context<E>) -> writer::Image {
     let mut reader = Reader::default();
     reader.read_inputs(ctx);
 
@@ -122,5 +133,5 @@ fn link_image<E: Target>(ctx: &mut Context<E>) {
     error::checkpoint();
     drop(t_before_copy);
 
-    writer::write(ctx);
+    writer::write(ctx)
 }
