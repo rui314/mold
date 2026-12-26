@@ -97,7 +97,7 @@ fn no_coff() -> ! {
 }
 
 fn main() {
-    let mut args: Vec<_> = std::env::args_os().collect();
+    let args: Vec<_> = std::env::args_os().collect();
     let name = args.first().and_then(|s| Path::new(s).file_name()).unwrap_or_default();
     let name = name.as_encoded_bytes();
 
@@ -115,11 +115,12 @@ fn main() {
     let name = name.strip_suffix(b".exe").unwrap_or(&name);
     let name = name.strip_prefix(b"mold-").unwrap_or(name);
     if matches!(name, b"link" | b"lib") {
-        if name == b"lib" {
-            args.insert(1, "/lib".into());
-        }
         #[cfg(feature = "coff-x86_64")]
-        return mold_coff_x86_64::link(&args);
+        if name == b"lib" {
+            return mold_coff_x86_64::lib(&args);
+        } else {
+            return mold_coff_x86_64::link(&args);
+        }
         #[cfg(not(feature = "coff-x86_64"))]
         no_coff();
     }

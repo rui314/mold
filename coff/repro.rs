@@ -14,7 +14,7 @@ use mold_common::fatal;
 use mold_common::path::clean_path;
 use mold_common::tar::TarWriter;
 
-use crate::cmdline::{Args, OutputKind, append_argument, host_path, option, version_string};
+use crate::cmdline::{Args, append_argument, host_path, option, version_string};
 use crate::input_files::Input;
 
 struct Archive {
@@ -188,9 +188,8 @@ fn response(
         path_arg(&mut out, b"/libpath:", &relative(dir));
     }
 
-    // /out may have been inferred from a .def or the first member of
-    // an archive. Keep all outputs in the replay directory.
-    let import_only = args.output_kind == OutputKind::ImportLibrary;
+    // Keep all outputs in the replay directory.
+    let import_only = args.implib_only;
     let prefix: &[u8] = if import_only { b"/implib:" } else { b"/out:" };
     let name = output
         .file_name()

@@ -24,8 +24,7 @@ const HELP: &str = "Usage: mold-link [options] file...
   /repro                       Save the link inputs in <output>.repro.tar
   /machine:x64                 Target x86-64 Windows
   /out:FILE                    Write the image to FILE
-  /lib                         Create a static library from object files
-  /llvmlibthin                 Store paths to the objects in a thin archive
+  /lib                         Run the librarian (see /lib /?)
   /entry:SYMBOL                Set the entry point
   /subsystem:NAME[,VERSION]    Set the target subsystem and version
   /dll                         Create a DLL
@@ -123,16 +122,6 @@ pub enum Manifest {
     Embed(u16),
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum OutputKind {
-    #[default]
-    Image,
-    ImportLibrary,
-    Archive {
-        thin: bool,
-    },
-}
-
 #[derive(Clone, Copy, Debug)]
 pub enum BuildId {
     Hash,
@@ -155,7 +144,7 @@ pub struct Args {
     pub inputs: Vec<PathBuf>,
     pub repro: Option<Vec<OsString>>,
     pub output: PathBuf,
-    pub output_kind: OutputKind,
+    pub implib_only: bool,
     pub libpaths: Vec<PathBuf>,
     pub directives: Directives,
     pub whole_archive: bool,
@@ -354,26 +343,21 @@ fn expand_response_file(arg: &[u8], depth: usize, out: &mut Vec<OsString>) {
 }
 
 /// Expand command-line arguments in order. Do not open @files in directives.
-fn expand_args(argv: &[OsString], use_env: bool) -> (Vec<OsString>, bool) {
+pub(crate) fn expand_args(argv: &[OsString]) -> Vec<OsString> {
     let mut args = Vec::with_capacity(argv.len());
     for arg in argv {
         expand_response_file(arg.as_encoded_bytes(), 0, &mut args);
     }
-    // Both /lib and /lldignoreenv may come from a response file.
-    // The librarian still searches LIB but does not inherit linker
-    // options such as /out from LINK or _LINK_.
-    let mut librarian = false;
-    for arg in args.iter().take_while(|s| *s != "--") {
-        if let Some((name, None)) = option(arg) {
-            if name.eq_ignore_ascii_case(b"lldignoreenv") {
-                return (args, false);
-            }
-            librarian |= name.eq_ignore_ascii_case(b"lib");
-        }
-    }
-    if !use_env || librarian {
-        return (args, use_env);
-    }
+    args
+}
+
+pub(crate) fn has_flag(argv: &[OsString], key: &[u8]) -> bool {
+    argv.iter()
+        .take_while(|s| *s != "--")
+        .any(|arg| matches!(option(arg), Some((name, None)) if name.eq_ignore_ascii_case(key)))
+}
+
+fn expand_env(args: &mut Vec<OsString>) {
     if let Some(value) = std::env::var_os("LINK") {
         let mut before = Vec::new();
         for token in split_args(value.as_encoded_bytes()) {
@@ -383,10 +367,19 @@ fn expand_args(argv: &[OsString], use_env: bool) -> (Vec<OsString>, bool) {
     }
     if let Some(value) = std::env::var_os("_LINK_") {
         for token in split_args(value.as_encoded_bytes()) {
-            expand_response_file(&token, 0, &mut args);
+            expand_response_file(&token, 0, args);
         }
     }
-    (args, true)
+}
+
+pub(crate) fn add_libpaths(paths: &mut Vec<PathBuf>) {
+    if let Some(lib) = std::env::var_os("LIB") {
+        for dir in lib.as_encoded_bytes().split(|&c| c == b';') {
+            if !dir.is_empty() {
+                paths.push(host_path(dir));
+            }
+        }
+    }
 }
 
 fn library(s: &str) -> String {
@@ -405,6 +398,21 @@ pub(crate) fn number(s: &str) -> Result<u64> {
 
 pub(crate) fn sized_number<T: TryFrom<u64>>(s: &str) -> Result<T> {
     T::try_from(number(s)?).map_err(|_| format!("number too large: {s}"))
+}
+
+pub(crate) fn thread_count(s: &str) -> Result<usize> {
+    let n = sized_number(s)?;
+    if n == 0 {
+        return Err("thread count must be positive".into());
+    }
+    Ok(n)
+}
+
+pub(crate) fn check_machine(machine: &str) -> Result<()> {
+    if !matches!(machine.to_ascii_lowercase().as_str(), "x64" | "amd64") {
+        return Err(format!("unsupported machine: {machine}"));
+    }
+    Ok(())
 }
 
 fn version(s: &str) -> Result<(u16, u16)> {
@@ -520,7 +528,7 @@ impl Export {
         Ok(())
     }
 
-    fn parse(s: &str) -> Result<Self> {
+    pub(crate) fn parse(s: &str) -> Result<Self> {
         let mut parts = s.split(',');
         let names = parts.next().unwrap();
         let mut export = match names.split_once('=') {
@@ -542,7 +550,7 @@ impl Export {
     }
 }
 
-fn read_def_file(path: &Path, args: &mut Args) -> Result<()> {
+pub(crate) fn read_def_file(path: &Path, args: &mut Args) -> Result<()> {
     let data = must_read(path);
     repro::record(path, data);
     let bytes = decode_text(data).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -704,7 +712,7 @@ fn required(value: Option<&str>) -> Result<&str> {
     value.filter(|v| !v.is_empty()).ok_or_else(|| "missing argument".into())
 }
 
-fn boolean(value: Option<&str>) -> Result<bool> {
+pub(crate) fn boolean(value: Option<&str>) -> Result<bool> {
     match value {
         None => Ok(true),
         Some(v) if v.eq_ignore_ascii_case("no") => Ok(false),
@@ -887,11 +895,8 @@ fn parse_uac(value: &str) -> Result<Option<(String, String)>> {
 /// Resolve these after all arguments have been processed, including /def.
 #[derive(Default)]
 pub(crate) struct Overrides {
-    lib: bool,
     repro: bool,
     repro_root: Option<PathBuf>,
-    thin: bool,
-    empty: bool,
     pub(crate) gc: Option<bool>,
     pub(crate) icf: Option<bool>,
     pub(crate) dynamic_base: Option<bool>,
@@ -1030,16 +1035,8 @@ impl Args {
             "version" | "v" if value.is_none() => show_help(false),
             "version" => self.version = version(required(value)?)?,
             "osversion" => self.os_version = Some(version(required(value)?)?),
-            "machine" => {
-                let machine = required(value)?;
-                if !matches!(machine.to_ascii_lowercase().as_str(), "x64" | "amd64") {
-                    return Err(format!("unsupported machine: {machine}"));
-                }
-            }
+            "machine" => check_machine(required(value)?)?,
             "dll" if value.is_none() => self.dll = true,
-            "lib" if value.is_none() => opts.lib = true,
-            "llvmlibthin" if value.is_none() => opts.thin = true,
-            "llvmlibempty" if value.is_none() => opts.empty = true,
             "delayload" => self.delay_loads.push(required(value)?.into()),
             "delay" => match required(value)?.to_ascii_lowercase().as_str() {
                 "unload" => self.delay_unload = true,
@@ -1094,13 +1091,7 @@ impl Args {
             "opt" => opts.optimization(self, required(value)?)?,
             "profile" => opts.profile = true,
             "mllvm" => self.mllvm.push(required(value)?.to_owned()),
-            "threads" | "thread-count" => {
-                let n = sized_number(required(value)?)?;
-                if n == 0 {
-                    return Err("thread count must be positive".into());
-                }
-                self.thread_count = Some(n);
-            }
+            "threads" | "thread-count" => self.thread_count = Some(thread_count(required(value)?)?),
             "no-threads" => self.thread_count = Some(1),
             "verbose" => self.verbose = true,
             "stats" if value.is_none() => {
@@ -1166,44 +1157,14 @@ impl Args {
         if let Some(stack) = self.directives.stack.take() {
             self.stack = stack;
         }
-        if (opts.thin || opts.empty) && !opts.lib {
-            return Err("/llvmlibthin and /llvmlibempty require /lib".into());
-        }
         // A DLL consisting solely of forwarded exports needs no object
-        // files. A bare /def or /lib /def still requests an import library.
-        let no_entry_dll = self.dll && self.no_entry && !opts.lib;
+        // files. A bare /def requests just an import library.
+        let no_entry_dll = self.dll && self.no_entry;
         if let Some(path) = self.def.clone() {
-            // For lib.exe, /out names the import library. The .def
-            // basename supplies both defaults, and a LIBRARY directive
-            // changes only the DLL name recorded by the short imports.
-            if opts.lib && self.inputs.is_empty() {
-                let name = Path::new(path.file_name().ok_or("cannot infer DLL name")?);
-                self.implib = Some(if self.output.as_os_str().is_empty() {
-                    name.with_extension("lib")
-                } else {
-                    std::mem::take(&mut self.output)
-                });
-                self.output = name.with_extension("dll");
-            }
             read_def_file(&path, self)?;
             if self.inputs.is_empty() && !no_entry_dll {
                 return self.import_library(&path);
             }
-        }
-        if opts.lib {
-            if self.dll || self.def.is_some() {
-                return Err("/lib cannot combine object files with /dll or /def".into());
-            }
-            if self.inputs.is_empty() {
-                if !opts.empty {
-                    return Err("no input files".into());
-                }
-                if self.output.as_os_str().is_empty() {
-                    return Err("an empty library requires /out".into());
-                }
-            }
-            self.output_kind = OutputKind::Archive { thin: opts.thin };
-            return Ok(());
         }
         if self.no_entry && !self.dll {
             return Err("/noentry requires /dll".into());
@@ -1253,7 +1214,7 @@ impl Args {
     /// With a module-definition file alone, generate an import library
     /// without requiring the exported symbols to be defined in this link.
     fn import_library(&mut self, def: &Path) -> Result<()> {
-        self.output_kind = OutputKind::ImportLibrary;
+        self.implib_only = true;
         if self.no_implib {
             return Err("/noimplib would suppress the only output".into());
         }
@@ -1298,11 +1259,14 @@ fn expand_pdb_path(mut value: &str, pdb: &Path, output: &Path) -> String {
     out
 }
 
-fn parse(argv: &[OsString], use_env: bool) -> Result<Args> {
+fn parse(mut argv: Vec<OsString>, use_env: bool) -> Result<Args> {
     let mut args = Args::new();
     let mut opts = Overrides::default();
     let mut positional = false;
-    let (argv, use_env) = expand_args(argv, use_env);
+    let use_env = use_env && !has_flag(&argv, b"lldignoreenv");
+    if use_env {
+        expand_env(&mut argv);
+    }
     for arg in &argv {
         if !positional {
             if arg == "--" {
@@ -1317,12 +1281,8 @@ fn parse(argv: &[OsString], use_env: bool) -> Result<Args> {
         }
         args.inputs.push(host_path(arg.as_encoded_bytes()));
     }
-    if use_env && let Some(lib) = std::env::var_os("LIB") {
-        for dir in lib.as_encoded_bytes().split(|&c| c == b';') {
-            if !dir.is_empty() {
-                args.libpaths.push(host_path(dir));
-            }
-        }
+    if use_env {
+        add_libpaths(&mut args.libpaths);
     }
     if opts.repro_root.is_none()
         && (opts.repro || std::env::var_os("MOLD_REPRO").is_some_and(|v| !v.is_empty()))
@@ -1334,9 +1294,8 @@ fn parse(argv: &[OsString], use_env: bool) -> Result<Args> {
     Ok(args)
 }
 
-/// Parse the complete command line, including argv[0].
-pub fn parse_args(argv: &[OsString]) -> Args {
-    parse(&argv[1..], true).unwrap_or_else(|e| fatal!("{e}"))
+pub fn parse_args(argv: Vec<OsString>) -> Args {
+    parse(argv, true).unwrap_or_else(|e| fatal!("{e}"))
 }
 
 #[cfg(test)]
@@ -1345,7 +1304,7 @@ mod tests {
 
     fn options(argv: &[&str]) -> Result<Args> {
         let argv: Vec<_> = argv.iter().map(OsString::from).collect();
-        parse(&argv, false)
+        parse(expand_args(&argv), false)
     }
 
     #[test]
@@ -1585,23 +1544,10 @@ mod tests {
     }
 
     #[test]
-    fn archive() {
-        let a = options(&["/lib", "dir/a.obj", "b.obj"]).unwrap();
-        assert_eq!(a.output_kind, OutputKind::Archive { thin: false });
-        let b = options(&["/LLVMLIBTHIN", "/lib", "/out:test.lib", "a.obj"]).unwrap();
-        assert_eq!(b.output_kind, OutputKind::Archive { thin: true });
-        assert_eq!(b.output, Path::new("test.lib"));
-        assert!(options(&["/llvmlibthin", "a.obj"]).is_err());
-        assert!(options(&["/lib", "/dll", "a.obj"]).is_err());
-        assert!(options(&["/lib", "/llvmlibempty", "/out:test.lib"]).is_ok());
-        assert!(options(&["/lib", "/llvmlibempty"]).is_err());
-    }
-
-    #[test]
     fn forwarder_without_objects() {
         let export = "/export:run=source.start";
         let args = options(&["/dll", "/noentry", export, "/out:relay.dll"]).unwrap();
-        assert_eq!(args.output_kind, OutputKind::Image);
+        assert!(!args.implib_only);
         assert!(options(&["/dll", "/noentry", export]).unwrap_err().contains("/out"));
         assert!(options(&["/dll", "/noentry", "/out:empty.dll"]).is_err());
     }
@@ -1612,7 +1558,7 @@ mod tests {
         a.output = PathBuf::from("out/renamed.lib");
         a.module_name = Some("library.dll".into());
         a.import_library(Path::new("library.def")).unwrap();
-        assert_eq!(a.output_kind, OutputKind::ImportLibrary);
+        assert!(a.implib_only);
         assert_eq!(a.implib.as_deref(), Some(Path::new("out/renamed.lib")));
         assert_eq!(a.module_name.as_deref(), Some("library.dll"));
         let mut b = Args::new();

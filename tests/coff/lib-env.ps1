@@ -7,6 +7,9 @@
 '/lib /out:answer.lib answer.obj' | Set-Content -Encoding ASCII args.rsp
 $env:LINK = 'main.obj'
 $env:_LINK_ = '/out:program.exe'
+$env:MOLD_REPRO = '1'
 Invoke-Mold '@args.rsp'
+if (Test-Path answer.lib.repro.tar) { throw 'unexpected repro archive' }
+Remove-Item Env:MOLD_REPRO
 New-TestExe answer.lib
 Test-ExitCode 42 '.\program.exe'

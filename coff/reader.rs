@@ -57,7 +57,7 @@ fn try_open(path: &Path) -> Option<Input> {
     }
 }
 
-fn find_file(args: &Args, path: &Path, search_cwd: bool) -> Input {
+fn find_file(libpaths: &[PathBuf], path: &Path, search_cwd: bool) -> Input {
     if search_cwd && let Some(input) = try_open(path) {
         return input;
     }
@@ -68,7 +68,7 @@ fn find_file(args: &Args, path: &Path, search_cwd: bool) -> Input {
         let p = dir.join(path);
         if search_cwd { p } else { mold_common::path::clean_path(&p) }
     };
-    for dir in &args.libpaths {
+    for dir in libpaths {
         if let Some(input) = try_open(&join(dir)) {
             return input;
         }
@@ -79,7 +79,7 @@ fn find_file(args: &Args, path: &Path, search_cwd: bool) -> Input {
     #[cfg(not(windows))]
     if let Some(name) = path.file_name() {
         let cwd = search_cwd.then_some(Path::new("."));
-        for dir in cwd.into_iter().chain(args.libpaths.iter().map(PathBuf::as_path)) {
+        for dir in cwd.into_iter().chain(libpaths.iter().map(PathBuf::as_path)) {
             if let Some(parent) = join(dir).parent()
                 && let Ok(entries) = std::fs::read_dir(parent)
                 && let Some(entry) =
@@ -93,24 +93,24 @@ fn find_file(args: &Args, path: &Path, search_cwd: bool) -> Input {
     fatal!("cannot open {}", path.display());
 }
 
-pub(crate) fn open(args: &Args, path: &Path, default: bool) -> Input {
+pub(crate) fn open(libpaths: &[PathBuf], path: &Path, default: bool) -> Input {
     // link.exe assumes .obj for a positional input and .lib for a
     // default library. Keep accepting literal extensionless Unix paths.
     if default {
         let path = library_name(path);
         if let Some(path) = repro::rooted(&path) {
-            return find_file(args, &path, true);
+            return find_file(libpaths, &path, true);
         }
-        return find_file(args, &path, !repro::replaying());
+        return find_file(libpaths, &path, !repro::replaying());
     }
     if path.extension().is_some() {
-        return find_file(args, path, true);
+        return find_file(libpaths, path, true);
     }
     #[cfg(not(windows))]
     if let Some(input) = try_open(path) {
         return input;
     }
-    find_file(args, &path.with_extension("obj"), true)
+    find_file(libpaths, &path.with_extension("obj"), true)
 }
 
 /// Keep library lookup separate from the parallel parsing pass. The
@@ -159,7 +159,7 @@ impl Reader {
         let opened: Vec<_> = paths
             .par_iter()
             .map(|p| {
-                let input = open(&ctx.args, p, default);
+                let input = open(&ctx.args.libpaths, p, default);
                 let ty = get_file_type(input.data);
                 (input, ty, input_key(&ctx.args, input.path(), ty))
             })
@@ -304,18 +304,18 @@ mod tests {
     fn default_extensions() {
         let root = std::env::temp_dir().join(format!("mold-coff-ext-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        let args = Args { libpaths: vec![root.clone()], ..Args::default() };
+        let libpaths = [root.clone()];
         let name = Path::new("mold-reader-ext");
         let input = root.join(name);
         let obj = input.with_extension("obj");
         let lib = input.with_extension("lib");
         std::fs::write(&obj, b"object").unwrap();
         std::fs::write(&lib, b"library").unwrap();
-        assert_eq!(open(&args, name, false).path(), obj);
-        assert_eq!(open(&args, name, true).path(), lib);
+        assert_eq!(open(&libpaths, name, false).path(), obj);
+        assert_eq!(open(&libpaths, name, true).path(), lib);
 
         std::fs::write(&input, b"extensionless").unwrap();
-        assert_eq!(open(&args, &input, false).path(), if cfg!(windows) { obj } else { input });
+        assert_eq!(open(&libpaths, &input, false).path(), if cfg!(windows) { obj } else { input });
         std::fs::remove_dir_all(root).unwrap();
     }
 
