@@ -401,7 +401,7 @@ impl Output<'_> {
                 .write(&input.sections, &input.types, dst, relocate)
                 .map_err(|e| format!("{}: malformed .debug$S: {e}", display(input.name)))
         })?;
-        drop(inputs);
+        inputs.into_par_iter().with_min_len(128).for_each(drop);
         drop(t);
 
         let t = timer.child("write_names");

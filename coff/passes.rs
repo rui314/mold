@@ -457,13 +457,15 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
 
     // During selection the IDs above refer to the original object file.
     // The final symbol resolution pass will assign new IDs after compaction.
-    let _t = ctx.timer("parse_input_sections");
+    let t = ctx.timer("parse_input_sections");
     par_objects_mut(&ctx.object_ids, &mut ctx.files).for_each(|(id, file)| {
         let winner =
             |index, key| ctx.symbols[key].origin == Origin::Comdat(SectionId::new(id, index));
         file.init_sections(&ctx.args, &groups[id.index()], winner)
             .unwrap_or_else(|e| fatal!("{}: {e}", file.input));
     });
+    drop(t);
+    groups.into_par_iter().with_min_len(128).for_each(drop);
 }
 
 fn add_directives(args: &mut Args, d: Directives) {
