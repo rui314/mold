@@ -483,7 +483,8 @@ fn assign_members<E: Target>(ctx: &mut Context<E>) {
         .flat_map(|(i, out)| {
             let base =
                 Address { rva: out.hdr.virtual_address.get(), section: i as u16 + 1, offset: 0 };
-            out.members.par_iter().fold(Locations::default, move |mut part, m| {
+            let members = out.members.par_iter().with_min_len(GROUP_SIZE);
+            members.fold(Locations::default, move |mut part, m| {
                 let addr = base.plus(m.offset);
                 let loc = || Location {
                     addr,
