@@ -29,9 +29,16 @@ check() {
   local next=$(sed -n "$((b + 1))p" $t/syms | cut -d' ' -f1)
   local addr=$(sed -n "${b}p" $t/syms | cut -d' ' -f1)
   [ -z "$next" ] || [ $((0x$next - 0x$addr)) -ge 16 ]
+
+  # The first declaration in input symbol table order determines the
+  # position, even when a later declaration asks for more space.
+  if is_mold; then
+    nm -p $2 $3 | awk '$2 == "C" && !seen[$3]++ { print $3 }' > $t/expected
+    cut -d' ' -f2 $t/syms | diff -u $t/expected -
+  fi
 }
 
 $CC --ld-path=$mold -o $t/exe1 $t/a.o $t/b.o
-check $t/exe1
+check $t/exe1 $t/a.o $t/b.o
 $CC --ld-path=$mold -o $t/exe2 $t/b.o $t/a.o
-check $t/exe2
+check $t/exe2 $t/b.o $t/a.o

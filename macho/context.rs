@@ -94,6 +94,8 @@ pub struct Context<E: Target> {
     pub objs: Vec<ObjectFile>,
     pub dylibs: Vec<DylibFile>,
     pub symbols: SymbolTable,
+    /// Tentative definitions from the final resolution round, in input order.
+    pub common_symbols: Vec<SymbolId>,
     /// All input sections, in one arena.
     pub isecs: crate::input_sections::InputSections,
     /// The object that owns the linker-synthesized sections and
@@ -259,6 +261,7 @@ impl<E: Target> Context<E> {
             objs: Vec::new(),
             dylibs: Vec::new(),
             symbols: SymbolTable::default(),
+            common_symbols: Vec::new(),
             isecs: Default::default(),
             internal_obj: None,
             priority_counter: 0,

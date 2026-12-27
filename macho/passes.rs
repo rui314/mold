@@ -184,6 +184,9 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, only_alive: bool, ranki
     // binding it to a dylib.
     if !ctx.args.relocatable {
         claim_dylib_exports(ctx, ranking, &refs.used, &best, &commons);
+        if only_alive {
+            ctx.common_symbols = commons.into_iter().map(|c| c.0).collect();
+        }
     }
 
     // Record the final usage set for downstream passes.
@@ -1156,29 +1159,17 @@ pub fn convert_init_offsets<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-/// The tentative definitions (common symbols) no definition replaced,
-/// in the order the objects' symbol tables first declare them.
-fn common_symbols_in_order<E: Target>(ctx: &Context<E>) -> Vec<SymbolId> {
-    let mut seen = hashbrown::HashSet::new();
-    let mut out = Vec::new();
-    for obj in ctx.objs.iter().filter(|obj| obj.is_reachable) {
-        let r = obj.global_range();
-        for (msym, &id) in obj.mach_syms[r.clone()].iter().zip(&obj.symbols[r]) {
-            let sym = &ctx.symbols[id];
-            if msym.is_common() && sym.is_common() && !sym.is_defined() && seen.insert(id) {
-                out.push(id);
-            }
-        }
-    }
-    out
-}
-
 /// Converts surviving tentative definitions (common symbols) into real
-/// definitions in a synthetic __DATA,__common zero-fill section.
+/// definitions in a synthetic __DATA,__common zero-fill section. The
+/// first declaration allocates storage and clears the common flag, so
+/// later declarations of the same symbol are skipped.
 pub fn convert_common_symbols<E: Target>(ctx: &mut Context<E>) {
     let internal = ctx.internal_obj.expect("internal object not created yet") as u32;
-    for i in common_symbols_in_order(ctx) {
+    for i in std::mem::take(&mut ctx.common_symbols) {
         let sym = &ctx.symbols[i];
+        if !sym.is_common() || sym.is_defined() {
+            continue;
+        }
         let size = sym.value;
         // An alignment the object gave (.comm's third operand) is kept;
         // without one, ld64 aligns the symbol to its size rounded up to
