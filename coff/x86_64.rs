@@ -2,9 +2,8 @@
 
 use mold_common::endian::*;
 use mold_common::fatal;
-use rayon::prelude::*;
 
-use crate::arch::{Address, Target};
+use crate::arch::{self, Address, Target};
 use crate::coff::*;
 use crate::context::Context;
 
@@ -51,13 +50,8 @@ impl Target for X86_64 {
         write_ul32(&mut buf[8..], unwind);
     }
 
-    // The unwinder binary-searches RUNTIME_FUNCTION records by BeginAddress.
     fn sort_pdata(buf: &mut [u8]) {
-        let (entries, tail) = buf.as_chunks_mut::<{ Self::RUNTIME_FUNCTION_SIZE }>();
-        if !tail.is_empty() {
-            fatal!("invalid .pdata size: {}", buf.len());
-        }
-        entries.par_sort_by_key(|entry| read_ul32(entry));
+        arch::sort_pdata::<{ Self::RUNTIME_FUNCTION_SIZE }>(buf);
     }
 
     fn base_reloc(ty: u16) -> Option<u16> {
@@ -90,48 +84,25 @@ impl Target for X86_64 {
         place: Address,
     ) -> Result<(), &'static str> {
         let buf = Self::relocation_field(buf, ty)?;
-        // Absolute symbols already hold a VA. Subtract the image base
-        // for ADDR32NB and for comparison with the instruction's RVA.
-        let image_base = ctx.image_base;
-        let base = if target.section == 0 { 0 } else { image_base };
-        let va = base.wrapping_add(u64::from(target.rva));
-        let rva = va.wrapping_sub(image_base) as i64;
+        let va = target.va(ctx.image_base);
+        let rva = va.wrapping_sub(ctx.image_base) as i64;
         match ty {
             IMAGE_REL_AMD64_ABSOLUTE => (),
             IMAGE_REL_AMD64_ADDR64 => write_ul64(buf, va.wrapping_add(read_ul64(buf))),
-            IMAGE_REL_AMD64_ADDR32 => {
-                let v = i128::from(va) + i128::from(read_il32(buf));
-                write_ul32(buf, u32::try_from(v).map_err(|_| "ADDR32 relocation out of range")?);
-            }
+            IMAGE_REL_AMD64_ADDR32 => arch::write_addr32(buf, va)?,
             IMAGE_REL_AMD64_ADDR32NB => write_ul32(buf, (rva as u32).wrapping_add(read_ul32(buf))),
             IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5 => {
                 // The displacement is relative to the end of the instruction.
                 // Up to five bytes of immediate operands may follow it.
                 let end = i64::from(place.rva) + 4 + i64::from(ty - IMAGE_REL_AMD64_REL32);
-                let v = rva.wrapping_sub(end).wrapping_add(i64::from(read_il32(buf)));
-                write_il32(buf, i32::try_from(v).map_err(|_| "REL32 relocation out of range")?);
+                arch::write_rel32(buf, rva, end)?;
             }
-            IMAGE_REL_AMD64_SECTION => {
-                // The DBI section map ends with a synthetic segment for
-                // absolute symbols, immediately after the PE sections.
-                let index = if !target.has_section() {
-                    u16::try_from(ctx.output_sections.len() + 1)
-                        .map_err(|_| "absolute section index out of range")?
-                } else {
-                    target.section
-                };
-                write_ul16(buf, index.wrapping_add(read_ul16(buf)));
+            IMAGE_REL_AMD64_SECTION => arch::write_section(buf, target, ctx.output_sections.len())?,
+            IMAGE_REL_AMD64_SECREL => {
+                write_ul32(buf, target.section_offset(place)?.wrapping_add(read_ul32(buf)));
             }
-            IMAGE_REL_AMD64_SECREL | IMAGE_REL_AMD64_SECREL7 if !target.has_section() => {
-                // CodeView uses SECTION and SECREL pairs for all symbols.
-                // Keep the addend for an absolute symbol.
-                if place.section != 0 {
-                    return Err("SECREL relocation cannot refer to an absolute symbol");
-                }
-            }
-            IMAGE_REL_AMD64_SECREL => write_ul32(buf, target.offset.wrapping_add(read_ul32(buf))),
             IMAGE_REL_AMD64_SECREL7 => {
-                let v = target.offset.wrapping_add(u32::from(buf[0] & 127));
+                let v = target.section_offset(place)?.wrapping_add(u32::from(buf[0] & 127));
                 if v >= 128 {
                     return Err("SECREL7 relocation out of range");
                 }

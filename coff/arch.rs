@@ -1,5 +1,9 @@
 //! Architecture-specific operations used by the COFF linker.
 
+use mold_common::endian::*;
+use mold_common::fatal;
+use rayon::prelude::*;
+
 use crate::context::Context;
 pub use crate::x86_64::X86_64;
 
@@ -23,8 +27,26 @@ impl Address {
         !matches!(self.section, 0 | u16::MAX)
     }
 
+    // An absolute symbol already holds a VA.
+    pub fn va(self, image_base: u64) -> u64 {
+        let base = if self.section == 0 { 0 } else { image_base };
+        base.wrapping_add(u64::from(self.rva))
+    }
+
     pub fn plus(self, n: u32) -> Self {
         Self { rva: self.rva.wrapping_add(n), offset: self.offset.wrapping_add(n), ..self }
+    }
+
+    pub fn section_offset(self, place: Address) -> Result<u32, &'static str> {
+        if self.has_section() {
+            return Ok(self.offset);
+        }
+        // CodeView uses SECTION and SECREL pairs for all symbols.
+        // Keep the addend for an absolute symbol.
+        if place.section == 0 {
+            return Ok(0);
+        }
+        Err("SECREL relocation cannot refer to an absolute symbol")
     }
 }
 
@@ -57,4 +79,44 @@ pub trait Target: Copy + Send + Sync + 'static {
         target: Address,
         place: Address,
     ) -> Result<(), &'static str>;
+}
+
+// The unwinder binary-searches RUNTIME_FUNCTION records by BeginAddress.
+pub fn sort_pdata<const SIZE: usize>(buf: &mut [u8]) {
+    let (entries, tail) = buf.as_chunks_mut::<SIZE>();
+    if !tail.is_empty() {
+        fatal!("invalid .pdata size: {}", buf.len());
+    }
+    entries.par_sort_by_key(|entry| read_ul32(entry));
+}
+
+#[inline]
+pub fn write_addr32(buf: &mut [u8], va: u64) -> Result<(), &'static str> {
+    let v = i128::from(va) + i128::from(read_il32(buf));
+    write_ul32(buf, u32::try_from(v).map_err(|_| "ADDR32 relocation out of range")?);
+    Ok(())
+}
+
+#[inline]
+pub fn write_rel32(buf: &mut [u8], rva: i64, end: i64) -> Result<(), &'static str> {
+    let v = rva.wrapping_sub(end).wrapping_add(i64::from(read_il32(buf)));
+    write_il32(buf, i32::try_from(v).map_err(|_| "REL32 relocation out of range")?);
+    Ok(())
+}
+
+#[inline]
+pub fn write_section(
+    buf: &mut [u8],
+    target: Address,
+    num_sections: usize,
+) -> Result<(), &'static str> {
+    // The DBI section map ends with a synthetic segment for
+    // absolute symbols, immediately after the PE sections.
+    let index = if target.has_section() {
+        target.section
+    } else {
+        u16::try_from(num_sections + 1).map_err(|_| "absolute section index out of range")?
+    };
+    write_ul16(buf, index.wrapping_add(read_ul16(buf)));
+    Ok(())
 }
