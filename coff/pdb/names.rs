@@ -179,6 +179,32 @@ impl<'a> Names<'a> {
         StringTable { data: self.data, count: self.offsets.len() }
     }
 
+    pub(super) fn build(
+        self,
+        first_source: usize,
+        modules: &mut [ModuleData],
+        natvis: &[PathBuf],
+    ) -> Result<(NamedStreams, Vec<u8>), String> {
+        let mut named =
+            vec![(b"/LinkInfo".to_vec(), LINK_INFO.into()), (b"/names".to_vec(), NAMES.into())];
+        let normalized: Vec<_> = natvis
+            .iter()
+            .map(|p| {
+                p.as_os_str()
+                    .as_encoded_bytes()
+                    .iter()
+                    .map(|&b| if b == b'/' { b'\\' } else { b.to_ascii_lowercase() })
+                    .collect()
+            })
+            .collect();
+        let mut names = self;
+        let sources = sources(first_source, natvis, &normalized, &mut names, &mut named)?;
+        let files = names.file_info(modules);
+        let streams =
+            NamedStreams { info: info(&named), names: names.into_table(), first_source, sources };
+        Ok((streams, files))
+    }
+
     // The small DBI table has only the PDB file name.
     pub(super) fn finish(self) -> Vec<u8> {
         let table = self.into_table();
@@ -290,31 +316,6 @@ pub(super) struct NamedStreams {
     names: StringTable,
     first_source: usize,
     sources: Vec<Vec<u8>>,
-}
-
-pub(super) fn build(
-    first_source: usize,
-    modules: &mut [ModuleData],
-    natvis: &[PathBuf],
-) -> Result<(NamedStreams, Vec<u8>), String> {
-    let mut named =
-        vec![(b"/LinkInfo".to_vec(), LINK_INFO.into()), (b"/names".to_vec(), NAMES.into())];
-    let normalized: Vec<_> = natvis
-        .iter()
-        .map(|p| {
-            p.as_os_str()
-                .as_encoded_bytes()
-                .iter()
-                .map(|&b| if b == b'/' { b'\\' } else { b.to_ascii_lowercase() })
-                .collect()
-        })
-        .collect();
-    let mut names = Names::new();
-    let sources = sources(first_source, natvis, &normalized, &mut names, &mut named)?;
-    let files = names.file_info(modules);
-    let streams =
-        NamedStreams { info: info(&named), names: names.into_table(), first_source, sources };
-    Ok((streams, files))
 }
 
 impl NamedStreams {

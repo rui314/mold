@@ -286,8 +286,8 @@ impl InputSection {
         let target = match target {
             Some(a) => a,
             // A shared CodeView record may refer to a discarded section.
-            // Leave its segment unchanged so the PDB writer can drop it.
-            None if self.name == b".debug$S" => return,
+            // Leave its segment or RVA zero so the PDB writer can drop it.
+            None if matches!(self.name, b".debug$S" | b".debug$F") => return,
             // GCC leaves jump tables in .rdata with local references
             // into discarded COMDAT functions. GNU ld clears the fields,
             // including the addends, which are specific to the lost copy.

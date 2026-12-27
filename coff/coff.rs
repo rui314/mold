@@ -196,6 +196,31 @@ pub struct DebugDirectory {
     pub file_offset: U32,
 }
 
+// x86 frame pointer omission records in .debug$F and DEBUG_S_FRAMEDATA.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FpoData {
+    pub rva: U32,
+    pub code_size: U32,
+    pub locals: U32,
+    pub params: U16,
+    pub attributes: U16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameData {
+    pub rva: U32,
+    pub code_size: U32,
+    pub local_size: U32,
+    pub params_size: U32,
+    pub max_stack: U32,
+    pub frame_func: U32,
+    pub prolog_size: U16,
+    pub saved_regs_size: U16,
+    pub flags: U32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BigObjHeader {
@@ -297,6 +322,8 @@ file_record!(ResourceDirectory, 16);
 file_record!(ResourceDirectoryEntry, 8);
 file_record!(ResourceDataEntry, 16);
 file_record!(DebugDirectory, 28);
+file_record!(FpoData, 16);
+file_record!(FrameData, 32);
 file_record!(BigObjHeader, 56);
 file_record!(SectionHeader, 40);
 file_record!(Reloc, 10);

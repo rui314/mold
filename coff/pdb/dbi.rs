@@ -267,7 +267,7 @@ impl Dbi {
     }
 
     // The MSF writer supplies a zero-filled slice of exactly size() bytes.
-    pub(super) fn write(self, mut dst: &mut [u8]) {
+    pub(super) fn write(self, mut dst: &mut [u8], old_fpo: u16, new_fpo: u16) {
         assert_eq!(dst.len(), self.size);
         for stream in [self.header, self.info] {
             dst.split_off_mut(..stream.len()).unwrap().copy_from_slice(&stream);
@@ -284,8 +284,10 @@ impl Dbi {
         for stream in self.tail {
             dst.split_off_mut(..stream.len()).unwrap().copy_from_slice(&stream);
         }
-        // The sixth stream in the optional debug header has the PE section headers.
+        // Optional debug stream indices. 0xffff denotes an absent stream.
         dst.fill(0xff);
+        write_ul16(dst, old_fpo);
         write_ul16(&mut dst[10..], SECTIONS);
+        write_ul16(&mut dst[18..], new_fpo);
     }
 }

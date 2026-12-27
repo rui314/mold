@@ -35,7 +35,10 @@ use mold_common::endian::{read_ul16, read_ul32};
 use mold_common::perf::Timer;
 use rayon::prelude::*;
 
-use crate::coff::{Reloc, SectionHeader, records_from_bytes};
+use crate::coff::{
+    FileRecord, FpoData, FrameData, IMAGE_FILE_MACHINE_I386, Reloc, SectionHeader,
+    records_from_bytes,
+};
 use crate::input_sections::SectionId;
 
 pub use symbols::DebugSection;
@@ -53,7 +56,7 @@ mod types;
 // MSF stream zero is reserved. PDB assigns fixed numbers only to streams
 // 1 through 4. The remaining streams are found by name or through fields
 // in the fixed streams. Module streams start at MODULES and are followed
-// by any embedded source files supplied with /natvis.
+// by any embedded source files supplied with /natvis and x86 frame data.
 const INFO: usize = 1;
 const TPI: usize = 2;
 const DBI: usize = 3;
@@ -95,6 +98,7 @@ pub struct Module<'a> {
     /// Clang's precomputed global type hashes (.debug$H).
     pub hashes: Option<&'a [u8]>,
     pub symbols: Vec<DebugSection<'a>>,
+    pub old_fpo: Vec<FpoData>,
     pub first_contribution: Option<Contribution>,
 }
 
@@ -282,7 +286,9 @@ pub fn build<'a>(
     drop(t);
 
     let t = timer.child("pdb_names");
-    let (names, files) = names::build(count, &mut data, pdb.natvis)?;
+    let mut names = names::Names::new();
+    let (old_fpo, new_fpo) = collect_frames(&mut pdb, &mut data, &mut names);
+    let (names, files) = names.build(count, &mut data, pdb.natvis)?;
     drop(t);
 
     let t = timer.child("pdb_dbi");
@@ -303,6 +309,8 @@ pub fn build<'a>(
     {
         *len = module.size();
     }
+    let old_fpo = FrameStream::build(old_fpo, &mut lengths, |f| f.rva.get())?;
+    let new_fpo = FrameStream::build(new_fpo, &mut lengths, |f| f.rva.get())?;
     let layout = msf::layout(&lengths, pdb.page_size)?;
     let inputs = pdb
         .modules
@@ -316,6 +324,8 @@ pub fn build<'a>(
         section_headers: pdb.section_headers,
         types,
         dbi,
+        old_fpo,
+        new_fpo,
         gsi,
         psi,
         records,
@@ -323,6 +333,63 @@ pub fn build<'a>(
         inputs,
         relocate,
     })
+}
+
+// Old FPO records come from .debug$F. New ones come from .debug$S
+// and refer to unwind programs in the object's CodeView string table.
+// Intern those strings in /names in the same order as the input files.
+fn collect_frames<'a>(
+    pdb: &mut Input,
+    data: &mut [symbols::ModuleData<'a>],
+    names: &mut names::Names<'a>,
+) -> (Vec<FpoData>, Vec<FrameData>) {
+    let mut old = Vec::new();
+    let mut new = Vec::new();
+    if pdb.machine == IMAGE_FILE_MACHINE_I386 {
+        for (module, data) in pdb.modules.iter_mut().zip(data) {
+            old.append(&mut module.old_fpo);
+            for (mut frame, program) in std::mem::take(&mut data.frames) {
+                frame.frame_func.set(names.insert(program));
+                new.push(frame);
+            }
+        }
+    }
+    (old, new)
+}
+
+// x86 debuggers look up a stack frame by its PC in either of two
+// optional, RVA-sorted streams. ICF may give several copies the same RVA.
+struct FrameStream<T> {
+    index: u16,
+    records: Vec<T>,
+}
+
+impl<T: FileRecord> FrameStream<T> {
+    fn build(
+        mut records: Vec<T>,
+        lengths: &mut Vec<usize>,
+        rva: fn(&T) -> u32,
+    ) -> Result<Self, String> {
+        records.retain(|r| rva(r) != 0);
+        records.par_sort_by_key(rva);
+        records.dedup_by_key(|r| rva(r));
+        let mut index = u16::MAX;
+        if !records.is_empty() {
+            if lengths.len() >= u16::MAX as usize {
+                return Err("too many PDB streams".into());
+            }
+            index = lengths.len() as u16;
+            lengths.push(records.len() * size_of::<T>());
+        }
+        Ok(Self { index, records })
+    }
+
+    fn write(self, buffers: &mut [&mut [u8]]) -> u16 {
+        if self.index != u16::MAX {
+            T::write_all(&self.records, buffers[self.index as usize]);
+        }
+        self.index
+    }
 }
 
 // The DBI has consumed each module's section contributions. Only its
@@ -342,6 +409,8 @@ pub struct Output<'a> {
     section_headers: &'a [u8],
     types: types::Types<'a>,
     dbi: dbi::Dbi,
+    old_fpo: FrameStream<FpoData>,
+    new_fpo: FrameStream<FrameData>,
     gsi: gsi::Gsi,
     psi: gsi::Psi,
     records: gsi::Records<'a>,
@@ -368,6 +437,8 @@ impl Output<'_> {
             section_headers,
             types,
             dbi,
+            old_fpo,
+            new_fpo,
             gsi,
             psi,
             records,
@@ -382,7 +453,9 @@ impl Output<'_> {
         drop(t);
 
         let t = timer.child("write_indices");
-        dbi.write(buffers[DBI]);
+        let old = old_fpo.write(&mut buffers);
+        let new = new_fpo.write(&mut buffers);
+        dbi.write(buffers[DBI], old, new);
         gsi.write(buffers[GLOBALS as usize]);
         psi.write(buffers[PUBLICS as usize]);
         drop(t);
@@ -487,6 +560,7 @@ mod tests {
             types: None,
             hashes: None,
             symbols: vec![],
+            old_fpo: vec![],
             first_contribution: None,
         };
         let pdb = Input {

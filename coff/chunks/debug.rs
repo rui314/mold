@@ -13,7 +13,7 @@ use crate::chunks::headers;
 use crate::chunks::output_section::{Member, Piece};
 use crate::chunks::{ChunkId, Location};
 use crate::cmdline::{Args, BuildId};
-use crate::coff::{DebugDirectory, FileRecord, Reloc, U32};
+use crate::coff::{DebugDirectory, FileRecord, FpoData, Reloc, U32, records_from_bytes};
 use crate::context::Context;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
@@ -107,11 +107,13 @@ fn module(file: &InputFile, ghash: bool) -> Option<Module<'static>> {
         types: types.map(|s| s.data(file)),
         hashes: hashes.map(|s| s.data(file)),
         symbols: Vec::new(),
+        old_fpo: Vec::new(),
         first_contribution: None,
     })
 }
 
-fn collect_symbols(module: &mut Module<'_>, index: u16, id: FileId, file: &InputFile) {
+fn collect_symbols<E: Target>(ctx: &Context<E>, module: &mut Module<'_>, index: u16, id: FileId) {
+    let file = &ctx.files[id.index()];
     for (i, sec) in file.sections.iter().enumerate() {
         if sec.name == b".debug$S" && sec.is_live() {
             module.symbols.push(pdb::DebugSection::new(
@@ -119,6 +121,15 @@ fn collect_symbols(module: &mut Module<'_>, index: u16, id: FileId, file: &Input
                 sec.data(file),
                 sec.relocs(file),
             ));
+        } else if !E::IS_64 && sec.name == b".debug$F" && sec.is_live() {
+            // MASM still emits the original x86 frame records. Unlike
+            // .debug$S, these are an array with one relocation per entry.
+            let mut buf = vec![0; sec.size as usize];
+            if !buf.len().is_multiple_of(size_of::<FpoData>()) {
+                mold_common::fatal!("{}: invalid .debug$F size", file.input);
+            }
+            sec.write_to(ctx, id, &mut buf);
+            module.old_fpo.extend_from_slice(records_from_bytes(&buf));
         } else if module.first_contribution.is_none() {
             // ModuleInfo uses the first contribution in object order.
             module.first_contribution = contribution(sec, index);
@@ -219,7 +230,7 @@ fn write_pdb<E: Target>(
             numbers[id.index()] = i as u16;
         }
         modules.par_iter_mut().zip_eq(ids).for_each(|(m, id)| {
-            collect_symbols(m, numbers[id.index()], id, &ctx.files[id.index()]);
+            collect_symbols(ctx, m, numbers[id.index()], id);
         });
 
         let mut records = Vec::new();

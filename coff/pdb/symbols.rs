@@ -19,7 +19,7 @@ use mold_common::cityhash;
 use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 use rayon::prelude::*;
 
-use crate::coff::Reloc;
+use crate::coff::{FrameData, Reloc, records_from_bytes};
 use crate::input_sections::SectionId;
 
 use super::type_records::numeric_size;
@@ -31,6 +31,7 @@ const SYMBOLS: u32 = 0xf1;
 const LINES: u32 = 0xf2;
 const STRING_TABLE: u32 = 0xf3;
 const FILE_CHECKSUMS: u32 = 0xf4;
+const FRAME_DATA: u32 = 0xf5;
 const INLINEE_LINES: u32 = 0xf6;
 
 const S_END: u16 = 0x0006;
@@ -130,6 +131,7 @@ pub(super) struct ModuleData<'a> {
     segments: Vec<u16>,
     strings: StringFixups,
     pub num_files: usize,
+    pub frames: Vec<(FrameData, &'a [u8])>,
 }
 
 // Large C++ programs reference millions of source files across all their
@@ -290,7 +292,34 @@ fn global_record(records: &[u8], offset: u32) -> &[u8] {
     &data[..2 + read_ul16(data) as usize]
 }
 
-impl ModuleData<'_> {
+impl<'input> ModuleData<'input> {
+    // A single relocated RVA precedes the array of frame records. Each
+    // record starts at an offset from that RVA and describes how to
+    // unwind the stack until the next change to the frame.
+    fn read_frames(
+        &mut self,
+        data: &[u8],
+        strings: &'input [u8],
+        mut relocs: Relocations,
+    ) -> Result<()> {
+        let (base, records) = data.split_first_chunk::<4>().ok_or("short frame data")?;
+        if !records.len().is_multiple_of(size_of::<FrameData>()) {
+            return Err("incomplete frame record");
+        }
+        let mut rva = *base;
+        relocs.take(4).write(&mut rva, None);
+        let rva = read_ul32(&rva);
+        if rva == 0 {
+            return Ok(());
+        }
+        for mut frame in records_from_bytes::<FrameData>(records).iter().copied() {
+            frame.rva.set(rva.wrapping_add(frame.rva.get()));
+            let program = string(strings, frame.frame_func.get() as usize)?;
+            self.frames.push((frame, program));
+        }
+        Ok(())
+    }
+
     // Reuse each end offset for the final /names offset. Only the
     // checksum subsection, which comes last, also refers to DBI files.
     pub fn fix_strings<'a>(
@@ -671,7 +700,9 @@ impl<'input> Pass<'_, 'input> {
                 match kind {
                     STRING_TABLE => strings = body,
                     FILE_CHECKSUMS => checksums = Some((kind, body, range)),
-                    SYMBOLS | LINES | INLINEE_LINES => sections.push((kind, body, range)),
+                    SYMBOLS | LINES | FRAME_DATA | INLINEE_LINES => {
+                        sections.push((kind, body, range))
+                    }
                     _ => (),
                 }
             }
@@ -695,6 +726,12 @@ impl<'input> Pass<'_, 'input> {
         let sym_bytes = offset(pos)?;
         for (kind, data, relocs) in sections.into_iter().chain(checksums) {
             if kind == SYMBOLS {
+                continue;
+            }
+            if kind == FRAME_DATA {
+                if let Self::Measure { data: plan, .. } = self {
+                    plan.read_frames(data, strings, relocs)?;
+                }
                 continue;
             }
             let segment = if kind == LINES {
@@ -798,6 +835,36 @@ mod tests {
         buf.extend_from_slice(bytes);
         buf.align4();
         buf
+    }
+
+    #[test]
+    fn frame_offsets_share_one_relocation() {
+        use crate::coff::{FileRecord, U32};
+
+        let mut body = vec![0; 4];
+        for off in [0, 3] {
+            let frame =
+                FrameData { rva: U32::new(off), frame_func: U32::new(1), ..Default::default() };
+            body.extend_from_slice(frame.as_bytes());
+        }
+        let data = section(FRAME_DATA, &body);
+        let strings = section(STRING_TABLE, b"\0$T0 .raSearch =\0");
+        let id = SectionId::new(crate::input_files::FileId(0), 0);
+        let relocs = [Reloc { offset: U32::new(12), ..Default::default() }];
+        let input = [
+            DebugSection::new(id, &data, &relocs),
+            DebugSection::new(id, &data, &[]), // discarded function
+            DebugSection::new(id, &strings, &[]),
+        ];
+        let plan = super::plan(&input, 1, &TypeMap::default(), None, &|_, _, dst| {
+            write_ul32(dst, 0x1000);
+        })
+        .unwrap();
+        assert_eq!(plan.frames.len(), 2);
+        assert_eq!(plan.frames[0].0.rva.get(), 0x1000);
+        assert_eq!(plan.frames[1].0.rva.get(), 0x1003);
+        assert_eq!(plan.frames[1].1, b"$T0 .raSearch =");
+        assert_eq!(plan.c13_bytes, 0);
     }
 
     #[test]

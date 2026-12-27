@@ -1087,6 +1087,7 @@ mod tests {
             types: Some(data),
             hashes: None,
             symbols: vec![],
+            old_fpo: vec![],
             first_contribution: None,
         }
     }
