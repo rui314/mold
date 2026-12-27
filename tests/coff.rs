@@ -26,12 +26,14 @@ pub(super) fn command(script: &Path) -> Command {
 }
 
 pub fn run(dir: &Path, mold: &Path) -> ExitCode {
+    const X86: &str = "i686-pc-windows-msvc";
     const X64: &str = "x86_64-pc-windows-msvc";
     const ARM64: &str = "aarch64-pc-windows-msvc";
 
     // cl.exe targets the architecture selected in the developer shell.
     let msvc = match std::env::var("VSCMD_ARG_TGT_ARCH").as_deref() {
         Ok("arm64") => Some(ARM64),
+        Ok("x86") => Some(X86),
         Ok("x64") => Some(X64),
         _ => None,
     };
@@ -41,7 +43,7 @@ pub fn run(dir: &Path, mold: &Path) -> ExitCode {
         _ => msvc.unwrap_or_else(|| fail("run in an MSVC developer shell or specify --triple")),
     };
     let (dir, ext) = match triple {
-        X64 | ARM64 => {
+        X86 | X64 | ARM64 => {
             if let Some(msvc) = msvc
                 && triple != msvc
             {

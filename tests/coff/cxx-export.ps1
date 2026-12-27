@@ -10,8 +10,8 @@ EXPORTS
 Invoke-Mold /dll /noentry /out:api.dll /def:api.def api.obj
 
 @'
-extern "C" __declspec(dllimport) void *GetModuleHandleA(const char *);
-extern "C" __declspec(dllimport) void *GetProcAddress(void *, const char *);
+extern "C" __declspec(dllimport) void *__stdcall GetModuleHandleA(const char *);
+extern "C" __declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
 __declspec(dllimport) int renamed(int);
 extern "C" int start() {
     void *module = GetModuleHandleA("api.dll");

@@ -2,13 +2,13 @@
 
 @'
 #pragma comment(linker, "/entry:first")
-__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
 void first(void) { ExitProcess(1); }
 void third(void) { ExitProcess(3); }
 '@ | New-TestObject a.c /Zl /GS-
 @'
 #pragma comment(linker, "/entry:second")
-__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
 void second(void) { ExitProcess(2); }
 '@ | New-TestObject b.c /Zl /GS-
 

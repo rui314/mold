@@ -4,7 +4,7 @@
 # page. Construct a non-ASCII name explicitly, and encode the response
 # file in UTF-16 as rustc and MSVC do.
 @'
-__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
 void start(void) { ExitProcess(42); }
 '@ | New-TestObject a.c /Zl /GS-
 

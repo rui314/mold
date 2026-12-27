@@ -7,7 +7,7 @@
 #pragma comment(linker, "/alternatename:launch=actual")
 '@ | New-TestObject opts.c /Zl /GS-
 @'
-__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
 void actual(void) { ExitProcess(42); }
 '@ | New-TestObject start.c /Zl /GS-
 Invoke-Mold /lib /out:start.lib start.obj

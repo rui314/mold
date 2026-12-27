@@ -11,7 +11,7 @@ void mainCRTStartup(void) {}
 int trigger(void) { return 1; }
 '@ | New-TestObject trigger.c /Zl /GS-
 @'
-__declspec(dllimport) void ExitProcess(unsigned);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned);
 int WinMain(void) { return 1; }
 void WinMainCRTStartup(void) { ExitProcess(42); }
 '@ | New-TestObject gui.c /Zl /GS-

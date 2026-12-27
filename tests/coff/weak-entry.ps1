@@ -23,7 +23,7 @@ g:
 '@ | Set-Content -Encoding ASCII entry.S
 Invoke-TestTool clang.exe --target=$env:TRIPLE -c entry.S -o entry.obj
 @'
-extern "C" __declspec(dllimport) void ExitProcess(unsigned);
+extern "C" __declspec(dllimport) void __stdcall ExitProcess(unsigned);
 void f() { ExitProcess(88); }
 '@ | New-TestObject other.cpp /GS- /Zl
 

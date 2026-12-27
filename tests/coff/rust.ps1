@@ -19,7 +19,7 @@ fn main() {
 }
 '@ | Set-Content -Encoding ASCII main.rs
 
-Invoke-TestTool rustc -C linker-flavor=msvc -C "linker=$env:mold" -C debuginfo=2 -O main.rs -o test.exe
+Invoke-TestTool rustc --target $env:TRIPLE -C linker-flavor=msvc -C "linker=$env:mold" -C debuginfo=2 -O main.rs -o test.exe
 $trace = Invoke-TestTool .\test.exe | Out-String
 Write-Output $trace
 if ($trace -notmatch '::worker' -or $trace -notmatch 'main\.rs:\d+') {
