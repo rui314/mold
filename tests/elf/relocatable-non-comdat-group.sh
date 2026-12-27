@@ -23,11 +23,16 @@ extern int *bar;
 int main() { printf("%d\n", *bar); }
 EOF
 
-readelf --section-groups $t/a.o | grep '^group section .* \[grp\]'
-
 ./mold -r -o $t/c.o $t/a.o
+readelf --section-groups $t/a.o > $t/input
 readelf --section-groups $t/c.o > $t/log
-grep '^group section .* \[grp\] contains 3 sections' $t/log
+grep '^group section .* \[grp\]' $t/log
+
+# Older assemblers leave the relocation section out of the group.
+members() {
+  sed -nE 's/^ *\[ *[0-9]+\] +//p' "$1" | sort
+}
+diff <(members $t/input) <(members $t/log)
 
 # The sections with SHF_GROUP must be exactly those listed in SHT_GROUP.
 readelf -SW $t/c.o | grep -E ' [A-Za-z]*G[A-Za-z]* +[0-9]+ +[0-9]+ +[0-9]+$' |
