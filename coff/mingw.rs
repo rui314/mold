@@ -20,6 +20,7 @@ use crate::chunks::ChunkId;
 use crate::chunks::output_section::name_without_suffix;
 use crate::cmdline::{
     Args, BuildId, Export, Manifest, Overrides, alignment, number, sized_number, sizes,
+    split_exclusions,
 };
 use crate::coff::*;
 use crate::context::Context;
@@ -238,13 +239,11 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
             | "--export-dynamic"
             | "-export-dynamic" => args.export_all = Some(true),
             "--exclude-all-symbols" | "-exclude-all-symbols" => args.export_all = Some(false),
-            "--exclude-symbols" | "-exclude-symbols" | "--exclude-libs" | "-exclude-libs" => {
-                let list = if matches!(key, "--exclude-symbols" | "-exclude-symbols") {
-                    &mut args.exclude_symbols
-                } else {
-                    &mut args.exclude_libs
-                };
-                list.extend(take()?.split([',', ':']).filter(|s| !s.is_empty()).map(str::to_owned));
+            "--exclude-symbols" | "-exclude-symbols" => {
+                args.directives.exclude_symbols.extend(split_exclusions(take()?));
+            }
+            "--exclude-libs" | "-exclude-libs" => {
+                args.exclude_libs.extend(split_exclusions(take()?));
             }
             "--enable-auto-import" | "-enable-auto-import" | "--disable-auto-import" => {
                 args.auto_import = key != "--disable-auto-import"
@@ -631,7 +630,7 @@ impl ExportFilter {
         let mut cpp = GlobBuilder::default();
         // An explicit exclusion beats even an exact global version
         // pattern. --exclude-symbols takes literal names, not globs.
-        for name in &args.exclude_symbols {
+        for name in &args.directives.exclude_symbols {
             raw.add_literal(name.as_bytes(), 6);
         }
         for path in &args.version_scripts {

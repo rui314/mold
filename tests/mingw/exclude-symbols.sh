@@ -1,21 +1,21 @@
 #!/bin/bash
 source "$(dirname "$0")/common.inc"
 
-# LLVM embeds a MinGW -exclude-symbols directive in .drectve sections
-# (Rust does this for its own symbols). It must be accepted and keep
-# the named symbols out of the automatic exports.
+# LLVM embeds -exclude-symbols in .drectve for Rust symbols. Combine
+# those exclusions with the ones on the command line.
 cat > lib.c <<'EOF'
 int keep_me(void) { return 1; }
 int hidden_one(void) { return 2; }
 int hidden_two(void) { return 3; }
+int hidden_cli(void) { return 4; }
 __attribute__((used, section(".drectve")))
 static const char drectve[] = "-exclude-symbols:hidden_one,hidden_two";
 EOF
 
-cc -shared lib.c -o foo.dll
+cc -shared lib.c -Wl,--exclude-symbols=hidden_cli -o foo.dll
 objdump -p foo.dll > dump
 grep keep_me dump
-if grep -E 'hidden_one|hidden_two' dump; then
+if grep -E 'hidden_one|hidden_two|hidden_cli' dump; then
   exit 1
 fi
 

@@ -137,7 +137,6 @@ pub struct Args {
     pub auto_import: bool,
     pub runtime_pseudo_reloc: bool,
     pub export_all: Option<bool>,
-    pub exclude_symbols: Vec<String>,
     pub exclude_libs: Vec<String>,
     pub version_scripts: Vec<PathBuf>,
     pub plugin: PathBuf,
@@ -434,6 +433,10 @@ pub(crate) fn alignment(s: &str) -> Result<u32> {
         return Err(format!("alignment is not a power of two: {s}"));
     }
     Ok(n)
+}
+
+pub(crate) fn split_exclusions(s: &str) -> impl Iterator<Item = String> {
+    s.split([',', ':']).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
 fn pair(s: &str) -> Result<(String, String)> {
@@ -808,12 +811,9 @@ fn directive(data: &[u8], d: &mut Directives, exports: &mut HashSet<String>) -> 
             exports.insert(arg.to_owned());
         }
     } else if key.eq_ignore_ascii_case("exclude-symbols") {
-        // LLVM (e.g. Rust) emits this MinGW directive to keep a symbol
-        // out of the automatic exports of a DLL. It is not an MSVC
-        // command-line option, so handle it here rather than in parse().
-        d.exclude_symbols.extend(
-            required(value)?.split([',', ':']).filter(|s| !s.is_empty()).map(str::to_owned),
-        );
+        // LLVM emits this MinGW directive in objects. Keep it out of
+        // Directives::parse, which also handles the MSVC command line.
+        d.exclude_symbols.extend(split_exclusions(required(value)?));
     } else if key.eq_ignore_ascii_case("subsystem") {
         // Unlike repeated CLI options, a directive can change the
         // subsystem while keeping the previous directive's version.
