@@ -9,7 +9,7 @@ use mold_common::parallel::extend_batches;
 use rayon::prelude::*;
 
 use super::symbols::ModuleData;
-use super::{Public, hash_string_v1};
+use super::{Public, assign_offsets, hash_string_v1};
 
 const S_PUB32: u16 = 0x110e;
 const BUCKETS: usize = 4096;
@@ -225,12 +225,7 @@ pub(super) fn globals<'a>(
         .par_iter()
         .map(|m| m.globals().map(|(name, record)| record.size(name) as u64).sum())
         .collect();
-    let mut total = 0;
-    for offset in &mut offsets {
-        let size = *offset;
-        *offset = total;
-        total += size;
-    }
+    let total = assign_offsets(&mut offsets);
     let size = u32::try_from(u64::from(publics.size) + total)
         .map_err(|_| "PDB symbol stream exceeds 4 GiB")?;
 

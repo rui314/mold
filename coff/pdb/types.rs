@@ -38,7 +38,7 @@ use super::msf::read_stream;
 use super::type_records::{
     self, FIRST, LF_ENDPRECOMP, LF_FUNC_ID, LF_MFUNC_ID, LF_PRECOMP, LF_TYPESERVER2, Remap, Space,
 };
-use super::{IPI, IPI_HASH, Module, TPI, TPI_HASH, WriteBytes};
+use super::{IPI, IPI_HASH, Module, TPI, TPI_HASH, WriteBytes, assign_offsets};
 use crate::coff::{FileRecord, U64, records_from_bytes};
 use crate::input_files::{MIN_READ, read_for_scan};
 use crate::repro;
@@ -893,7 +893,6 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
 /// Each index, in order, names a record in the table. The secondary
 /// hash stream stores a hash for each record and a sparse index mapping
 /// some type indices to byte offsets.
-#[derive(Default)]
 struct Stream {
     records: Vec<Record>,
     size: u32,
@@ -909,22 +908,37 @@ const NUM_BUCKETS: u32 = 0x3ffff;
 
 impl Stream {
     fn new(records: Vec<Record>) -> Result<Self, String> {
-        let mut stream = Stream { records, ..Default::default() };
-        let mut last_page = u32::MAX;
-        for (i, record) in stream.records.iter().enumerate() {
-            if i.is_multiple_of(BATCH_SIZE) {
-                stream.batches.push(stream.size.into());
-            }
-            // MSVC indexes the first record starting in each 8 KiB page.
-            if stream.size / 8192 != last_page {
-                last_page = stream.size / 8192;
-                stream.index_offsets.u32(FIRST + i as u32);
-                stream.index_offsets.u32(stream.size);
-            }
-            stream.size =
-                stream.size.checked_add(record.size()).ok_or("type stream exceeds 4 GiB")?;
-        }
-        Ok(stream)
+        let mut batches: Vec<u64> = records
+            .par_chunks(BATCH_SIZE)
+            .map(|batch| batch.iter().map(|r| u64::from(r.size())).sum())
+            .collect();
+        let size =
+            u32::try_from(assign_offsets(&mut batches)).map_err(|_| "type stream exceeds 4 GiB")?;
+
+        // MSVC indexes the first record starting in each 8 KiB page.
+        // At a batch boundary, look back one record to see if its page
+        // already has an index entry.
+        let index_offsets = records
+            .par_chunks(BATCH_SIZE)
+            .zip(&batches)
+            .enumerate()
+            .fold(Vec::new, |mut out, (i, (batch, &start))| {
+                let base = i * BATCH_SIZE;
+                let mut pos = start as u32;
+                let mut prev = if base == 0 { u32::MAX } else { pos - records[base - 1].size() };
+                for (j, r) in batch.iter().enumerate() {
+                    if pos / 8192 != prev / 8192 {
+                        out.u32(FIRST + (base + j) as u32);
+                        out.u32(pos);
+                    }
+                    prev = pos;
+                    pos += r.size();
+                }
+                out
+            })
+            .flatten_iter()
+            .collect();
+        Ok(Self { records, size, index_offsets, batches })
     }
 
     fn sizes(&self) -> Result<(usize, usize), String> {
@@ -1325,16 +1339,17 @@ mod tests {
 
     #[test]
     fn index_offsets() {
-        // A 12-byte record straddles the first page boundary.
+        // A 12-byte record straddles the first page boundary. The second
+        // batch starts mid-page and the third starts at a page boundary.
         let mut obj = 4u32.to_le_bytes().to_vec();
-        for i in 0..1500 {
+        for i in 0..2049 {
             record(&mut obj, 0x1605, &[0, i]);
         }
         let pdb = merge(&[module(&obj)]).unwrap();
         assert_eq!(&pdb.ipi[HEADER..], &obj[4..]);
-        let offsets = &pdb.ipi_hash[1500 * 4..];
-        assert_eq!(offsets.len(), 3 * 8);
-        for (i, &slot) in [0, 683, 1366].iter().enumerate() {
+        let offsets = &pdb.ipi_hash[2049 * 4..];
+        assert_eq!(offsets.len(), 4 * 8);
+        for (i, &slot) in [0, 683, 1366, 2048].iter().enumerate() {
             assert_eq!(read_ul32(&offsets[i * 8..]), FIRST + slot);
             assert_eq!(read_ul32(&offsets[i * 8 + 4..]), slot * 12);
         }

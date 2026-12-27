@@ -136,6 +136,17 @@ impl WriteBytes for Vec<u8> {
     }
 }
 
+// Replace each size with its starting offset and return the total size.
+fn assign_offsets(sizes: &mut [u64]) -> u64 {
+    let mut total = 0;
+    for size in sizes {
+        let len = *size;
+        *size = total;
+        total += len;
+    }
+    total
+}
+
 // Name hash used in CodeView, GSI and the PDB string and type tables.
 // An odd byte and the preceding 16-bit word each go in the low bits.
 fn hash_string_v1(name: &[u8]) -> u32 {
