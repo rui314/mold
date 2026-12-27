@@ -220,26 +220,6 @@ pub struct Args {
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
-/// A /LINKREPRO response file uses relative Windows paths such as
-/// ".\one.obj". Make such files usable on a Unix host, too.
-pub(crate) fn host_path(s: &[u8]) -> PathBuf {
-    if cfg!(not(windows))
-        && s.contains(&b'\\')
-        && !s.starts_with(b"/")
-        && !s.starts_with(b"\\")
-        && s.get(1) != Some(&b':')
-    {
-        let mut path = s.to_vec();
-        for c in &mut path {
-            if *c == b'\\' {
-                *c = b'/';
-            }
-        }
-        return PathBuf::from(os_str(&path));
-    }
-    PathBuf::from(os_str(s))
-}
-
 fn separator(c: u8) -> bool {
     is_space(c) || c == 0
 }
@@ -332,12 +312,12 @@ fn expand_response_file(arg: &[u8], depth: usize, out: &mut Vec<OsString>) {
         out.push(os_str(arg).to_owned());
         return;
     };
-    let path = host_path(path);
+    let path = Path::new(os_str(path));
     if depth >= 10 {
         fatal!("{}: response file nesting too deep", path.display());
     }
     let buf =
-        decode_text(must_read(&path)).unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
+        decode_text(must_read(path)).unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
     let data = buf.strip_suffix(&[0]).unwrap_or(&buf);
     if data.contains(&0) {
         fatal!("{}: response file contains a NUL byte", path.display());
@@ -381,15 +361,10 @@ pub(crate) fn add_libpaths(paths: &mut Vec<PathBuf>) {
     if let Some(lib) = std::env::var_os("LIB") {
         for dir in lib.as_encoded_bytes().split(|&c| c == b';') {
             if !dir.is_empty() {
-                paths.push(host_path(dir));
+                paths.push(os_str(dir).into());
             }
         }
     }
-}
-
-fn library(s: &str) -> String {
-    // The input is valid UTF-8 and only ASCII separators may change.
-    host_path(s.as_bytes()).into_os_string().into_string().unwrap()
 }
 
 pub(crate) fn number(s: &str) -> Result<u64> {
@@ -771,9 +746,9 @@ impl Directives {
     /// arbitrary response file.
     fn parse(&mut self, key: &str, value: Option<&str>) -> Result<bool> {
         match key {
-            "defaultlib" => self.default_libs.push(library(required(value)?)),
+            "defaultlib" => self.default_libs.push(required(value)?.into()),
             "nodefaultlib" if value.is_none() => self.no_default_libs = true,
-            "nodefaultlib" | "disallowlib" => self.excluded_libs.push(library(required(value)?)),
+            "nodefaultlib" | "disallowlib" => self.excluded_libs.push(required(value)?.into()),
             "aligncomm" => {
                 let (name, power) =
                     required(value)?.rsplit_once(',').ok_or("expected symbol,alignment")?;
@@ -1013,7 +988,7 @@ impl Args {
         let key = lower.as_str();
         let path = || -> Result<PathBuf> {
             let v = raw.filter(|v| !v.is_empty()).ok_or("missing filename")?;
-            Ok(host_path(v))
+            Ok(os_str(v).into())
         };
 
         // Path arguments need not be UTF-8 on Unix.
@@ -1310,7 +1285,7 @@ fn parse(mut argv: Vec<OsString>, use_env: bool) -> Result<Args> {
         }
         // Only link.exe supplies a default extension for positional
         // inputs. "foo /wholearchive:foo" names foo.obj and foo.lib.
-        let mut path = host_path(arg.as_encoded_bytes());
+        let mut path = PathBuf::from(arg);
         if path.extension().is_none() {
             path.set_extension("obj");
         }
@@ -1357,8 +1332,7 @@ mod tests {
             "/natvis:libcore.natvis",
         ])
         .unwrap();
-        assert_eq!(a.inputs.len(), 2);
-        assert_eq!(a.inputs[0], Path::new(r"C:\Temp Dir\symbols.o"));
+        assert_eq!(a.inputs, [Path::new(r"C:\Temp Dir\symbols.o"), Path::new(r".\libcore.rlib")]);
         assert_eq!(a.output, Path::new(r"C:\Temp Dir\mold.exe"));
         assert_eq!(a.directives.default_libs, ["msvcrt"]);
         assert!(a.debug && a.gc && a.nx_compat);

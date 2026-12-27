@@ -16,7 +16,7 @@ use mold_common::{error, fatal, out};
 use rayon::prelude::*;
 
 use crate::arch::{Arm64, I386, X86_64};
-use crate::cmdline::{self, Export, host_path, option};
+use crate::cmdline::{self, Export, option};
 use crate::coff::{
     IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
     IMAGE_FILE_MACHINE_UNKNOWN,
@@ -87,11 +87,11 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
     let mut iter = argv.iter();
     while let Some(arg) = iter.next() {
         if arg == "--" {
-            args.inputs.extend(iter.map(|s| host_path(s.as_encoded_bytes())));
+            args.inputs.extend(iter.map(PathBuf::from));
             break;
         }
         let Some((key, raw)) = option(arg) else {
-            args.inputs.push(host_path(arg.as_encoded_bytes()));
+            args.inputs.push(arg.into());
             continue;
         };
         let value = || {
@@ -109,12 +109,12 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
                 out!("mold-lib {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            b"out" => args.output = host_path(value()?),
-            b"libpath" => args.libpaths.push(host_path(value()?)),
+            b"out" => args.output = os_str(value()?).into(),
+            b"libpath" => args.libpaths.push(os_str(value()?).into()),
             b"llvmlibthin" if raw.is_none() => args.thin = true,
             b"llvmlibempty" if raw.is_none() => empty = true,
             b"lldignoreenv" if raw.is_none() => use_env = false,
-            b"def" => args.def = Some(host_path(value()?)),
+            b"def" => args.def = Some(os_str(value()?).into()),
             b"export" => args.exports.push(Export::parse(text()?)?),
             b"threads" | b"thread-count" => args.threads = Some(cmdline::thread_count(text()?)?),
             b"no-threads" => args.threads = Some(1),

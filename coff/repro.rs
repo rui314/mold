@@ -8,13 +8,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use hashbrown::HashSet;
-#[cfg(not(windows))]
 use mold_common::bytes::os_str;
 use mold_common::fatal;
 use mold_common::path::clean_path;
 use mold_common::tar::TarWriter;
 
-use crate::cmdline::{Args, append_argument, host_path, option, version_string};
+use crate::cmdline::{Args, append_argument, option, version_string};
 use crate::input_files::Input;
 
 struct Archive {
@@ -217,12 +216,11 @@ fn response(
             }
             (b"def" | b"manifestinput" | b"natvis", Some(v)) => {
                 let prefix = &arg.as_encoded_bytes()[..arg.len() - v.len()];
-                path_arg(&mut out, prefix, &relative(&host_path(v)));
+                path_arg(&mut out, prefix, &relative(Path::new(os_str(v))));
             }
             (b"out" | b"pdb" | b"implib" | b"map" | b"manifestfile", Some(v)) => {
                 let prefix = &arg.as_encoded_bytes()[..arg.len() - v.len()];
-                let path = host_path(v);
-                let name = path.file_name().unwrap_or_default();
+                let name = Path::new(os_str(v)).file_name().unwrap_or_default();
                 path_arg(&mut out, prefix, Path::new(name));
             }
             _ => append_argument(&mut out, arg.as_encoded_bytes()),

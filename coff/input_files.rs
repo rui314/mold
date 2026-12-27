@@ -149,13 +149,13 @@ impl Input {
         let archive = Some(leak(self));
         members.into_par_iter().map(move |m| {
             if thin {
+                let name = Path::new(os_str(m.name));
                 let path = if repro::replaying() {
-                    let name = crate::cmdline::host_path(m.name);
-                    repro::rooted(&name).unwrap_or_else(|| {
-                        mold_common::path::clean_path(&path.with_file_name(&name))
+                    repro::rooted(name).unwrap_or_else(|| {
+                        mold_common::path::clean_path(&path.with_file_name(name))
                     })
                 } else {
-                    path.with_file_name(os_str(m.name))
+                    path.with_file_name(name)
                 };
                 let file = Self::open(&path)
                     .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()));
