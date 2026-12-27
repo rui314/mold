@@ -16,7 +16,8 @@ int start(void) {
 '@ | Set-Content -Encoding Ascii main.c
 @'
 void note(void);
-void *memset(void *dst, int ch, unsigned long long count) {
+#include <stddef.h>
+void *memset(void *dst, int ch, size_t count) {
   volatile unsigned char *p = dst;
   while (count--)
     *p++ = (unsigned char)ch;

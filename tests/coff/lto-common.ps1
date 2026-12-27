@@ -20,7 +20,8 @@ int start(void) {
 '@ | Set-Content -Encoding Ascii late.c
 @'
 int value = 41;
-void *memset(void *dst, int ch, unsigned long long count) {
+#include <stddef.h>
+void *memset(void *dst, int ch, size_t count) {
   volatile unsigned char *p = dst;
   while (count--) *p++ = (unsigned char)ch;
   return dst;

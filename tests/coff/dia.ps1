@@ -10,7 +10,11 @@ if (-not $vs -or -not (Test-Path -LiteralPath "$vs\DIA SDK")) {
     exit 0
 }
 $dia = Join-Path $vs 'DIA SDK'
-$arch = if ($machine -eq 'x64') { 'amd64' } else { $machine }
+$arch = switch ($machine) {
+    'x86' { '.' }
+    'x64' { 'amd64' }
+    'arm64' { 'arm64' }
+}
 Copy-Item -LiteralPath "$dia\bin\$arch\msdia140.dll" -Destination .
 
 # Mix /Z7 records in the object file and /Zi records in a compiler PDB.

@@ -7,6 +7,9 @@ $machine = switch ($env:TRIPLE) {
     'x86_64-pc-windows-msvc' { 'x64' }
     'aarch64-pc-windows-msvc' { 'arm64' }
 }
+# COFF spelling of a C symbol, and C spelling of an IAT slot.
+$prefix = if ($machine -eq 'x86') { '_' } else { '' }
+$imp = if ($machine -eq 'x86') { '_imp__' } else { '__imp_' }
 $dir = "out\test\$env:TRIPLE\$test"
 if (Test-Path -LiteralPath $dir) {
     Remove-Item -LiteralPath $dir -Recurse -Force
@@ -74,7 +77,12 @@ function Invoke-TestCdb([string] $Program, [int] $Expected) {
         exit 0
     }
 
-    $input | Set-Content -Encoding ASCII commands.txt
+    # A 64-bit debugger stops once more when WoW64 initializes.
+    $commands = @($input)
+    if ($machine -eq 'x86') {
+        $commands = @('.if (@$ptrsize == 8) { g }') + $commands
+    }
+    $commands | Set-Content -Encoding ASCII commands.txt
     $log = & $cdb -lines -y . -srcpath . -cf commands.txt $Program | Out-String
     $status = $LASTEXITCODE
     Write-Host $log

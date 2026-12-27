@@ -18,7 +18,8 @@ int start(void) {
 @'
 extern volatile int seen;
 __attribute__((weak)) int hook(void) { return 5; }
-void *memset(void *dst, int ch, unsigned long long n) {
+#include <stddef.h>
+void *memset(void *dst, int ch, size_t n) {
   volatile unsigned char *p = dst;
   while (n--) *p++ = (unsigned char)ch;
   seen = hook();

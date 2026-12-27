@@ -3,9 +3,9 @@
 # The only delayed call is dead. The delay helper and its own
 # dependencies must be collectible along with the import.
 @'
-__declspec(dllimport) int MessageBeep(unsigned);
+__declspec(dllimport) int __stdcall MessageBeep(unsigned);
 __declspec(dllimport) unsigned __stdcall GetLastError(void);
-void *__delayLoadHelper2(void *desc, void *slot) {
+void *__stdcall __delayLoadHelper2(void *desc, void *slot) {
   GetLastError();
   return 0;
 }

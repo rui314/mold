@@ -18,7 +18,8 @@ int start(void) {
 #pragma comment(linker, "/defaultlib:first.obj")
 int dispatch(void);
 void note(void);
-void *memset(void *dst, int ch, unsigned long long count) {
+#include <stddef.h>
+void *memset(void *dst, int ch, size_t count) {
   volatile unsigned char *p = dst;
   while (count--) *p++ = (unsigned char)ch;
   if (dispatch() == 42) note();
