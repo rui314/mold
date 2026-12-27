@@ -61,8 +61,9 @@ impl Target for Arm64 {
             write_ul32(word, insn);
         }
         buf[Self::DELAY_STUB_SIZE as usize..].fill(Self::PADDING);
-        // The BL to __delayLoadHelper2 is at byte 52.
-        delay_branch(&mut buf[52..], rva + 52, helper);
+        // The helper can be anywhere in .text. Its address fits in
+        // an ADRP/ADD pair even if BL would be out of range.
+        write_adrp_add(&mut buf[52..], rva + 52, 16, helper);
     }
 
     fn write_delay_pdata(buf: &mut [u8], start: u32, _unwind: u32) {
@@ -196,18 +197,18 @@ fn page_offset(buf: &mut [u8], value: u32, scale: u32) -> Result<(), &'static st
     Ok(())
 }
 
-fn delay_branch(buf: &mut [u8], pc: u32, addr: u32) {
-    branch(buf, i64::from(addr) - i64::from(pc), 26, 0)
-        .unwrap_or_else(|_| fatal!("delay-load thunk out of range"));
+fn write_adrp_add(buf: &mut [u8], rva: u32, reg: u32, addr: u32) {
+    write_ul32(buf, adrp(reg, rva, addr));
+    write_ul32(&mut buf[4..], 0x9100_0000 | ((addr & 0xfff) << 10) | (reg << 5) | reg);
 }
 
 // Use the two intra-procedure-call scratch registers for the slot
 // and descriptor addresses. Align each indirect target to 16 bytes for CFG.
 fn write_leaf(buf: &mut [u8], rva: u32, reg: u32, addr: u32, next: u32) {
-    write_ul32(buf, adrp(reg, rva, addr));
-    write_ul32(&mut buf[4..], 0x9100_0000 | ((addr & 0xfff) << 10) | (reg << 5) | reg); // add
+    write_adrp_add(buf, rva, reg, addr);
     write_ul32(&mut buf[8..], 0x1400_0000); // b
-    delay_branch(&mut buf[8..], rva + 8, next);
+    branch(&mut buf[8..], i64::from(next) - i64::from(rva + 8), 26, 0)
+        .unwrap_or_else(|_| fatal!("delay-load thunk out of range"));
     write_ul32(&mut buf[12..], 0);
 }
 
@@ -228,7 +229,9 @@ const STUB: &[u32] = &[
     0xad06_1fe6, // stp q6, q7, [sp, #192]
     0xaa11_03e0, // mov x0, x17
     0xaa10_03e1, // mov x1, x16
-    0x9400_0000, // bl __delayLoadHelper2
+    0x9000_0010, // adrp x16, __delayLoadHelper2
+    0x9100_0210, // add x16, x16, :lo12:__delayLoadHelper2
+    0xd63f_0200, // blr x16
     0xaa00_03f0, // mov x16, x0
     0xad46_1fe6, // ldp q6, q7, [sp, #192]
     0xad45_17e4, // ldp q4, q5, [sp, #160]
