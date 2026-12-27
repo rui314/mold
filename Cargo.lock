@@ -242,6 +242,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "3.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c332fe7553efa50a4235f786c4d1c4f84c7d22ad125e0d5eeaaaf2bea28bbd2"
+dependencies = [
+ "cc",
+ "rustversion",
+]
+
+[[package]]
 name = "libz-rs-sys"
 version = "0.6.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -266,9 +276,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimalloc"
+version = "3.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e946aba5f3f43cc5637f603fb533f7506a17908d3a0a23a9c034892fb6602217"
+dependencies = [
+ "libmimalloc-sys",
+ "rustversion",
+]
+
+[[package]]
 name = "mold"
 version = "3.1.0"
 dependencies = [
+ "mimalloc",
  "mold-coff-x86_64",
  "mold-common",
  "mold-elf",
@@ -297,7 +318,6 @@ dependencies = [
  "mold-macho-arm64",
  "mold-macho-arm64e",
  "mold-macho-x86_64",
- "mold-mimalloc",
  "mold-tests",
 ]
 
@@ -548,26 +568,6 @@ name = "mold-macho-x86_64"
 version = "3.1.0"
 dependencies = [
  "mold-macho",
-]
-
-[[package]]
-name = "mold-mimalloc"
-version = "3.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "845ae0ffbbb0cb92c43a7012ed9302281efa6785f6d6f051c4f7b55c9dad5fe2"
-dependencies = [
- "mold-mimalloc-sys",
- "rustversion",
-]
-
-[[package]]
-name = "mold-mimalloc-sys"
-version = "3.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32605ea2597af92030b16b4fff288fb341f0a7ce3fc75c2a66c667a062683911"
-dependencies = [
- "cc",
- "rustversion",
 ]
 
 [[package]]

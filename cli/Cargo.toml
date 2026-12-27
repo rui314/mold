@@ -21,7 +21,7 @@ path = "integration.rs"
 harness = false
 
 [dependencies]
-mimalloc = { package = "mold-mimalloc", version = "3.7.2" }
+mimalloc = "3.7.3"
 mold-coff-x86_64 = { workspace = true, optional = true }
 mold-common.workspace = true
 mold-elf.workspace = true
