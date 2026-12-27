@@ -106,13 +106,12 @@ impl Imports {
         self.tables.align_thunks = true;
     }
 
-    pub fn assign_addresses<E: Target>(
-        &self,
-        symbols: &mut SymbolTable,
-        data: Address,
-        text: Address,
-    ) {
-        self.tables.assign_addresses::<E>(symbols, data, text);
+    pub fn assign_data(&self, symbols: &mut SymbolTable, data: Address) {
+        self.tables.assign_data(symbols, data);
+    }
+
+    pub fn assign_thunks<E: Target>(&self, symbols: &mut SymbolTable, text: Address) {
+        self.tables.assign_thunks::<E>(symbols, text);
     }
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
@@ -368,12 +367,7 @@ impl Tables {
         }
     }
 
-    pub fn assign_addresses<E: Target>(
-        &self,
-        symbols: &mut SymbolTable,
-        data: Address,
-        text: Address,
-    ) {
+    pub fn assign_data(&self, symbols: &mut SymbolTable, data: Address) {
         for &(id, offset) in &self.table_symbols {
             symbols[id].addr = Some(data.plus(offset));
         }
@@ -387,6 +381,9 @@ impl Tables {
                 symbols[id].addr = Some(addr);
             }
         }
+    }
+
+    pub fn assign_thunks<E: Target>(&self, symbols: &mut SymbolTable, text: Address) {
         let stride = self.stride::<E>();
         for (i, &(id, _)) in self.thunks.iter().enumerate() {
             symbols[id].addr = Some(text.plus(i as u32 * stride));
@@ -502,7 +499,7 @@ mod tests {
         let imports = Imports::new(&[], &symbols);
         let mut bytes = vec![0xff; imports.size() as usize];
         imports.write(&mut bytes, 0x2000);
-        imports.assign_addresses::<X86_64>(&mut table, Address::default(), Address::default());
+        imports.assign_data(&mut table, Address::default());
         let desc = table[desc_id].addr.unwrap().offset as usize;
         let slot = table[slot_id].addr.unwrap().offset as usize;
         assert_eq!(imports.directory(), (0, 0));
@@ -518,7 +515,8 @@ mod tests {
         let g = Import::test(&mut table, test_import(b"a.dll", b"g", 0), true);
         let mut imports = Imports::new(&[f, g], &[]);
         imports.align_thunks();
-        imports.assign_addresses::<X86_64>(&mut table, Address::default(), Address::default());
+        imports.assign_data(&mut table, Address::default());
+        imports.assign_thunks::<X86_64>(&mut table, Address::default());
         assert_eq!(imports.thunk_size::<X86_64>(), 32);
         assert_eq!(table[g.direct.unwrap()].addr.unwrap().offset, 16);
         let mut text = [0; 32];
@@ -538,7 +536,7 @@ mod tests {
         let f = Import::test(&mut table, obj, true);
         let imports = Imports::new(&[f], &[]);
         let data = Address { rva: 0x2010, section: 2, offset: 16 };
-        imports.assign_addresses::<X86_64>(&mut table, data, Address::default());
+        imports.assign_data(&mut table, data);
         assert_eq!(table[f.iat].addr, Some(data.plus(imports.iat().0)));
         assert_eq!(table[f.direct.unwrap()].addr, table[f.iat].addr);
         assert_eq!(imports.thunk_size::<X86_64>(), 0);
@@ -585,7 +583,8 @@ mod tests {
 
         // Only the directly called function needs a thunk. Test a jump
         // with a negative displacement from .text to its IAT slot.
-        imports.assign_addresses::<X86_64>(&mut table, Address::default(), Address::default());
+        imports.assign_data(&mut table, Address::default());
+        imports.assign_thunks::<X86_64>(&mut table, Address::default());
         let offset = |id: SymbolId| table[id].addr.unwrap().offset;
         assert_eq!(offset(ordinal.iat), 104);
         assert_eq!(offset(alias.iat), 112);

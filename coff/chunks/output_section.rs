@@ -124,17 +124,20 @@ pub(crate) fn output_name<'a>(args: &'a Args, original: &'a [u8]) -> &'a [u8] {
     }
 }
 
-fn order(name: &[u8]) -> u8 {
-    match name {
-        b".text" => 0,
-        b".rdata" => 1,
-        b".data" => 2,
-        b".pdata" => 3,
-        b".tls" => 4,
-        b".rsrc" => 6,
-        b".reloc" => 7,
-        _ if name.starts_with(b".debug_") => 8,
-        _ => 5,
+// Place .text last among code sections so that branches from .text
+// can use the addresses of code in other sections.
+fn order(out: &OutputSection) -> u8 {
+    match out.name.as_slice() {
+        b".reloc" => 8,
+        name if name.starts_with(b".debug_") => 9,
+        b".text" => 1,
+        _ if out.hdr.characteristics.get() & IMAGE_SCN_CNT_CODE != 0 => 0,
+        b".rdata" => 2,
+        b".data" => 3,
+        b".pdata" => 4,
+        b".tls" => 5,
+        b".rsrc" => 7,
+        _ => 6,
     }
 }
 
@@ -243,6 +246,22 @@ impl Locations {
         ctx.pdata.append_pdata(self.pdata);
         for (id, loc) in self.chunks {
             *ctx.chunk_location_mut(id) = loc;
+            // Direct calls can use the thunk addresses as soon as we
+            // place the code, before the IAT has an address.
+            match id {
+                ChunkId::Thunks => ctx.imports.assign_thunks::<E>(&mut ctx.symbols, loc.addr),
+                ChunkId::DelayThunks => {
+                    ctx.delay_imports.assign_thunks::<E>(&mut ctx.symbols, loc.addr)
+                }
+                ChunkId::Imports => ctx.imports.assign_data(&mut ctx.symbols, loc.addr),
+                ChunkId::DelayIat => ctx.delay_imports.assign_data(&mut ctx.symbols, loc.addr),
+                ChunkId::LocalIat => {
+                    for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
+                        ctx.symbols[id].addr = Some(loc.addr.plus(i as u32 * 8));
+                    }
+                }
+                _ => (),
+            }
         }
     }
 }
@@ -334,6 +353,21 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
         .flatten_iter()
         .collect();
 
+    // Add import thunks before concatenating the .text bins. Moving
+    // them to the front afterwards would shift every input member.
+    let mut text = OutputSection::new(b".text");
+    for (id, size) in [
+        (ChunkId::Thunks, ctx.imports.thunk_size::<E>()),
+        (ChunkId::DelayThunks, ctx.delay_imports.thunk_size::<E>()),
+    ] {
+        if size != 0 {
+            text.push(Piece::Synthetic(id), size, 16, CODE);
+        }
+    }
+    if !text.members.is_empty() {
+        parts.insert(0, (b".text", text));
+    }
+
     // Rayon preserves input order and each map has only one bin per
     // full name. A stable sort therefore gives us the order of '$'
     // suffixes, with input order breaking ties.
@@ -417,10 +451,8 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) -> Vec<OutputSect
     let delay = &ctx.delay_imports;
     add_chunk(&mut sections, C::LocalIat, b".rdata", local_size, 8, RDATA);
     add_chunk(&mut sections, C::Imports, b".idata", ctx.imports.size(), 8, RDATA);
-    add_chunk(&mut sections, C::Thunks, b".text", ctx.imports.thunk_size::<E>(), 16, CODE);
     add_chunk(&mut sections, C::Delay, b".didat", delay.size(), 8, RDATA);
     add_chunk(&mut sections, C::DelayIat, b".data", delay.data_size(), 8, DATA);
-    add_chunk(&mut sections, C::DelayThunks, b".text", delay.thunk_size::<E>(), 16, CODE);
     add_chunk(&mut sections, C::DelayPdata, b".pdata", delay.pdata_size::<E>(), 4, RDATA);
     add_chunk(&mut sections, C::Exports, b".edata", ctx.exports.size(), 4, RDATA);
     add_chunk(&mut sections, C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
@@ -499,7 +531,7 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, groups: Vec<OutputSecti
     // GNU strip removes DWARF without moving the remaining sections.
     // Reserve a place for .reloc before DWARF so stripping leaves no gap.
     sections.push(OutputSection::new(b".reloc"));
-    sections.sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
+    sections.sort_by(|a, b| order(a).cmp(&order(b)).then(a.name.cmp(&b.name)));
     let reloc = sections.iter().rposition(|s| s.name == b".reloc").unwrap();
 
     ctx.headers_size = align_to(header_size(sections.len()), ctx.args.file_align);
@@ -511,7 +543,9 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, groups: Vec<OutputSecti
     ctx.output_sections.reserve(sections.len());
     for (i, mut out) in sections.into_iter().enumerate() {
         if i == reloc {
-            assign_synthetic_addresses(ctx);
+            // An empty guard table has an absolute null pointer.
+            // Finalize its symbols before collecting base relocations.
+            GuardTables::finalize(ctx);
             ctx.relocs = reloc::collect(ctx);
             if ctx.relocs.is_empty() {
                 continue;
@@ -523,22 +557,6 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, groups: Vec<OutputSecti
         out.layout(ctx);
         ctx.output_sections.push(out);
     }
-}
-
-// An empty guard table has an absolute null pointer. Resolve imports
-// and guard tables before deciding which pointers need rebasing.
-fn assign_synthetic_addresses<E: Target>(ctx: &mut Context<E>) {
-    let local_iat = ctx.chunk_location(ChunkId::LocalIat).addr;
-    for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
-        ctx.symbols[id].addr = Some(local_iat.plus(i as u32 * 8));
-    }
-    let idata = ctx.chunk_location(ChunkId::Imports).addr;
-    let thunks = ctx.chunk_location(ChunkId::Thunks).addr;
-    ctx.imports.assign_addresses::<E>(&mut ctx.symbols, idata, thunks);
-    let iat = ctx.chunk_location(ChunkId::DelayIat).addr;
-    let thunks = ctx.chunk_location(ChunkId::DelayThunks).addr;
-    ctx.delay_imports.assign_addresses::<E>(&mut ctx.symbols, iat, thunks);
-    GuardTables::finalize(ctx);
 }
 
 #[cfg(test)]

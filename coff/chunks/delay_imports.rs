@@ -119,15 +119,12 @@ impl DelayImports {
         checked_size(u64::from(self.call_thunks::<E>()) + u64::from(self.tables.thunk_size::<E>()))
     }
 
-    pub fn assign_addresses<E: Target>(
-        &self,
-        symbols: &mut SymbolTable,
-        data: Address,
-        text: Address,
-    ) {
-        if self.size != 0 {
-            self.tables.assign_addresses::<E>(symbols, data, text.plus(self.call_thunks::<E>()));
-        }
+    pub fn assign_data(&self, symbols: &mut SymbolTable, data: Address) {
+        self.tables.assign_data(symbols, data);
+    }
+
+    pub fn assign_thunks<E: Target>(&self, symbols: &mut SymbolTable, text: Address) {
+        self.tables.assign_thunks::<E>(symbols, text.plus(self.call_thunks::<E>()));
     }
 
     /// Return offsets within this chunk. The writable IAT and the
@@ -264,7 +261,8 @@ mod tests {
         let g = Import::test(&mut ctx.symbols, test_import(b"foo.dll", b"g", 0), true);
         let h = Import::test(&mut ctx.symbols, test_import(b"bar.dll", b"h", 0), false);
         let d = DelayImports::new::<X86_64>(&[g, h, f], true);
-        d.assign_addresses::<X86_64>(&mut ctx.symbols, Address::default(), Address::default());
+        d.assign_data(&mut ctx.symbols, Address::default());
+        d.assign_thunks::<X86_64>(&mut ctx.symbols, Address::default());
         let mut ro = vec![0xff; d.size() as usize];
         let mut data = vec![0xff; d.data_size() as usize];
         let mut text = vec![0xff; d.thunk_size::<X86_64>() as usize];
