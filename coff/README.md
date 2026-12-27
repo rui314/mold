@@ -117,6 +117,7 @@ cargo rustc -- -C linker=mold-link.exe
 
 ## Link-time optimization
 
-For LLVM Full LTO or ThinLTO, add LLVM's `bin` directory to your `PATH`
-so `mold-link.exe` can find `LTO.dll`. `mold-lib.exe` can archive bitcode
-without loading LLVM. mold does not support Microsoft's `/GL` format.
+For LLVM Full LTO or ThinLTO, add your compiler's LLVM `bin` directory
+to `PATH` or set `MOLD_LTO_LIBRARY` to the full path to its `LTO.dll`.
+`mold-lib.exe` can archive bitcode without loading LLVM. mold does not
+support Microsoft's `/GL` format.

@@ -35,31 +35,16 @@ fn load_library() -> Result<Library, String> {
 
 #[cfg(windows)]
 fn load_library() -> Result<Library, String> {
-    use std::env::{current_exe, split_paths, var_os};
-    use std::path::PathBuf;
+    use std::env::{split_paths, var_os};
 
     let path = if let Some(path) = var_os("MOLD_LTO_LIBRARY") {
-        PathBuf::from(path)
+        path.into()
     } else {
-        let mut dirs = Vec::new();
-        if let Ok(exe) = current_exe()
-            && let Some(dir) = exe.parent()
-        {
-            dirs.push(dir.to_owned());
-        }
-        if let Some(path) = var_os("PATH") {
-            dirs.extend(split_paths(&path).filter(|p| p.is_absolute()));
-        }
-        if let Some(vc) = var_os("VCINSTALLDIR") {
-            let host = if cfg!(target_arch = "aarch64") { "ARM64" } else { "x64" };
-            dirs.push(PathBuf::from(vc).join("Tools/Llvm").join(host).join("bin"));
-        }
-        if let Some(dir) = var_os("ProgramFiles") {
-            dirs.push(PathBuf::from(dir).join("LLVM/bin"));
-        }
-        dirs.iter()
+        let path = var_os("PATH").unwrap_or_default();
+        split_paths(&path)
+            .filter(|dir| dir.is_absolute())
             .map(|dir| dir.join("LTO.dll"))
-            .find(|file| file.is_absolute() && file.is_file())
+            .find(|file| file.is_file())
             .ok_or("LTO: cannot find LTO.dll. Add LLVM's bin directory to PATH or set MOLD_LTO_LIBRARY")?
     };
     Library::open(&path).map_err(|e| format!("LTO: {e}"))
