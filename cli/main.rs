@@ -19,6 +19,13 @@ use std::path::Path;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// Select System explicitly so this crate references malloc and free.
+// Otherwise the references come from libstd, too late for --as-needed
+// to keep a shared allocator passed to cargo rustc with -l mimalloc.
+#[cfg(feature = "system-allocator")]
+#[global_allocator]
+static GLOBAL: std::alloc::System = std::alloc::System;
+
 type LinkFn = fn(Cmdline) -> Option<&'static str>;
 type MachoLinkFn = fn(mold_macho::driver::ParsedArgs);
 
