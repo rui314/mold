@@ -2,8 +2,6 @@
 //! and .CRT$XCZ are three ordered contributions to a single .CRT, even
 //! when a /merge option puts the entire list in .rdata.
 
-use std::ops::Range;
-
 use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::fatal;
@@ -159,7 +157,7 @@ impl OutputSection {
         self.members.push(Member { piece, size, offset: 0, p2align, code, uninitialized, pdata });
     }
 
-    fn compute_size(&mut self, args: &Args) {
+    fn layout<E: Target>(&mut self, ctx: &mut Context<E>) {
         // BSS must be at the end so the loader can zero-fill it.
         if self.hdr.characteristics.get() & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0 {
             self.members.sort_by_key(|m| m.uninitialized);
@@ -171,17 +169,29 @@ impl OutputSection {
         } else if flags & IMAGE_SCN_CNT_INITIALIZED_DATA != 0 {
             flags &= !IMAGE_SCN_CNT_UNINITIALIZED_DATA;
         }
-        if let Some(attrs) = args.directives.section_flags.get(&self.name) {
+        if let Some(attrs) = ctx.args.directives.section_flags.get(&self.name) {
             flags = (flags & CONTENTS) | attrs;
         }
         self.hdr.characteristics.set(flags);
 
-        let offset = assign_offsets(&mut self.members);
+        let base = Address {
+            rva: ctx.image_size,
+            section: ctx.output_sections.len() as u16 + 1,
+            offset: 0,
+        };
+        self.hdr.virtual_address.set(base.rva);
+        let size = assign_offsets(ctx, base, &mut self.members);
         // Keep an address for symbols in an otherwise empty section.
-        self.hdr.virtual_size.set(offset.max(1));
+        self.hdr.virtual_size.set(size.max(1));
         let (members, _) = self.file_members();
         let end = members.last().map_or(0, |m| m.offset + m.size);
-        self.hdr.size.set(align_to(end, args.file_align));
+        if end != 0 {
+            self.hdr.data_offset.set(ctx.file_size);
+            self.hdr.size.set(align_to(end, ctx.args.file_align));
+            ctx.file_size = add(ctx.file_size, self.hdr.size.get());
+        }
+        ctx.image_size =
+            align_to(add(base.rva, self.hdr.virtual_size.get()), ctx.args.section_align);
     }
 
     // Return the members with bytes in the file and the start of BSS,
@@ -220,36 +230,73 @@ impl OutputSection {
     }
 }
 
-// Aligning the start of each parallel block to the largest alignment
-// within it could insert padding in the middle of a table, e.g. between
-// two .pdata records if .pdata is merged with .rdata. Give every member
-// exactly the offset it would have in a sequential layout.
-fn assign_offsets(members: &mut [Member]) -> u32 {
-    fn place(members: &mut [Member], mut offset: u32) -> u32 {
-        for m in members {
-            m.offset = align_to(offset, m.alignment());
-            offset = add(m.offset, m.size);
-        }
-        offset
-    }
+// Each worker assigns input addresses directly. Only the synthetic
+// chunks and the exception directory need to be collected in order.
+#[derive(Default)]
+struct Locations {
+    chunks: Vec<(ChunkId, Location)>,
+    pdata: Location,
+}
 
+impl Locations {
+    fn record<E: Target>(self, ctx: &mut Context<E>) {
+        ctx.pdata.append_pdata(self.pdata);
+        for (id, loc) in self.chunks {
+            *ctx.chunk_location_mut(id) = loc;
+        }
+    }
+}
+
+fn place_members<E: Target>(
+    ctx: &Context<E>,
+    base: Address,
+    members: &mut [Member],
+    mut offset: u32,
+) -> (u32, Locations) {
+    let mut part = Locations::default();
+    for m in members {
+        m.offset = align_to(offset, m.alignment());
+        offset = add(m.offset, m.size);
+        let addr = Address { rva: add(base.rva, m.offset), offset: m.offset, ..base };
+        let loc = || Location { addr, file_offset: add(ctx.file_size, m.offset), size: m.size };
+        match m.piece {
+            Piece::Input(id) => ctx.section(id).set_addr(addr),
+            Piece::Synthetic(id) => part.chunks.push((id, loc())),
+        }
+        if m.pdata {
+            part.pdata.append_pdata(loc());
+        }
+    }
+    (offset, part)
+}
+
+// Preserve the exact sequential layout even when a group boundary
+// falls in the middle of a table such as .pdata.
+fn layout_group(members: &[Member]) -> Group {
+    let mut group = Group::default();
+    for m in members {
+        group.append(m.size as u64, m.alignment() as u64, 0);
+    }
+    group
+}
+
+fn assign_offsets<E: Target>(ctx: &mut Context<E>, base: Address, members: &mut [Member]) -> u32 {
     if members.len() <= GROUP_SIZE {
-        return place(members, 0);
+        let (size, part) = place_members(ctx, base, members, 0);
+        part.record(ctx);
+        return size;
     }
 
-    // PE members store their offsets directly, so the placement pass
-    // needs a mutable slice of each group.
-    let (starts, size) = group_offsets(members, |members| {
-        let mut group = Group::default();
-        for m in members {
-            group.append(m.size as u64, m.alignment() as u64, 0);
-        }
-        group
-    });
+    let (starts, size) = group_offsets(members, layout_group);
     let size = u32::try_from(size).unwrap_or_else(|_| too_large());
-    members.par_chunks_mut(GROUP_SIZE).zip(starts).for_each(|(block, start)| {
-        place(block, start as u32);
-    });
+    let parts: Vec<_> = members
+        .par_chunks_mut(GROUP_SIZE)
+        .zip(starts)
+        .map(|(block, start)| place_members(ctx, base, block, start as u32).1)
+        .collect();
+    for part in parts {
+        part.record(ctx);
+    }
     size
 }
 
@@ -341,12 +388,11 @@ impl Location {
 
 /// Give synthetic chunks and ordinary input contributions the same
 /// section assignment before applying /merge.
-pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
+pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) -> Vec<OutputSection> {
     use ChunkId as C;
 
     let _t = ctx.timer("bin_sections");
-    ctx.output_sections = bin_sections(ctx);
-    let sections = &mut ctx.output_sections;
+    let mut sections = bin_sections(ctx);
     if let Some(tls) = sections.iter().find(|o| o.name == b".tls") {
         ctx.tls_alignment = tls.members.iter().map(Member::alignment).max().unwrap_or(1);
     }
@@ -356,30 +402,31 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) {
         for (name, start, end) in
             [(b".ctors", C::Ctors, C::CtorsEnd), (b".dtors", C::Dtors, C::DtorsEnd)]
         {
-            add_chunk(sections, start, name, 8, 8, RDATA);
+            add_chunk(&mut sections, start, name, 8, 8, RDATA);
             let list = sections.iter_mut().find(|s| s.name == name).unwrap();
             list.members.rotate_right(1);
             list.push(Piece::Synthetic(end), 8, 8, RDATA);
         }
         if !ctx.pseudo_relocs.is_empty() {
             let size = 12 * (1 + ctx.pseudo_relocs.len() as u32);
-            add_chunk(sections, C::PseudoRelocs, b".rdata", size, 4, RDATA);
+            add_chunk(&mut sections, C::PseudoRelocs, b".rdata", size, 4, RDATA);
         }
     }
     let local_size = u32::try_from(ctx.local_imports.len() * 8)
         .unwrap_or_else(|_| fatal!("local import table too large"));
     let delay = &ctx.delay_imports;
-    add_chunk(sections, C::LocalIat, b".rdata", local_size, 8, RDATA);
-    add_chunk(sections, C::Imports, b".idata", ctx.imports.size(), 8, RDATA);
-    add_chunk(sections, C::Thunks, b".text", ctx.imports.thunk_size::<E>(), 16, CODE);
-    add_chunk(sections, C::Delay, b".didat", delay.size(), 8, RDATA);
-    add_chunk(sections, C::DelayIat, b".data", delay.data_size(), 8, DATA);
-    add_chunk(sections, C::DelayThunks, b".text", delay.thunk_size::<E>(), 16, CODE);
-    add_chunk(sections, C::DelayPdata, b".pdata", delay.pdata_size::<E>(), 4, RDATA);
-    add_chunk(sections, C::Exports, b".edata", ctx.exports.size(), 4, RDATA);
-    add_chunk(sections, C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
-    add_chunk(sections, C::Debug, b".rdata", debug::size(&ctx.args), 4, RDATA);
-    add_chunk(sections, C::Resources, b".rsrc", ctx.resources.size(), 8, RDATA);
+    add_chunk(&mut sections, C::LocalIat, b".rdata", local_size, 8, RDATA);
+    add_chunk(&mut sections, C::Imports, b".idata", ctx.imports.size(), 8, RDATA);
+    add_chunk(&mut sections, C::Thunks, b".text", ctx.imports.thunk_size::<E>(), 16, CODE);
+    add_chunk(&mut sections, C::Delay, b".didat", delay.size(), 8, RDATA);
+    add_chunk(&mut sections, C::DelayIat, b".data", delay.data_size(), 8, DATA);
+    add_chunk(&mut sections, C::DelayThunks, b".text", delay.thunk_size::<E>(), 16, CODE);
+    add_chunk(&mut sections, C::DelayPdata, b".pdata", delay.pdata_size::<E>(), 4, RDATA);
+    add_chunk(&mut sections, C::Exports, b".edata", ctx.exports.size(), 4, RDATA);
+    add_chunk(&mut sections, C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
+    add_chunk(&mut sections, C::Debug, b".rdata", debug::size(&ctx.args), 4, RDATA);
+    add_chunk(&mut sections, C::Resources, b".rsrc", ctx.resources.size(), 8, RDATA);
+    sections
 }
 
 fn add_chunk(
@@ -403,9 +450,7 @@ fn add_chunk(
 // Complete each group before applying /merge. In particular the
 // delay-load stub's unwind record must follow the input .pdata
 // contributions directly, even if both end up inside .rdata.
-fn merge_sections(sections: &mut Vec<OutputSection>, args: &Args) {
-    let mut groups = std::mem::take(sections);
-
+fn merge_sections(mut groups: Vec<OutputSection>, args: &Args) -> Vec<OutputSection> {
     let mut merged = HashMap::new();
     for group in &mut groups {
         let name = output_name(args, &group.name);
@@ -434,6 +479,7 @@ fn merge_sections(sections: &mut Vec<OutputSection>, args: &Args) {
 
     // Avoid repeatedly growing the member array when e.g. .xdata
     // is merged into .rdata. Reuse the first array when it fits.
+    let mut sections = Vec::with_capacity(merged.len() + 1);
     for (mut out, mut parts) in merged.into_values() {
         let len = parts.iter().map(Vec::len).sum();
         out.members =
@@ -443,99 +489,39 @@ fn merge_sections(sections: &mut Vec<OutputSection>, args: &Args) {
         }
         sections.push(out);
     }
+    sections
 }
 
-pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
+pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, groups: Vec<OutputSection>) {
     let _t = ctx.timer("assign_addresses");
-    let sections = &mut ctx.output_sections;
-    merge_sections(sections, &ctx.args);
+    let mut sections = merge_sections(groups, &ctx.args);
 
     // GNU strip removes DWARF without moving the remaining sections.
     // Reserve a place for .reloc before DWARF so stripping leaves no gap.
     sections.push(OutputSection::new(b".reloc"));
     sections.sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
-    let i = sections.iter().rposition(|s| s.name == b".reloc").unwrap();
-    sections.par_iter_mut().enumerate().for_each(|(j, out)| {
-        if j != i {
-            out.compute_size(&ctx.args);
-        }
-    });
+    let reloc = sections.iter().rposition(|s| s.name == b".reloc").unwrap();
 
     ctx.headers_size = align_to(header_size(sections.len()), ctx.args.file_align);
     ctx.file_size = ctx.headers_size;
     ctx.image_size = align_to(ctx.headers_size, ctx.args.section_align);
 
-    // Only the sections before .reloc contribute base relocations.
-    // Once we know their RVAs, we can size .reloc and place the rest.
-    place_sections(ctx, 0..i);
-    assign_synthetic_addresses(ctx);
-    ctx.relocs = reloc::collect(ctx, &ctx.output_sections[..i]);
-    if ctx.relocs.is_empty() {
-        ctx.output_sections.remove(i);
-    } else {
-        let size = u32::try_from(ctx.relocs.len())
-            .unwrap_or_else(|_| fatal!("base relocation table too large"));
-        let out = &mut ctx.output_sections[i];
-        out.push(Piece::Synthetic(ChunkId::Reloc), size, 4, RDATA | IMAGE_SCN_MEM_DISCARDABLE);
-        out.compute_size(&ctx.args);
-    }
-    place_sections(ctx, i..ctx.output_sections.len());
-}
-
-fn place_sections<E: Target>(ctx: &mut Context<E>, range: Range<usize>) {
-    for out in &mut ctx.output_sections[range.clone()] {
-        out.hdr.virtual_address.set(ctx.image_size);
-        if out.hdr.size.get() != 0 {
-            out.hdr.data_offset.set(ctx.file_size);
+    // Compute each section's size once its starting address is known.
+    // Only the sections preceding .reloc contribute base relocations.
+    ctx.output_sections.reserve(sections.len());
+    for (i, mut out) in sections.into_iter().enumerate() {
+        if i == reloc {
+            assign_synthetic_addresses(ctx);
+            ctx.relocs = reloc::collect(ctx);
+            if ctx.relocs.is_empty() {
+                continue;
+            }
+            let size = u32::try_from(ctx.relocs.len())
+                .unwrap_or_else(|_| fatal!("base relocation table too large"));
+            out.push(Piece::Synthetic(ChunkId::Reloc), size, 4, RDATA | IMAGE_SCN_MEM_DISCARDABLE);
         }
-        ctx.file_size = add(ctx.file_size, out.hdr.size.get());
-        ctx.image_size =
-            align_to(add(ctx.image_size, out.hdr.virtual_size.get()), ctx.args.section_align);
-    }
-
-    // Assign input addresses in parallel both across and within
-    // output sections. Only the linker-created pieces and the
-    // extent of the exception directory need a second pass.
-    #[derive(Default)]
-    struct Locations {
-        chunks: Vec<(ChunkId, Location)>,
-        pdata: Location,
-    }
-
-    let files = &ctx.files;
-    let parts: Vec<_> = range
-        .into_par_iter()
-        .flat_map(|i| {
-            let out = &ctx.output_sections[i];
-            let base =
-                Address { rva: out.hdr.virtual_address.get(), section: i as u16 + 1, offset: 0 };
-            let members = out.members.par_iter().with_min_len(GROUP_SIZE);
-            members.fold(Locations::default, move |mut part, m| {
-                let addr = base.plus(m.offset);
-                let loc = || Location {
-                    addr,
-                    file_offset: add(out.hdr.data_offset.get(), m.offset),
-                    size: m.size,
-                };
-                match m.piece {
-                    Piece::Input(id) => id.get(files).set_addr(addr),
-                    Piece::Synthetic(id) => part.chunks.push((id, loc())),
-                }
-                if m.pdata {
-                    part.pdata.append_pdata(loc());
-                }
-                part
-            })
-        })
-        .collect();
-
-    // Rayon preserves member order, including across a split in
-    // the middle of the exception table.
-    for part in parts {
-        ctx.pdata.append_pdata(part.pdata);
-        for (id, loc) in part.chunks {
-            *ctx.chunk_location_mut(id) = loc;
-        }
+        out.layout(ctx);
+        ctx.output_sections.push(out);
     }
 }
 
@@ -613,9 +599,9 @@ mod tests {
             ctx.push_object(file);
         }
 
-        create_output_sections(&mut ctx);
-        add_chunk(&mut ctx.output_sections, ChunkId::DelayPdata, b".pdata", 12, 4, RDATA);
-        assign_addresses(&mut ctx);
+        let mut groups = create_output_sections(&mut ctx);
+        add_chunk(&mut groups, ChunkId::DelayPdata, b".pdata", 12, 4, RDATA);
+        assign_addresses(&mut ctx, groups);
         assert_eq!(ctx.pdata.size, 12 * (n + 1));
         for (i, sec) in ctx.files[0].sections.iter().enumerate() {
             let folded = SectionId::new(FileId(n), i);
@@ -635,14 +621,18 @@ mod tests {
         use crate::arch::X86_64;
         use crate::chunks::imports::{Import, Imports, test_import};
 
-        let mut ctx = Context::<X86_64>::new(Args { file_align: 512, ..Args::default() });
+        let mut ctx = Context::<X86_64>::new(Args {
+            file_align: 512,
+            section_align: 4096,
+            ..Args::default()
+        });
         let f = Import::test(&mut ctx.symbols, test_import(b"a.dll", b"f", 0), true);
         ctx.imports = Imports::new(&[f], &[]);
         let piece = Piece::Synthetic(ChunkId::Thunks);
         let mut out = OutputSection::new(b".text");
         out.push(piece, 16, 16, IMAGE_SCN_CNT_UNINITIALIZED_DATA);
         out.push(piece, 6, 1, CODE);
-        out.compute_size(&ctx.args);
+        out.layout(&mut ctx);
         let mut buf = vec![0; out.hdr.size.get() as usize];
         out.write_to(&ctx, &mut buf);
         assert_eq!(&buf[..2], &[0xff, 0x25]);
@@ -652,7 +642,7 @@ mod tests {
         let mut out = OutputSection::new(b".text");
         out.push(piece, 6, 1, CODE);
         out.push(piece, 0, 4096, CODE);
-        out.compute_size(&ctx.args);
+        out.layout(&mut ctx);
         assert_eq!(out.hdr.size.get(), 512);
         assert_eq!(out.hdr.virtual_size.get(), 4096);
         out.write_to(&ctx, &mut buf);
@@ -672,7 +662,8 @@ mod tests {
         for i in 0..30000 {
             section.push(piece, i % 17, 1 << (i % 13), RDATA);
         }
-        let size = assign_offsets(&mut section.members);
+        let mut ctx = Context::<crate::arch::X86_64>::new(Args::default());
+        let size = assign_offsets(&mut ctx, Address::default(), &mut section.members);
         let mut offset = 0u32;
         for m in &section.members {
             offset = offset.next_multiple_of(m.alignment());

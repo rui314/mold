@@ -6,7 +6,7 @@ use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::chunks::ChunkId;
-use crate::chunks::output_section::{OutputSection, Piece, add};
+use crate::chunks::output_section::{Piece, add};
 use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::FileId;
@@ -28,12 +28,13 @@ fn needs_base_reloc<E: Target>(ctx: &Context<E>, file: FileId, raw: u32) -> bool
     }
 }
 
-pub(super) fn collect<E: Target>(ctx: &Context<E>, sections: &[OutputSection]) -> Vec<u8> {
+pub(super) fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
     if ctx.args.fixed {
         return Vec::new();
     }
     let _t = ctx.timer("base_relocations");
-    let mut relocs: Vec<_> = sections
+    let mut relocs: Vec<_> = ctx
+        .output_sections
         .par_iter()
         .flat_map(|out| {
             out.members.par_iter().fold(Vec::new, |mut v, member| {

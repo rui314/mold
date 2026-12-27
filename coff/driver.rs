@@ -161,8 +161,8 @@ fn link_image<E: Target>(ctx: &mut Context<E>, reader: Reader) -> writer::Image 
     // Imports and the guard tables are the last users of the per-file
     // globals. Live objects still need their symbol IDs for relocations.
     ctx.symbols.release_input_symbols(&mut ctx.files);
-    output_section::create_output_sections(ctx);
-    output_section::assign_addresses(ctx);
+    let sections = output_section::create_output_sections(ctx);
+    output_section::assign_addresses(ctx, sections);
     writer::assign_symbol_addresses(ctx);
     error::checkpoint();
     drop(t_before_copy);
