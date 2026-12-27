@@ -18,6 +18,7 @@ use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 
 use crate::cmdline::Args;
+use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64};
 use crate::input_files::InputFile;
 use crate::symbol::{Kind, NamedSymbol, SymbolTable};
 
@@ -50,7 +51,8 @@ fn load_library() -> Result<Library, String> {
             dirs.extend(split_paths(&path).filter(|p| p.is_absolute()));
         }
         if let Some(vc) = var_os("VCINSTALLDIR") {
-            dirs.push(PathBuf::from(vc).join("Tools/Llvm/x64/bin"));
+            let host = if cfg!(target_arch = "aarch64") { "ARM64" } else { "x64" };
+            dirs.push(PathBuf::from(vc).join("Tools/Llvm").join(host).join("bin"));
         }
         if let Some(dir) = var_os("ProgramFiles") {
             dirs.push(PathBuf::from(dir).join("LLVM/bin"));
@@ -150,7 +152,7 @@ impl Plugin {
     /// Use the C API's lazy module reader to recognize a ThinLTO summary.
     /// The generator has already initialized LLVM's target registry, so
     /// each worker can inspect its own module in an independent context.
-    fn is_thin(&self, path: &str, data: &[u8]) -> Result<bool, String> {
+    fn is_thin(&self, path: &str, data: &[u8], machine: u16) -> Result<bool, String> {
         let name = CString::new(path).map_err(|e| e.to_string())?;
         // SAFETY: the thread-safe local-context API borrows both inputs
         // for the duration of the call and the lifetime of the module.
@@ -164,7 +166,7 @@ impl Plugin {
                 return Err(format!("{path}: cannot read LLVM bitcode"));
             }
             let triple = CStr::from_ptr((self.lto_module_get_target_triple)(m)).to_bytes();
-            let thin = check_target(triple)
+            let thin = check_target(triple, machine)
                 .map_err(|e| format!("{path}: {e}"))
                 .map(|_| (self.lto_module_is_thinlto)(m));
             (self.lto_module_dispose)(m);
@@ -283,17 +285,22 @@ fn bitcode(mut data: &[u8]) -> Option<&[u8]> {
     (data.starts_with(BITCODE) && data.len() > 4 && data.len().is_multiple_of(4)).then_some(data)
 }
 
-pub fn supports(triple: &[u8]) -> bool {
-    triple.starts_with(b"x86_64-")
-        && triple.split(|&b| b == b'-').any(|s| matches!(s, b"windows" | b"win32" | b"mingw32"))
+pub fn machine(triple: &[u8]) -> Option<u16> {
+    let mut parts = triple.split(|&b| b == b'-');
+    let machine = match parts.next()? {
+        b"x86_64" => IMAGE_FILE_MACHINE_AMD64,
+        b"aarch64" => IMAGE_FILE_MACHINE_ARM64,
+        _ => return None,
+    };
+    parts.any(|s| matches!(s, b"windows" | b"win32" | b"mingw32")).then_some(machine)
 }
 
-pub fn check_target(triple: &[u8]) -> Result<(), String> {
-    if supports(triple) {
+pub fn check_target(triple: &[u8], expected: u16) -> Result<(), String> {
+    if machine(triple) == Some(expected) {
         return Ok(());
     }
     let target = String::from_utf8_lossy(triple);
-    Err(format!("expected x86-64 Windows bitcode, got '{target}'"))
+    Err(format!("incompatible LLVM target '{target}' for machine {expected:#x}"))
 }
 
 /// LLVM's BitcodeWriter::writeBlob uses the same abbreviation for the
@@ -345,6 +352,15 @@ fn read_string(data: &[u8], strtab: &'static [u8]) -> Option<&'static [u8]> {
     let offset = read_ul32(data) as usize;
     let size = read_ul32(&data[4..]) as usize;
     strtab.get(offset..)?.get(..size)
+}
+
+/// Peek at the target triple before reading symbols for a bitcode-only link.
+pub fn infer_machine(data: &'static [u8]) -> Option<u16> {
+    let (symtab, strtab) = read_tables(bitcode(data)?)?;
+    if !matches!(read_ul32(symtab.get(..4)?), 3 | 4) {
+        return None;
+    }
+    machine(read_string(symtab.get(44..52)?, strtab)?)
 }
 
 /// The producer string starts with LLVM_VERSION_STRING, which may have a
@@ -614,7 +630,7 @@ pub fn compile(
                      Set MOLD_LTO_LIBRARY to the matching library"
                 ));
             }
-            let is_thin = p.is_thin(&path, ir)?;
+            let is_thin = p.is_thin(&path, ir, args.machine)?;
             Ok(((path, ir), is_thin))
         })
         .collect::<Result<_, _>>()?;
@@ -706,9 +722,13 @@ mod tests {
 
     #[test]
     fn targets() {
-        assert!(check_target(b"x86_64-pc-windows-msvc19.41.0").is_ok());
-        assert!(check_target(b"aarch64-pc-windows-msvc").is_err());
-        assert!(check_target(b"x86_64-unknown-linux-gnu").is_err());
+        let x64 = b"x86_64-pc-windows-msvc19.41.0";
+        let arm64 = b"aarch64-pc-windows-msvc";
+        assert!(check_target(x64, IMAGE_FILE_MACHINE_AMD64).is_ok());
+        assert!(check_target(arm64, IMAGE_FILE_MACHINE_ARM64).is_ok());
+        assert!(check_target(arm64, IMAGE_FILE_MACHINE_AMD64).is_err());
+        assert!(check_target(x64, IMAGE_FILE_MACHINE_ARM64).is_err());
+        assert!(machine(b"x86_64-unknown-linux-gnu").is_none());
     }
 
     /// Two small tables in the canonical encoding. Put the blob size in

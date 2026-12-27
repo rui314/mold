@@ -426,13 +426,16 @@ impl InputFile {
             FileKind::Object { obj, .. } | FileKind::ResourceObject(obj) => obj.machine,
             FileKind::Import(imp) => imp.machine,
             FileKind::ImportTable(machine, _) | FileKind::GccLto(machine, _) => machine,
-            FileKind::Resource | FileKind::Bitcode(_) => IMAGE_FILE_MACHINE_UNKNOWN,
+            FileKind::Bitcode(_) => {
+                llvm_lto::infer_machine(self.input.data).unwrap_or(IMAGE_FILE_MACHINE_UNKNOWN)
+            }
+            FileKind::Resource => IMAGE_FILE_MACHINE_UNKNOWN,
         }
     }
 
     pub fn is_compatible<E: Target>(&self) -> bool {
         if let FileKind::Bitcode(triple) = self.kind {
-            return llvm_lto::supports(triple);
+            return llvm_lto::machine(triple) == Some(E::MACHINE);
         }
         // OLDNAMES.lib and the CRT contain machine-independent alias objects.
         let machine = self.machine();
@@ -441,7 +444,7 @@ impl InputFile {
 
     pub fn check_machine<E: Target>(&self) -> Result<(), String> {
         if let FileKind::Bitcode(triple) = self.kind {
-            return llvm_lto::check_target(triple);
+            return llvm_lto::check_target(triple, E::MACHINE);
         }
         if self.is_compatible::<E>() {
             return Ok(());
