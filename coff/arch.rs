@@ -52,6 +52,8 @@ impl Address {
 
 pub trait Target: Copy + Send + Sync + 'static {
     const MACHINE: u16;
+    const CODEVIEW_CPU: u16;
+    const ADDR32NB_RELOCATION: u16;
     const SECTION_RELOCATION: u16;
     const IMPORT_THUNK_SIZE: u32;
     const DELAY_THUNK_SIZE: u32;

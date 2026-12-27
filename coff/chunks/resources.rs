@@ -108,7 +108,7 @@ impl Resources {
             let result = match file.kind {
                 FileKind::Resource => resources.parse(file.input.data, &file.input.to_string()),
                 FileKind::ResourceObject(obj) => {
-                    resources.parse_coff(&obj, &file.input.to_string())
+                    resources.parse_coff::<E>(&obj, &file.input.to_string())
                 }
                 _ => continue,
             };
@@ -201,7 +201,11 @@ impl Resources {
 
     // cvtres puts the directory in .rsrc$01 and uses relocations
     // to refer to the resource data in .rsrc$02.
-    fn parse_coff(&mut self, obj: &CoffObject<'_>, filename: &str) -> Result<(), String> {
+    fn parse_coff<E: Target>(
+        &mut self,
+        obj: &CoffObject<'_>,
+        filename: &str,
+    ) -> Result<(), String> {
         let mut directory = None;
         let mut data = None;
         for (i, section) in obj.sections.iter().enumerate() {
@@ -218,7 +222,7 @@ impl Resources {
         // cvtres need not sort the relocations by offset.
         let mut offsets = HashMap::new();
         for rel in obj.relocations(section)? {
-            if rel.ty.get() != IMAGE_REL_AMD64_ADDR32NB {
+            if rel.ty.get() != E::ADDR32NB_RELOCATION {
                 return Err("expected ADDR32NB relocation in .rsrc$01".to_owned());
             }
             let i = rel.symbol.get() as usize;

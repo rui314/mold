@@ -70,6 +70,7 @@ const MODULES: u16 = 13;
 
 pub struct Input<'a> {
     pub machine: u16,
+    pub cpu: u16,
     pub page_size: Option<u32>,
     pub source_path: Option<&'a Path>,
     pub section_headers: &'a [u8],
@@ -269,7 +270,7 @@ pub fn build<'a>(
     drop(t);
 
     let pdb_path = absolute_path(path.as_os_str().as_encoded_bytes(), root);
-    data.push(dbi::linker(&pdb_path, sections, root));
+    data.push(dbi::linker(pdb.cpu, &pdb_path, sections, root));
     let count = MODULES as usize + data.iter().filter(|d| dbi::has_stream(d)).count();
     if count > u16::MAX as usize {
         return Err("too many PDB module streams".into());
@@ -490,6 +491,7 @@ mod tests {
         };
         let pdb = Input {
             machine: IMAGE_FILE_MACHINE_AMD64,
+            cpu: 0xd0,
             page_size: None,
             source_path: Some(Path::new(r"C:\src")),
             section_headers: header.as_bytes(),

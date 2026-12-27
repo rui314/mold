@@ -42,12 +42,12 @@ pub fn exports(args: &Args) -> Exports {
         .unwrap_or_else(|e| fatal!("{e}"))
 }
 
-fn write_import_library(args: &Args, exports: &Exports) {
+fn write_import_library<E: Target>(args: &Args, exports: &Exports) {
     if args.no_implib || !args.dll && exports.size() == 0 {
         return;
     }
     let path = args.implib.clone().unwrap_or_else(|| args.output.with_extension("lib"));
-    exports.write_implib(&path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
+    exports.write_implib::<E>(&path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
 }
 
 pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
@@ -182,7 +182,7 @@ impl Image {
         self.file.close();
         drop(t_close);
 
-        write_import_library(&ctx.args, &ctx.exports);
+        write_import_library::<E>(&ctx.args, &ctx.exports);
         if let Some(path) = &ctx.args.output_def {
             ctx.exports.write_def(ctx, path).unwrap_or_else(|e| fatal!("{}: {e}", path.display()));
         }

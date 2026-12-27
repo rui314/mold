@@ -206,6 +206,7 @@ fn write_pdb<E: Target>(
     };
     let input = pdb::Input {
         machine: E::MACHINE,
+        cpu: E::CODEVIEW_CPU,
         page_size: ctx.args.pdb_page_size,
         source_path: ctx.args.pdb_source_path.as_deref(),
         section_headers: headers::section_headers(image, ctx.output_sections.len()),

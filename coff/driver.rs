@@ -100,7 +100,7 @@ pub fn link<E: Target>(input: LinkInput) {
         let path = args.implib.as_ref().unwrap();
         repro::start(args, path, std::iter::empty());
         writer::exports(args)
-            .write_implib(path)
+            .write_implib::<E>(path)
             .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
         None
     } else {

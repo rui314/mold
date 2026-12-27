@@ -15,6 +15,7 @@ use mold_common::perf::Timers;
 use mold_common::{error, fatal, out};
 use rayon::prelude::*;
 
+use crate::arch::X86_64;
 use crate::cmdline::{self, Export, host_path, option};
 use crate::{driver, reader, writer};
 
@@ -160,7 +161,9 @@ fn write_import_library(args: &Args, path: &Path) -> Result<(), String> {
     } else {
         args.output.clone()
     };
-    writer::exports(&def).write_implib(&output).map_err(|e| format!("{}: {e}", output.display()))
+    writer::exports(&def)
+        .write_implib::<X86_64>(&output)
+        .map_err(|e| format!("{}: {e}", output.display()))
 }
 
 // A member either lives in its own file or is a slice of an input library.

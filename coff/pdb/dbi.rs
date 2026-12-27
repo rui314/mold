@@ -31,6 +31,7 @@ fn record(out: &mut Vec<u8>, kind: u16, f: impl FnOnce(&mut Vec<u8>)) {
 // The linker is the final module in the PDB. It has no source files.
 // Its symbols describe the linker itself and the output sections.
 pub(super) fn linker(
+    cpu: u16,
     path: &[u8],
     sections: &[SectionHeader],
     root: Option<&Path>,
@@ -47,7 +48,7 @@ pub(super) fn linker(
     record(out, 0x113c, |out| {
         // S_COMPILE3
         out.u32(7); // CV_CFL_LINK
-        out.u16(0xd0); // CV_CFL_X64
+        out.u16(cpu);
         out.extend_from_slice(&[0; 8]); // frontend version
         // WinDbg uses this version to decide whether local variables
         // are available. Advertise a compatible MSVC 14.x backend.
