@@ -4,20 +4,20 @@ Skip-IfToolMissing clang.exe
 
 # f is an alias for a weak reference to w. Once we know what w means
 # in this object we can resolve the local import __imp_f.
-@'
-.weak f
-.set f, w
-.weak w
-.set w, g
-.globl g
-g:
+@"
+.weak ${prefix}f
+.set ${prefix}f, ${prefix}w
+.weak ${prefix}w
+.set ${prefix}w, ${prefix}g
+.globl ${prefix}g
+${prefix}g:
 #ifdef __aarch64__
     mov w0, #42
 #else
-    movl $42, %eax
+    movl `$42, %eax
 #endif
     ret
-'@ | Set-Content -Encoding ASCII weak.S
+"@ | Set-Content -Encoding ASCII weak.S
 Invoke-TestTool clang.exe --target=$env:TRIPLE -c weak.S -o weak.obj
 '__declspec(dllimport) int f(void); int start(void) { return f(); }' |
     New-TestObject main.c /GS- /Zl
@@ -34,15 +34,15 @@ Invoke-Mold /lib /out:other.lib other.obj
 
 # Change w from SEARCH_ALIAS to SEARCH_NOLIBRARY or SEARCH_LIBRARY.
 $data = [IO.File]::ReadAllBytes('weak.obj')
-$weak = Get-WeakExternal $data w
+$weak = Get-WeakExternal $data "${prefix}w"
 foreach ($search in 1, 2) {
     $data[$weak.Aux + 4] = $search
     [IO.File]::WriteAllBytes('weak.obj', $data)
     New-TestExe main.obj weak.obj '/opt:ref,icf'
     Test-ExitCode 42
-    New-TestExe main.obj weak.obj /alternatename:w=missing '/opt:ref,icf'
+    New-TestExe main.obj weak.obj /alternatename:${prefix}w=${prefix}missing '/opt:ref,icf'
     Test-ExitCode 42
-    New-TestExe main.obj weak.obj other.lib /alternatename:w=other
+    New-TestExe main.obj weak.obj other.lib /alternatename:${prefix}w=${prefix}other
     Test-ExitCode 42
     New-TestExe main.obj weak.obj def.obj '/opt:ref,icf'
     Test-ExitCode 17

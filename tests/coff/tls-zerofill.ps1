@@ -4,33 +4,38 @@ Skip-IfToolMissing clang.exe
 
 # The uninitialized field must be part of the TLS template. It cannot
 # follow _tls_end even when ordinary BSS lives in the same output section.
-@'
+@"
+#ifdef __i386__
+// MSVC normally gets the TEB offset of the TLS array from the CRT.
+.globl __tls_array
+.set __tls_array, 0x2c
+#endif
 .section .tls,"dw"
 _tls_start: .byte 0
-.section .tls$B,"bw"
-.globl tlsb
+.section .tls`$B,"bw"
+.globl ${prefix}tlsb
 .p2align 4
-tlsb: .space 4
-.section .tls$C,"dw"
-.globl tlsc
-tlsc: .long 40
-.section .tls$ZZZ,"dw"
+${prefix}tlsb: .space 4
+.section .tls`$C,"dw"
+.globl ${prefix}tlsc
+${prefix}tlsc: .long 40
+.section .tls`$ZZZ,"dw"
 _tls_end: .byte 0
 .data
-.globl _tls_index
-_tls_index: .long 0
+.globl ${prefix}_tls_index
+${prefix}_tls_index: .long 0
 .section .rdata,"dr"
-.globl _tls_used
-_tls_used:
-    .quad _tls_start, _tls_end, _tls_index, 0
+.globl ${prefix}_tls_used
+${prefix}_tls_used:
+    $ptr _tls_start, _tls_end, ${prefix}_tls_index, 0
     .long 0, 0
-.globl offsets
-offsets:
-    .secrel32 tlsb
-    .secrel32 tlsc
+.globl ${prefix}offsets
+${prefix}offsets:
+    .secrel32 ${prefix}tlsb
+    .secrel32 ${prefix}tlsc
     .secrel32 _tls_end
-'@ | Set-Content -Encoding ASCII tls.s
-Invoke-TestTool clang.exe --target=$env:TRIPLE -c tls.s -o tls.obj
+"@ | Set-Content -Encoding ASCII tls.S
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c tls.S -o tls.obj
 
 @'
 extern __declspec(thread) volatile int tlsb, tlsc;

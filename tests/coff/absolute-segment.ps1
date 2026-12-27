@@ -8,15 +8,15 @@ Skip-IfToolMissing clang.exe
 .globl value
 .set value, 42
 '@ | Set-Content -Encoding ASCII abs.s
-@'
+@"
 .section .rdata,"dr"
-.globl segments
-segments:
+.globl ${prefix}segments
+${prefix}segments:
     .secidx value
-    .secidx __ImageBase
-    .quad segments
+    .secidx ${prefix}__ImageBase
+    $ptr ${prefix}segments
 
-.section .debug$S,"dr"
+.section .debug`$S,"dr"
 .long 4
 .long 0xf1
 .long .Lend-.Ldata
@@ -30,7 +30,7 @@ segments:
 .asciz "value"
 .p2align 2
 .Lend:
-'@ | Set-Content -Encoding ASCII section.s
+"@ | Set-Content -Encoding ASCII section.s
 Invoke-TestTool clang.exe --target=$env:TRIPLE -c abs.s -o abs.obj
 Invoke-TestTool clang.exe --target=$env:TRIPLE -c section.s -o section.obj
 
@@ -47,7 +47,7 @@ int start(void) {
 '@ | New-TestObject main.c /Zl /GS-
 
 $modes = @('/fixed:no')
-if ($machine -eq 'x64') { $modes += '/fixed' }
+if ($machine -ne 'arm64') { $modes += '/fixed' }
 foreach ($mode in $modes) {
     New-TestExe $mode /debug /pdb:test.pdb abs.obj section.obj main.obj
     Test-ExitCode 42

@@ -4,16 +4,16 @@ Skip-IfToolMissing clang.exe
 
 # Define the absolute symbol in a separate object. Its value is
 # independent of the image base.
-@'
-.globl absolute
-.set absolute, 0x12345678
-'@ | Set-Content -Encoding ASCII abs.s
-@'
+@"
+.globl ${prefix}absolute
+.set ${prefix}absolute, 0x12345678
+"@ | Set-Content -Encoding ASCII abs.s
+@"
 .data
-.globl relative
-relative:
-    .rva absolute
-'@ | Set-Content -Encoding ASCII relative.s
+.globl ${prefix}relative
+${prefix}relative:
+    .rva ${prefix}absolute
+"@ | Set-Content -Encoding ASCII relative.s
 @'
 extern char absolute, __ImageBase;
 extern unsigned relative;

@@ -5,26 +5,26 @@ Skip-IfToolMissing clang.exe
 # A pairwise size comparison between ANY and LARGEST would make this
 # choice depend on the order in which we compare the three candidates.
 # Prefer LARGEST to ANY, then compare sizes between LARGEST copies.
-@'
-.section .rdata$v,"dr",discard,value
-.globl value
-value: .long 11
-'@ | Set-Content -Encoding ASCII a.s
-@'
-.section .rdata$v,"dr",discard,value
-.globl value
-value: .long 22,0,0
-'@ | Set-Content -Encoding ASCII b.s
-@'
-.section .rdata$v,"dr",largest,value
-.globl value
-value: .long 42,0
-'@ | Set-Content -Encoding ASCII c.s
-@'
-.section .rdata$v,"dr",largest,value
-.globl value
-value: .long 56,0,0,0
-'@ | Set-Content -Encoding ASCII d.s
+@"
+.section .rdata`$v,"dr",discard,${prefix}value
+.globl ${prefix}value
+${prefix}value: .long 11
+"@ | Set-Content -Encoding ASCII a.s
+@"
+.section .rdata`$v,"dr",discard,${prefix}value
+.globl ${prefix}value
+${prefix}value: .long 22,0,0
+"@ | Set-Content -Encoding ASCII b.s
+@"
+.section .rdata`$v,"dr",largest,${prefix}value
+.globl ${prefix}value
+${prefix}value: .long 42,0
+"@ | Set-Content -Encoding ASCII c.s
+@"
+.section .rdata`$v,"dr",largest,${prefix}value
+.globl ${prefix}value
+${prefix}value: .long 56,0,0,0
+"@ | Set-Content -Encoding ASCII d.s
 foreach ($file in 'a', 'b', 'c', 'd') {
     Invoke-TestTool clang.exe --target=$env:TRIPLE -c "$file.s" -o "$file.obj"
 }

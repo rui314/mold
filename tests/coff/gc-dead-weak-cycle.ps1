@@ -4,22 +4,22 @@ Skip-IfToolMissing clang.exe
 
 # Only a discarded COMDAT refers to the cycle. Neither ICF's address
 # significance scan nor LTO's symbol preservation pass should follow it.
-@'
+@"
 .text
-.globl start
-start:
+.globl ${prefix}start
+${prefix}start:
 #ifdef __aarch64__
     mov w0, #42
 #else
-    movl $42, %eax
+    movl `$42, %eax
 #endif
     ret
-.section .text$dead,"xr",discard,dead
+.section .text`$dead,"xr",discard,dead
 .globl dead
 dead:
-    .quad aa
+    $ptr aa
 .weak aa
-'@ | Set-Content -Encoding ASCII main.S
+"@ | Set-Content -Encoding ASCII main.S
 Invoke-TestTool clang.exe --target=$env:TRIPLE -c main.S -o main.obj
 
 # The assembler rejects cycles. Make the weak external point to itself.

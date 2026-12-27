@@ -10,6 +10,7 @@ $machine = switch ($env:TRIPLE) {
 # COFF spelling of a C symbol, and C spelling of an IAT slot.
 $prefix = if ($machine -eq 'x86') { '_' } else { '' }
 $imp = if ($machine -eq 'x86') { '_imp__' } else { '__imp_' }
+$ptr = if ($machine -eq 'x86') { '.long' } else { '.quad' }
 $dir = "out\test\$env:TRIPLE\$test"
 if (Test-Path -LiteralPath $dir) {
     Remove-Item -LiteralPath $dir -Recurse -Force

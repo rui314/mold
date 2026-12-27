@@ -4,23 +4,23 @@ Skip-IfToolMissing clang.exe
 
 # Put two weak aliases in different GC batches. Only relocations refer
 # to them, so archive extraction cannot diagnose either cycle.
-@'
+@"
 .text
-.globl start
-start:
+.globl ${prefix}start
+${prefix}start:
 .rept 1024
-    .quad start
+    $ptr ${prefix}start
 .endr
-    .quad aa
+    $ptr aa
 .irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16
 .section .pad\n,"dr"
     .long 0
 .endr
 .section .last,"dr"
-    .quad cc
+    $ptr cc
 .weak aa
 .weak cc
-'@ | Set-Content -Encoding ASCII main.s
+"@ | Set-Content -Encoding ASCII main.s
 Invoke-TestTool clang.exe --target=$env:TRIPLE -c main.s -o main.obj
 
 # Assemblers reject cyclic aliases. Point each weak external's
