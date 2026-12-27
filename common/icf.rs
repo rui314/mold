@@ -34,6 +34,7 @@
 use std::sync::atomic::Ordering::Relaxed;
 
 use portable_atomic::AtomicU64;
+use rayon::iter::repeat_n;
 use rayon::prelude::*;
 
 use crate::fatal;
@@ -232,7 +233,7 @@ pub fn collect_sections<S: Copy + Send>(
         .try_fold(0u32, |sum, &n| sum.checked_add(u32::try_from(n).ok()?))
         .unwrap_or_else(|| fatal!("too many input sections for ICF")) as usize;
 
-    let mut sections = vec![init; total];
+    let mut sections: Vec<_> = repeat_n(init, total).collect();
     let mut rest = sections.as_mut_slice();
     let mut chunks = Vec::with_capacity(counts.len());
     for &count in counts {
@@ -271,7 +272,7 @@ fn compute_digests<C: Icf>(
     key: &[u8; 16],
     candidates: &[C::Section],
 ) -> (Vec<Digest>, Vec<Edges>) {
-    let mut digests = vec![Digest::default(); candidates.len()];
+    let mut digests: Vec<_> = repeat_n(Digest::default(), candidates.len()).collect();
     let edges = digests
         .par_chunks_mut(BLOCK_SIZE)
         .zip(candidates.par_chunks(BLOCK_SIZE))
@@ -389,7 +390,7 @@ pub fn find_leaders<C: Icf>(ctx: &C, timers: &Timers, sections: &[C::Section]) -
         // Digests of vertices with outgoing edges keep changing even after
         // the partition stabilizes. Compare class counts between rounds.
         let mut num_classes = 0;
-        let mut scratch = vec![Digest::default(); digests.len()];
+        let mut scratch: Vec<_> = repeat_n(Digest::default(), digests.len()).collect();
         loop {
             // count_num_classes is as expensive as propagate, so we propagate
             // a few times before counting the number of distinct groups.
