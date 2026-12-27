@@ -70,6 +70,57 @@ unsafe fn madvise_hugepage_interior(data: *const u8, size: usize) {
 #[cfg(not(any(target_os = "android", target_os = "linux")))]
 unsafe fn madvise_hugepage_interior(_data: *const u8, _size: usize) {}
 
+/// Turns off transparent huge pages for this process once the kernel fails
+/// to provide them.
+///
+/// If free memory is fragmented, the first access to each 2 MiB range that
+/// we or mimalloc advised makes the kernel compact memory before it falls
+/// back to 4 KiB pages. All threads contend for the same kernel locks
+/// there, which can take longer than the rest of the link. The kernel
+/// doesn't tell us about that, so a thread asks for one huge page from time
+/// to time to see if it gets it.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub fn watch_huge_pages() {
+    // The size of a huge page depends on that of a regular page.
+    // SAFETY: sysconf only returns a system parameter.
+    if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != 4096 {
+        return;
+    }
+    // Huge pages stay on if we can't create the thread.
+    let _ = std::thread::Builder::new().spawn(|| {
+        while can_get_huge_page() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: this changes only the current process's THP setting.
+        unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) };
+    });
+}
+
+/// No-op on targets that do not support Linux's `PR_SET_THP_DISABLE`.
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+pub fn watch_huge_pages() {}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+fn can_get_huge_page() -> bool {
+    const SIZE: usize = 2 << 20;
+    // A mapping of twice the size contains an aligned range.
+    let Ok(mut map) = memmap2::MmapMut::map_anon(SIZE * 2) else {
+        return false;
+    };
+    let start = map.as_ptr().align_offset(SIZE);
+    let range = &mut map[start..start + SIZE];
+    // SAFETY: the range is a part of the mapping.
+    unsafe { madvise_hugepage(range.as_mut_ptr(), SIZE) };
+
+    // Writing to the first page makes the last one resident only if a
+    // huge page backs them both.
+    range[0] = 1;
+    let last = range[SIZE - 4096..].as_mut_ptr();
+    let mut resident = 0;
+    // SAFETY: the page is mapped, and mincore writes one byte per page.
+    unsafe { libc::mincore(last.cast(), 4096, &mut resident) == 0 && resident & 1 != 0 }
+}
+
 /// Leaks a value for the rest of the process's lifetime.
 ///
 /// Input files, symbol names and a few other objects must outlive every

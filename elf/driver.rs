@@ -97,6 +97,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     }
 
     mold_common::jobs::acquire_global_lock();
+    mold_common::mem::watch_huge_pages();
 
     let threads = thread_count(&ctx.args);
     rayon::ThreadPoolBuilder::new()
