@@ -1,6 +1,7 @@
 //! Input file classification.
 
 use mold_common::archive_file;
+use mold_common::bytes::cstr_at;
 use mold_common::mapped_file::MappedFile;
 
 use crate::arch::{self, Target};
@@ -25,48 +26,26 @@ fn is_text_file(data: &[u8]) -> bool {
     data.len() >= 4 && data[..4].iter().all(|&c| is_text(c))
 }
 
-/// Whether an ELF relocatable object is really an LTO object.
-fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> bool {
-    let Some(ehdr) = data.get(..size_of::<ElfEhdr<E>>()).map(record_from_bytes::<ElfEhdr<E>>)
-    else {
-        return false;
-    };
-    let Ok(shoff) = usize::try_from(ehdr.e_shoff.get()) else {
-        return false;
-    };
+// Return the section headers and the index of the section name table.
+fn section_headers<E: Target>(data: &[u8]) -> Option<(&[ElfShdr<E>], usize)> {
+    let ehdr = record_from_bytes::<ElfEhdr<E>>(data.get(..size_of::<ElfEhdr<E>>())?);
+    let shoff = usize::try_from(ehdr.e_shoff.get()).ok()?;
     if shoff == 0 {
-        return false;
+        return None;
     }
-    let shdr_size = size_of::<ElfShdr<E>>();
-    let Some(first_end) = shoff.checked_add(shdr_size) else {
-        return false;
-    };
-    let Some(first_bytes) = data.get(shoff..first_end) else {
-        return false;
-    };
-    let first = record_from_bytes::<ElfShdr<E>>(first_bytes);
+    let size = size_of::<ElfShdr<E>>();
+    let table = data.get(shoff..)?;
+    let first = record_from_bytes::<ElfShdr<E>>(table.get(..size)?);
 
     // e_shnum is a 16-bit field. If an object file contains more than 65279
     // sections, e_shnum is zero and the actual number is stored in the first
     // section header's sh_size field.
     let num_sections = if ehdr.e_shnum.get() == 0 {
-        let Ok(num_sections) = usize::try_from(first.sh_size.get()) else {
-            return false;
-        };
-        num_sections
+        usize::try_from(first.sh_size.get()).ok()?
     } else {
         ehdr.e_shnum.get() as usize
     };
-    let Some(shdr_bytes_size) = num_sections.checked_mul(shdr_size) else {
-        return false;
-    };
-    let Some(shdr_end) = shoff.checked_add(shdr_bytes_size) else {
-        return false;
-    };
-    let Some(shdr_bytes) = data.get(shoff..shdr_end) else {
-        return false;
-    };
-    let shdrs = records_from_bytes::<ElfShdr<E>>(shdr_bytes);
+    let shdrs = records_from_bytes::<ElfShdr<E>>(table.get(..num_sections.checked_mul(size)?)?);
 
     // e_shstrndx is a 16-bit field. If .shstrtab's section index is too large,
     // the actual index is stored in the first section header's sh_link field.
@@ -75,8 +54,28 @@ fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> b
     } else {
         ehdr.e_shstrndx.get() as usize
     };
-    let shstrtab_offset = if has_gcc_plugin || llvm_fat {
-        shdrs.get(shstrtab_idx).map(|shdr| shdr.sh_offset.get() as usize)
+    Some((shdrs, shstrtab_idx))
+}
+
+fn contents<'a, E: Target>(data: &'a [u8], shdr: &ElfShdr<E>) -> Option<&'a [u8]> {
+    let off = usize::try_from(shdr.sh_offset.get()).ok()?;
+    let size = usize::try_from(shdr.sh_size.get()).ok()?;
+    data.get(off..)?.get(..size)
+}
+
+fn symbols<'a, E: Target>(data: &'a [u8], shdr: &ElfShdr<E>) -> Option<&'a [ElfSym<E>]> {
+    let bytes = contents(data, shdr)?;
+    if !bytes.len().is_multiple_of(size_of::<ElfSym<E>>()) {
+        return None;
+    }
+    Some(records_from_bytes::<ElfSym<E>>(bytes))
+}
+
+/// Whether an ELF relocatable object is really an LTO object.
+fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> bool {
+    let Some((shdrs, idx)) = section_headers::<E>(data) else { return false };
+    let shstrtab = if has_gcc_plugin || llvm_fat {
+        shdrs.get(idx).and_then(|s| contents(data, s))
     } else {
         None
     };
@@ -90,8 +89,8 @@ fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> b
         //
         // LLVM FAT LTO objects are the same kind of file. Their bitcode is
         // in a `.llvm.lto` section.
-        if let Some(offset) = shstrtab_offset {
-            let name = mold_common::bytes::cstr_at(data, offset + shdr.sh_name.get() as usize);
+        if let Some(names) = shstrtab {
+            let name = cstr_at(names, shdr.sh_name.get() as usize);
             if has_gcc_plugin && name.starts_with(b".gnu.lto_.symtab.") {
                 return true;
             }
@@ -107,29 +106,16 @@ fn is_lto_obj<E: Target>(data: &[u8], has_gcc_plugin: bool, llvm_fat: bool) -> b
         // A GCC non-FAT LTO object contains only section symbols followed by
         // a common symbol whose name is `__gnu_lto_slim` (or `__gnu_lto_v1`
         // for older GCC releases).
-        let off = shdr.sh_offset.get() as usize;
-        let Some(bytes) = data.get(off..off + shdr.sh_size.get() as usize) else {
-            return false;
-        };
-        if !bytes.len().is_multiple_of(size_of::<ElfSym<E>>()) {
-            return false;
-        }
-        let syms = records_from_bytes::<ElfSym<E>>(bytes).iter();
+        let Some(syms) = symbols(data, shdr) else { return false };
         let skip = |ty: u32| ty == STT_NOTYPE || ty == STT_FILE || ty == STT_SECTION;
 
-        if let Some(sym) = syms.skip(1).find(|s| !skip(s.st_type()))
+        if let Some(sym) = syms.iter().skip(1).find(|s| !skip(s.st_type()))
             && sym.st_shndx() == SHN_COMMON
+            && let Some(strtab) = shdrs.get(shdr.sh_link.get() as usize)
+            && let Some(names) = contents(data, strtab)
+            && cstr_at(names, sym.st_name() as usize).starts_with(b"__gnu_lto_")
         {
-            let Some(strtab) = shdrs.get(shdr.sh_link.get() as usize) else {
-                return false;
-            };
-            let name = mold_common::bytes::cstr_at(
-                data,
-                strtab.sh_offset.get() as usize + sym.st_name() as usize,
-            );
-            if name.starts_with(b"__gnu_lto_") {
-                return true;
-            }
+            return true;
         }
         break;
     }
