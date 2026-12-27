@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
+command -v clang || skip
+
 cat <<'EOF' > $t/a.s
 .section .tbss,"awT",@nobits
 .globl v8, v16, v32, v64, v128

@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-command -v $GXX >& /dev/null || skip
-
-cat <<EOF | $GXX -o $t/a.o -c -std=c++17 -fno-gnu-unique -xc++ -
+cat <<EOF | $GXX -o $t/a.o -c -std=c++17 -fno-gnu-unique -xc++ - || skip
 inline int foo = 5;
 int bar() { return foo; }
 EOF

@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 # -r preserves SHF_LINK_ORDER sections with their links.
-cat <<EOF | $CC -c -o $t/a.o -xc - -ffunction-sections -fpatchable-function-entry=1
+cat <<EOF | $CC -c -o $t/a.o -xc - -ffunction-sections -fpatchable-function-entry=1 || skip
 int foo() { return 3; }
 int bar() { return 5; }
 int main() { return foo() - 3; }

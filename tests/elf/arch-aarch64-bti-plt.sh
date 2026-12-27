@@ -2,6 +2,7 @@
 . $(dirname $0)/common.inc
 
 test_cflags -mbranch-protection=bti || skip
+supports_ifunc || skip
 
 cat <<EOF | $CC -fPIC -mbranch-protection=bti -c -o $t/a.o -xc -
 int foo() { return 1; }

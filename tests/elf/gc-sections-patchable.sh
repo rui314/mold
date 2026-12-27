@@ -3,7 +3,7 @@
 
 # Some toolchains emit a single patch table even with -ffunction-sections.
 flags="-ffunction-sections -fpatchable-function-entry=2"
-echo 'int live() { return 42; }' | $CC $flags -c -o $t/a.o -xc -
+echo 'int live() { return 42; }' | $CC $flags -c -o $t/a.o -xc - || skip
 echo 'int dead() { return 0; }' | $CC $flags -c -o $t/b.o -xc -
 
 # Old toolchains don't set SHF_LINK_ORDER.

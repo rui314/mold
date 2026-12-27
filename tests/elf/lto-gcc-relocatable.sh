@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-echo 'int main() {}' | $GCC -B. -flto -o /dev/null -xc - >& /dev/null || skip
+# Older GCC versions compile the IR to machine code even with -r.
+echo 'int main() {}' | $GCC -flto -r -nostdlib -o $t/test.o -xc - >& /dev/null || skip
+readelf -SW $t/test.o | grep -F .gnu.lto_ || skip
 
 cat <<EOF | $GCC -flto -ffat-lto-objects -c -o $t/a.o -xc -
 #include <stdio.h>

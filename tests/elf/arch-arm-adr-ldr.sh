@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
+command -v clang || skip
+
 # ADR and LDR (literal) referring to a symbol in another section. GNU as
 # cannot assemble them, so use clang.
 cat <<'EOF' > $t/a.s
