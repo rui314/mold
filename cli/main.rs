@@ -48,11 +48,13 @@ const ELF_TARGETS: &[(&str, LinkFn)] = &[
     #[cfg(feature = "riscv32be")]
     ("riscv32be", mold_elf_riscv32be::link),
     #[cfg(feature = "ppc64v2")]
-    ("ppc64v2", mold_elf_ppc64v2::link),
+    ("ppc64v2le", mold_elf_ppc64v2::link),
+    #[cfg(feature = "ppc64v2be")]
+    ("ppc64v2be", mold_elf_ppc64v2be::link),
     #[cfg(feature = "ppc32")]
     ("ppc32", mold_elf_ppc32::link),
     #[cfg(feature = "ppc64v1")]
-    ("ppc64v1", mold_elf_ppc64v1::link),
+    ("ppc64v1be", mold_elf_ppc64v1::link),
     #[cfg(feature = "s390x")]
     ("s390x", mold_elf_s390x::link),
     #[cfg(feature = "sparc64")]

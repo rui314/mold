@@ -214,21 +214,12 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
             (false, false) => "riscv32be",
         },
         EM_PPC => "ppc32",
-        EM_PPC64 => {
-            // ELFv1 is big-endian and ELFv2 is little-endian by convention, but
-            // the correspondence is not a rule; musl for example uses ELFv2 on
-            // big-endian too. We support only the usual combinations, so treat
-            // the others as unrecognizable rather than silently linking them
-            // against the wrong ABI.
-            let abi = e_flags & EF_PPC64_ABI;
-            if !is_le && (abi == 0 || abi == 1) {
-                "ppc64v1"
-            } else if is_le && (abi == 0 || abi == 2) {
-                "ppc64v2"
-            } else {
-                return None;
-            }
-        }
+        EM_PPC64 => match (is_le, e_flags & EF_PPC64_ABI) {
+            (true, 0 | 2) => "ppc64v2le",
+            (false, 0 | 1) => "ppc64v1be",
+            (false, 2) => "ppc64v2be",
+            _ => return None,
+        },
         EM_S390X => "s390x",
         EM_SPARC64 => "sparc64",
         EM_68K => "m68k",

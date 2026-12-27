@@ -3,8 +3,7 @@
 //! the processor in little-endian mode use the ELFv2 ABI instead. For
 //! ELFv2, see ppc64v2.rs.
 //!
-//! Even though they are similar, ELFv1 differs from ELFv2 not only in
-//! endianness. The most notable difference is that, in ELFv1, a function
+//! The most notable difference is that, in ELFv1, a function
 //! pointer doesn't directly refer to the entry point of a function but
 //! instead refers to a data structure called a "function descriptor".
 //!
@@ -283,7 +282,7 @@ impl Target for Ppc64V1 {
 
     type InputSectionExtra = ();
 
-    const NAME: &'static str = "ppc64v1";
+    const NAME: &'static str = "ppc64v1be";
     const FAMILY: Family = Family::Ppc64V1;
     const PAGE_SIZE: u64 = 65536;
     const E_MACHINE: u32 = EM_PPC64;
