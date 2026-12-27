@@ -637,6 +637,7 @@ mod tests {
     #[test]
     fn import_library() {
         check_import_library::<X86_64>();
+        check_import_library::<crate::arch::Arm64>();
     }
 
     fn check_import_library<E: Target>() {

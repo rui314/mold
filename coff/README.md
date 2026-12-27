@@ -1,11 +1,11 @@
 # Linking Windows programs with mold
 
-mold supports the Windows/x86-64 target. `mold-link.exe` replaces
-Microsoft's `link.exe`. Use `mold-lib.exe` to create static libraries
-for `mold-link.exe`.
+mold supports x86-64 and ARM64 Windows programs. `mold-link.exe`
+replaces Microsoft's `link.exe`. Use `mold-lib.exe` to create static
+libraries for `mold-link.exe`.
 
-To install mold, open an x64 Developer PowerShell at the root of the
-mold repository and run the following commands.
+To install mold, open a Developer PowerShell at the root of the mold
+repository and run the following commands.
 
 ```powershell
 cargo build --release
@@ -22,6 +22,14 @@ mold-link /debug hello.obj
 
 This creates `hello.exe` and `hello.pdb`. Run `mold-link /?` for a list
 of supported options.
+
+`mold-link` infers the target from standalone object files. When
+linking only libraries or creating an import library from a `.def`
+file, specify `/machine:x64` or `/machine:arm64`. The same
+requirement applies to `mold-lib /def`.
+
+ARM64 support is experimental. Branches that need range extension
+thunks currently produce a link error.
 
 ## Static libraries
 

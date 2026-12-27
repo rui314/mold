@@ -4,6 +4,8 @@ use mold_common::endian::*;
 use mold_common::fatal;
 use rayon::prelude::*;
 
+pub use crate::arm64::Arm64;
+use crate::cmdline::Args;
 use crate::context::Context;
 pub use crate::x86_64::X86_64;
 
@@ -61,6 +63,8 @@ pub trait Target: Copy + Send + Sync + 'static {
     const DELAY_UNWIND: &'static [u8];
     const RUNTIME_FUNCTION_SIZE: usize;
     const PADDING: u8;
+
+    fn check_options(_args: &mut Args) {}
 
     fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32);
 

@@ -22,7 +22,7 @@ const HELP: &str = "Usage: mold-link [options] file...
   --version                    Show version information
   @FILE                        Read options and inputs from FILE
   /repro                       Save the link inputs in <output>.repro.tar
-  /machine:x64                 Target x86-64 Windows
+  /machine:{x64|arm64}         Set the target machine
   /out:FILE                    Write the image to FILE
   /lib                         Run the librarian (see /lib /?)
   /entry:SYMBOL                Set the entry point
@@ -413,6 +413,7 @@ pub(crate) fn thread_count(s: &str) -> Result<usize> {
 pub(crate) fn parse_machine(machine: &str) -> Result<u16> {
     match machine.to_ascii_lowercase().as_str() {
         "x64" | "amd64" => Ok(IMAGE_FILE_MACHINE_AMD64),
+        "arm64" => Ok(IMAGE_FILE_MACHINE_ARM64),
         _ => Err(format!("unsupported machine: {machine}")),
     }
 }
@@ -1523,7 +1524,7 @@ mod tests {
         for bad in [
             "/threads:0",
             "/libpath:",
-            "/machine:ARM64",
+            "/machine:ARM64EC",
             "/noentry",
             "/entry",
             "/subsystem:bogus",

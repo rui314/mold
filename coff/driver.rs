@@ -9,7 +9,7 @@ use mold_common::{error, fatal};
 use crate::arch::Target;
 use crate::chunks::output_section;
 use crate::cmdline::Args;
-use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_UNKNOWN};
+use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN};
 use crate::context::Context;
 use crate::input_files::InputFile;
 use crate::reader::{self, Reader};
@@ -86,6 +86,7 @@ fn run(mut args: Args, link_for_target: impl Fn(&str, LinkInput)) {
     }
     let target = match args.machine {
         IMAGE_FILE_MACHINE_AMD64 => "x86_64",
+        IMAGE_FILE_MACHINE_ARM64 => "arm64",
         m => fatal!("unsupported machine type {m:#x}"),
     };
     link_for_target(target, LinkInput { args, files, reader, timers, all });
@@ -135,6 +136,7 @@ pub fn link<E: Target>(input: LinkInput) {
 }
 
 fn link_image<E: Target>(ctx: &mut Context<E>, reader: Reader) -> writer::Image {
+    E::check_options(&mut ctx.args);
     reader::gather_symbols(ctx, 0);
     let t_before_copy = ctx.timer("before_copy");
 

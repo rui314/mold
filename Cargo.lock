@@ -291,6 +291,7 @@ version = "3.1.0"
 dependencies = [
  "mimalloc",
  "mold-coff",
+ "mold-coff-arm64",
  "mold-coff-x86_64",
  "mold-common",
  "mold-elf",
@@ -338,6 +339,13 @@ dependencies = [
  "rayon",
  "uuid",
  "xml",
+]
+
+[[package]]
+name = "mold-coff-arm64"
+version = "3.1.0"
+dependencies = [
+ "mold-coff",
 ]
 
 [[package]]

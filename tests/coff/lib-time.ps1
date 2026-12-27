@@ -6,5 +6,5 @@
 EXPORTS f" | Set-Content -Encoding ASCII f.def
 $log = Invoke-Mold /lib /threads:1 /time /out:f.lib f.obj | Out-String
 if ($log -notmatch 'write_archive') { throw "missing archive timer $log" }
-$log = Invoke-Mold /lib /threads:1 /time /out:i.lib /def:f.def | Out-String
+$log = Invoke-Mold /lib /threads:1 /time /machine:x64 /out:i.lib /def:f.def | Out-String
 if ($log -notmatch 'write_import_library') { throw "missing import library timer $log" }

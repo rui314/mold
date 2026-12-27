@@ -15,8 +15,9 @@ use mold_common::perf::Timers;
 use mold_common::{error, fatal, out};
 use rayon::prelude::*;
 
-use crate::arch::X86_64;
+use crate::arch::{Arm64, X86_64};
 use crate::cmdline::{self, Export, host_path, option};
+use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN};
 use crate::{driver, reader, writer};
 
 const HELP: &str = "Usage: mold-lib [options] file...
@@ -28,6 +29,7 @@ const HELP: &str = "Usage: mold-lib [options] file...
   /libpath:DIR           Search DIR for inputs
   /llvmlibthin           Store paths to the objects in a thin archive
   /llvmlibempty          Allow an empty library
+  /machine:{x64|arm64}   Set the import library target
   /def:FILE              Create an import library from FILE
   /export:NAME[=SYMBOL]  Add an export to the import library
   /threads:N             Use N threads
@@ -35,6 +37,7 @@ const HELP: &str = "Usage: mold-lib [options] file...
 
 #[derive(Default)]
 struct Args {
+    machine: u16,
     inputs: Vec<PathBuf>,
     libpaths: Vec<PathBuf>,
     output: PathBuf,
@@ -113,9 +116,7 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
             b"threads" | b"thread-count" => args.threads = Some(cmdline::thread_count(text()?)?),
             b"no-threads" => args.threads = Some(1),
             b"time" | b"perf" => args.perf = true,
-            b"machine" => {
-                cmdline::parse_machine(text()?)?;
-            }
+            b"machine" => args.machine = cmdline::parse_machine(text()?)?,
             b"wx" => {
                 let fatal = raw.is_none() || cmdline::boolean(Some(text()?))?;
                 error::set_fatal_warnings(fatal);
@@ -128,6 +129,9 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
     if args.def.is_some() {
         if !args.inputs.is_empty() {
             return Err("/lib cannot combine object files with /def".into());
+        }
+        if args.machine == IMAGE_FILE_MACHINE_UNKNOWN {
+            return Err("/machine is required with /def".into());
         }
     } else {
         if !args.exports.is_empty() {
@@ -161,9 +165,13 @@ fn write_import_library(args: &Args, path: &Path) -> Result<(), String> {
     } else {
         args.output.clone()
     };
-    writer::exports(&def)
-        .write_implib::<X86_64>(&output)
-        .map_err(|e| format!("{}: {e}", output.display()))
+    let exports = writer::exports(&def);
+    match args.machine {
+        IMAGE_FILE_MACHINE_AMD64 => exports.write_implib::<X86_64>(&output),
+        IMAGE_FILE_MACHINE_ARM64 => exports.write_implib::<Arm64>(&output),
+        _ => unreachable!(),
+    }
+    .map_err(|e| format!("{}: {e}", output.display()))
 }
 
 // A member either lives in its own file or is a slice of an input library.
@@ -377,7 +385,9 @@ mod tests {
         assert!(options(&["/llvmlibempty", "/out:test.lib"]).is_ok());
         assert!(options(&["/llvmlibempty"]).is_err());
         assert!(options(&["/lib", "/dll", "a.obj"]).is_err());
-        assert!(options(&["/def:a.def", "a.obj"]).is_err());
+        assert!(options(&["/def:a.def"]).is_err());
+        assert!(options(&["/def:a.def", "/machine:x64"]).is_ok());
+        assert!(options(&["/def:a.def", "/machine:x64", "a.obj"]).is_err());
         assert!(options(&["/repro", "a.obj"]).is_err());
     }
 }
