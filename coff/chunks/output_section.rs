@@ -50,6 +50,19 @@ pub struct Member {
 }
 
 impl Member {
+    fn new(piece: Piece, size: u32, align: u32, flags: u32, name: &[u8]) -> Self {
+        debug_assert!(align.is_power_of_two());
+        Self {
+            piece,
+            size,
+            offset: 0,
+            p2align: align.trailing_zeros() as u8,
+            code: flags & IMAGE_SCN_CNT_CODE != 0,
+            uninitialized: flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0,
+            pdata: name == b".pdata",
+        }
+    }
+
     pub(crate) fn alignment(&self) -> u32 {
         1 << self.p2align
     }
@@ -154,12 +167,7 @@ impl OutputSection {
     fn push(&mut self, piece: Piece, size: u32, align: u32, flags: u32) {
         let flags = flags & OUTPUT_FLAGS;
         self.hdr.characteristics.set(self.hdr.characteristics.get() | flags);
-        let code = flags & IMAGE_SCN_CNT_CODE != 0;
-        let uninitialized = flags & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0;
-        let pdata = self.name == b".pdata";
-        debug_assert!(align.is_power_of_two());
-        let p2align = align.trailing_zeros() as u8;
-        self.members.push(Member { piece, size, offset: 0, p2align, code, uninitialized, pdata });
+        self.members.push(Member::new(piece, size, align, flags, &self.name));
     }
 
     fn layout<E: Target>(&mut self, ctx: &mut Context<E>, last_code: bool) -> thunks::Pending {
@@ -336,11 +344,18 @@ fn assign_offsets<E: Target>(ctx: &mut Context<E>, base: Address, members: &mut 
     size
 }
 
+// All bins with the same name before /merge, in suffix order.
+struct SectionGroup {
+    name: &'static [u8],
+    flags: u32,
+    bins: Vec<Vec<Member>>,
+}
+
 // A large C++ link has millions of sections but few distinct names.
 // Bin by full name so that only the bins need to be sorted. Iterate
 // over the sections in a file sequentially so the same hash table
 // can serve many small files in a single Rayon job.
-fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
+fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<SectionGroup> {
     let mut parts: Vec<_> = ctx
         .par_objects()
         .flat_map_iter(|(id, file)| {
@@ -348,10 +363,10 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
         })
         .filter(|(_, sec)| sec.is_output(&ctx.args))
         .fold(HashMap::new, |mut groups, (id, sec)| {
-            let out = groups
+            let (name, attrs, members) = groups
                 .entry(sec.name)
-                .or_insert_with(|| OutputSection::new(section_base(&ctx.args, sec.name)));
-            let flags = match out.name.as_slice() {
+                .or_insert_with(|| (section_base(&ctx.args, sec.name), 0, Vec::new()));
+            let flags = match *name {
                 b".CRT" | b".xdata" | b".pdata" | b".idata" | b".rsrc" => RDATA,
                 // The TLS template is a single range ending at _tls_end.
                 // Moving zero-filled fields to the BSS tail could put them
@@ -363,27 +378,13 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
             };
             // RUNTIME_FUNCTION records must be consecutive even if
             // an input requests stronger alignment.
-            let align = if out.name == b".pdata" { 4 } else { sec.alignment() };
-            out.push(Piece::Input(id), sec.size, align, flags);
+            let align = if *name == b".pdata" { 4 } else { sec.alignment() };
+            *attrs |= flags & OUTPUT_FLAGS;
+            members.push(Member::new(Piece::Input(id), sec.size, align, flags, name));
             groups
         })
         .flatten_iter()
         .collect();
-
-    // Add import thunks before concatenating the .text bins. Moving
-    // them to the front afterwards would shift every input member.
-    let mut text = OutputSection::new(b".text");
-    for (id, size) in [
-        (ChunkId::Thunks, ctx.imports.thunk_size::<E>()),
-        (ChunkId::DelayThunks, ctx.delay_imports.thunk_size::<E>()),
-    ] {
-        if size != 0 {
-            text.push(Piece::Synthetic(id), size, 16, CODE);
-        }
-    }
-    if !text.members.is_empty() {
-        parts.insert(0, (b".text", text));
-    }
 
     // Rayon preserves input order and each map has only one bin per
     // full name. A stable sort therefore gives us the order of '$'
@@ -391,34 +392,15 @@ fn bin_sections<E: Target>(ctx: &Context<E>) -> Vec<OutputSection> {
     parts.par_sort_by_key(|p| p.0);
     let mut indices = HashMap::new();
     let mut sections = Vec::new();
-    for (name, part) in parts {
-        let base = section_base(&ctx.args, name);
-        let index = *indices.entry(base).or_insert_with(|| {
-            sections.push(Vec::new());
+    for (_, (name, flags, members)) in parts {
+        let index = *indices.entry(name).or_insert_with(|| {
+            sections.push(SectionGroup { name, flags: 0, bins: vec![] });
             sections.len() - 1
         });
-        sections[index].push(part);
+        sections[index].flags |= flags;
+        sections[index].bins.push(members);
     }
     sections
-        .into_par_iter()
-        .map(|parts| {
-            let mut iter = parts.into_iter();
-            let mut out = iter.next().unwrap();
-            let mut count = 0;
-            let mut flags = out.hdr.characteristics.get();
-            for part in iter.as_slice() {
-                count += part.members.len();
-                flags |= part.hdr.characteristics.get();
-            }
-            out.hdr.characteristics.set(flags);
-
-            // Leave room for synthetic chunks so adding a single thunk
-            // table doesn't reallocate and copy all of .text's members.
-            out.members.reserve(count + ctx.chunk_locations.len());
-            extend_batches(&mut out.members, iter.map(|p| p.members));
-            out
-        })
-        .collect()
 }
 
 impl Location {
@@ -444,65 +426,67 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) -> Vec<OutputSect
 
     let _t = ctx.timer("bin_sections");
     let mut sections = bin_sections(ctx);
-    if let Some(tls) = sections.iter().find(|o| o.name == b".tls") {
-        ctx.tls_alignment = tls.members.iter().map(Member::alignment).max().unwrap_or(1);
-    }
+
+    // Insert at the front or back before concatenating the bins. In
+    // particular, putting the import thunks first shouldn't require
+    // moving every input member of .text.
+    let mut add = |id, name: &'static [u8], size, align, flags| {
+        if size == 0 {
+            return;
+        }
+        let i = sections.iter().position(|s| s.name == name).unwrap_or_else(|| {
+            sections.push(SectionGroup { name, flags: 0, bins: vec![] });
+            sections.len() - 1
+        });
+        let group = &mut sections[i];
+        group.flags |= flags;
+        let bin = vec![Member::new(Piece::Synthetic(id), size, align, flags, name)];
+        if matches!(id, C::Thunks | C::DelayThunks | C::Ctors | C::Dtors) {
+            group.bins.insert(0, bin);
+        } else {
+            group.bins.push(bin);
+        }
+    };
 
     if ctx.args.mingw {
         // The CRT walks these lists from a -1 marker to a null pointer.
-        for (name, start, end) in
-            [(b".ctors", C::Ctors, C::CtorsEnd), (b".dtors", C::Dtors, C::DtorsEnd)]
-        {
-            add_chunk(&mut sections, start, name, 8, 8, RDATA);
-            let list = sections.iter_mut().find(|s| s.name == name).unwrap();
-            list.members.rotate_right(1);
-            list.push(Piece::Synthetic(end), 8, 8, RDATA);
-        }
+        add(C::Ctors, b".ctors", 8, 8, RDATA);
+        add(C::CtorsEnd, b".ctors", 8, 8, RDATA);
+        add(C::Dtors, b".dtors", 8, 8, RDATA);
+        add(C::DtorsEnd, b".dtors", 8, 8, RDATA);
         if !ctx.pseudo_relocs.is_empty() {
             let size = 12 * (1 + ctx.pseudo_relocs.len() as u32);
-            add_chunk(&mut sections, C::PseudoRelocs, b".rdata", size, 4, RDATA);
+            add(C::PseudoRelocs, b".rdata", size, 4, RDATA);
         }
     }
     let local_size = u32::try_from(ctx.local_imports.len() * 8)
         .unwrap_or_else(|_| fatal!("local import table too large"));
     let delay = &ctx.delay_imports;
-    add_chunk(&mut sections, C::LocalIat, b".rdata", local_size, 8, RDATA);
-    add_chunk(&mut sections, C::Imports, b".idata", ctx.imports.size(), 8, RDATA);
-    add_chunk(&mut sections, C::Delay, b".didat", delay.size(), 8, RDATA);
-    add_chunk(&mut sections, C::DelayIat, b".data", delay.data_size(), 8, DATA);
-    add_chunk(&mut sections, C::DelayPdata, b".pdata", delay.pdata_size::<E>(), 4, RDATA);
-    add_chunk(&mut sections, C::Exports, b".edata", ctx.exports.size(), 4, RDATA);
-    add_chunk(&mut sections, C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
-    add_chunk(&mut sections, C::Debug, b".rdata", debug::size(&ctx.args), 4, RDATA);
-    add_chunk(&mut sections, C::Resources, b".rsrc", ctx.resources.size(), 8, RDATA);
-    sections
+    add(C::LocalIat, b".rdata", local_size, 8, RDATA);
+    add(C::DelayThunks, b".text", delay.thunk_size::<E>(), 16, CODE);
+    add(C::Thunks, b".text", ctx.imports.thunk_size::<E>(), 16, CODE);
+    add(C::Imports, b".idata", ctx.imports.size(), 8, RDATA);
+    add(C::Delay, b".didat", delay.size(), 8, RDATA);
+    add(C::DelayIat, b".data", delay.data_size(), 8, DATA);
+    add(C::DelayPdata, b".pdata", delay.pdata_size::<E>(), 4, RDATA);
+    add(C::Exports, b".edata", ctx.exports.size(), 4, RDATA);
+    add(C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
+    add(C::Debug, b".rdata", debug::size(&ctx.args), 4, RDATA);
+    add(C::Resources, b".rsrc", ctx.resources.size(), 8, RDATA);
+
+    merge_sections(ctx, sections)
 }
 
-fn add_chunk(
-    sections: &mut Vec<OutputSection>,
-    id: ChunkId,
-    name: &[u8],
-    size: u32,
-    align: u32,
-    flags: u32,
-) {
-    if size == 0 {
-        return;
-    }
-    let i = sections.iter().position(|s| s.name == name).unwrap_or_else(|| {
-        sections.push(OutputSection::new(name));
-        sections.len() - 1
-    });
-    sections[i].push(Piece::Synthetic(id), size, align, flags);
-}
-
-// Complete each group before applying /merge. In particular the
-// delay-load stub's unwind record must follow the input .pdata
-// contributions directly, even if both end up inside .rdata.
-fn merge_sections(mut groups: Vec<OutputSection>, args: &Args) -> Vec<OutputSection> {
+// Apply /merge to each complete group. In particular the delay-load
+// stub's unwind record must follow the input .pdata contributions
+// directly, even if both end up inside .rdata.
+fn merge_sections<E: Target>(
+    ctx: &mut Context<E>,
+    groups: Vec<SectionGroup>,
+) -> Vec<OutputSection> {
     let mut merged = HashMap::new();
-    for group in &mut groups {
-        let name = output_name(args, &group.name);
+    for group in groups {
+        let name = output_name(&ctx.args, group.name);
         let (out, parts) =
             merged.entry(name).or_insert_with(|| (OutputSection::new(name), Vec::new()));
 
@@ -511,39 +495,39 @@ fn merge_sections(mut groups: Vec<OutputSection>, args: &Args) -> Vec<OutputSect
         // callback pointers writable. Collect the content bits from
         // every source so that we can still move BSS to the end.
         let old = out.hdr.characteristics.get();
-        let new = group.hdr.characteristics.get();
+        let new = group.flags;
         let attrs = if parts.is_empty() || group.name == name { new } else { old };
         out.hdr.characteristics.set((attrs & ATTRS) | ((old | new) & CONTENTS));
 
         // TLS accesses use SECREL from the output section's start.
         // The loader copies the template from _tls_start, so prepend
         // .tls even when other groups have already joined this section.
-        let members = std::mem::take(&mut group.members);
         if group.name == b".tls" {
-            parts.insert(0, members);
+            ctx.tls_alignment =
+                group.bins.iter().flatten().map(Member::alignment).max().unwrap_or(1);
+            parts.splice(..0, group.bins);
         } else {
-            parts.push(members);
+            parts.extend(group.bins);
         }
     }
 
-    // Avoid repeatedly growing the member array when e.g. .xdata
-    // is merged into .rdata. Reuse the first array when it fits.
-    let mut sections = Vec::with_capacity(merged.len() + 1);
-    for (mut out, mut parts) in merged.into_values() {
-        let len = parts.iter().map(Vec::len).sum();
-        out.members =
-            if parts[0].capacity() >= len { parts.remove(0) } else { Vec::with_capacity(len) };
-        for part in parts {
-            out.members.par_extend(part.into_par_iter().with_min_len(GROUP_SIZE));
-        }
-        sections.push(out);
-    }
-    sections
+    // Concatenate the bins only once, after both the suffix ordering
+    // and /merge have been applied.
+    merged
+        .into_values()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .map(|(mut out, parts)| {
+            let mut iter = parts.into_iter();
+            out.members = iter.next().unwrap();
+            extend_batches(&mut out.members, iter);
+            out
+        })
+        .collect()
 }
 
-pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, groups: Vec<OutputSection>) {
+pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, mut sections: Vec<OutputSection>) {
     let _t = ctx.timer("assign_addresses");
-    let mut sections = merge_sections(groups, &ctx.args);
 
     // GNU strip removes DWARF without moving the remaining sections.
     // Reserve a place for .reloc before DWARF so stripping leaves no gap.
@@ -644,9 +628,12 @@ mod tests {
             ctx.push_object(file);
         }
 
-        let mut groups = create_output_sections(&mut ctx);
-        add_chunk(&mut groups, ChunkId::DelayPdata, b".pdata", 12, 4, RDATA);
-        assign_addresses(&mut ctx, groups);
+        use crate::chunks::delay_imports::DelayImports;
+        use crate::chunks::imports::{Import, test_import};
+        let f = Import::test(&mut ctx.symbols, test_import(b"a.dll", b"f", 0), true);
+        ctx.delay_imports = DelayImports::new::<X86_64>(&[f], false);
+        let sections = create_output_sections(&mut ctx);
+        assign_addresses(&mut ctx, sections);
         assert_eq!(ctx.pdata.size, 12 * (n + 1));
         for (i, sec) in ctx.files[0].sections.iter().enumerate() {
             let folded = SectionId::new(FileId(n), i);
