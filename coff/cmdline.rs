@@ -131,6 +131,7 @@ pub enum BuildId {
 
 #[derive(Debug, Default)]
 pub struct Args {
+    pub machine: u16,
     pub mingw: bool,
     pub dwarf: bool,
     pub long_section_names: Option<bool>,
@@ -409,11 +410,11 @@ pub(crate) fn thread_count(s: &str) -> Result<usize> {
     Ok(n)
 }
 
-pub(crate) fn check_machine(machine: &str) -> Result<()> {
-    if !matches!(machine.to_ascii_lowercase().as_str(), "x64" | "amd64") {
-        return Err(format!("unsupported machine: {machine}"));
+pub(crate) fn parse_machine(machine: &str) -> Result<u16> {
+    match machine.to_ascii_lowercase().as_str() {
+        "x64" | "amd64" => Ok(IMAGE_FILE_MACHINE_AMD64),
+        _ => Err(format!("unsupported machine: {machine}")),
     }
-    Ok(())
 }
 
 fn version(s: &str) -> Result<(u16, u16)> {
@@ -1045,7 +1046,7 @@ impl Args {
             "version" | "v" if value.is_none() => show_help(false),
             "version" => self.version = version(required(value)?)?,
             "osversion" => self.os_version = Some(version(required(value)?)?),
-            "machine" => check_machine(required(value)?)?,
+            "machine" => self.machine = parse_machine(required(value)?)?,
             "dll" if value.is_none() => self.dll = true,
             "delayload" => self.delay_loads.push(required(value)?.into()),
             "delay" => match required(value)?.to_ascii_lowercase().as_str() {

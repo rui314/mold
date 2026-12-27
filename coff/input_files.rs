@@ -421,7 +421,7 @@ impl InputFile {
         Some((name, symbol))
     }
 
-    fn machine(&self) -> u16 {
+    pub fn machine(&self) -> u16 {
         match self.kind {
             FileKind::Object { obj, .. } | FileKind::ResourceObject(obj) => obj.machine,
             FileKind::Import(imp) => imp.machine,

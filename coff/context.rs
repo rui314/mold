@@ -73,7 +73,12 @@ pub struct Context<E: Target> {
 }
 
 impl<E: Target> Context<E> {
+    #[cfg(test)]
     pub fn new(args: Args) -> Self {
+        Self::from_inputs(args, vec![], Timers::disabled())
+    }
+
+    pub fn from_inputs(args: Args, files: Vec<InputFile>, timers: Timers) -> Self {
         let image_base =
             args.image_base.unwrap_or(if args.dll { 0x180000000 } else { 0x140000000 });
         let mut symbols = SymbolTable::new();
@@ -100,9 +105,9 @@ impl<E: Target> Context<E> {
             ],
         };
         Self {
-            timers: if args.perf { Timers::new() } else { Timers::disabled() },
+            timers,
             args,
-            files: vec![],
+            files,
             object_ids: vec![],
             other_ids: vec![],
             symbols,

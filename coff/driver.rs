@@ -3,13 +3,16 @@
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 
+use mold_common::perf::{Timer, Timers};
 use mold_common::{error, fatal};
 
 use crate::arch::Target;
 use crate::chunks::output_section;
 use crate::cmdline::Args;
+use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_UNKNOWN};
 use crate::context::Context;
-use crate::reader::Reader;
+use crate::input_files::InputFile;
+use crate::reader::{self, Reader};
 use crate::{cmdline, gc_sections, icf, mingw, mold_lib, passes, repro, writer};
 
 pub(crate) fn default_thread_count() -> usize {
@@ -29,27 +32,69 @@ pub(crate) fn init(threads: usize) {
         .unwrap_or_else(|err| fatal!("failed to build thread pool: {err}"));
 }
 
-pub fn link<E: Target>(argv: &[OsString]) {
+/// The command line and the inputs whose headers we read to select a target.
+pub struct LinkInput {
+    args: Args,
+    files: Vec<InputFile>,
+    reader: Reader,
+    timers: Timers,
+    all: Timer,
+}
+
+pub fn main(argv: &[OsString], link_for_target: impl Fn(&str, LinkInput)) {
     // /lib can appear in a response file. Dispatch before reading LINK
     // and _LINK_, which apply only to the linker.
     let argv = cmdline::expand_args(&argv[1..]);
     if cmdline::has_flag(&argv, b"lib") {
         return mold_lib::run(&argv);
     }
-    run::<E>(cmdline::parse_args(argv));
+    run(cmdline::parse_args(argv), link_for_target);
 }
 
-pub fn link_mingw<E: Target>(argv: Vec<Cow<'_, OsStr>>) {
-    run::<E>(mingw::parse_args(argv));
+pub fn main_mingw(argv: Vec<Cow<'_, OsStr>>, link_for_target: impl Fn(&str, LinkInput)) {
+    run(mingw::parse_args(argv), link_for_target);
 }
 
-fn run<E: Target>(args: Args) {
+fn run(mut args: Args, link_for_target: impl Fn(&str, LinkInput)) {
     error::checkpoint();
-    let mut ctx = Context::<E>::new(args);
-    let t_all = ctx.timer("all");
-    let args = &ctx.args;
+    let timers = if args.perf { Timers::new() } else { Timers::disabled() };
+    let all = timers.start("all");
     init(args.thread_count.unwrap_or_else(default_thread_count));
 
+    // Type merging can read large sections directly from the input handles.
+    #[cfg(windows)]
+    if args.pdb.is_some() && args.repro.is_none() {
+        crate::input_files::keep_files_open();
+    }
+    let mut reader = Reader::default();
+    let files = if args.implib_only {
+        vec![]
+    } else {
+        let _t = timers.start("read_input_files");
+        reader.read_inputs(&mut args)
+    };
+
+    // Only standalone objects determine the target. A library can
+    // contain members for several machines, or none that we will use.
+    if args.machine == IMAGE_FILE_MACHINE_UNKNOWN {
+        args.machine = files
+            .iter()
+            .filter(|f| f.input.archive.is_none())
+            .map(InputFile::machine)
+            .find(|&m| m != IMAGE_FILE_MACHINE_UNKNOWN)
+            .unwrap_or_else(|| fatal!("cannot infer target machine, specify /machine"));
+    }
+    let target = match args.machine {
+        IMAGE_FILE_MACHINE_AMD64 => "x86_64",
+        m => fatal!("unsupported machine type {m:#x}"),
+    };
+    link_for_target(target, LinkInput { args, files, reader, timers, all });
+}
+
+pub fn link<E: Target>(input: LinkInput) {
+    let LinkInput { args, files, reader, timers, all } = input;
+    let mut ctx = Context::<E>::from_inputs(args, files, timers);
+    let args = &ctx.args;
     let image = if args.implib_only {
         let _t = ctx.timer("write_import_library");
         let path = args.implib.as_ref().unwrap();
@@ -59,7 +104,7 @@ fn run<E: Target>(args: Args) {
             .unwrap_or_else(|err| fatal!("{}: {err}", path.display()));
         None
     } else {
-        Some(link_image(&mut ctx))
+        Some(link_image(&mut ctx, reader))
     };
     // Type server PDBs are opened while writing the output PDB.
     repro::flush();
@@ -79,7 +124,7 @@ fn run<E: Target>(args: Args) {
             mold_common::mapped_file::drop_mappings();
         },
     );
-    drop(t_all);
+    drop(all);
     if ctx.args.perf {
         ctx.timers.print(&mut std::io::stdout());
     }
@@ -89,15 +134,8 @@ fn run<E: Target>(args: Args) {
     error::exit_after_cleanup(0)
 }
 
-fn link_image<E: Target>(ctx: &mut Context<E>) -> writer::Image {
-    // /repro already reads every page of the inputs into the archive.
-    #[cfg(windows)]
-    if ctx.args.pdb.is_some() && ctx.args.repro.is_none() {
-        crate::input_files::keep_files_open();
-    }
-    let mut reader = Reader::default();
-    reader.read_inputs(ctx);
-
+fn link_image<E: Target>(ctx: &mut Context<E>, reader: Reader) -> writer::Image {
+    reader::gather_symbols(ctx, 0);
     let t_before_copy = ctx.timer("before_copy");
 
     // Discard unselected archive members and duplicate COMDATs before

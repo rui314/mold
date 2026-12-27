@@ -10,7 +10,7 @@ EXPORTS
   by_name=origin.f
   by_ordinal=origin.#7
 '@ | Set-Content -Encoding ASCII relay.def
-Invoke-Mold /dll /noentry /def:relay.def
+Invoke-Mold /dll /noentry /machine:x64 /def:relay.def
 
 @'
 int by_name(void);

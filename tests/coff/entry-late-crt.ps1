@@ -19,5 +19,5 @@ void WinMainCRTStartup(void) { ExitProcess(42); }
 foreach ($name in 'console', 'trigger', 'gui') {
     Invoke-Mold /lib "/out:$name.lib" "$name.obj"
 }
-Invoke-Mold /include:trigger /out:test.exe console.lib trigger.lib kernel32.lib
+Invoke-Mold /machine:x64 /include:trigger /out:test.exe console.lib trigger.lib kernel32.lib
 Test-ExitCode 42

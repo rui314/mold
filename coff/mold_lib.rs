@@ -112,7 +112,9 @@ fn parse_args(argv: &[OsString]) -> Result<Args, String> {
             b"threads" | b"thread-count" => args.threads = Some(cmdline::thread_count(text()?)?),
             b"no-threads" => args.threads = Some(1),
             b"time" | b"perf" => args.perf = true,
-            b"machine" => cmdline::check_machine(text()?)?,
+            b"machine" => {
+                cmdline::parse_machine(text()?)?;
+            }
             b"wx" => {
                 let fatal = raw.is_none() || cmdline::boolean(Some(text()?))?;
                 error::set_fatal_warnings(fatal);

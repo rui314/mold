@@ -27,12 +27,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 static GLOBAL: std::alloc::System = std::alloc::System;
 
 type LinkFn = fn(Cmdline) -> Option<&'static str>;
+type CoffLinkFn = fn(mold_coff::driver::LinkInput);
 type MachoLinkFn = fn(mold_macho::driver::ParsedArgs);
 
 // Each target has its own monomorphized link function. The ELF linker
 // starts with the first enabled target and switches to the matching
-// function if the inputs are for another target. The Mach-O linker finds
-// the target as it parses the options, and calls its function.
+// function if the inputs are for another target. The Mach-O and COFF
+// linkers select the target before calling its link function.
 const ELF_TARGETS: &[(&str, LinkFn)] = &[
     #[cfg(feature = "x86_64")]
     ("x86_64", mold_elf_x86_64::link),
@@ -87,6 +88,11 @@ const MACHO_TARGETS: &[(&str, MachoLinkFn)] = &[
     ("x86_64", mold_macho_x86_64::link),
 ];
 
+const COFF_TARGETS: &[(&str, CoffLinkFn)] = &[
+    #[cfg(feature = "coff-x86_64")]
+    ("x86_64", mold_coff_x86_64::link),
+];
+
 fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
     for &(name, link) in targets {
         if name == target {
@@ -96,12 +102,6 @@ fn link_fn<F: Copy>(targets: &[(&str, F)], target: &str) -> F {
     eprintln!(
         "mold: unsupported target: {target}; rebuild mold with the appropriate target support"
     );
-    std::process::exit(1);
-}
-
-#[cfg(not(feature = "coff-x86_64"))]
-fn no_coff() -> ! {
-    eprintln!("mold: rebuild mold with the coff-x86_64 feature to link PE/COFF files");
     std::process::exit(1);
 }
 
@@ -123,15 +123,11 @@ fn main() {
     let name = name.to_ascii_lowercase();
     let name = name.strip_suffix(b".exe").unwrap_or(&name);
     let name = name.strip_prefix(b"mold-").unwrap_or(name);
-    if matches!(name, b"link" | b"lib") {
-        #[cfg(feature = "coff-x86_64")]
-        if name == b"lib" {
-            return mold_coff_x86_64::lib(&args);
-        } else {
-            return mold_coff_x86_64::link(&args);
-        }
-        #[cfg(not(feature = "coff-x86_64"))]
-        no_coff();
+    let link_coff = |target: &str, input| link_fn(COFF_TARGETS, target)(input);
+    match name {
+        b"lib" => return mold_coff::mold_lib::main(&args),
+        b"link" => return mold_coff::driver::main(&args, link_coff),
+        _ => (),
     }
 
     let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld")
@@ -146,10 +142,7 @@ fn main() {
     let args = mold_common::response_file::expand_response_files(args, false);
     let mut opts = args.windows(2).map(|w| (&*w[0], &*w[1])).take_while(|&(_, s)| s != "--");
     if mingw || opts.any(|(prev, s)| s == "-mi386pep" || prev == "-m" && s == "i386pep") {
-        #[cfg(feature = "coff-x86_64")]
-        return mold_coff_x86_64::link_mingw(args);
-        #[cfg(not(feature = "coff-x86_64"))]
-        no_coff();
+        return mold_coff::driver::main_mingw(args, link_coff);
     }
 
     let Some(&(initial_target, _)) = ELF_TARGETS.first() else {

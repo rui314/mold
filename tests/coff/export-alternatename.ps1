@@ -9,6 +9,6 @@ int start(void) { return 0; }
 '@ | New-TestObject trigger.c /Zl /GS-
 Invoke-Mold /lib /out:trigger.lib trigger.obj
 Test-LinkError 'undefined symbol: answer' /export:answer trigger.obj
-Test-LinkError 'undefined symbol: answer' /export:answer trigger.lib
-Test-LinkError 'undefined symbol: answer' /export:answer '/alternatename:?answer@@YAHXZ=actual' trigger.lib
-Invoke-Mold /dll /noentry /include:start '/export:?answer@@YAHXZ' /out:api.dll trigger.lib
+Test-LinkError 'undefined symbol: answer' /machine:x64 /export:answer trigger.lib
+Test-LinkError 'undefined symbol: answer' /machine:x64 /export:answer '/alternatename:?answer@@YAHXZ=actual' trigger.lib
+Invoke-Mold /machine:x64 /dll /noentry /include:start '/export:?answer@@YAHXZ' /out:api.dll trigger.lib

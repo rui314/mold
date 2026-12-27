@@ -141,9 +141,11 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn read_inputs<E: Target>(&mut self, ctx: &mut Context<E>) {
-        let paths = std::mem::take(&mut ctx.args.inputs);
-        self.read(ctx, paths, false);
+    pub fn read_inputs(&mut self, args: &mut Args) -> Vec<InputFile> {
+        let paths = std::mem::take(&mut args.inputs);
+        let mut files = vec![];
+        self.read(args, &mut files, paths, false);
+        files
     }
 
     pub fn read_defaults<E: Target>(&mut self, ctx: &mut Context<E>) -> bool {
@@ -162,28 +164,35 @@ impl Reader {
         }
         self.default_index = dirs.default_libs.len();
         let len = ctx.files.len();
-        self.read(ctx, paths, true);
+        let _t = ctx.timer("read_input_files");
+        self.read(&ctx.args, &mut ctx.files, paths, true);
+        gather_symbols(ctx, len);
         ctx.files.len() != len
     }
 
-    fn read<E: Target>(&mut self, ctx: &mut Context<E>, paths: Vec<PathBuf>, default: bool) {
-        if paths.is_empty() && (default || ctx.args.repro.is_none()) {
+    fn read(
+        &mut self,
+        args: &Args,
+        files: &mut Vec<InputFile>,
+        paths: Vec<PathBuf>,
+        default: bool,
+    ) {
+        if paths.is_empty() && (default || args.repro.is_none()) {
             return;
         }
-        let _t = ctx.timer("read_input_files");
         // Classifying a mapped file can fault in the first page. Do it
         // in the worker that opened the file, along with canonicalizing
         // archive paths. Only duplicate suppression needs input order.
         let opened: Vec<_> = paths
             .par_iter()
             .map(|p| {
-                let input = open(&ctx.args.libpaths, p, default);
+                let input = open(&args.libpaths, p, default);
                 let ty = get_file_type(input.data);
-                (input, ty, input_key(&ctx.args, input.path(), ty))
+                (input, ty, input_key(args, input.path(), ty))
             })
             .collect();
 
-        if !default && ctx.args.repro.is_some() {
+        if !default && args.repro.is_some() {
             // The tar stores regular files. Preserve duplicate suppression
             // even if a second name for an archive was a symbolic link.
             let mut aliases = HashMap::new();
@@ -191,17 +200,17 @@ impl Reader {
                 Some(key) => *aliases.entry(key).or_insert(input),
                 None => input,
             });
-            repro::start(&ctx.args, &ctx.args.output, files);
+            repro::start(args, &args.output, files);
         }
 
         // Each /wholearchive:file also occurs in the list of inputs. Find
         // all such archives before removing duplicates, so an ordinary
         // occurrence earlier on the command line gets the flag as well.
         let mut whole_archives = HashSet::new();
-        if !default && !ctx.args.whole_archive_files.is_empty() {
+        if !default && !args.whole_archive_files.is_empty() {
             for (path, (_, _, key)) in paths.iter().zip(&opened) {
                 if let Some(key) = key
-                    && ctx.args.whole_archive_files.contains(path)
+                    && args.whole_archive_files.contains(path)
                 {
                     whole_archives.insert(key.clone());
                 }
@@ -221,7 +230,7 @@ impl Reader {
                 self.requested.insert(input.path().file_name().unwrap().to_ascii_lowercase());
             }
             let whole =
-                ctx.args.whole_archive || key.as_ref().is_some_and(|k| whole_archives.contains(k));
+                args.whole_archive || key.as_ref().is_some_and(|k| whole_archives.contains(k));
             if key.is_none_or(|k| self.seen.insert(k)) {
                 inputs.push((input, archive, whole));
             }
@@ -245,12 +254,12 @@ impl Reader {
 
         // Save thin members and default libraries before parsing so
         // even an error in an object can be reproduced.
-        if ctx.args.repro.is_some() {
+        if args.repro.is_some() {
             let jobs: Vec<_> = jobs.collect();
             repro::flush();
-            parse_inputs(ctx, jobs.into_par_iter());
+            parse_headers(args, files, jobs.into_par_iter());
         } else {
-            parse_inputs(ctx, jobs);
+            parse_headers(args, files, jobs);
         }
     }
 }
@@ -262,11 +271,20 @@ pub fn parse_inputs<E: Target>(
     jobs: impl ParallelIterator<Item = (Input, bool)>,
 ) {
     let first = ctx.files.len();
-    let has_gcc_plugin = !ctx.args.plugin.as_os_str().is_empty();
+    parse_headers(&ctx.args, &mut ctx.files, jobs);
+    gather_symbols(ctx, first);
+}
+
+fn parse_headers(
+    args: &Args,
+    files: &mut Vec<InputFile>,
+    jobs: impl ParallelIterator<Item = (Input, bool)>,
+) {
+    let has_gcc_plugin = !args.plugin.as_os_str().is_empty();
     // Give each file a stable slot in input order before borrowing the
     // destinations for its symbol IDs.
-    let files = jobs.flat_map_iter(|(input, whole)| {
-        if ctx.args.mingw && input.archive.is_none() && input.data.starts_with(b"MZ") {
+    let headers = jobs.flat_map_iter(|(input, whole)| {
+        if args.mingw && input.archive.is_none() && input.data.starts_with(b"MZ") {
             let imports =
                 crate::mingw::read_dll(input).unwrap_or_else(|err| fatal!("{input}: {err}"));
             return rayon::iter::Either::Left(imports.into_iter());
@@ -275,19 +293,22 @@ pub fn parse_inputs<E: Target>(
             .unwrap_or_else(|err| fatal!("{input}: {err}"));
         rayon::iter::Either::Right(file.into_iter())
     });
-    let batches = files.collect_vec_list();
+    let batches = headers.collect_vec_list();
     // Leave room for /defaultlib so that adding a small library doesn't
     // double the capacity and copy every file on the command line.
-    if first == 0 {
+    if files.is_empty() {
         let count: usize = batches.iter().map(Vec::len).sum();
-        ctx.files.reserve(count + count / 16);
+        files.reserve(count + count / 16);
     }
-    extend_batches(&mut ctx.files, batches);
+    extend_batches(files, batches);
+}
+
+pub fn gather_symbols<E: Target>(ctx: &mut Context<E>, first: usize) {
     if first == ctx.files.len() {
         return;
     }
 
-    if has_gcc_plugin {
+    if !ctx.args.plugin.as_os_str().is_empty() {
         crate::gcc_lto::claim_files(&ctx.args, &mut ctx.files[first..]);
     }
     if ctx.args.mingw {
@@ -373,7 +394,7 @@ mod tests {
             ..Args::default()
         });
         let mut reader = Reader::default();
-        reader.read_inputs(&mut ctx);
+        ctx.files = reader.read_inputs(&mut ctx.args);
         assert_eq!(ctx.files.len(), 2);
         assert!(ctx.files[0].alive);
         assert!(!ctx.files[1].alive);
@@ -381,7 +402,7 @@ mod tests {
         let mut ctx =
             Context::<X86_64>::new(Args { inputs: vec![b.join(name)], ..Args::default() });
         let mut reader = Reader::default();
-        reader.read_inputs(&mut ctx);
+        ctx.files = reader.read_inputs(&mut ctx.args);
         ctx.args.directives.default_libs.push("MOLD-READER-TEST".to_owned());
         ctx.args.directives.default_libs.push(a.join(name).to_string_lossy().into_owned());
         ctx.args.directives.excluded_libs.push(b.join(name).to_string_lossy().into_owned());
@@ -410,7 +431,7 @@ mod tests {
 
         let mut ctx =
             Context::<X86_64>::new(Args { inputs: vec![path.clone()], ..Args::default() });
-        Reader::default().read_inputs(&mut ctx);
+        ctx.files = Reader::default().read_inputs(&mut ctx.args);
         assert_eq!(ctx.files.len(), 1);
         let member = &ctx.files[0];
         assert_eq!(member.input.name, b"x86.obj");

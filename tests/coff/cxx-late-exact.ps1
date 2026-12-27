@@ -28,7 +28,7 @@ int start(void) { answer(); return 0; }
 '@ | New-TestObject user.c /Zl /GS-
 
 foreach ($provider in 'overload.obj', 'unused.lib') {
-    $inputs = @('/include:trigger', $provider, 'trigger.lib', 'kernel32.lib')
+    $inputs = @("/machine:x64", '/include:trigger', $provider, 'trigger.lib', 'kernel32.lib')
     Invoke-Mold /entry:answer /subsystem:console /out:test.exe @inputs
     Test-ExitCode 42
 
@@ -38,4 +38,4 @@ foreach ($provider in 'overload.obj', 'unused.lib') {
 }
 
 # A direct reference must still select the member.
-Test-LinkError 'must-not-open.lib' /include:trigger '/include:?answer@@YAHXZ' unused.lib trigger.lib
+Test-LinkError 'must-not-open.lib' /machine:x64 /include:trigger '/include:?answer@@YAHXZ' unused.lib trigger.lib

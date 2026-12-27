@@ -12,4 +12,4 @@ Invoke-TestTool clang.exe --target=aarch64-pc-windows-msvc -O2 -flto=thin -c oth
 Invoke-TestTool llvm-ar.exe rcs mixed.lib other.obj main.obj
 New-TestExe mixed.lib
 Test-ExitCode 42
-Test-LinkError 'aarch64' mixed.lib /include:other
+Test-LinkError 'aarch64' /machine:x64 mixed.lib /include:other

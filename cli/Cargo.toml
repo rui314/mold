@@ -22,6 +22,7 @@ harness = false
 
 [dependencies]
 mimalloc = "3.7.3"
+mold-coff.workspace = true
 mold-coff-x86_64 = { workspace = true, optional = true }
 mold-common.workspace = true
 mold-elf.workspace = true

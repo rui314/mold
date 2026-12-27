@@ -4,7 +4,7 @@
 # function. Its namespace is part of the import symbol.
 'namespace ns { int answer(int x) { return x + 2; } }' | New-TestObject a.cpp /Zl /GS-
 Invoke-Mold /lib /out:provider.lib a.obj
-Invoke-Mold /dll /noentry /out:api.dll /export:answer provider.lib
+Invoke-Mold /machine:x64 /dll /noentry /out:api.dll /export:answer provider.lib
 
 @'
 namespace ns { __declspec(dllimport) int answer(int); }

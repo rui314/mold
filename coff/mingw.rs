@@ -169,6 +169,7 @@ pub fn parse_args(argv: Vec<Cow<'_, OsStr>>) -> Args {
 fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
     let mut args = Args::new();
     let mut opts = Overrides::default();
+    args.machine = IMAGE_FILE_MACHINE_AMD64;
     args.mingw = true;
     args.dwarf = true;
     args.auto_import = true;
