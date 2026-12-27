@@ -100,9 +100,8 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         true => crate::chunks::local_relocs::relocation_base(ctx),
         false => ctx.mach_header.hdr.addr,
     };
-    for ((call, sym, addr), slot) in
-        relocs.into_iter().zip(buf.chunks_exact_mut(size_of::<MachRel>()))
-    {
+    let out = records_from_bytes_mut::<MachRel>(buf);
+    for ((call, sym, addr), slot) in relocs.into_iter().zip(out) {
         // A pointer: 8-byte UNSIGNED. A call: 4-byte pc-relative
         // BRANCH (x86-64's).
         let bits = if call {
@@ -110,8 +109,6 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         } else {
             sym | (3 << 25) | (1 << 27) | (u32::from(E::RELOC_UNSIGNED) << 28)
         };
-        let rel =
-            MachRel { offset: U32::new(addr.wrapping_sub(base) as u32), bits: U32::new(bits) };
-        rel.write(slot);
+        *slot = MachRel { offset: U32::new(addr.wrapping_sub(base) as u32), bits: U32::new(bits) };
     }
 }
