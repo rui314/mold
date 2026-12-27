@@ -671,7 +671,7 @@ fn find_roots<E: Target>(
     }
     if ctx.delay_helper.is_none()
         && !ctx.args.delay_loads.is_empty()
-        && ctx.files.iter().any(|file| file.alive && file.is_delayed(&ctx.args))
+        && ctx.files.par_iter().any(|file| file.alive && file.is_delayed(&ctx.args))
     {
         ctx.delay_helper = Some(ctx.symbols.intern(b"__delayLoadHelper2"));
     }
