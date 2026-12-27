@@ -94,10 +94,16 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: i686-pc-windows-msvc
     - uses: rui314/setup-mold@staging
     - run: cargo test --locked --lib
-    - run: cargo test --locked --test integration -- --timeout 180
+    - name: test COFF with MSVC (x64)
       shell: pwsh -File .github/workflows/msvc.ps1 x64 "{0}"
+      run: cargo test --locked --test integration -- --timeout 180
+    - name: test COFF with MSVC (x86)
+      shell: pwsh -File .github/workflows/msvc.ps1 x86 "{0}"
+      run: cargo test --locked --test integration -- --timeout 180
     - uses: msys2/setup-msys2@v2
       with:
         msystem: UCRT64
