@@ -235,7 +235,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     // Guard table addresses, counts and flags aren't known until after
     // layout. Giving them all the same value here would cause ICF to
     // consider relocations against different symbols identical.
-    let tables = ctx.syms.guard.into_iter().flatten();
+    let tables = ctx.syms.guard.into_iter().chain(ctx.syms.safe_seh).flatten();
     for id in tables.chain([ctx.syms.guard_flags]) {
         let sym = &mut ctx.symbols[id];
         if let Some(def) = sym.owner() {

@@ -30,6 +30,7 @@ pub struct SyntheticSymbols {
     pub tls_used: SymbolId,
     pub load_config: SymbolId,
     pub guard: [[SymbolId; 2]; 4],
+    pub safe_seh: Option<[SymbolId; 2]>,
     pub guard_flags: SymbolId,
     pub dll_startup: SymbolId,
     pub startup: [(SymbolId, SymbolId); 4],
@@ -101,6 +102,8 @@ impl<E: Target> Context<E> {
                 [sym(b"__guard_longjmp_table"), sym(b"__guard_longjmp_count")],
                 [sym(b"__guard_eh_cont_table"), sym(b"__guard_eh_cont_count")],
             ],
+            safe_seh: i386
+                .then(|| [sym(b"__safe_se_handler_table"), sym(b"__safe_se_handler_count")]),
             guard_flags: sym(b"__guard_flags"),
             dll_startup: sym(if i386 { b"__DllMainCRTStartup@12" } else { b"_DllMainCRTStartup" }),
             startup: [

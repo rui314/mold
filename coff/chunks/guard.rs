@@ -4,7 +4,7 @@
 //! supplies the load configuration as an ordinary COFF section, with
 //! relocations against linker-defined symbols such as __guard_fids_table.
 //!
-//! The compiler gives us four kinds of targets, each in a section of
+//! The compiler gives us several kinds of targets, each in a section of
 //! 32-bit COFF symbol indices. We turn each list into a sorted array of
 //! distinct 32-bit RVAs.
 //!
@@ -13,6 +13,7 @@
 //!   .giats$y     IAT slots used to take the address of an import
 //!   .gljmp$y     places where longjmp can resume execution
 //!   .gehcont$y   places where exception handling can resume execution
+//!   .sxdata      safe exception handlers (i386 only, independent of CFG)
 //! ```
 //!
 //! The size of these tables affects layout, which in turn determines
@@ -33,6 +34,7 @@ use crate::input_sections::SectionId;
 use crate::symbol::{Origin, SymbolId};
 
 // Bits of the compiler's @feat.00 symbol.
+const FEAT_SAFE_SEH: u32 = 1;
 const FEAT_GUARD_CF: u32 = 0x800;
 const FEAT_GUARD_EHCONT: u32 = 0x4000;
 
@@ -46,6 +48,7 @@ const FIDS: usize = 0;
 const IAT: usize = 1;
 const LONGJMP: usize = 2;
 const EHCONT: usize = 3;
+const SAFE_SEH: usize = 4;
 
 // Two distinct symbols can denote the same address, especially after
 // ICF. Key ordinary symbols by the surviving section and byte offset.
@@ -58,28 +61,33 @@ enum Entry {
     DelayThunk(u32),
 }
 
-type Tables = [Vec<Entry>; 4];
+type Tables = [Vec<Entry>; 5];
 
 #[derive(Default)]
 pub struct GuardTables {
     entries: Tables,
     flags: u32,
+    pub(super) no_seh: bool,
     size: u32,
-    rvas: [Vec<u32>; 4],
+    rvas: [Vec<u32>; 5],
 }
 
 impl GuardTables {
     pub fn collect<E: Target>(ctx: &Context<E>) -> Self {
-        if !ctx.args.guard_cf {
+        let safe_seh = ctx.syms.safe_seh.is_some() && enable_safe_seh(ctx);
+        let mut flags = 0;
+        if ctx.args.guard_cf {
+            flags = CF_INSTRUMENTED | CF_FUNCTION_TABLE_PRESENT;
+        } else {
             // Even without the linker flag, MSVC marks the image as
             // instrumented if any linked object was compiled with /guard:cf.
-            let instrumented =
-                ctx.object_ids.iter().any(|id| ctx.files[id.index()].features & FEAT_GUARD_CF != 0);
-            let flags = if instrumented { CF_INSTRUMENTED } else { 0 };
-            return Self { flags, ..Default::default() };
+            if ctx.object_ids.iter().any(|id| ctx.files[id.index()].features & FEAT_GUARD_CF != 0) {
+                flags = CF_INSTRUMENTED;
+            }
+            if !safe_seh {
+                return Self { flags, ..Default::default() };
+            }
         }
-
-        let mut flags = CF_INSTRUMENTED | CF_FUNCTION_TABLE_PRESENT;
         if ctx.args.guard_longjmp {
             flags |= CF_LONGJUMP_TABLE_PRESENT;
         }
@@ -93,7 +101,7 @@ impl GuardTables {
         let mut entries = ctx
             .par_objects()
             .fold(Tables::default, |mut tables, (id, _)| {
-                collect_file(ctx, id, &mut tables);
+                collect_file(ctx, id, &mut tables, safe_seh);
                 tables
             })
             .reduce(Tables::default, |mut a, b| {
@@ -106,11 +114,13 @@ impl GuardTables {
                 a
             });
 
-        // The loader and other modules can call the entry point and exports.
-        let exports = ctx.args.directives.exports.iter().filter_map(|e| e.symbol);
-        for id in ctx.entry.into_iter().chain(exports) {
-            if let Some(entry) = global(ctx, id, FIDS, true) {
-                entries[FIDS].push(entry);
+        if ctx.args.guard_cf {
+            // The loader and other modules can call the entry point and exports.
+            let exports = ctx.args.directives.exports.iter().filter_map(|e| e.symbol);
+            for id in ctx.entry.into_iter().chain(exports) {
+                if let Some(entry) = global(ctx, id, FIDS, true) {
+                    entries[FIDS].push(entry);
+                }
             }
         }
 
@@ -141,7 +151,10 @@ impl GuardTables {
         let count = entries.iter().map(Vec::len).sum::<usize>();
         let size = u32::try_from(4 * count)
             .unwrap_or_else(|_| fatal!("Control Flow Guard tables exceed 4 GiB"));
-        Self { entries, flags, size, rvas: Default::default() }
+        // When every object is SafeSEH-compatible but none registers
+        // a handler, NO_SEH tells the loader to reject all handlers.
+        let no_seh = safe_seh && entries[SAFE_SEH].is_empty();
+        Self { entries, flags, no_seh, size, rvas: Default::default() }
     }
 
     pub fn size(&self) -> u32 {
@@ -174,10 +187,10 @@ impl GuardTables {
         // section here makes the relocation pass emit a base relocation
         // for that pointer. Counts, flags and null pointers are absolute.
         let mut offset = 0;
-        for (i, rvas) in ctx.guard.rvas.iter().enumerate() {
+        let tables = ctx.syms.guard.into_iter().chain(ctx.syms.safe_seh);
+        for ([table_id, count_id], rvas) in tables.zip(&ctx.guard.rvas) {
             let count = rvas.len() as u32;
             let table = if count == 0 { Address::absolute(0) } else { base.plus(offset) };
-            let [table_id, count_id] = ctx.syms.guard[i];
             ctx.symbols[table_id].addr = Some(table);
             ctx.symbols[count_id].addr = Some(Address::absolute(count));
             offset += 4 * count;
@@ -260,20 +273,48 @@ impl GuardTables {
     }
 }
 
-fn collect_file<E: Target>(ctx: &Context<E>, file_id: FileId, entries: &mut Tables) {
+// By default emit a SafeSEH table only if every object contributing
+// code was compiled with handler metadata. An explicit /safeseh makes
+// an incompatible object a link error.
+fn enable_safe_seh<E: Target>(ctx: &Context<E>) -> bool {
+    if ctx.args.safe_seh == Some(false) {
+        return false;
+    }
+    let incompatible = ctx.par_objects().find_first(|(_, file)| {
+        file.features & FEAT_SAFE_SEH == 0
+            && file.sections.iter().any(|s| {
+                s.flags & IMAGE_SCN_MEM_EXECUTE != 0 && s.size != 0 && s.is_live_code_or_data()
+            })
+    });
+    if let Some((_, file)) = incompatible {
+        if ctx.args.safe_seh == Some(true) {
+            fatal!("{} is not compatible with /safeseh", file.input);
+        }
+        return false;
+    }
+    true
+}
+
+fn collect_file<E: Target>(
+    ctx: &Context<E>,
+    file_id: FileId,
+    entries: &mut Tables,
+    safe_seh: bool,
+) {
     let file = &ctx.files[file_id.index()];
-    let guarded = file.features & FEAT_GUARD_CF != 0;
+    let guarded = ctx.args.guard_cf && file.features & FEAT_GUARD_CF != 0;
+    let infer = ctx.args.guard_cf && !guarded;
 
     // An object compiled without CFG may contain thousands of relocations
     // against a handful of functions. Resolve each referenced symbol once
     // per file. The raw symbol indices are dense and local to this file,
     // so one byte per symbol suffices and no synchronization is needed.
-    let mut seen = if guarded { vec![] } else { vec![false; file.symbols.len()] };
+    let mut seen = if infer { vec![false; file.symbols.len()] } else { vec![] };
     for sec in &file.sections {
         // Without compiler metadata, conservatively assume that any
         // relocation to a function takes its address. On x64 even REL32
         // can be used for this purpose, e.g. by a RIP-relative LEA.
-        if !guarded && sec.is_live_code_or_data() {
+        if infer && sec.is_live_code_or_data() {
             for r in sec.relocs(file) {
                 let raw = r.symbol.get();
                 if r.ty.get() == 0 || seen[raw as usize] {
@@ -287,6 +328,7 @@ fn collect_file<E: Target>(ctx: &Context<E>, file_id: FileId, entries: &mut Tabl
             continue;
         }
         let table = match sec.name {
+            b".sxdata" if safe_seh => SAFE_SEH,
             b".gfids$y" if guarded => FIDS,
             b".giats$y" if guarded => IAT,
             b".gljmp$y" if guarded && ctx.args.guard_longjmp => LONGJMP,

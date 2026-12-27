@@ -11,7 +11,6 @@ use crate::arch::{Address, Target};
 use crate::chunks::ChunkId;
 use crate::chunks::debug;
 use crate::chunks::guard::GuardTables;
-use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;
 use crate::symbol::Origin;
@@ -287,7 +286,7 @@ fn write_headers<E: Target, W: Default, D: Default>(
         image_size: U32::new(ctx.image_size),
         headers_size: U32::new(ctx.headers_size),
         subsystem: U16::new(args.subsystem.unwrap()),
-        dll_characteristics: U16::new(dll_characteristics::<E>(args)),
+        dll_characteristics: U16::new(dll_characteristics(ctx)),
         stack_reserve: word(args.stack.0),
         stack_commit: word(args.stack.1),
         heap_reserve: word(args.heap.0),
@@ -304,7 +303,8 @@ pub fn section_headers<E: Target>(image: &[u8], count: usize) -> &[u8] {
     &image[OPTIONAL + optional_size::<E>()..header_size::<E>(count) as usize]
 }
 
-fn dll_characteristics<E: Target>(args: &Args) -> u16 {
+fn dll_characteristics<E: Target>(ctx: &Context<E>) -> u16 {
+    let args = &ctx.args;
     let mut flags = 0;
     if E::IS_64 && args.high_entropy_va {
         flags |= IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA;
@@ -321,7 +321,7 @@ fn dll_characteristics<E: Target>(args: &Args) -> u16 {
     if !args.allow_isolation {
         flags |= IMAGE_DLL_CHARACTERISTICS_NO_ISOLATION;
     }
-    if args.no_seh {
+    if args.no_seh || ctx.guard.no_seh {
         flags |= IMAGE_DLL_CHARACTERISTICS_NO_SEH;
     }
     if !args.allow_bind {
@@ -373,7 +373,7 @@ mod tests {
 
     #[test]
     fn image_headers() {
-        let args = Args {
+        let args = crate::cmdline::Args {
             section_align: 4096,
             file_align: 512,
             os_version: Some((6, 3)),

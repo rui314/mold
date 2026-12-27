@@ -53,6 +53,7 @@ const HELP: &str = "Usage: mold-link [options] file...
   /largeaddressaware[:no]      Allow addresses above 2 GiB
   /nxcompat[:no]               Mark the image as compatible with DEP
   /guard:cf[,ehcont]           Build Control Flow Guard tables
+  /safeseh[:no]                Require or disable safe exception handlers on x86
   /debug[:full|none]           Generate debug information
   /pdb:FILE                    Set the PDB filename
   /pdbaltpath:PATH             Set the PDB path recorded in the image
@@ -176,6 +177,7 @@ pub struct Args {
     pub app_container: bool,
     pub integrity_check: bool,
     pub no_seh: bool,
+    pub safe_seh: Option<bool>,
     pub wdm_driver: bool,
     pub cet_compat: bool,
     pub guard_cf: bool,
@@ -1128,11 +1130,11 @@ impl Args {
             // Always do a full link. LLVM bitcode is recognized by its magic.
             "incremental" | "ilk" | "ltcg" | "ltcgout" => (),
             // Accepted compiler compatibility flags.
-            "ignore" | "errorreport" | "safeseh" | "pdbcompress" | "novcfeature" | "tlbid"
-            | "tlbout" => (),
+            "ignore" | "errorreport" | "pdbcompress" | "novcfeature" | "tlbid" | "tlbout" => (),
             "errorlimit" | "functionpadmin" | "lldltocachepolicy" | "mapinfo" | "swaprun" => {
                 opts.warnings.push(format!("ignoring unsupported /{key}"));
             }
+            "safeseh" => self.safe_seh = Some(boolean(value)?),
             "guard" => {
                 for flag in required(value)?.to_ascii_lowercase().split(',') {
                     match flag {
