@@ -8,10 +8,10 @@ foreach ($name in 'b', 'c', 'd', 'e') {
 }
 
 foreach ($threads in 1, 4) {
-    $log = Test-LinkError 'undefined symbol: missing' a.obj c.obj b.obj d.obj e.obj /include:missing /opt:noref "/threads:$threads"
+    $log = Test-LinkError "undefined symbol: ${prefix}missing" a.obj c.obj b.obj d.obj e.obj /include:${prefix}missing /opt:noref "/threads:$threads"
     $refs = [regex]::Matches($log, 'referenced by (\w+\.obj)')
     $names = foreach ($ref in $refs) { $ref.Groups[1].Value }
     if (($names -join ' ') -ne 'a.obj c.obj b.obj' -or
         $log -notmatch 'referenced 2 more times' -or
-        [regex]::Matches($log, 'undefined symbol: missing').Count -ne 1) { throw $log }
+        [regex]::Matches($log, "undefined symbol: ${prefix}missing").Count -ne 1) { throw $log }
 }

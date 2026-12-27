@@ -17,6 +17,6 @@ New-TestExe indirect.obj local.obj
 Test-ExitCode 31
 
 # If __imp_f pulls in a short import, its thunk also defines f.
-Test-LinkError 'duplicate symbol: f' indirect.obj local.obj other.lib
-Test-LinkError 'duplicate symbol: f' other.lib indirect.obj local.obj
-Test-LinkError 'duplicate symbol: f' direct.obj local.obj other.lib /include:__imp_f
+Test-LinkError "duplicate symbol: ${prefix}f" indirect.obj local.obj other.lib
+Test-LinkError "duplicate symbol: ${prefix}f" other.lib indirect.obj local.obj
+Test-LinkError "duplicate symbol: ${prefix}f" direct.obj local.obj other.lib /include:__imp_${prefix}f

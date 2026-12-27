@@ -12,7 +12,7 @@ Invoke-TestTool link.exe /nologo /dll /noentry /out:code.dll /implib:code.lib co
 '__declspec(dllimport) int f(void); int indirect(void) { return f(); }' |
     New-TestObject indirect.c /Zl /GS-
 
-Test-LinkError 'duplicate symbol: __imp_f' direct.obj indirect.obj data.lib code.lib
+Test-LinkError "duplicate symbol: __imp_${prefix}f" direct.obj indirect.obj data.lib code.lib
 
 # The function import alone satisfies both references in this order.
 New-TestExe direct.obj indirect.obj code.lib data.lib

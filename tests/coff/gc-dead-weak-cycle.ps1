@@ -36,6 +36,6 @@ Test-ExitCode 42
 'int extra(void) { return 1; }' | Set-Content -Encoding ASCII extra.c
 foreach ($mode in 'full', 'thin') {
     Invoke-TestTool clang.exe --driver-mode=cl /nologo /GS- /Zl /O2 /c "/clang:-flto=$mode" extra.c
-    New-TestExe main.obj extra.obj /include:extra '/opt:ref,icf'
+    New-TestExe main.obj extra.obj /include:${prefix}extra '/opt:ref,icf'
     Test-ExitCode 42
 }

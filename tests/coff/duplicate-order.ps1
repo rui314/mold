@@ -8,7 +8,7 @@
 'int conflict = 3;' | New-TestObject c.c /Zl /GS-
 
 foreach ($threads in 1, 4) {
-    $log = Test-LinkError 'duplicate symbol: conflict' main.obj a.obj b.obj c.obj "/threads:$threads"
+    $log = Test-LinkError "duplicate symbol: ${prefix}conflict" main.obj a.obj b.obj c.obj "/threads:$threads"
     $defs = [regex]::Matches($log, 'defined in ([abc]\.obj)')
     $names = foreach ($def in $defs) { $def.Groups[1].Value }
     if (($names -join ' ') -ne 'a.obj b.obj a.obj c.obj') {

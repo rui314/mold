@@ -13,8 +13,8 @@ foreach ($mode in 'full', 'thin') {
     Invoke-TestTool clang.exe @flags "/clang:-flto=$mode" any.c
     foreach ($other in 'full', 'thin') {
         Invoke-TestTool clang.exe @flags "/clang:-flto=$other" regular.c
-        Test-LinkError 'duplicate symbol: value' main.obj any.obj regular.obj
-        Test-LinkError 'duplicate symbol: value' main.obj regular.obj any.obj
+        Test-LinkError "duplicate symbol: ${prefix}value" main.obj any.obj regular.obj
+        Test-LinkError "duplicate symbol: ${prefix}value" main.obj regular.obj any.obj
         Invoke-TestTool clang.exe @flags "/clang:-flto=$other" /Focopy.obj any.c
         New-TestExe main.obj any.obj copy.obj
         Test-ExitCode 42

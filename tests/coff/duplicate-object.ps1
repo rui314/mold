@@ -9,4 +9,4 @@ Test-ExitCode 42
 # Two files with the same basename are still distinct inputs.
 New-Item -ItemType Directory other | Out-Null
 Copy-Item main.obj other\main.obj
-Test-LinkError 'duplicate symbol: start' main.obj other\main.obj
+Test-LinkError "duplicate symbol: ${prefix}start" main.obj other\main.obj

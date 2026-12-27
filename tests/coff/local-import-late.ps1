@@ -11,14 +11,14 @@ int activate(void) { return 1; }
 'int late_target(void) { return 42; }' | New-TestObject value.c /Zl /GS-
 Invoke-TestTool lib.exe /nologo /out:trigger.lib trigger.obj
 Invoke-TestTool lib.exe /nologo /out:value.lib value.obj
-New-TestExe main.obj trigger.lib /include:activate
+New-TestExe main.obj trigger.lib /include:${prefix}activate
 Test-ExitCode 42
 
 # An import pointer can also be introduced solely by a directive.
-@'
-#pragma comment(linker, "/alternatename:slot=__imp_late_target")
+@"
+#pragma comment(linker, "/alternatename:${prefix}slot=__imp_${prefix}late_target")
 extern int (*slot)(void);
 int start(void) { return slot(); }
-'@ | New-TestObject alias.c /Zl /GS-
+"@ | New-TestObject alias.c /Zl /GS-
 New-TestExe alias.obj value.lib
 Test-ExitCode 42

@@ -20,5 +20,5 @@ Test-ExitCode 0
 
 # The local definitions can also be reached through aliases.
 Invoke-TestTool clang.exe @flags /Da=x /Db=y main.c
-New-TestExe main.obj data.obj /alternatename:x=a /alternatename:y=b '/opt:ref,icf'
+New-TestExe main.obj data.obj /alternatename:${prefix}x=${prefix}a /alternatename:${prefix}y=${prefix}b '/opt:ref,icf'
 Test-ExitCode 0

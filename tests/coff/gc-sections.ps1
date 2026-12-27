@@ -9,7 +9,7 @@ New-TestExe a.obj /opt:ref
 Test-ExitCode 42
 if (Test-FileContains test.exe gc-unreferenced) { throw 'dead data survived' }
 
-New-TestExe a.obj /opt:ref /include:other
+New-TestExe a.obj /opt:ref /include:${prefix}other
 Test-ExitCode 42
 if (!(Test-FileContains test.exe gc-unreferenced)) { throw 'ignored /include' }
 

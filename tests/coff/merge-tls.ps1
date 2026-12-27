@@ -2,7 +2,7 @@
 
 # TLS accesses use section-relative relocations. Ordinary data before
 # the TLS template would shift every thread's variable offsets.
-@'
+@"
 #include <windows.h>
 
 volatile int ordinary = 4;
@@ -17,10 +17,10 @@ thread_local DWORD owner = init();
 
 void NTAPI callback(PVOID, DWORD reason, PVOID) { notification = reason; }
 
-#pragma const_seg(".CRT$XLB")
+#pragma const_seg(".CRT`$XLB")
 extern "C" const PIMAGE_TLS_CALLBACK hook = callback;
 #pragma const_seg()
-#pragma comment(linker, "/include:hook")
+#pragma comment(linker, "/include:${prefix}hook")
 
 bool check(DWORD reason) {
   volatile UINT_PTR addr = (UINT_PTR)&value;
@@ -48,7 +48,7 @@ int main() {
   CloseHandle(t);
   return ordinary + value + code;
 }
-'@ | New-TestObject main.cpp /MD /EHsc /O2 /Gy /Gw
+"@ | New-TestObject main.cpp /MD /EHsc /O2 /Gy /Gw
 
 foreach ($section in '.data', '.rdata', '.text') {
     Invoke-Mold /out:test.exe main.obj kernel32.lib "/merge:.tls=$section" "/merge:.pdata=$section"

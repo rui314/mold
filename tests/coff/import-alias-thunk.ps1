@@ -22,10 +22,10 @@ int main(void) {
 '@ | Set-Content -Encoding ASCII main.c
 
 Invoke-TestTool cl.exe /nologo /c /MD main.c
-Invoke-Mold /out:test.exe main.obj indirect.obj provider.lib kernel32.lib /alternatename:f=g
+Invoke-Mold /out:test.exe main.obj indirect.obj provider.lib kernel32.lib /alternatename:${prefix}f=${prefix}g
 Test-ExitCode 42
 
 Invoke-TestTool cl.exe /nologo /c /MD /DDELAY main.c
-Invoke-Mold /out:test.exe main.obj indirect.obj provider.lib kernel32.lib /alternatename:f=g `
+Invoke-Mold /out:test.exe main.obj indirect.obj provider.lib kernel32.lib /alternatename:${prefix}f=${prefix}g `
     /delayload:provider.dll delayimp.lib /opt:ref
 Test-ExitCode 42

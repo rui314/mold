@@ -5,13 +5,13 @@ Skip-IfToolMissing clang.exe
 # A native reference selects api. Its directives extract anchor, whose
 # default library finally resolves both a call and an exported symbol.
 'int api(void); int start(void) { return api(); }' | New-TestObject main.c /Zl /GS-
-@'
+@"
 #pragma comment(lib, "bridge.lib")
-#pragma comment(linker, "/include:anchor")
-#pragma comment(linker, "/export:public_alias=implementation,@17")
+#pragma comment(linker, "/include:${prefix}anchor")
+#pragma comment(linker, "/export:public_alias=${prefix}implementation,@17")
 int helper(void);
 int api(void) { return helper(); }
-'@ | Set-Content -Encoding Ascii api.c
+"@ | Set-Content -Encoding Ascii api.c
 @'
 #pragma comment(lib, "provider.lib")
 int anchor(void) { return 7; }

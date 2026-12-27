@@ -11,5 +11,5 @@ int start(void) { return 0; }
 int trigger(void) { return 0; }
 '@ | New-TestObject extra.c /Zl /GS-
 Invoke-Mold /lib /out:extra.lib extra.obj
-$log = Test-LinkError 'undefined symbol: missing' main.obj extra.lib /include:trigger
+$log = Test-LinkError 'undefined symbol: missing' main.obj extra.lib /include:${prefix}trigger
 if ([regex]::Matches($log, 'undefined symbol: missing').Count -ne 1) { throw $log }

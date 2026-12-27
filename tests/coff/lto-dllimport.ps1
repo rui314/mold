@@ -7,10 +7,10 @@ Skip-IfToolMissing clang.exe
 __declspec(dllimport) int f(void);
 int start(void) { return f(); }
 '@ | Set-Content -Encoding Ascii main.c
-@'
+@"
 static int impl(void) { return 42; }
-int (*__imp_f)(void) = impl;
-'@ | Set-Content -Encoding Ascii ptr.c
+int (*${imp}f)(void) = impl;
+"@ | Set-Content -Encoding Ascii ptr.c
 'int f(void) { return 43; }' | Set-Content -Encoding Ascii local.c
 foreach ($mode in 'full', 'thin') {
     Invoke-TestTool clang.exe --driver-mode=cl /nologo /GS- /Zl /O2 /c "/clang:-flto=$mode" main.c ptr.c local.c

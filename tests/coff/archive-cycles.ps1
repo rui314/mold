@@ -9,6 +9,6 @@
 # mold /lib, like lib.exe, writes these objects in reverse order.
 Invoke-Mold /lib /out:a.lib relay.obj second.obj first.obj
 
-$cycles = @('/alternatename:x=x', '/alternatename:y=y')
-Test-LinkError 'cyclic alias for x' main.obj a.lib @cycles /include:relay /include:second /threads:1
-Test-LinkError 'cyclic alias for x' main.obj a.lib @cycles /include:second /include:relay /threads:4
+$cycles = @("/alternatename:${prefix}x=${prefix}x", "/alternatename:${prefix}y=${prefix}y")
+Test-LinkError "cyclic alias for ${prefix}x" main.obj a.lib @cycles /include:${prefix}relay /include:${prefix}second /threads:1
+Test-LinkError "cyclic alias for ${prefix}x" main.obj a.lib @cycles /include:${prefix}second /include:${prefix}relay /threads:4
