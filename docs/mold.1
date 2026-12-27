@@ -213,6 +213,8 @@ Search for \fBlib\fR\fIlibname\fR\fB\.so\fR or \fBlib\fR\fIlibname\fR\fB\.a\fR i
 .TP
 \fB\-m\fR \fItarget\fR
 Link for \fItarget\fR, which is an emulation name such as \fBelf_x86_64\fR or \fBaarch64linux\fR\. If this option is not given, \fBmold\fR infers the target from the input object files\.
+.IP
+On big\-endian PowerPC64, \fB\-m elf64ppc\fR selects ELFv1 or ELFv2 based on the input files\. If the ABI cannot be determined, \fBmold\fR defaults to ELFv1\. Use \fB\-m ppc64v2be\fR to select ELFv2 in that case, for example when all input files are LLVM bitcode\.
 .TP
 \fB\-n\fR, \fB\-\-nmagic\fR, \fB\-\-no\-nmagic\fR
 Do not align sections to page boundaries\.
