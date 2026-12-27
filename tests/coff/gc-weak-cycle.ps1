@@ -21,7 +21,7 @@ start:
 .weak aa
 .weak cc
 '@ | Set-Content -Encoding ASCII main.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c main.s -o main.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c main.s -o main.obj
 
 # Assemblers reject cyclic aliases. Point each weak external's
 # auxiliary record back to its own COFF symbol index.

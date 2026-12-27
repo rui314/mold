@@ -6,12 +6,13 @@ Skip-IfToolMissing clang.exe
 # must not make the library a provider of f.
 'int f(void); int start(void) { return f(); } int g(void) { return 42; }' |
     New-TestObject main.c /Zl /GS-
-".weak f`n.set f, g`n.globl tag`ntag: jmp f" | Set-Content -Encoding ASCII weak.s
+$jump = if ($machine -eq 'arm64') { 'b' } else { 'jmp' }
+".weak f`n.set f, g`n.globl tag`ntag: $jump f" | Set-Content -Encoding ASCII weak.s
 'int tag(void); int start(void) { return tag(); } int g(void) { return 42; }' |
     New-TestObject direct.c /Zl /GS-
 'int f(void) { return 17; }' | New-TestObject def.c /Zl /GS-
 Invoke-Mold /lib /out:def.lib def.obj
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c weak.s -o weak.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c weak.s -o weak.obj
 
 # Clang emits SEARCH_ALIAS. Try SEARCH_NOLIBRARY and SEARCH_LIBRARY
 # by changing the Characteristics field of the same auxiliary record.

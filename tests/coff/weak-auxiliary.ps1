@@ -13,7 +13,7 @@ tag:
 g:
     ret
 '@ | Set-Content -Encoding ASCII weak.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c weak.s -o weak.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c weak.s -o weak.obj
 
 # Turn f into a private reference with an invalid fallback. An archive
 # member that is never selected does not need this record.

@@ -15,8 +15,8 @@ Skip-IfToolMissing clang.exe
 .comm later,4,2
 .comm array,32,5
 '@ | Set-Content -Encoding ASCII b.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c a.s -o a.obj
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c b.s -o b.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c a.s -o a.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c b.s -o b.obj
 
 @'
 #include <stdint.h>

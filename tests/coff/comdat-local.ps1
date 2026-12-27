@@ -11,7 +11,7 @@ key:
 value:
 .long 42
 '@ | Set-Content -Encoding ASCII a.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c a.s -o a.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c a.s -o a.obj
 Copy-Item a.obj b.obj
 'extern int value; int start(void) { return value; }' | New-TestObject main.c /Zl /GS-
 Test-LinkError 'duplicate symbol: value' main.obj a.obj b.obj

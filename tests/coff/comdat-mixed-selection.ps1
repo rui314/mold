@@ -26,7 +26,7 @@ value: .long 42,0
 value: .long 56,0,0,0
 '@ | Set-Content -Encoding ASCII d.s
 foreach ($file in 'a', 'b', 'c', 'd') {
-    Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c "$file.s" -o "$file.obj"
+    Invoke-TestTool clang.exe --target=$env:TRIPLE -c "$file.s" -o "$file.obj"
 }
 'extern int value; int start(void) { return value; }' | New-TestObject main.c /Zl /GS-
 

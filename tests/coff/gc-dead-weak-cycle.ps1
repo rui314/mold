@@ -8,15 +8,19 @@ Skip-IfToolMissing clang.exe
 .text
 .globl start
 start:
+#ifdef __aarch64__
+    mov w0, #42
+#else
     movl $42, %eax
+#endif
     ret
 .section .text$dead,"xr",discard,dead
 .globl dead
 dead:
     .quad aa
 .weak aa
-'@ | Set-Content -Encoding ASCII main.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c main.s -o main.obj
+'@ | Set-Content -Encoding ASCII main.S
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c main.S -o main.obj
 
 # The assembler rejects cycles. Make the weak external point to itself.
 $data = [IO.File]::ReadAllBytes('main.obj')

@@ -11,10 +11,17 @@ Skip-IfToolMissing clang.exe
 .set w, g
 .globl g
 g:
+#ifdef __aarch64__
+    mov w0, #42
+    adrp x16, __imp_ExitProcess
+    ldr x16, [x16, :lo12:__imp_ExitProcess]
+    br x16
+#else
     movl $42, %ecx
     jmp *__imp_ExitProcess(%rip)
-'@ | Set-Content -Encoding ASCII entry.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c entry.s -o entry.obj
+#endif
+'@ | Set-Content -Encoding ASCII entry.S
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c entry.S -o entry.obj
 @'
 extern "C" __declspec(dllimport) void ExitProcess(unsigned);
 void f() { ExitProcess(88); }

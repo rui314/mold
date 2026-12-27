@@ -25,13 +25,18 @@ other: .long 2
 .section .text$f,"xr",discard,read_local
 .globl read_local
 read_local:
+#ifdef __aarch64__
+    adrp x0, local
+    ldr w0, [x0, :lo12:local]
+#else
     movl local(%rip), %eax
+#endif
     ret
 .section .rdata$z,"dr",associative,read_local
 local: .long 21
-'@ | Set-Content -Encoding ASCII b.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c a.s -o a.obj
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c b.s -o b.obj
+'@ | Set-Content -Encoding ASCII b.S
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c a.s -o a.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c b.S -o b.obj
 
 @'
 extern int value, other;

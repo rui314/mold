@@ -11,7 +11,7 @@ Skip-IfToolMissing clang.exe
 g:
     ret
 '@ | Set-Content -Encoding ASCII weak.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c weak.s -o weak.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c weak.s -o weak.obj
 
 # Point the alias at its own auxiliary record. Only an alias that
 # wins resolution needs a valid target.

@@ -31,8 +31,8 @@ segments:
 .p2align 2
 .Lend:
 '@ | Set-Content -Encoding ASCII section.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c abs.s -o abs.obj
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c section.s -o section.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c abs.s -o abs.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c section.s -o section.obj
 
 @'
 #include <windows.h>
@@ -46,7 +46,9 @@ int start(void) {
 }
 '@ | New-TestObject main.c /Zl /GS-
 
-foreach ($mode in '/fixed', '/fixed:no') {
+$modes = @('/fixed:no')
+if ($machine -eq 'x64') { $modes += '/fixed' }
+foreach ($mode in $modes) {
     New-TestExe $mode /debug /pdb:test.pdb abs.obj section.obj main.obj
     Test-ExitCode 42
     if (Get-Command llvm-pdbutil.exe -ErrorAction SilentlyContinue) {

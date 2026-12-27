@@ -11,10 +11,14 @@ Skip-IfToolMissing clang.exe
 .set w, g
 .globl g
 g:
+#ifdef __aarch64__
+    mov w0, #42
+#else
     movl $42, %eax
+#endif
     ret
-'@ | Set-Content -Encoding ASCII weak.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c weak.s -o weak.obj
+'@ | Set-Content -Encoding ASCII weak.S
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c weak.S -o weak.obj
 '__declspec(dllimport) int f(void); int start(void) { return f(); }' |
     New-TestObject main.c /GS- /Zl
 'int w(void) { return 17; }' | New-TestObject def.c /GS- /Zl

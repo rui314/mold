@@ -8,8 +8,8 @@ Skip-IfToolMissing clang.exe
     New-TestObject main.c /Zl /GS-
 ".weak f`n.set f, g" | Set-Content -Encoding ASCII a.s
 ".weak g`n.set g, f" | Set-Content -Encoding ASCII b.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c a.s -o a.obj
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c b.s -o b.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c a.s -o a.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c b.s -o b.obj
 'int g(void) { return 17; }' | New-TestObject def.c /Zl /GS- /Gy
 Invoke-Mold /lib /out:alias.lib a.obj def.obj
 New-TestExe main.obj alias.lib /opt:ref
