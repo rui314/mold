@@ -585,16 +585,23 @@ fn load_sources<'a>(
     let mut candidates = HashMap::<Guid, Candidates>::new();
     let mut users = Vec::new();
 
-    for (i, module) in modules.iter().enumerate() {
-        let data = module.types.unwrap_or_default();
-        let mut data = if data.is_empty() {
-            data
-        } else {
-            data.strip_prefix(&4u32.to_le_bytes()).ok_or_else(|| {
-                format!("{}: unknown CodeView type signature", display(module.name))
-            })?
-        };
-        let first = data.get(2..4).map_or(0, read_ul16);
+    // Reading the first record can fault in a page for each object.
+    // Read the headers in parallel, then assign source IDs in input order.
+    let headers: Vec<_> = modules
+        .par_iter()
+        .map(|module| {
+            let data = module.types.unwrap_or_default();
+            if data.is_empty() {
+                return Some((0, data));
+            }
+            let data = data.strip_prefix(&4u32.to_le_bytes())?;
+            Some((data.get(2..4).map_or(0, read_ul16), data))
+        })
+        .collect();
+    for (i, header) in headers.into_iter().enumerate() {
+        let module = &modules[i];
+        let (first, mut data) = header
+            .ok_or_else(|| format!("{}: unknown CodeView type signature", display(module.name)))?;
         match first {
             LF_TYPESERVER2 => {
                 let mut server = Server::parse(next_record(&mut data)?)?;
