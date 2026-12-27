@@ -36,21 +36,21 @@ use crate::thunks::Thunk;
 /// sections of their own next to the compilers'; they are laid out as
 /// the tail of the section of that name, which is created empty when
 /// no input provides one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Tail {
     None,
     /// Selector name strings for the synthesized objc stubs.
-    ObjcMethname,
+    ObjcMethname(u64),
     /// Selector references (pointers into __objc_methname) loaded by the
     /// synthesized objc stubs.
-    ObjcSelrefs,
+    ObjcSelrefs(u64),
     /// Objective-C data the linker synthesized (merged class data:
     /// class_ro_t records, protocol and property lists, classic method
     /// lists) in the section of that name.
-    DataBlobs,
+    DataBlobs(Vec<InputSectionId>),
     /// Relative method lists -move_to_ro_segment took out of
     /// __TEXT,__objc_methlist (see chunks::objc_methlist).
-    ObjcMethlists,
+    ObjcMethlists(Vec<InputSectionId>),
 }
 
 #[derive(Debug)]
@@ -62,8 +62,7 @@ pub struct OutputSection {
     pub tail: Tail,
     /// Offset of the tail within the section, set at layout.
     pub tail_off: u64,
-    /// Whether synthesized records (data blobs) stand among the members
-    /// in place of the input records they replace.
+    /// Whether the section contains synthesized data blobs.
     pub has_blobs: bool,
     /// Whether thread-local data (input sections so typed) went here,
     /// which a rename may have put in a section of another type (see
@@ -89,13 +88,32 @@ impl OutputSection {
     }
 }
 
-/// Appends a synthesized `tail` of `tail_size` bytes aligned to
-/// 2^`p2align` to an output section, after its input subsections.
-pub(crate) fn append_tail(osec: &mut OutputSection, p2align: u32, tail: Tail, tail_size: u64) {
-    osec.hdr.p2align = osec.hdr.p2align.max(p2align);
-    osec.tail = tail;
-    osec.tail_off = align_to(osec.hdr.size, 1 << p2align);
-    osec.hdr.size = osec.tail_off + tail_size;
+/// Lay out the input subsections, including any branch islands, then
+/// append the synthesized records at their required alignments.
+pub fn compute_size<E: Target>(ctx: &mut Context<E>, id: OutputSectionId) -> u64 {
+    let osec = ctx.output_section(id);
+    let size = if E::THUNK_SIZE != 0 && !ctx.args.no_branch_islands && osec.hdr.is_code() {
+        crate::thunks::create_range_extension_thunks(ctx, id)
+    } else {
+        layout(&ctx.isecs, &osec.members)
+    };
+    let osec = &mut ctx.output_sections[id.index()];
+    match &osec.tail {
+        Tail::None => size,
+        Tail::ObjcMethname(len) => {
+            osec.tail_off = size;
+            size + len
+        }
+        Tail::ObjcSelrefs(len) => {
+            osec.tail_off = align_to(size, 8);
+            osec.tail_off + len
+        }
+        Tail::DataBlobs(members) | Tail::ObjcMethlists(members) => {
+            let end = place_members(&ctx.isecs, members, size);
+            osec.tail_off = ctx.isecs[members[0]].offset() as u64;
+            end
+        }
+    }
 }
 
 pub(crate) fn layout_group(isecs: &InputSections, members: &[InputSectionId]) -> Group {
@@ -191,22 +209,18 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: OutputSectionId, buf: &mut [u8]
     crate::thunks::copy_buf(ctx, osec, buf);
 
     // Synthesized Objective-C records, in the tail or among the members.
-    if osec.tail == Tail::DataBlobs || osec.has_blobs {
+    if osec.has_blobs {
         write_data_blobs(ctx, id, buf);
     }
-    if osec.tail == Tail::ObjcMethlists {
-        let chunk = ChunkId::Output(id);
-        crate::chunks::objc_methlist::write_lists(ctx, chunk, osec.hdr.addr, buf);
-    }
-
-    // The linker-synthesized tail after the inputs.
     let tail = &mut buf[osec.tail_off as usize..];
     match osec.tail {
-        Tail::None => {}
-        Tail::ObjcMethname => crate::chunks::objc_stubs::write_methnames(ctx, tail),
-        // Written above, each record at its offset in the section.
-        Tail::DataBlobs | Tail::ObjcMethlists => {}
-        Tail::ObjcSelrefs => crate::chunks::objc_stubs::write_selrefs(ctx, tail),
+        Tail::None | Tail::DataBlobs(_) => {}
+        Tail::ObjcMethname(_) => crate::chunks::objc_stubs::write_methnames(ctx, tail),
+        Tail::ObjcSelrefs(_) => crate::chunks::objc_stubs::write_selrefs(ctx, tail),
+        Tail::ObjcMethlists(_) => {
+            let chunk = ChunkId::Output(id);
+            crate::chunks::objc_methlist::write_lists(ctx, chunk, osec.hdr.addr, buf);
+        }
     }
 }
 

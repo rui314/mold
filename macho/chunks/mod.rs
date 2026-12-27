@@ -127,6 +127,10 @@ impl ChunkHeader {
         self.fileoff..self.fileoff + self.size
     }
 
+    pub fn is_code(&self) -> bool {
+        self.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0
+    }
+
     pub fn is_zerofill(&self) -> bool {
         matches!(self.flags & SECTION_TYPE, S_ZEROFILL | S_THREAD_LOCAL_ZEROFILL)
     }

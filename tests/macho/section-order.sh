@@ -3,8 +3,8 @@ source "$(dirname "$0")"/common.inc
 
 # A final image orders a segment's sections by their kind, as mold's
 # sort_output_sections does: code first, then data, then zero fill,
-# each kind in the order its sections' first members come in the
-# inputs, the linker's own sections after the inputs' - in any segment.
+# with __text last among code sections. Sections of the same kind
+# otherwise keep the order of their first input members.
 order() {
   otool -l $t/$1 | awk '$1 == "sectname" { s = $2; next }
     $1 == "segname" && s != "" { printf "%s,%s ", $2, s; s = "" }'
@@ -34,7 +34,7 @@ EOF
 
 $CC --ld-path=$mold -o $t/exe $t/a.o
 order exe > $t/order
-grep -q '__TEXT,__text __TEXT,__zcode __TEXT,__zz ' $t/order
+grep -q '__TEXT,__zcode __TEXT,__text __TEXT,__zz ' $t/order
 grep -q '__DATA,__mycode __DATA,__yy __DATA,__data __DATA,__zbss ' $t/order
 grep -q '__FOO,__b __FOO,__x ' $t/order
 

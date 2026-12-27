@@ -93,4 +93,9 @@ else
 fi
 not grep -q 'pointer not aligned' $t/log
 grep -o 'reducing alignment of section [^ ]*' $t/log | cut -d' ' -f5 | tr '\n' ' ' > $t/sects
-[ "$(cat $t/sects)" = "__TEXT,__text __TEXT,$STUBS __TEXT,__unwind_info __DATA_CONST,$FUNC_GOT __DATA,__data " ]
+if is_mold; then
+  code="__TEXT,$STUBS __TEXT,__text"
+else
+  code="__TEXT,__text __TEXT,$STUBS"
+fi
+[ "$(cat $t/sects)" = "$code __TEXT,__unwind_info __DATA_CONST,$FUNC_GOT __DATA,__data " ]

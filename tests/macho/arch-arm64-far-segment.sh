@@ -30,6 +30,9 @@ _main:
   add w0, w19, w0
   ldp x29, x30, [sp], #16
   ret
+_near:
+  sub w0, w0, #38
+  ret
 .section __FAR,__text,regular,pure_instructions
 .globl _far
 .p2align 2
@@ -39,7 +42,7 @@ _far:
 _far_local:
   stp x29, x30, [sp, #-16]!
   bl _far
-  sub w0, w0, #38
+  bl _near
   ldp x29, x30, [sp], #16
   ret
 EOF
@@ -51,6 +54,8 @@ if is_mold; then
   $CC --ld-path=$mold -o $t/exe $t/a.o -Wl,-segaddr,__FAR,0x110000000 \
     -Wl,-segprot,__FAR,rx,rx
   $RUN $t/exe || [ $? = 82 ]
+  # The call back from __FAR to __TEXT needs an island too.
+  nm -m $t/exe | grep -q '(__FAR,__text) non-external _near\.island$'
   otool -tv $t/exe | grep -A8 '^_main:' > $t/main
   grep -Eq 'add[[:space:]]+x8, x8' $t/main
 fi
@@ -98,4 +103,26 @@ if is_mold; then
   grep -Eq 'add[[:space:]]+x0, x0' $t/f
   grep -Eq 'b[[:space:]]+_g' $t/f
   not grep -q '__TEXT,__stubs' $t/indirect
+fi
+
+# Backward branches to a previously placed segment. Exactly -128 MiB
+# fits, but four bytes farther needs an island.
+if is_mold; then
+  cat <<EOF | $CC -o $t/limit.o -c -xassembler -
+.subsections_via_symbols
+.section __LOW,__text,regular,pure_instructions
+_at_limit: ret
+_past_limit: ret
+.section __HIGH,__text,regular,pure_instructions
+.globl _start
+_start:
+  b _at_limit
+  nop
+  b _past_limit
+EOF
+  $mold -arch $ARCH -static -e _start -o $t/limit $t/limit.o \
+    -segaddr __LOW 0x110000000 -segaddr __HIGH 0x118000000
+  nm $t/limit > $t/syms
+  not grep -q ' _at_limit\.island$' $t/syms
+  grep -q ' _past_limit\.island$' $t/syms
 fi

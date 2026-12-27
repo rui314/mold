@@ -56,12 +56,13 @@ $RUN $t/exe | grep '^42 42$'
 nm -m $t/exe > $t/syms
 grep -q ' (__TEXT,__text) non-external _far.island$' $t/syms
 grep -q ' (__TEXT,__text) non-external _far.island2$' $t/syms
-grep -q ' (__TEXT,__text) non-external _printf.island$' $t/syms
+# __stubs precedes __text, so main can call printf's stub directly
+# even with 280 MiB of code after main.
+not grep -q ' _printf\.island' $t/syms
 
 # A branch that needs one goes to the island that bears the name.
 objdump -d --disassemble-symbols=_main,_mid $t/exe > $t/text
 grep -q 'bl.*<_far\.island>$' $t/text
-grep -q 'bl.*<_printf\.island>$' $t/text
 grep -q 'b.*<_far\.island2>$' $t/text
 
 # Islands are functions but have no debug notes.

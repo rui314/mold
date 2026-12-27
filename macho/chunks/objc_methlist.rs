@@ -15,7 +15,7 @@ use mold_common::bits::align_to;
 use mold_common::fatal;
 
 use crate::arch::Target;
-use crate::chunks::output_section::append_tail;
+use crate::chunks::output_section::place_members;
 use crate::chunks::split_info::{Entry, Places, push};
 use crate::chunks::{ChunkHeader, ChunkId, OutputSectionId, Tail};
 use crate::context::Context;
@@ -98,28 +98,18 @@ pub fn lay_out_objc_method_lists<E: Target>(
         }
     }
     for (dest, lists) in groups {
-        let mut off = 0u64;
+        let chunk = dest.map_or(ChunkId::ObjcMethlist, ChunkId::Output);
         for &isec in &lists {
-            off = align_to(off, 8);
-            ctx.isecs[isec as usize].set_offset(off as u32);
-            off += ctx.isecs[isec as usize].size as u64;
+            ctx.isecs[isec].p2align = 3;
+            ctx.isecs[isec].set_output_section(chunk);
         }
-        let (chunk, base) = match dest {
-            None => {
-                ctx.objc_methlist.hdr.size = off;
-                ctx.chunks.push(ChunkId::ObjcMethlist);
-                (ChunkId::ObjcMethlist, 0)
-            }
-            Some(id) => {
-                let osec = ctx.output_section_mut(id);
-                append_tail(osec, 3, Tail::ObjcMethlists, off);
-                (ChunkId::Output(id), osec.tail_off)
-            }
-        };
-        for isec in lists {
-            let isec = &mut ctx.isecs[isec as usize];
-            isec.set_offset(isec.offset() + base as u32);
-            isec.set_output_section(chunk);
+        if let Some(id) = dest {
+            let osec = ctx.output_section_mut(id);
+            osec.hdr.p2align = osec.hdr.p2align.max(3);
+            osec.tail = Tail::ObjcMethlists(lists);
+        } else {
+            ctx.objc_methlist.hdr.size = place_members(&ctx.isecs, &lists, 0);
+            ctx.chunks.push(chunk);
         }
     }
 }

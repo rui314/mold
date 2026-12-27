@@ -82,14 +82,13 @@ pub fn compute_size<E: Target>(ctx: &mut Context<E>) -> u64 {
     size
 }
 
-/// __unwind_info is encoded as __TEXT is laid out, when only __TEXT's
-/// addresses are final. If it covers code or LSDAs in other segments
-/// too, this encodes it again now every segment has its address.
+/// If __unwind_info covers code or LSDAs placed after it, encode it
+/// again now that every section has its address.
 /// Returns false if that encoding needs more room than __TEXT left the
 /// section; the layout is then done again with that much room (a
 /// smaller one leaves zeros after it).
 pub fn finish_unwind_info<E: Target>(ctx: &mut Context<E>) -> bool {
-    if !ctx.chunks.contains(&ChunkId::UnwindInfo) || !covers_other_segments(ctx) {
+    if !ctx.chunks.contains(&ChunkId::UnwindInfo) || !covers_later_sections(ctx) {
         return true;
     }
     let size = compute_size(ctx);
@@ -122,11 +121,9 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
 /// second-level pages holding 32-bit entries with the function's low
 /// address bits and an index into a per-page encoding table.
 ///
-/// It runs as __TEXT is laid out, for the section's size, when the
-/// addresses in __TEXT are final and those in other segments are not
-/// yet (they are taken as they are, wrapping around the image base);
-/// if the section covers any of those (covers_other_segments), it runs
-/// again once every segment is placed. The personality entries are
+/// It runs near the end of __TEXT, after the code and LSDAs in the
+/// usual layout. If any come later, finish_unwind_info encodes the
+/// table again once every segment is placed. The personality entries are
 /// image-relative pointers to GOT slots, whose addresses are not final
 /// either - so they are returned as a patch list instead of written,
 /// and the copy phase fills the cells at offsets 28, 32, ... once the
@@ -385,25 +382,22 @@ pub fn is_needed<E: Target>(ctx: &Context<E>) -> bool {
     ctx.unwind_records.iter().any(|rec| ctx.isecs[rec.isec].is_alive())
 }
 
-/// Whether __unwind_info covers addresses outside __TEXT, its own
-/// segment: code in another segment (a -rename_section can move __text
-/// out), a function with unwind info in a section of data (ld-prime
-/// warns, but gives it its entry all the same), or an LSDA there.
-/// Those are not final when the section is first encoded, with __TEXT.
-pub fn covers_other_segments<E: Target>(ctx: &Context<E>) -> bool {
-    let segname = ctx.unwind_info.hdr.segname;
-    let code_elsewhere = ctx.chunks.iter().map(|&id| ctx.chunk_header(id)).any(|hdr| {
-        hdr.segname != segname
-            && hdr.flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS) != 0
+/// A rename or explicit section order can put code or an LSDA after
+/// __unwind_info. Even a function in a data section can have a record.
+fn covers_later_sections<E: Target>(ctx: &Context<E>) -> bool {
+    let idx = ctx.unwind_info.hdr.sect_idx;
+    let code_later = ctx.chunks.iter().any(|&id| {
+        let hdr = ctx.chunk_header(id);
+        hdr.sect_idx > idx && hdr.is_code()
     });
-    let elsewhere = |isec: usize| {
-        ctx.isecs[isec].output_section().is_some_and(|id| ctx.chunk_header(id).segname != segname)
+    let later = |isec: usize| {
+        ctx.isecs[isec].output_section().is_some_and(|id| ctx.chunk_header(id).sect_idx > idx)
     };
-    code_elsewhere
+    code_later
         || ctx.unwind_records.par_iter().any(|rec| {
             ctx.isecs[rec.isec].is_emitted()
-                && (elsewhere(rec.isec as usize)
-                    || rec.function_lsda(ctx).is_some_and(|(isec, _)| elsewhere(isec)))
+                && (later(rec.isec as usize)
+                    || rec.function_lsda(ctx).is_some_and(|(isec, _)| later(isec)))
         })
 }
 

@@ -19,7 +19,8 @@ grep -q 'cryptsize 16384$' $t/info
 grep -q 'cryptid 0$' $t/info
 awk '$1 == "cmd" { print $2 }' $t/lc | tr '\n' ' ' > $t/cmds
 grep -q 'LC_MAIN LC_ENCRYPTION_INFO_64 LC_LOAD_DYLIB' $t/cmds
-grep -A4 'sectname __text' $t/lc | grep -q 'offset 16384$'
+# The first code section starts the encrypted page.
+[ "$(awk '$1 == "offset" { print $2; exit }' $t/lc)" = 16384 ]
 grep -A4 'sectname __oslogstring' $t/lc | grep -q 'offset 32768$'
 if native_arch; then
   $RUN $t/exe

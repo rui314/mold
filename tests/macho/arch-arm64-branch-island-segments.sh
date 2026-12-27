@@ -82,3 +82,24 @@ status=0
 $RUN $t/exe4 || status=$?
 [ $status = 42 ]
 rm -f $t/pad.o $t/exe4
+
+# By default __text can branch back to __code2 without an island.
+# If -section_order puts __code2 later, reserve an island but still
+# branch directly once the target turns out to be in range.
+if is_mold; then
+  cat <<EOF | $CC -o $t/order.o -c -xassembler -
+.subsections_via_symbols
+.text
+.globl _start
+_start: b _callee
+.section __TEXT,__code2,regular,pure_instructions
+_callee: ret
+EOF
+  $mold -arch $ARCH -static -e _start -o $t/exe5 $t/order.o
+  nm $t/exe5 > $t/syms5
+  not grep -q ' _callee\.island$' $t/syms5
+  $mold -arch $ARCH -static -e _start -o $t/exe6 $t/order.o \
+    -section_order __TEXT __text:__code2
+  nm $t/exe6 | grep -q ' _callee\.island$'
+  otool -tv $t/exe6 | grep -Eq 'b[[:space:]]+_callee$'
+fi

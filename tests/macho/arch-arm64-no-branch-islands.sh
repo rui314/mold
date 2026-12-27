@@ -4,7 +4,7 @@ source "$(dirname "$0")"/common.inc
 is_arm64 || skip
 
 # 116 MiB of code between main and the functions it calls, one in a
-# second code section, with the stubs after them all: far more than a
+# second code section, with the stubs before them all: far more than a
 # megabyte, but every branch - forward, back, into the other section
 # or to a stub - is within the +-128 MiB reach of a bl, so the linker
 # makes no branch islands.

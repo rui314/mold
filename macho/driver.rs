@@ -151,7 +151,6 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
         timed!("create_output_sections", passes::create_output_sections(&mut ctx, &moves));
         passes::set_section_alignments(&mut ctx);
         timed!("sort_section_members", passes::sort_section_members(&mut ctx));
-        timed!("compute_section_sizes", passes::compute_section_sizes(&mut ctx));
         timed!("create_synthetic_sections", passes::create_synthetic_sections(&mut ctx, &moves));
         passes::rename_synthetic_sections(&mut ctx);
         passes::add_boundary_sections(&mut ctx);
@@ -261,10 +260,6 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
     // Order each output section's members: -order_file's first, cold
     // code last.
     timed!("sort_section_members", passes::sort_section_members(&mut ctx));
-
-    // Compute sizes of output sections while assigning offsets within
-    // an output section to input sections.
-    timed!("compute_section_sizes", passes::compute_section_sizes(&mut ctx));
 
     // Create linker-synthesized sections such as __stubs or __got, and
     // give them their final names.

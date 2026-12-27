@@ -32,7 +32,11 @@ sects() {
 }
 
 $mold -arch $ARCH -preload -e _start $t/a.o -o $t/exe1
-[ "$(sects $t/exe1 __TEXT)" = '__text __code2 __foo __cstring __const ' ]
+if is_mold; then
+  [ "$(sects $t/exe1 __TEXT)" = '__code2 __text __foo __cstring __const ' ]
+else
+  [ "$(sects $t/exe1 __TEXT)" = '__text __code2 __foo __cstring __const ' ]
+fi
 [ "$(sects $t/exe1 __DATA)" = '__zz __data __const __bss __zf ' ]
 
 $mold -arch $ARCH -preload -e _start $t/a.o -o $t/exe2 \

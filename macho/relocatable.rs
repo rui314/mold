@@ -330,6 +330,10 @@ fn assign_addresses<E: Target>(
 ) -> u64 {
     let mut addr = 0;
     for (i, &s) in sects.iter().enumerate() {
+        if let Sect::Merged(id) = s {
+            let osec = &mut ctx.output_sections[id.index()];
+            osec.hdr.size = crate::chunks::output_section::layout(&ctx.isecs, &osec.members);
+        }
         let hdr = sect_hdr_mut(ctx, synthetic, s);
         addr = align_to(addr, 1 << hdr.p2align);
         hdr.addr = addr;

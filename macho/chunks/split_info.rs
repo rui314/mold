@@ -242,10 +242,8 @@ impl<'a, E: Target> Places<'a, E> {
 
     /// Where a subsection lies, if it is laid out.
     pub(crate) fn isec(&self, id: usize) -> Option<Place> {
-        let isec = &self.ctx.isecs[self.ctx.isecs.resolve(id)];
-        let chunk = isec.output_section()?;
-        let offset = isec.offset();
-        (offset != u32::MAX).then(|| self.chunk(chunk, offset as u64))
+        let (chunk, offset) = self.ctx.isecs[id].output_location(self.ctx)?;
+        Some(self.chunk(chunk, offset))
     }
 
     /// Where a symbol's address lies, as Symbol::addr resolves it

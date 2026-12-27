@@ -30,9 +30,11 @@ grep -qx $(addr $t/exe _main) $t/starts
 not grep -qx $(sect_addr $t/exe __stubs) $t/starts
 
 # An object without subsections: a section is one subsection, its
-# labels inside it.
+# labels inside it. Align both code sections so the label at the end of __foo
+# doesn't coincide with the next function's start.
 cat <<EOF | $CC -c -o $t/b.o -xassembler -
 .text
+.p2align 4
   nop
 .globl _main
 _main:
@@ -46,6 +48,7 @@ _alt:
   ret
 
 .section __TEXT,__foo,regular,pure_instructions
+.p2align 4
 _in_foo:
   ret
 _foo_end:

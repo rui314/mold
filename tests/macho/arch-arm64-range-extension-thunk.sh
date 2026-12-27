@@ -5,8 +5,8 @@ is_arm64 || skip
 
 # main and far_func are separated by 136 MiB of code, more than the
 # +-128 MiB reach of a b/bl instruction: main's call forward to
-# far_func, far_func's call back to near_func and main's call to
-# printf's stub after them all each go through a thunk. Use 64 KiB
+# far_func and far_func's call back to near_func each go through a
+# thunk. Main reaches printf's stub directly. Use 64 KiB
 # subsections so the placement limit cuts through a group of 512
 # members after several complete groups.
 cat <<EOF2 | $CC -o $t/a.o -c -xassembler -

@@ -263,6 +263,9 @@ impl Reloc {
 /// Sentinel for `InputSection::replacement`: no surviving copy.
 pub const NO_REPLACEMENT: u32 = u32::MAX;
 
+/// Offset of a subsection still to be placed during thunk creation.
+pub const UNPLACED: u32 = u32::MAX;
+
 /// A subsection of an input object file's section.
 ///
 /// Mach-O linking granularity is the subsection: objects are built with
@@ -574,24 +577,23 @@ impl InputSection {
         &file.sect_hdrs[self.shndx as usize]
     }
 
-    /// This subsection's output address: its output section's address
-    /// plus its offset there, as mold's isec.addr(ctx) derives it. A
-    /// literal-merge loser reports its surviving copy's address; an
-    /// unplaced subsection reports 0.
+    /// The output chunk and offset of this subsection or its surviving
+    /// copy. During thunk creation the offset may still be unknown.
     #[inline]
-    pub fn addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
+    pub fn output_location<E: Target>(&self, ctx: &Context<E>) -> Option<(ChunkId, u64)> {
         let mut isec = self;
         if isec.replacement != NO_REPLACEMENT {
             isec = &ctx.isecs[ctx.isecs.resolve(isec.replacement as usize)];
         }
-        let Some(chunk) = isec.output_section() else {
-            return 0;
-        };
+        let chunk = isec.output_section()?;
         let offset = isec.offset();
-        if offset == u32::MAX {
-            return 0;
-        }
-        ctx.chunk_header(chunk).addr + offset as u64
+        (offset != UNPLACED).then_some((chunk, offset as u64))
+    }
+
+    /// This subsection's output address, or zero if unplaced.
+    #[inline]
+    pub fn addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
+        self.output_location(ctx).map_or(0, |(chunk, off)| ctx.chunk_header(chunk).addr + off)
     }
 
     /// The section ordinal (a MachSym's sect) of the chunk this
