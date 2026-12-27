@@ -59,7 +59,7 @@ function Invoke-Mold {
 function Invoke-TestCdb([string] $Program, [int] $Expected) {
     $cdb = Get-Command cdb.exe -ErrorAction SilentlyContinue
     if (!$cdb -and $env:WindowsSdkDir) {
-        $cdb = Get-Command "$env:WindowsSdkDir\Debuggers\x64\cdb.exe" -ErrorAction SilentlyContinue
+        $cdb = Get-Command "$env:WindowsSdkDir\Debuggers\$machine\cdb.exe" -ErrorAction SilentlyContinue
     }
     if (!$cdb) {
         Write-Host 'cdb.exe unavailable, skipped'

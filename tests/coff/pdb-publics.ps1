@@ -13,11 +13,13 @@ Remove-Item names.obj, startup.obj
 $log = @'
 bp test!zebra
 g
-ln @rip
+ln @$ip
 g
 q
 '@ | Invoke-TestCdb test.exe 42
 
-if ($log -notmatch 'Breakpoint 0 hit' -or $log -notmatch 'test!zebra:') {
+# Match "(address) test!zebra" from ln. The breakpoint itself also
+# prints "test!zebra:" even if the subsequent lookup fails.
+if ($log -notmatch 'Breakpoint 0 hit' -or $log -notmatch '\)\s+test!zebra\b') {
     throw 'could not look up a public symbol by name and address'
 }
