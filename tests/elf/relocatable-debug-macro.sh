@@ -33,5 +33,5 @@ sed -nE 's/^ *\[ *([0-9]+)\].*/\1/p' $t/log | sort -n | diff $t/flagged -
 
 $CC -B. -o $t/exe $t/d.o
 $QEMU $t/exe
-$OBJDUMP --dwarf=macro $t/exe | grep DW_MACRO_import
-$OBJDUMP --dwarf=macro $t/exe | not grep -E 'DW_MACRO_import -.* (0x)?0$'
+$OBJDUMP --dwarf=macro $t/exe | grep -E 'DW_MACRO_(import|GNU_transparent_include)' > $t/imports
+not grep -E ' (0x)?0$' $t/imports

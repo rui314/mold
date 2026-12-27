@@ -19,4 +19,4 @@ EOF
 
 $CXX -B. -no-pie -o $t/exe $t/a.o
 $QEMU $t/exe | grep '^boom$'
-$OBJDUMP -d -j .plt $t/exe | grep -A1 '<__gxx_personality_v0\$plt>:' | grep -w endbr64
+$OBJDUMP -d -j .plt $t/exe | grep -A1 '<__gxx_personality_v0\$plt>:' | grep 'f3 0f 1e fa'

@@ -7,6 +7,11 @@ seq 0 199 | sed 's/.*/int compact_fn_&(int my_parameter) { return my_parameter +
 echo 'int main(void) { return compact_fn_0(0); }' >> $t/a.c
 
 for version in 4 5; do
+  # Older versions of readelf can't decode DW_FORM_strx.
+  if [ "$version" = 5 ]; then
+    readelf -v | grep -E 'GNU readelf .+ (2\.3[6-9]|2\.[4-9]|[3-9])' || skip
+  fi
+
   $CC -c -o $t/a.o -O0 -g -gdwarf-$version -ffunction-sections $t/a.c
 
   # Re-encoding should save space even when all functions are retained.

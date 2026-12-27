@@ -21,7 +21,7 @@ EOF
 
 $CC -B. -no-pie -o $t/exe $t/a.o
 $QEMU $t/exe | grep '^3 3$'
-$OBJDUMP -d -j .plt.got $t/exe | grep -A1 '<foo\$pltgot>:' | grep -w endbr64
+$OBJDUMP -d -j .plt.got $t/exe | grep -A1 '<foo\$pltgot>:' | grep 'f3 0f 1e fa'
 
 # Position-independent code takes the address of a local ifunc with a
 # PC-relative reference to the .plt.got entry.
@@ -40,4 +40,4 @@ EOF
 
 $CC -B. -pie -o $t/exe2 $t/b.o
 $QEMU $t/exe2 | grep '^3 3$'
-$OBJDUMP -d -j .plt.got $t/exe2 | grep -A1 '<foo\$pltgot>:' | grep -w endbr64
+$OBJDUMP -d -j .plt.got $t/exe2 | grep -A1 '<foo\$pltgot>:' | grep 'f3 0f 1e fa'

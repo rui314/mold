@@ -21,5 +21,6 @@ grep '\.debug_info .* [Cx] ' $t/log
 grep '\.debug_str .* MS[Cx] ' $t/log
 grep '\.debug_foo .* [Cx] ' $t/log
 
-$OBJCOPY --decompress-debug-sections --dump-section .debug_foo=$t/dump $t/exe $t/exe2
+$OBJCOPY --decompress-debug-sections $t/exe $t/exe2
+$OBJCOPY --dump-section .debug_foo=$t/dump $t/exe2
 cmp $t/data $t/dump
