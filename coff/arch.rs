@@ -64,6 +64,19 @@ pub trait Target: Copy + Send + Sync + 'static {
     const RUNTIME_FUNCTION_SIZE: usize;
     const PADDING: u8;
 
+    // Maximum distance in either direction. Zero disables range
+    // extension thunks on targets that don't need them.
+    const BRANCH_RANGE: u32;
+    const THUNK_SIZE: u32;
+
+    fn branch_addend(_ty: u16, _data: &[u8], _offset: u32) -> Option<i32> {
+        None
+    }
+
+    fn write_thunk(_buf: &mut [u8], _rva: u32, _target: u32) {
+        unreachable!()
+    }
+
     fn check_options(_args: &mut Args) {}
 
     fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32);

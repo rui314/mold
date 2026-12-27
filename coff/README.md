@@ -28,8 +28,7 @@ linking only libraries or creating an import library from a `.def`
 file, specify `/machine:x64` or `/machine:arm64`. The same
 requirement applies to `mold-lib /def`.
 
-ARM64 support is experimental. Branches that need range extension
-thunks currently produce a link error.
+ARM64 support is experimental.
 
 ## Static libraries
 

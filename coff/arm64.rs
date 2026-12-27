@@ -8,6 +8,7 @@ use crate::arch::{self, Address, Target};
 use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;
+use crate::thunks;
 
 #[derive(Clone, Copy)]
 pub struct Arm64;
@@ -23,6 +24,21 @@ impl Target for Arm64 {
     const DELAY_UNWIND: &'static [u8] = &[]; // Packed into .pdata.
     const RUNTIME_FUNCTION_SIZE: usize = 8;
     const PADDING: u8 = 0; // udf #0
+    const BRANCH_RANGE: u32 = 1 << 27;
+    const THUNK_SIZE: u32 = 12;
+
+    fn branch_addend(ty: u16, data: &[u8], offset: u32) -> Option<i32> {
+        if ty != IMAGE_REL_ARM64_BRANCH26 {
+            return None;
+        }
+        let insn = data.get(offset as usize..)?.get(..4)?;
+        Some((sign_extend(u64::from(read_ul32(insn)), 26) << 2) as i32)
+    }
+
+    fn write_thunk(buf: &mut [u8], rva: u32, target: u32) {
+        write_adrp_add(buf, rva, 16, target);
+        write_ul32(&mut buf[8..], 0xd61f_0200); // br x16
+    }
 
     fn check_options(args: &mut Args) {
         // Windows requires ASLR for ARM64 images.
@@ -120,7 +136,18 @@ impl Target for Arm64 {
             IMAGE_REL_ARM64_SECREL => {
                 write_ul32(buf, target.section_offset(place)?.wrapping_add(read_ul32(buf)));
             }
-            IMAGE_REL_ARM64_BRANCH26 => branch(buf, rva.wrapping_sub(pc), 26, 0)?,
+            IMAGE_REL_ARM64_BRANCH26 => {
+                let addend = sign_extend(u64::from(read_ul32(buf)), 26) << 2;
+                let dest = rva.wrapping_add(addend);
+                let mut disp = dest.wrapping_sub(pc);
+                if !is_int(disp, 28)
+                    && disp & 3 == 0
+                    && let Some(thunk) = thunks::find(ctx, place, dest)
+                {
+                    disp = i64::from(thunk) - pc;
+                }
+                write_branch(buf, disp, 26, 0)?;
+            }
             IMAGE_REL_ARM64_BRANCH19 => branch(buf, rva.wrapping_sub(pc), 19, 5)?,
             IMAGE_REL_ARM64_BRANCH14 => branch(buf, rva.wrapping_sub(pc), 14, 5)?,
             IMAGE_REL_ARM64_PAGEBASE_REL21 | IMAGE_REL_ARM64_REL21 => {
@@ -166,16 +193,19 @@ fn adrp(reg: u32, pc: u32, addr: u32) -> u32 {
 }
 
 fn branch(buf: &mut [u8], delta: i64, bits: u32, shift: u32) -> Result<(), &'static str> {
-    let insn = read_ul32(buf);
-    let mask = (1 << bits) - 1;
-    let addend = sign_extend(u64::from(insn >> shift), bits) << 2;
-    let disp = delta.wrapping_add(addend);
+    let addend = sign_extend(u64::from(read_ul32(buf) >> shift), bits) << 2;
+    write_branch(buf, delta.wrapping_add(addend), bits, shift)
+}
+
+fn write_branch(buf: &mut [u8], disp: i64, bits: u32, shift: u32) -> Result<(), &'static str> {
     if disp & 3 != 0 {
         return Err("misaligned branch target");
     }
     if !is_int(disp, bits + 2) {
         return Err("branch relocation out of range");
     }
+    let insn = read_ul32(buf);
+    let mask = (1 << bits) - 1;
     write_ul32(buf, (insn & !(mask << shift)) | (((disp as u32 >> 2) & mask) << shift));
     Ok(())
 }

@@ -387,7 +387,7 @@ mod tests {
             section(0x4000, 0, 2200, IMAGE_SCN_CNT_UNINITIALIZED_DATA),
         ];
         for hdr in sections {
-            ctx.output_sections.push(OutputSection { hdr, name: vec![], members: vec![] });
+            ctx.output_sections.push(OutputSection { hdr, ..OutputSection::new(b"") });
         }
         let mut buf = [0xcc; 1024];
         write_headers(&ctx, directories, 0, &mut buf);

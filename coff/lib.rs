@@ -24,5 +24,6 @@ pub(crate) mod pdb;
 pub(crate) mod reader;
 pub(crate) mod repro;
 pub(crate) mod symbol;
+mod thunks;
 pub(crate) mod writer;
 mod x86_64;

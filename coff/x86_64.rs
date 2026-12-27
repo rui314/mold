@@ -22,6 +22,8 @@ impl Target for X86_64 {
     const DELAY_UNWIND: &'static [u8] = &[1, 7, 2, 0, 7, 1, 21, 0];
     const RUNTIME_FUNCTION_SIZE: usize = 12;
     const PADDING: u8 = 0xcc;
+    const BRANCH_RANGE: u32 = 0;
+    const THUNK_SIZE: u32 = 0;
 
     fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
         // jmp *disp32(%rip)

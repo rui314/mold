@@ -17,6 +17,7 @@ use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;
 use crate::input_sections::SectionId;
+use crate::thunks;
 
 pub const CODE: u32 = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
 pub const RDATA: u32 = IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ;
@@ -43,13 +44,13 @@ pub struct Member {
     pub offset: u32,
     pub size: u32,
     p2align: u8,
-    code: bool,
+    pub(crate) code: bool,
     uninitialized: bool,
     pdata: bool,
 }
 
 impl Member {
-    fn alignment(&self) -> u32 {
+    pub(crate) fn alignment(&self) -> u32 {
         1 << self.p2align
     }
 }
@@ -58,6 +59,7 @@ pub struct OutputSection {
     pub name: Vec<u8>,
     pub hdr: SectionHeader,
     pub members: Vec<Member>,
+    pub(crate) thunks: Vec<thunks::Entry>,
 }
 
 #[cold]
@@ -69,7 +71,7 @@ pub fn add(a: u32, b: u32) -> u32 {
     a.checked_add(b).unwrap_or_else(|| too_large())
 }
 
-fn align_to(val: u32, align: u32) -> u32 {
+pub(crate) fn align_to(val: u32, align: u32) -> u32 {
     val.checked_next_multiple_of(align).unwrap_or_else(|| too_large())
 }
 
@@ -146,7 +148,7 @@ impl OutputSection {
         let mut hdr = SectionHeader::default();
         let n = name.len().min(8);
         hdr.name[..n].copy_from_slice(&name[..n]);
-        Self { name: name.to_vec(), hdr, members: vec![] }
+        Self { name: name.to_vec(), hdr, members: vec![], thunks: vec![] }
     }
 
     fn push(&mut self, piece: Piece, size: u32, align: u32, flags: u32) {
@@ -160,7 +162,7 @@ impl OutputSection {
         self.members.push(Member { piece, size, offset: 0, p2align, code, uninitialized, pdata });
     }
 
-    fn layout<E: Target>(&mut self, ctx: &mut Context<E>) {
+    fn layout<E: Target>(&mut self, ctx: &mut Context<E>, last_code: bool) -> thunks::Pending {
         // BSS must be at the end so the loader can zero-fill it.
         if self.hdr.characteristics.get() & IMAGE_SCN_CNT_UNINITIALIZED_DATA != 0 {
             self.members.sort_by_key(|m| m.uninitialized);
@@ -183,11 +185,16 @@ impl OutputSection {
             offset: 0,
         };
         self.hdr.virtual_address.set(base.rva);
-        let size = assign_offsets(ctx, base, &mut self.members);
+        let mut pending = thunks::Pending::default();
+        let size = if E::BRANCH_RANGE != 0 && flags & IMAGE_SCN_CNT_CODE != 0 {
+            pending.layout(ctx, base, &mut self.members, last_code)
+        } else {
+            assign_offsets(ctx, base, &mut self.members)
+        };
         // Keep an address for symbols in an otherwise empty section.
         self.hdr.virtual_size.set(size.max(1));
         let (members, _) = self.file_members();
-        let end = members.last().map_or(0, |m| m.offset + m.size);
+        let end = members.last().map_or(0, |m| m.offset + m.size).max(pending.end());
         if end != 0 {
             self.hdr.data_offset.set(ctx.file_size);
             self.hdr.size.set(align_to(end, ctx.args.file_align));
@@ -195,6 +202,7 @@ impl OutputSection {
         }
         ctx.image_size =
             align_to(add(base.rva, self.hdr.virtual_size.get()), ctx.args.section_align);
+        pending
     }
 
     // Return the members with bytes in the file and the start of BSS,
@@ -230,19 +238,28 @@ impl OutputSection {
                 }
             },
         );
+        // The member padding above includes the space reserved for thunks.
+        for thunk in &self.thunks {
+            let off = thunk.offset;
+            E::write_thunk(
+                &mut buf[off as usize..],
+                self.hdr.virtual_address.get() + off,
+                thunk.target,
+            );
+        }
     }
 }
 
 // Each worker assigns input addresses directly. Only the synthetic
 // chunks and the exception directory need to be collected in order.
 #[derive(Default)]
-struct Locations {
+pub(crate) struct Locations {
     chunks: Vec<(ChunkId, Location)>,
     pdata: Location,
 }
 
 impl Locations {
-    fn record<E: Target>(self, ctx: &mut Context<E>) {
+    pub(crate) fn record<E: Target>(self, ctx: &mut Context<E>) {
         ctx.pdata.append_pdata(self.pdata);
         for (id, loc) in self.chunks {
             *ctx.chunk_location_mut(id) = loc;
@@ -266,7 +283,7 @@ impl Locations {
     }
 }
 
-fn place_members<E: Target>(
+pub(crate) fn place_members<E: Target>(
     ctx: &Context<E>,
     base: Address,
     members: &mut [Member],
@@ -291,7 +308,7 @@ fn place_members<E: Target>(
 
 // Preserve the exact sequential layout even when a group boundary
 // falls in the middle of a table such as .pdata.
-fn layout_group(members: &[Member]) -> Group {
+pub(crate) fn layout_group(members: &[Member]) -> Group {
     let mut group = Group::default();
     for m in members {
         group.append(m.size as u64, m.alignment() as u64, 0);
@@ -534,6 +551,9 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, groups: Vec<OutputSecti
     sections.sort_by(|a, b| order(a).cmp(&order(b)).then(a.name.cmp(&b.name)));
     let reloc = sections.iter().rposition(|s| s.name == b".reloc").unwrap();
 
+    let last_code =
+        sections.iter().rposition(|s| s.hdr.characteristics.get() & IMAGE_SCN_CNT_CODE != 0);
+    let mut pending = Vec::new();
     ctx.headers_size = align_to(header_size(sections.len()), ctx.args.file_align);
     ctx.file_size = ctx.headers_size;
     ctx.image_size = align_to(ctx.headers_size, ctx.args.section_align);
@@ -554,8 +574,15 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, groups: Vec<OutputSecti
                 .unwrap_or_else(|_| fatal!("base relocation table too large"));
             out.push(Piece::Synthetic(ChunkId::Reloc), size, 4, RDATA | IMAGE_SCN_MEM_DISCARDABLE);
         }
-        out.layout(ctx);
+        let thunks = out.layout(ctx, last_code == Some(i));
+        if thunks.end() != 0 {
+            pending.push((ctx.output_sections.len(), thunks));
+        }
         ctx.output_sections.push(out);
+    }
+    // All forward branch targets now have addresses.
+    for (i, thunks) in pending {
+        ctx.output_sections[i].thunks = thunks.resolve(ctx);
     }
 }
 
@@ -650,7 +677,7 @@ mod tests {
         let mut out = OutputSection::new(b".text");
         out.push(piece, 16, 16, IMAGE_SCN_CNT_UNINITIALIZED_DATA);
         out.push(piece, 6, 1, CODE);
-        out.layout(&mut ctx);
+        out.layout(&mut ctx, true);
         let mut buf = vec![0; out.hdr.size.get() as usize];
         out.write_to(&ctx, &mut buf);
         assert_eq!(&buf[..2], &[0xff, 0x25]);
@@ -660,7 +687,7 @@ mod tests {
         let mut out = OutputSection::new(b".text");
         out.push(piece, 6, 1, CODE);
         out.push(piece, 0, 4096, CODE);
-        out.layout(&mut ctx);
+        out.layout(&mut ctx, true);
         assert_eq!(out.hdr.size.get(), 512);
         assert_eq!(out.hdr.virtual_size.get(), 4096);
         out.write_to(&ctx, &mut buf);
