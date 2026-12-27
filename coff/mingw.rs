@@ -28,7 +28,9 @@ use crate::input_files::{FileKind, Input, InputFile};
 use crate::input_sections::{Comdat, SectionId};
 use crate::symbol::{Origin, SymbolId, SymbolTable};
 
-const HELP: &str = "Usage: ld -m i386pep [options] file...
+const HELP: &str = "mold MinGW linker
+
+Usage: ld -m i386pep [options] file...
 
 Input and output
   -o FILE                        Write the image to FILE
@@ -211,11 +213,12 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
         let mut take = || value.map_or_else(&mut next, Ok);
         match key {
             "--" => positional = true,
-            "--help" | "--version" | "-v" => {
+            "--help" => {
+                out!("{HELP}");
+                std::process::exit(0);
+            }
+            "--version" | "-v" => {
                 out!("mold {} (compatible with GNU linkers)", env!("CARGO_PKG_VERSION"));
-                if key == "--help" {
-                    out!("{HELP}");
-                }
                 if key != "-v" || argv.len() == 1 {
                     std::process::exit(0);
                 }

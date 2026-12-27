@@ -23,7 +23,9 @@ use crate::coff::{
 };
 use crate::{driver, reader, writer};
 
-const HELP: &str = "Usage: mold-lib [options] file...
+const HELP: &str = "mold COFF librarian
+
+Usage: mold-lib [options] file...
 
   /?                        Show this help
   --version                 Show version information

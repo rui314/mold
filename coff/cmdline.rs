@@ -16,7 +16,9 @@ use crate::input_files::must_read;
 use crate::repro;
 use crate::symbol::SymbolId;
 
-const HELP: &str = "Usage: mold-link [options] file...
+const HELP: &str = "mold PE/COFF linker (MSVC)
+
+Usage: mold-link [options] file...
 
   /?                           Show this help
   --version                    Show version information
@@ -845,14 +847,6 @@ pub(crate) fn version_string() -> String {
     }
 }
 
-fn show_help(show_options: bool) -> ! {
-    out!("{}", version_string());
-    if show_options {
-        out!("{HELP}");
-    }
-    std::process::exit(0)
-}
-
 /// The switch name is case-insensitive. The value following the first colon,
 /// which often contains a drive letter and another colon, is case-sensitive.
 pub(crate) fn option(arg: &OsStr) -> Option<(&[u8], Option<&[u8]>)> {
@@ -1033,8 +1027,14 @@ impl Args {
             return Ok(());
         }
         match key {
-            "?" | "??" | "help" => show_help(true),
-            "version" | "v" if value.is_none() => show_help(false),
+            "?" | "??" | "help" => {
+                out!("{HELP}");
+                std::process::exit(0);
+            }
+            "version" | "v" if value.is_none() => {
+                out!("{}", version_string());
+                std::process::exit(0);
+            }
             "version" => self.version = version(required(value)?)?,
             "osversion" => self.os_version = Some(version(required(value)?)?),
             "machine" => self.machine = parse_machine(required(value)?)?,

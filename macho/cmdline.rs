@@ -21,7 +21,9 @@ use crate::context::Context;
 use crate::macho::*;
 use crate::reader::under_root;
 
-const HELP: &str = "Usage: ld64.mold [options] file...
+const HELP: &str = "mold Mach-O linker
+
+Usage: ld64.mold [options] file...
 
 Target and output
   -arch ARCH                  Set the target architecture
