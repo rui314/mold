@@ -803,7 +803,8 @@ fn group(sources: &mut [Source<'_>], timer: &Timer) -> Result<(Vec<Record>, Vec<
         .reduce(HyperLogLog::default, |a, b| a.merged(&b))
         .cardinality() as usize;
 
-    let pages: Vec<_> = sources.iter().flat_map(|s| s.digests.chunks(PAGE)).collect();
+    let mut pages = Vec::new();
+    extend_batches(&mut pages, sources.iter().map(|s| s.digests.chunks(PAGE)));
     let digest_at = |i: u32| Digest::from_u64(pages[i as usize / PAGE][i as usize % PAGE].get());
     let mut insert = |n| {
         let groups = icf::DigestMap::new(n);
