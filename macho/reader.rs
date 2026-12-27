@@ -1189,9 +1189,9 @@ fn register_file<E: Target>(
 ) {
     let mf = file.original;
     let path = mf.name.as_path();
-    let first = ctx.visited_files.insert(mf.name.clone());
+    input_files::note_dependency(ctx, path);
     let Some((mf, ty)) = file.slice else {
-        if first {
+        if ctx.visited_files.insert(path) {
             input_files::warn_fat_missing_arch(ctx, mf);
         }
         return;
@@ -1209,7 +1209,7 @@ fn register_file<E: Target>(
                 return;
             }
         }
-        _ if !first => return,
+        _ if !ctx.visited_files.insert(path) => return,
         _ => {}
     }
     if ty != FileType::Archive {
@@ -1479,7 +1479,7 @@ fn collect_archive_members<E: Target>(
         let file = file.unwrap_or_else(|msg| fatal!("{msg}"));
         let member = file.original;
         if let Some(file) = member.thin_member {
-            ctx.visited_files.insert(file.name.clone());
+            input_files::note_dependency(ctx, &file.name);
         }
         input_files::trace_file(ctx, path_bytes(&member.name));
         let Some((member, ty)) = file.slice else {

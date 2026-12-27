@@ -137,14 +137,13 @@ fn dependency_inputs<E: Target>(ctx: &Context<E>) -> Vec<Vec<u8>> {
         })
         .map(|(_, o)| o.mf.parent.map_or(o.mf.name.as_path(), |p| p.name.as_path()))
         .collect();
-    paths.extend(ctx.visited_files.iter().map(PathBuf::as_path));
+    paths.extend(ctx.dependency_files.iter().copied());
     paths.extend(ctx.args.inputs.iter().filter_map(|arg| match arg {
         InputArg::BundleLoader(path) => Some(path.as_path()),
         _ => None,
     }));
     paths.extend(ctx.args.filelists.iter().map(PathBuf::as_path));
     paths.extend(ctx.args.sectcreate.iter().filter_map(|sc| sc.path.as_deref()));
-    paths.extend(ctx.reexport_files.iter().map(PathBuf::as_path));
     // A fat file's slice is the file's.
     let mut paths: Vec<Vec<u8>> = (paths.into_iter())
         .map(|path| crate::filetype::without_fat_arch(&dependency_path(path)))

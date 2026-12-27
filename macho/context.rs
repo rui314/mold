@@ -108,13 +108,13 @@ pub struct Context<E: Target> {
     pub autolink_priority: u32,
     /// Files already loaded, so a library named twice (command line
     /// plus auto-link) is read once.
-    pub visited_files: std::collections::HashSet<std::path::PathBuf>,
+    pub visited_files: hashbrown::HashSet<&'static std::path::Path>,
     /// Files a library option named, including auto-link options,
     /// distinct from the files read through -filelist.
     pub named_libraries: hashbrown::HashSet<&'static std::path::Path>,
-    /// Under -dependency_info, the files of the libraries loaded as
-    /// another's re-exports, as found (see load_reexports).
-    pub reexport_files: Vec<std::path::PathBuf>,
+    /// Under -dependency_info, all inputs including unused archives,
+    /// external members of thin archives and re-exported libraries.
+    pub dependency_files: Vec<&'static std::path::Path>,
     /// Under -dependency_info, the files a search for an input looked
     /// for and did not find (see reader::Prober).
     pub missing_files: std::sync::Mutex<Vec<std::path::PathBuf>>,
@@ -266,9 +266,9 @@ impl<E: Target> Context<E> {
             lto_plugin: None,
             lto_modules: Vec::new(),
             lto_inputs: Vec::new(),
-            visited_files: std::collections::HashSet::new(),
+            visited_files: hashbrown::HashSet::new(),
             named_libraries: hashbrown::HashSet::new(),
-            reexport_files: Vec::new(),
+            dependency_files: Vec::new(),
             missing_files: Default::default(),
             processed_linker_options: std::collections::HashSet::new(),
             cmdline_linker_options: None,

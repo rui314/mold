@@ -3084,11 +3084,11 @@ pub fn trace_file<E: Target>(ctx: &mut Context<E>, name: &[u8]) {
     }
 }
 
-/// Notes the file of a library loaded as another's re-export for the
-/// -dependency_info file, which names it.
-fn note_reexport_file<E: Target>(ctx: &mut Context<E>, path: &Path) {
+/// Record input paths cheaply in command line order. The dependency
+/// file writer sorts and deduplicates the paths after the link.
+pub fn note_dependency<E: Target>(ctx: &mut Context<E>, path: &'static Path) {
     if ctx.args.dependency_info.is_some() {
-        ctx.reexport_files.push(path.to_path_buf());
+        ctx.dependency_files.push(path);
     }
 }
 
@@ -3234,7 +3234,7 @@ impl ReexportWalk<'_> {
         if ctx.args.trace || ctx.args.dependency_info.is_some() {
             let found = resolve_dylib_ref(ctx, &r.name, &r.loader, &r.loader_rpaths, true);
             if let Some(mf) = found {
-                note_reexport_file(ctx, &mf.name);
+                note_dependency(ctx, &mf.name);
             }
             let found = found.map(|mf| mold_common::path::path_bytes(&mf.name).to_vec());
             trace_file(ctx, found.as_deref().unwrap_or(&r.name));
@@ -3270,7 +3270,7 @@ impl ReexportWalk<'_> {
             return;
         }
         trace_file(ctx, mold_common::path::path_bytes(&dep.name));
-        note_reexport_file(ctx, &dep.name);
+        note_dependency(ctx, &dep.name);
 
         if ty == FileType::Tapi {
             let Some(stub) = load_tbd(ctx, dep) else { return };
