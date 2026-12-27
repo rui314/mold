@@ -158,11 +158,7 @@ pub fn read_input_files<E: Target>(ctx: &mut Context<E>) {
     // line's.
     if !ctx.args.ignore_auto_link {
         let words = std::slice::from_ref(&ctx.args.linker_options);
-        let (opts, warnings) = read_linker_options(words, || "command line");
-        for msg in warnings {
-            warn!("{msg}");
-        }
-        ctx.cmdline_linker_options = Some(opts);
+        ctx.cmdline_linker_options = Some(read_linker_options(words, "command line"));
     }
     let inputs = std::mem::take(&mut ctx.args.inputs);
     let paths: Vec<Option<PathBuf>> = inputs.iter().map(|arg| find_input(ctx, arg)).collect();
@@ -264,32 +260,22 @@ fn warn_duplicate_libraries<E: Target>(ctx: &Context<E>) {
 
 /// Looks for files as ld-prime does in its searches for inputs, noting
 /// each file it looks for and doesn't find: -dependency_info lists
-/// them, so that a build system links again once one appears. A lookup
-/// made again is quiet, without a warning too; one made ahead of time
-/// keeps its notes and warnings for the search it stands for to give
-/// (see ProbeLog).
+/// them, so that a build system links again once one appears. A quiet
+/// lookup neither records missing files nor emits warnings.
 pub struct Prober<'a> {
     missing: Option<&'a std::sync::Mutex<Vec<PathBuf>>>,
     quiet: bool,
     prefer_stubs: bool,
-    warnings: Option<&'a std::sync::Mutex<Vec<String>>>,
 }
 
 impl<'a> Prober<'a> {
     pub fn new<E: Target>(ctx: &'a Context<E>) -> Self {
         let missing = ctx.args.dependency_info.is_some().then_some(&ctx.missing_files);
-        Self { missing, quiet: false, prefer_stubs: ctx.args.prefer_stubs, warnings: None }
+        Self { missing, quiet: false, prefer_stubs: ctx.args.prefer_stubs }
     }
 
     pub fn quiet<E: Target>(ctx: &Context<E>) -> Self {
-        Self { missing: None, quiet: true, prefer_stubs: ctx.args.prefer_stubs, warnings: None }
-    }
-
-    /// A prober for a search made ahead of time, which keeps what it
-    /// notes and warns of in `log`.
-    fn recording<E: Target>(ctx: &Context<E>, log: &'a ProbeLog) -> Self {
-        let (missing, warnings) = (Some(&log.missing), Some(&log.warnings));
-        Self { missing, quiet: false, prefer_stubs: ctx.args.prefer_stubs, warnings }
+        Self { missing: None, quiet: true, prefer_stubs: ctx.args.prefer_stubs }
     }
 
     /// Whether there is a file at `path`.
@@ -320,16 +306,12 @@ impl<'a> Prober<'a> {
             return Some(stub);
         }
         if !self.quiet && memchr::memmem::find(stub_bytes, b"/SDKs/Xcode.Internal").is_none() {
-            let msg = format_args!(
+            warn!(
                 "text-based stub file {} and library file {} unexpectedly found. Falling back \
                  to library file for linking.",
                 stub.display(),
                 path.display()
             );
-            match self.warnings {
-                Some(warnings) => warnings.lock().unwrap().push(msg.to_string()),
-                None => warn!("{msg}"),
-            }
         }
         Some(path.to_path_buf())
     }
@@ -353,27 +335,6 @@ fn file_exists(path: &Path) -> bool {
     let found = crate::repro::input_path(path).exists();
     shard.lock().unwrap().get_or_insert_with(Found::new).insert(path.to_path_buf(), found);
     found
-}
-
-/// What a search made ahead of time, in parallel with others, noted and
-/// warned of, which the search it stands for gives in its turn.
-#[derive(Default)]
-struct ProbeLog {
-    missing: std::sync::Mutex<Vec<PathBuf>>,
-    warnings: std::sync::Mutex<Vec<String>>,
-}
-
-impl ProbeLog {
-    /// Notes the files the search didn't find, and gives its warnings,
-    /// as the search would have if made now.
-    fn replay<E: Target>(self, ctx: &Context<E>) {
-        if ctx.args.dependency_info.is_some() {
-            ctx.missing_files.lock().unwrap().extend(self.missing.into_inner().unwrap());
-        }
-        for msg in self.warnings.into_inner().unwrap() {
-            warn!("{msg}");
-        }
-    }
 }
 
 /// Finds the file an input names: None for a library or framework not
@@ -1545,15 +1506,16 @@ fn load_objects<E: Target>(ctx: &mut Context<E>, mut staged: Vec<StagedObject>) 
     if staged.is_empty() {
         return;
     }
-    for obj in &staged {
-        obj.warn_about_sections();
-    }
-
     // Read each name once, recording the slot that needs the ID.
     let t = ctx.timer("gather");
     let bins = WorkerLocal::new(Bins::new);
-    let n: usize =
-        staged.par_iter_mut().map(|obj| obj.register_global_symbols(&mut bins.get())).sum();
+    let n: usize = staged
+        .par_iter_mut()
+        .map(|obj| {
+            obj.warn_about_sections();
+            obj.register_global_symbols(&mut bins.get())
+        })
+        .sum();
     ctx.symbols.gather(bins.into_values().collect(), n);
     drop(t);
 
@@ -1576,23 +1538,13 @@ pub fn load_autolink_deps<E: Target>(ctx: &mut Context<E>) -> bool {
         return false;
     }
     let _t = ctx.timer("load_autolink_deps");
-    // Those of objects new to the link are read, in parallel (a Swift
-    // object has dozens), and warned of in object order.
-    let new: Vec<&mut input_files::ObjectFile> =
-        ctx.objs.iter_mut().filter(|obj| obj.is_reachable && !obj.linker_options_read).collect();
-    let warnings: Vec<Vec<String>> = new
-        .into_par_iter()
-        .map(|obj| {
-            let mf = obj.mf;
-            let (opts, warnings) = read_linker_options(&obj.linker_options, || mf.name.display());
-            obj.linker_options = opts;
+    ctx.objs.par_iter_mut().filter(|obj| obj.is_reachable && !obj.linker_options_read).for_each(
+        |obj| {
+            obj.linker_options = read_linker_options(&obj.linker_options, obj.mf.name.display());
             obj.linker_options_read = true;
-            warnings
-        })
-        .collect();
-    for msg in warnings.iter().flatten() {
-        warn!("{msg}");
-    }
+        },
+    );
+
     // ld64 does not act on auto-link options in a -r link: the
     // LC_LINKER_OPTION commands are copied into the output object and
     // the final link resolves them. Loading them here would let the
@@ -1648,9 +1600,8 @@ fn load_autolinked_libraries<E: Target>(ctx: &mut Context<E>) {
     // framework directory holds headers and a module map but no binary
     // (CotEditor's build printed a warning 317 times).
     let mut queue: Vec<StagedObject> = Vec::new();
-    for (opt, (path, log)) in pending.into_iter().zip(found) {
+    for (opt, path) in pending.into_iter().zip(found) {
         ctx.processed_linker_options.insert(opt.clone());
-        log.replay(ctx);
         let rc = autolinked_input(ctx, &opt, path.as_deref());
         if let Some(path) = path
             && let Some(mf) = MappedFile::open(&path)
@@ -1684,23 +1635,21 @@ fn load_autolinked_libraries<E: Target>(ctx: &mut Context<E>) {
 
 /// Looks for the libraries the auto-link options `opts` name, in
 /// parallel, and reads their stubs as they are found (see
-/// prefetch_stub), ahead of load_autolinked_libraries' serial loop,
-/// which takes the file found for each option and gives what its
-/// search noted and warned of in its turn. (mold's read_input_files
-/// looks for each library in the task that reads it.)
+/// prefetch_stub). Return the paths in option order so that
+/// load_autolinked_libraries assigns the right ordinals.
 fn prefetch_autolinked_stubs<E: Target>(
     ctx: &Context<E>,
     opts: &[Vec<Vec<u8>>],
-) -> Vec<(Option<PathBuf>, ProbeLog)> {
+) -> Vec<Option<PathBuf>> {
     let seen = Prefetched::default();
+    let prober = Prober::new(ctx);
     rayon::scope(|scope| {
         let find = |opt: &Vec<Vec<u8>>| {
-            let log = ProbeLog::default();
-            let path = find_autolinked(ctx, &Prober::recording(ctx, &log), opt);
+            let path = find_autolinked(ctx, &prober, opt);
             if let Some(mf) = path.as_ref().and_then(|path| MappedFile::try_open(path).ok()) {
                 prefetch_stub(ctx, scope, &seen, mf);
             }
-            (path, log)
+            path
         };
         opts.par_iter().map(find).collect()
     })
@@ -1715,29 +1664,20 @@ fn prefetch_autolinked_stubs<E: Target>(
 /// warning; search paths and loading modes (-L, -all_load, ...)
 /// silently. What is kept reads the same again. `file` names the object
 /// in the warnings ("command line" for -add_linker_option's, which
-/// ld-prime reads the same way). Returns what is kept, and the warnings
-/// for the caller to give.
-fn read_linker_options<F: std::fmt::Display>(
-    opts: &[Vec<Vec<u8>>],
-    file: impl Fn() -> F,
-) -> (Vec<Vec<Vec<u8>>>, Vec<String>) {
-    let words: Vec<&[u8]> = opts.iter().flatten().map(Vec::as_slice).collect();
-    let mut warnings = Vec::new();
+/// ld-prime reads the same way).
+fn read_linker_options(opts: &[Vec<Vec<u8>>], file: impl std::fmt::Display) -> Vec<Vec<Vec<u8>>> {
     let ignored = |kind: &str, what: &[u8]| {
-        let (what, file) = (display(what), file());
-        format!("{kind} linker option from object file ignored: '{what}' in {file}")
+        let what = display(what);
+        warn!("{kind} linker option from object file ignored: '{what}' in {file}");
     };
     let malformed = |opt: &str| {
-        let file = file();
-        format!(
+        warn!(
             "malformed linker option from object file ignored: '{opt}' missing argument, in {file}"
-        )
+        );
     };
     let mut libs: Vec<Vec<Vec<u8>>> = Vec::new();
-    let mut i = 0;
-    while i < words.len() {
-        let word = words[i];
-        i += 1;
+    let mut words = opts.iter().flatten().map(Vec::as_slice);
+    while let Some(word) = words.next() {
         match word {
             b"-l"
             | b"-framework"
@@ -1758,20 +1698,18 @@ fn read_linker_options<F: std::fmt::Display>(
             | b"-F" => {
                 // An empty argument is a missing one. (These options
                 // are ASCII.)
-                let arg = words.get(i).filter(|arg| !arg.is_empty());
-                i += 1;
-                let Some(&arg) = arg else {
-                    warnings.push(malformed(std::str::from_utf8(word).unwrap()));
+                let Some(arg) = words.next().filter(|arg| !arg.is_empty()) else {
+                    malformed(std::str::from_utf8(word).unwrap());
                     continue;
                 };
                 match word {
                     b"-l" => libs.push(vec![[word, arg].concat()]),
                     b"-weak_framework" | b"-reexport_framework" | b"-upward_framework" => {
-                        warnings.push(ignored("unexpected", &[word, b" ", arg].concat()))
+                        ignored("unexpected", &[word, b" ", arg].concat());
                     }
                     b"-weak_library" | b"-reexport_library" | b"-upward_library" => {
                         let kind = word.strip_suffix(b"_library").unwrap();
-                        warnings.push(ignored("unexpected", &[kind, b"-l", arg].concat()));
+                        ignored("unexpected", &[kind, b"-l", arg].concat());
                     }
                     b"-syslibroot" | b"-bundle_loader" | b"-L" | b"-F" => {}
                     _ => libs.push(vec![word.to_vec(), arg.to_vec()]),
@@ -1784,17 +1722,15 @@ fn read_linker_options<F: std::fmt::Display>(
                 .chain(["-l", "-L", "-F"])
                 .find(|prefix| word.starts_with(prefix.as_bytes()))
             {
-                Some(prefix) if word.len() == prefix.len() => warnings.push(malformed(prefix)),
-                Some("-weak-l" | "-reexport-l" | "-upward-l") => {
-                    warnings.push(ignored("unexpected", word))
-                }
+                Some(prefix) if word.len() == prefix.len() => malformed(prefix),
+                Some("-weak-l" | "-reexport-l" | "-upward-l") => ignored("unexpected", word),
                 Some("-L" | "-F") => {}
                 Some(_) => libs.push(vec![word.to_vec()]),
-                None => warnings.push(ignored("unknown", word)),
+                None => ignored("unknown", word),
             },
         }
     }
-    (libs, warnings)
+    libs
 }
 
 /// How to load `path`, the file found for an auto-link option read by

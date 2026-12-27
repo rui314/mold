@@ -2012,8 +2012,6 @@ impl StagedObject {
     /// archive members the link doesn't use included: it drops each
     /// __LD section it doesn't know, and aligns the constants of a
     /// __DATA,__cfstring to a pointer whatever the section says.
-    /// Staging runs in parallel, so reader::load_objects asks each
-    /// object for the diagnostics after it, in input order.
     pub fn warn_about_sections(&self) {
         for (i, hdr) in self.sect_hdrs.iter().enumerate() {
             if is_unknown_ld_section(hdr) {

@@ -102,3 +102,14 @@ grep -qx "11 $t/F1/Bar.framework/Bar.tbd" $t/deps2.txt
 grep -qx "11 $t/F1/Bar.framework/Bar" $t/deps2.txt
 grep -qx "11 $t/F2/Bar.framework/Bar.tbd" $t/deps2.txt
 [ "$(grep -c "^11 $t/L1/libsystem_c.tbd$" $t/deps2.txt)" = 1 ]
+
+# Parallel searches for auto-linked libraries record missing paths too.
+cat <<EOF | $CC -o $t/auto.o -c -x assembler -
+.linker_option "-lfoo"
+.linker_option "-framework", "Bar"
+EOF
+$mold -arch $ARCH -o $t/exe3 $t/dir/a.o $t/auto.o -L$t/L1 -L$t/L2 -F$t/F1 -F$t/F2 \
+  -lSystem -syslibroot $SDK -dependency_info $t/deps3
+entries $t/deps3 > $t/deps3.txt
+grep -qx "11 $t/L1/libfoo.tbd" $t/deps3.txt
+grep -qx "11 $t/F1/Bar.framework/Bar" $t/deps3.txt
