@@ -1,0 +1,113 @@
+name: Build tarballs
+
+on:
+  push:
+    branches: ['**']
+    # release-assets.yml calls this workflow for release tags.
+    tags-ignore: ['v[0-9]*']
+  workflow_dispatch:
+  workflow_call:
+
+jobs:
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64,       os: ubuntu-24.04 }
+          - { target: aarch64,      os: ubuntu-24.04-arm }
+          - { target: arm,          os: ubuntu-24.04 }
+          - { target: riscv64,      os: ubuntu-24.04 }
+          - { target: ppc64le,      os: ubuntu-24.04 }
+          - { target: s390x,        os: ubuntu-24.04 }
+          - { target: loongarch64,  os: ubuntu-24.04 }
+          - { target: x86_64-musl,  os: ubuntu-24.04 }
+          - { target: aarch64-musl, os: ubuntu-24.04-arm }
+
+    runs-on: ${{ matrix.os }}
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@v7
+
+    - name: Install Podman
+      run: sudo apt-get update && sudo apt-get install -y podman qemu-user-static
+
+    - name: Log in to GitHub Container Registry
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        echo "MOLD_IMAGE_CACHE=ghcr.io/${GITHUB_REPOSITORY,,}/mold-builder" >> "$GITHUB_ENV"
+
+    - name: Build a tarball
+      run: ./dist.sh ${{ matrix.target }}
+
+    - name: Upload artifact
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ matrix.target }}
+        path: dist/mold-*.tar.gz
+        compression-level: 0
+
+  build-macos:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+
+    - run: cargo build --release --locked --package mold
+
+    - name: Create the macOS tarball
+      run: |
+        version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+        name=mold-$version-$(uname -m)-macos
+        DESTDIR="$PWD/target" PREFIX="/$name" ./install-mold.sh
+        mkdir -p dist
+        tar -czf "dist/$name.tar.gz" -C target "$name"
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: macos
+        path: dist/mold-*.tar.gz
+        compression-level: 0
+
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+
+    - run: cargo build --release --locked --package mold
+
+    - name: Create the Windows archive
+      shell: pwsh
+      run: |
+        $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $version = ($metadata.packages | Where-Object name -eq 'mold').version
+
+        New-Item -ItemType Directory -Force t/bin, t/share/man/man1, t/share/doc/mold, dist | Out-Null
+        # The executable name selects the ELF linker, COFF linker or librarian.
+        foreach ($name in 'mold', 'mold-link', 'mold-lib') {
+            Copy-Item target/release/mold.exe "t/bin/$name.exe"
+        }
+        Copy-Item docs/mold.1 t/share/man/man1/
+        Copy-Item LICENSE, coff/README.md t/share/doc/mold/
+        Compress-Archive -Path t/* -DestinationPath "dist/mold-$version-x86_64-windows.zip" -Force
+
+    - uses: actions/upload-artifact@v7
+      with:
+        name: win-x86_64
+        path: dist/mold-*.*
+        compression-level: 0

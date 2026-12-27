@@ -8,81 +8,14 @@ env:
   TAG: ${{ github.ref_name }}
 
 jobs:
-  build-linux:
-    strategy:
-      matrix:
-        include:
-        - { target: x86_64,      os: ubuntu-24.04 }
-        - { target: aarch64,     os: ubuntu-24.04-arm }
-        - { target: arm,         os: ubuntu-24.04 }
-        - { target: riscv64,     os: ubuntu-24.04 }
-        - { target: ppc64le,     os: ubuntu-24.04 }
-        - { target: s390x,       os: ubuntu-24.04 }
-        - { target: loongarch64, os: ubuntu-24.04 }
-        - { target: x86_64-musl, os: ubuntu-24.04 }
-        - { target: aarch64-musl, os: ubuntu-24.04-arm }
-
-    runs-on: ${{ matrix.os }}
+  build:
+    uses: ./.github/workflows/build-tarballs.yml
     permissions:
       contents: read
       packages: write
 
-    steps:
-    - uses: actions/checkout@v7
-
-    - name: Install Podman
-      run: sudo apt-get update && sudo apt-get install -y podman qemu-user-static
-
-    - name: Log in to GitHub Container Registry
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        echo "$GH_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-        echo "MOLD_IMAGE_CACHE=ghcr.io/${GITHUB_REPOSITORY,,}/mold-builder" >> "$GITHUB_ENV"
-
-    - run: ./dist.sh ${{ matrix.target }}
-
-    - uses: actions/upload-artifact@v7
-      with:
-        name: ${{ matrix.target }}
-        path: dist/mold-*.tar.gz
-
-  build-macos:
-    runs-on: macos-latest
-    permissions:
-      contents: read
-    steps:
-    - uses: actions/checkout@v7
-
-    - uses: dtolnay/rust-toolchain@stable
-
-    - run: ./.github/workflows/build-macos.sh
-
-    - uses: actions/upload-artifact@v7
-      with:
-        name: macos
-        path: dist/mold-*.tar.gz
-
-  build-windows:
-    runs-on: windows-latest
-    permissions:
-      contents: read
-    steps:
-    - uses: actions/checkout@v7
-
-    - uses: dtolnay/rust-toolchain@stable
-
-    - name: Build and Archive
-      shell: pwsh
-      run: ./.github/workflows/build-windows.ps1
-
-    - uses: actions/upload-artifact@v7
-      with:
-        name: win-x86_64
-        path: dist/mold-*.*
-
   publish:
-    needs: [build-linux, build-macos, build-windows]
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
