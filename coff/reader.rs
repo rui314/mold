@@ -33,23 +33,16 @@ fn library_key(path: &Path) -> OsString {
     key
 }
 
-/// link.exe ignores repeated object files, while GNU ld processes
-/// each occurrence. Use the path found by the library search, so e.g.
-/// "foo" and "./foo.obj" denote the same input for link.exe.
-/// For /wholearchive, aliases of the same library must also agree on
-/// whether to extract its members. Resolve symlinks for these libraries
-/// without reopening every object file to canonicalize its path.
+/// link.exe ignores repeated objects, while GNU ld processes each
+/// occurrence. Compare resolved paths so aliases of a library also
+/// agree on whether /wholearchive applies.
 fn input_key(args: &Args, path: &Path, ty: FileType) -> Option<PathBuf> {
-    let mut key = match ty {
-        FileType::Object | FileType::Bitcode if !args.mingw => std::path::absolute(path),
-        FileType::Archive | FileType::ThinArchive => path.canonicalize(),
+    match ty {
+        FileType::Object | FileType::Bitcode if !args.mingw => (),
+        FileType::Archive | FileType::ThinArchive => (),
         _ => return None,
     }
-    .unwrap_or_else(|_| mold_common::path::clean_path(path));
-    if cfg!(windows) {
-        key.as_mut_os_str().make_ascii_lowercase();
-    }
-    Some(key)
+    Some(path.canonicalize().unwrap_or_else(|_| mold_common::path::clean_path(path)))
 }
 
 // Try opening the file directly. On the usual successful path this
@@ -74,30 +67,13 @@ pub(crate) fn find_file<T>(
     // During replay, the original working directory is the first
     // /libpath. An intermediate directory in "dir/../a.lib" may have
     // been empty and therefore absent from the archive.
-    let join = |dir: &Path| {
-        let p = dir.join(path);
-        if search_cwd { p } else { mold_common::path::clean_path(&p) }
-    };
     for dir in libpaths {
-        if let Some(input) = try_open(&join(dir), open) {
-            return input;
+        let mut p = dir.join(path);
+        if !search_cwd {
+            p = mold_common::path::clean_path(&p);
         }
-    }
-
-    // A Windows SDK mounted on a case-sensitive file system may spell
-    // a library name differently from the /defaultlib that names it.
-    #[cfg(not(windows))]
-    if let Some(name) = path.file_name() {
-        let cwd = search_cwd.then_some(Path::new("."));
-        for dir in cwd.into_iter().chain(libpaths.iter().map(PathBuf::as_path)) {
-            if let Some(parent) = join(dir).parent()
-                && let Ok(entries) = std::fs::read_dir(parent)
-                && let Some(entry) =
-                    entries.flatten().find(|e| e.file_name().eq_ignore_ascii_case(name))
-                && let Some(input) = try_open(&entry.path(), open)
-            {
-                return input;
-            }
+        if let Some(input) = try_open(&p, open) {
+            return input;
         }
     }
     fatal!("cannot open {}", path.display());
@@ -165,7 +141,7 @@ impl Reader {
         }
         // Classifying a mapped file can fault in the first page. Do it
         // in the worker that opened the file, along with canonicalizing
-        // archive paths. Only duplicate suppression needs input order.
+        // input paths. Only duplicate suppression needs input order.
         let opened: Vec<_> = paths
             .par_iter()
             .map(|p| {
