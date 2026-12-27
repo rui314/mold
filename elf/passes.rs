@@ -2692,8 +2692,65 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
+// Returns true if code can reach every input section with a 32-bit
+// PC-relative reference. The layout isn't known yet, so add up the sizes
+// that are known and leave 128 MiB for the rest, such as .plt and .got.
+// Sections for the dynamic loader, such as .dynstr, don't count because
+// they precede all code and data.
+fn is_within_2gib<E: Target>(ctx: &Context<E>) -> bool {
+    if !ctx.args.section_start.is_empty() || !ctx.args.section_order.is_empty() {
+        return false;
+    }
+    let section_size = |isec: &InputSection<E>| isec.sh_size + (1 << isec.p2align());
+    let inputs: u64 = ctx
+        .objs
+        .par_iter()
+        .map(|file| {
+            let regular = file.input_sections().filter(|isec| isec.is_alive() && isec.is_alloc());
+            let merged =
+                file.merge_infos().map(|m| file.section_at(m.shndx)).filter(|isec| isec.is_alloc());
+            // Each FDE also has 8 bytes in .eh_frame_hdr.
+            let fdes = file
+                .fdes
+                .iter()
+                .filter(|fde| fde.is_alive())
+                .map(|fde| fde.size_with::<E>(&file.cies) as u64 + 8);
+            let sframe_fdes = file
+                .sframe_fdes
+                .iter()
+                .map(|fde| (size_of::<SFrameFdeIdx<E>>() + fde.fre.len()) as u64);
+            regular.chain(merged).map(section_size).chain(fdes).chain(sframe_fdes).sum::<u64>()
+        })
+        .sum();
+
+    // Copy relocations may reserve space for any of these.
+    let dso_objects: u64 = ctx
+        .dsos
+        .par_iter()
+        .map(|file| {
+            let id = FileId::Dso(file.id());
+            std::iter::zip(&file.base.symbols, file.base.elf_syms.iter())
+                .filter(|&(&sym, esym)| {
+                    esym.st_type() != STT_FUNC && ctx.symbols[sym].file() == Some(id)
+                })
+                .map(|(_, esym)| esym.st_size())
+                .sum::<u64>()
+        })
+        .sum();
+
+    // Gaps in front of output sections and between segments
+    let aligns: u64 = ctx.output_sections.iter().map(|o| o.hdr.shdr.sh_addralign.get()).sum();
+    let gaps = aligns + 8 * ctx.args.page_size;
+
+    inputs + dso_objects + gaps <= (2 << 30) - (128 << 20)
+}
+
 pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("scan_relocations");
+
+    if E::FAMILY == Family::X86_64 {
+        ctx.is_within_2gib = is_within_2gib(ctx);
+    }
 
     // Scan relocations to find dynamic symbols.
     ctx.objs.par_iter().for_each(|file| file.scan_relocations(ctx));

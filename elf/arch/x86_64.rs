@@ -237,13 +237,14 @@ impl Target for X86_64 {
                 }
                 R_X86_64_PC8 | R_X86_64_PC16 | R_X86_64_PC32 | R_X86_64_PC64
                 | R_X86_64_GOTOFF64 => scan_pcrel(ctx, isec, sym, rel),
-                R_X86_64_GOT32
-                | R_X86_64_GOT64
-                | R_X86_64_GOTPCREL
-                | R_X86_64_GOTPCREL64
-                | R_X86_64_GOTPCRELX
-                | R_X86_64_REX_GOTPCRELX
-                | R_X86_64_CODE_4_GOTPCRELX => sym.add_flags(NEEDS_GOT),
+                R_X86_64_GOT32 | R_X86_64_GOT64 | R_X86_64_GOTPCREL | R_X86_64_GOTPCREL64 => {
+                    sym.add_flags(NEEDS_GOT)
+                }
+                R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX | R_X86_64_CODE_4_GOTPCRELX => {
+                    if !is_in_reach(ctx, sym) || relax_gotpcrelx(loc_before(isec, rel), rel) == 0 {
+                        sym.add_flags(NEEDS_GOT);
+                    }
+                }
                 R_X86_64_PLT32 | R_X86_64_PLTOFF64 => {
                     if sym.is_imported() {
                         sym.add_flags(NEEDS_PLT);
@@ -392,12 +393,14 @@ impl Target for X86_64 {
                     // was given because some static PIE runtime code depends on these
                     // relaxations.
                     let v = s.wrapping_add(a).wrapping_sub(p);
-                    if sym.is_pcrel_linktime_const(ctx) && is_int(v as i64, 32) {
+                    if sym.is_pcrel_linktime_const(ctx)
+                        && (is_int(v as i64, 32) || !sym.has_got(&ctx.symbols))
+                    {
                         let insn = relax_gotpcrelx(&buf[..off], &rel);
                         if insn != 0 {
                             buf[off - 2] = (insn >> 8) as u8;
                             buf[off - 1] = insn as u8;
-                            write_ul32(&mut buf[off..], v as u32);
+                            write32s(buf, v);
                             if ctx.args.emit_relocs {
                                 rels[rel_idx].set_r_type(R_X86_64_PC32);
                             }
@@ -607,9 +610,23 @@ impl Target for X86_64 {
     }
 }
 
-/// The bytes of a section preceding a relocated location.
+/// Whether we already know when scanning relocations that code can refer to
+/// a symbol directly.
+fn is_in_reach(ctx: &Context<X86_64>, sym: &Symbol) -> bool {
+    // The address of an absolute or a linker-synthesized symbol can be
+    // anywhere, and so can that of a symbol outside of its section.
+    ctx.is_within_2gib
+        && sym.is_pcrel_linktime_const(ctx)
+        && match sym.input_section_ref(ctx) {
+            Some(isec) => sym.value <= isec.sh_size,
+            None => sym.fragment().is_some(),
+        }
+}
+
+/// The bytes of a section preceding a relocated location. A SHT_NOBITS
+/// section has none even if it has relocations.
 fn loc_before<'a>(isec: &'a InputSection<X86_64>, rel: &ElfRel<X86_64>) -> &'a [u8] {
-    &isec.contents()[..rel.r_offset() as usize]
+    isec.contents().get(..rel.r_offset() as usize).unwrap_or_default()
 }
 
 fn last2(loc: &[u8]) -> u32 {

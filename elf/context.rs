@@ -275,6 +275,9 @@ pub struct Context<E: Target> {
     pub relro_padding: Option<ChunkHeader<E>>,
     pub comment: Option<MergedSectionId>,
 
+    /// Whether all input sections are in reach of x86-64 PC-relative
+    /// instructions. Set before scanning relocations.
+    pub is_within_2gib: bool,
     pub needs_tlsld: AtomicBool,
     pub has_textrel: AtomicBool,
 
@@ -384,6 +387,7 @@ impl<E: Target> Context<E> {
             gdb_index_data: None,
             relro_padding: None,
             comment: None,
+            is_within_2gib: false,
             needs_tlsld: AtomicBool::new(false),
             has_textrel: AtomicBool::new(false),
             undef_errors: Mutex::new(HashMap::new()),
