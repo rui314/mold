@@ -38,7 +38,7 @@ const FEAT_SAFE_SEH: u32 = 1;
 const FEAT_GUARD_CF: u32 = 0x800;
 const FEAT_GUARD_EHCONT: u32 = 0x4000;
 
-// Bits of GuardFlags in IMAGE_LOAD_CONFIG_DIRECTORY64.
+// Bits of GuardFlags in IMAGE_LOAD_CONFIG_DIRECTORY.
 const CF_INSTRUMENTED: u32 = 0x100;
 const CF_FUNCTION_TABLE_PRESENT: u32 = 0x400;
 const CF_LONGJUMP_TABLE_PRESENT: u32 = 0x1_0000;
@@ -218,57 +218,56 @@ impl GuardTables {
         if !ctx.args.guard_cf {
             return;
         }
-        if align < 8 {
-            warn!("'_load_config_used' requires 8-byte alignment (section alignment is {align})");
-        } else if !off.is_multiple_of(8) {
-            warn!("'_load_config_used' section offset {off:#x} is not aligned to 8 bytes");
+        let word = E::WORD_SIZE as usize;
+        if align < E::WORD_SIZE {
+            warn!(
+                "'_load_config_used' requires {word}-byte alignment (section alignment is {align})"
+            );
+        } else if !off.is_multiple_of(E::WORD_SIZE) {
+            warn!("'_load_config_used' section offset {off:#x} is not aligned to {word} bytes");
         }
 
-        // The directory has grown over time. Check each group of fields
-        // only if present or requested by the user.
+        // Offsets in IMAGE_LOAD_CONFIG_DIRECTORY32 and 64. Each table
+        // address is followed by a pointer-sized count. GuardFlags is
+        // always a DWORD, followed by 12 bytes of CodeIntegrity.
+        let (fids, ehcont) = if E::IS_64 { (128, 264) } else { (80, 164) };
+        let flags = fids + 2 * word;
+        let iat = flags + 16;
+        let longjmp = iat + 2 * word;
         let size = data.len();
-        if size < 148 {
+        if size < flags + 4 {
             warn!("'_load_config_used' structure too small to include GuardFlags");
             return;
         }
         let check = |symbol: SymbolId, field: &str, actual: u64| {
-            if let Some(addr) = ctx.symbol_addr(symbol) {
-                let base = if addr.section == 0 { 0 } else { ctx.image_base };
-                if actual != base + u64::from(addr.rva) {
-                    warn!("{field} not set correctly in '_load_config_used'");
-                }
+            if let Some(addr) = ctx.symbol_addr(symbol)
+                && actual != addr.va(ctx.image_base)
+            {
+                warn!("{field} not set correctly in '_load_config_used'");
             }
+        };
+        let read = |off: usize| {
+            if E::IS_64 { read_ul64(&data[off..]) } else { u64::from(read_ul32(&data[off..])) }
         };
         let pair = |table: usize, offset: usize, field: &str| {
-            check(ctx.syms.guard[table][0], &format!("{field}Table"), read_ul64(&data[offset..]));
-            check(
-                ctx.syms.guard[table][1],
-                &format!("{field}Count"),
-                read_ul64(&data[offset + 8..]),
-            );
+            if size < offset + 2 * word {
+                warn!("'_load_config_used' structure too small to include {field}Count");
+                return;
+            }
+            let [ptr, count] = ctx.syms.guard[table];
+            check(ptr, &format!("{field}Table"), read(offset));
+            check(count, &format!("{field}Count"), read(offset + word));
         };
-        pair(FIDS, 128, "GuardCFFunction");
-        check(ctx.syms.guard_flags, "GuardFlags", u64::from(read_ul32(&data[144..])));
-        if size >= 176 {
-            pair(IAT, 160, "GuardAddressTakenIatEntry");
+        pair(FIDS, fids, "GuardCFFunction");
+        check(ctx.syms.guard_flags, "GuardFlags", u64::from(read_ul32(&data[flags..])));
+        if size >= longjmp {
+            pair(IAT, iat, "GuardAddressTakenIatEntry");
         }
         if ctx.args.guard_longjmp {
-            if size < 192 {
-                warn!(
-                    "'_load_config_used' structure too small to include GuardLongJumpTargetCount"
-                );
-                return;
-            }
-            pair(LONGJMP, 176, "GuardLongJumpTarget");
+            pair(LONGJMP, longjmp, "GuardLongJumpTarget");
         }
         if ctx.args.guard_ehcont {
-            if size < 280 {
-                warn!(
-                    "'_load_config_used' structure too small to include GuardEHContinuationCount"
-                );
-                return;
-            }
-            pair(EHCONT, 264, "GuardEHContinuation");
+            pair(EHCONT, ehcont, "GuardEHContinuation");
         }
     }
 }
