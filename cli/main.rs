@@ -134,8 +134,7 @@ fn main() {
         _ => (),
     }
 
-    let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld")
-        || cfg!(windows) && matches!(name, b"ld" | b"ld.mold");
+    let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld");
 
     // Arguments after -run belong to the command being run.
     if !mingw && args.get(1).is_some_and(|s| s == "-run" || s == "--run") {
