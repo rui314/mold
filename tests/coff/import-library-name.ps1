@@ -7,12 +7,12 @@ Invoke-Mold /dll /noentry /noimplib /out:provider.dll /export:answer answer.obj
 'int answer(void); int start(void) { return answer(); }' | New-TestObject main.c /Zl /GS-
 
 'EXPORTS answer' | Set-Content -Encoding ASCII provider.def
-Invoke-Mold /lib /machine:x64 /def:provider.def /out:client.lib
+Invoke-Mold /lib /machine:$machine /def:provider.def /out:client.lib
 if (!(Test-FileContains client.lib 'provider.dll')) { throw 'expected provider.dll' }
 New-TestExe main.obj client.lib
 Test-ExitCode 42
 
 'LIBRARY provider', 'EXPORTS answer' | Set-Content -Encoding ASCII alternate.def
-Invoke-Mold /lib /machine:x64 /def:alternate.def
+Invoke-Mold /lib /machine:$machine /def:alternate.def
 New-TestExe main.obj alternate.lib
 Test-ExitCode 42

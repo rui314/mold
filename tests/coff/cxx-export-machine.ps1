@@ -3,8 +3,8 @@
 Skip-IfToolMissing clang.exe
 Skip-IfToolMissing llvm-ar.exe
 
-# A weak external that resolves to an x64 definition through an i386
-# member isn't a candidate for an undecorated x64 export.
+# A weak external that resolves to a native definition through an i386
+# member isn't a candidate for an undecorated export.
 @'
 .weak "?answer@@YAHXZ"
 .set "?answer@@YAHXZ", middle
@@ -13,7 +13,7 @@ Skip-IfToolMissing llvm-ar.exe
 .weak middle
 .set middle, actual
 '@ | Set-Content -Encoding ASCII middle.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c alias.s -o alias.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c alias.s -o alias.obj
 Invoke-TestTool clang.exe --target=i686-pc-windows-msvc -c middle.s -o middle.obj
 Invoke-TestTool llvm-ar.exe rcs mixed.lib alias.obj middle.obj
 

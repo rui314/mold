@@ -10,7 +10,8 @@ if (-not $vs -or -not (Test-Path -LiteralPath "$vs\DIA SDK")) {
     exit 0
 }
 $dia = Join-Path $vs 'DIA SDK'
-Copy-Item -LiteralPath "$dia\bin\amd64\msdia140.dll" -Destination .
+$arch = if ($machine -eq 'x64') { 'amd64' } else { $machine }
+Copy-Item -LiteralPath "$dia\bin\$arch\msdia140.dll" -Destination .
 
 # Mix /Z7 records in the object file and /Zi records in a compiler PDB.
 # Keep the lexical block in shadow and force an inline site in scale.
@@ -89,5 +90,5 @@ int main() {
 '@ | New-TestObject inspect.cpp /MD "/I$dia\include"
 
 Invoke-Mold /out:test.exe shadow.obj inline.obj inspect.obj /debug:full /pdb:test.pdb `
-    "$dia\lib\amd64\diaguids.lib" ole32.lib oleaut32.lib advapi32.lib
+    "$dia\lib\$arch\diaguids.lib" ole32.lib oleaut32.lib advapi32.lib
 Test-ExitCode 42

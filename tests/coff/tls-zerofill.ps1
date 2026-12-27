@@ -30,7 +30,7 @@ offsets:
     .secrel32 tlsc
     .secrel32 _tls_end
 '@ | Set-Content -Encoding ASCII tls.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c tls.s -o tls.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c tls.s -o tls.obj
 
 @'
 extern __declspec(thread) volatile int tlsb, tlsc;

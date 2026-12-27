@@ -2,7 +2,8 @@
 # together so a failed link can be reproduced in the test directory.
 $ErrorActionPreference = 'Stop'
 $test = [IO.Path]::GetFileNameWithoutExtension($MyInvocation.ScriptName)
-$dir = "out\test\x86_64-pc-windows-msvc\$test"
+$machine = if ($env:TRIPLE -eq 'aarch64-pc-windows-msvc') { 'arm64' } else { 'x64' }
+$dir = "out\test\$env:TRIPLE\$test"
 if (Test-Path -LiteralPath $dir) {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }

@@ -16,7 +16,8 @@ foreach ($mode in 'full', 'thin') {
     New-TestExe g.obj answer.lib
     Test-ExitCode 42
 
-    # The call and addition should have become mov eax, 42 and ret.
+    # The call and addition should have become a move of 42 and a return.
+    $expected = if ($machine -eq 'arm64') { '40-05-80-52-C0-03-5F-D6' } else { 'B8-2A-00-00-00-C3' }
     $code = [BitConverter]::ToString([IO.File]::ReadAllBytes('test.exe'))
-    if (!$code.Contains('B8-2A-00-00-00-C3')) { throw "$mode LTO did not inline answer" }
+    if (!$code.Contains($expected)) { throw "$mode LTO did not inline answer" }
 }

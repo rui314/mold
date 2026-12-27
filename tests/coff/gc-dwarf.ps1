@@ -8,7 +8,7 @@ Skip-IfToolMissing clang.exe
 const char *unused(void) { return "dead-dwarf-data"; }
 int start(void) { return 42; }
 '@ | Set-Content -Encoding ASCII main.c
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -O2 -ffunction-sections -fdata-sections -gdwarf-4 -c main.c -o main.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -O2 -ffunction-sections -fdata-sections -gdwarf-4 -c main.c -o main.obj
 
 New-TestExe main.obj /opt:ref /debug:nodwarf
 Test-ExitCode 42

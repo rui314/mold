@@ -10,7 +10,7 @@ Skip-IfToolMissing clang.exe
 int v[8];
 '@ | Set-Content -Encoding ASCII big.c
 foreach ($name in 'small', 'big') {
-    Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -fcommon -c "$name.c" -o "$name.obj"
+    Invoke-TestTool clang.exe --target=$env:TRIPLE -fcommon -c "$name.c" -o "$name.obj"
 }
 foreach ($name in 'strong', 'small', 'big') {
     Invoke-Mold /lib "/out:$name.lib" "$name.obj"

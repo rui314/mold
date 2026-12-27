@@ -8,7 +8,7 @@ EXPORTS
   function
 '@ | Set-Content -Encoding ASCII src/example.def
 Test-LinkError '/machine' /def:src/example.def
-Invoke-Mold /repro /machine:x64 /def:src/example.def /implib:bin/example.lib
+Invoke-Mold /repro /machine:$machine /def:src/example.def /implib:bin/example.lib
 Move-Item bin/example.lib first.lib
 Invoke-TestTool tar.exe -xf bin/example.lib.repro.tar
 Remove-Item src, bin -Recurse -Force

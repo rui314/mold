@@ -1,4 +1,4 @@
-//! Native x86-64 Windows tests. The MSVC developer shell supplies the
+//! Native Windows tests. The MSVC developer shell supplies the
 //! compiler and SDK for PowerShell tests. MSYS2 supplies Bash and
 //! GCC for the MinGW tests.
 
@@ -26,15 +26,29 @@ pub(super) fn command(script: &Path) -> Command {
 }
 
 pub fn run(dir: &Path, mold: &Path) -> ExitCode {
-    const MSVC: &str = "x86_64-pc-windows-msvc";
+    const X64: &str = "x86_64-pc-windows-msvc";
+    const ARM64: &str = "aarch64-pc-windows-msvc";
 
+    // cl.exe targets the architecture selected in the developer shell.
+    let msvc = match std::env::var("VSCMD_ARG_TGT_ARCH").as_deref() {
+        Ok("arm64") => Some(ARM64),
+        Ok("x64") => Some(X64),
+        _ => None,
+    };
     let options = parse_options();
     let triple = match &options.mode {
         Mode::Triple(t) => t.as_str(),
-        _ => MSVC,
+        _ => msvc.unwrap_or_else(|| fail("run in an MSVC developer shell or specify --triple")),
     };
     let (dir, ext) = match triple {
-        MSVC => (dir.to_owned(), "ps1"),
+        X64 | ARM64 => {
+            if let Some(msvc) = msvc
+                && triple != msvc
+            {
+                fail(format!("the MSVC developer shell targets {msvc}, requested {triple}"));
+            }
+            (dir.to_owned(), "ps1")
+        }
         "x86_64-w64-mingw32" => (dir.with_file_name("mingw"), "sh"),
         _ => fail(format!("unsupported Windows target: {triple}")),
     };
@@ -48,6 +62,7 @@ pub fn run(dir: &Path, mold: &Path) -> ExitCode {
         // and linker options, including those set by lib-env.ps1.
         env: vec![
             ("mold", Some(work_dir.join("mold-link.exe").display().to_string())),
+            ("TRIPLE", Some(triple.to_owned())),
             ("CL", None),
             ("_CL_", None),
             ("LINK", None),

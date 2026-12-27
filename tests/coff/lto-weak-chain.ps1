@@ -10,7 +10,7 @@ Skip-IfToolMissing clang.exe
 .weak w
 .set w, g
 '@ | Set-Content -Encoding ASCII alias.s
-Invoke-TestTool clang.exe --target=x86_64-pc-windows-msvc -c alias.s -o alias.obj
+Invoke-TestTool clang.exe --target=$env:TRIPLE -c alias.s -o alias.obj
 'int f(void); int start(void) { return f(); }' | New-TestObject main.c /GS- /Zl
 'int g(void) { return 42; }' | Set-Content -Encoding ASCII def.c
 

@@ -8,7 +8,7 @@ BEGIN
 END
 '@ | Set-Content -Encoding ASCII a.rc
 Invoke-TestTool rc.exe /fo a.res a.rc
-Invoke-TestTool cvtres.exe /nologo /machine:x64 /out:a.obj a.res
+Invoke-TestTool cvtres.exe /nologo /machine:$machine /out:a.obj a.res
 
 @'
 #include <windows.h>

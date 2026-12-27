@@ -6,7 +6,7 @@
 
 foreach ($tool in 'mold-lib.exe', 'LIB.EXE') {
     Copy-Item $env:mold $tool
-    Invoke-TestTool ".\$tool" /nologo /machine:x64 /out:answer.lib answer.obj
+    Invoke-TestTool ".\$tool" /nologo /machine:$machine /out:answer.lib answer.obj
     New-TestExe main.obj answer.lib
     Test-ExitCode 42
     Remove-Item answer.lib
