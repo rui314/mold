@@ -4,12 +4,59 @@ use mold_common::endian::*;
 use mold_common::fatal;
 
 use crate::arch::{self, Address, Target};
-use crate::cmdline::Args;
+use crate::cmdline::{Args, Export};
 use crate::coff::*;
 use crate::context::Context;
 
 #[derive(Clone, Copy)]
 pub struct I386;
+
+fn is_decorated(name: &str) -> bool {
+    name.starts_with('?') || name.contains('@')
+}
+
+// /export and .def use C names. Prefix both the implementation and
+// the import library symbol, leaving the DLL's public name unchanged.
+pub fn decorate_exports(exports: &mut [Export]) {
+    for e in exports {
+        if e.forward_to.is_none() {
+            if is_decorated(&e.target) {
+                continue;
+            }
+            e.target.insert(0, '_');
+        }
+        let name = e.import_symbol.as_deref().unwrap_or(&e.name);
+        if !is_decorated(name) {
+            e.import_symbol = Some(format!("_{name}"));
+        }
+    }
+}
+
+// The compiler uses the actual COFF symbol in .drectve. Strip the
+// __cdecl prefix only from the DLL's public name.
+pub fn undecorate_exports(exports: &mut [Export]) {
+    for e in exports {
+        if e.name.starts_with('_') && !is_decorated(&e.name) && e.import_symbol.is_none() {
+            e.import_symbol = Some(e.name.clone());
+            e.name.remove(0);
+        }
+    }
+}
+
+// The suffix gives the argument size in bytes. __stdcall and __fastcall
+// use _foo@N and @foo@N, while __vectorcall uses foo@@N.
+pub fn function_name(name: &[u8]) -> Option<&[u8]> {
+    let pos = memchr::memrchr(b'@', name)?;
+    let (end, args) = (&name[..pos], &name[pos + 1..]);
+    if args.is_empty() || !args.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    match end {
+        [name @ .., b'@'] => Some(name),
+        [b'_' | b'@', name @ ..] => Some(name),
+        _ => None,
+    }
+}
 
 impl Target for I386 {
     const MACHINE: u16 = IMAGE_FILE_MACHINE_I386;

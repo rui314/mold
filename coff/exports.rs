@@ -237,6 +237,10 @@ impl Exports {
                 (IMPORT_ORDINAL, ordinal)
             } else if e.undecorate {
                 (IMPORT_NAME_UNDECORATE, name_idx)
+            } else if E::MACHINE == IMAGE_FILE_MACHINE_I386
+                && e.import_symbol.as_deref().and_then(|s| s.strip_prefix('_')) == Some(&e.name)
+            {
+                (IMPORT_NAME_NOPREFIX, name_idx)
             } else if e.import_symbol.is_some() {
                 (IMPORT_NAME_EXPORTAS, name_idx)
             } else {
@@ -599,7 +603,7 @@ mod tests {
     #[test]
     fn undecorated_alias() {
         let mut alias = Export { target: "answer".into(), ..export("renamed") };
-        alias.set_mangled(b"?answer@ns@@YAHH@Z");
+        alias.set_mangled::<X86_64>(b"?answer@ns@@YAHH@Z");
         assert_eq!(alias.target, "?answer@ns@@YAHH@Z");
         assert_eq!(alias.import_symbol.as_deref(), Some("?renamed@ns@@YAHH@Z"));
         assert!(alias.undecorate);

@@ -168,6 +168,9 @@ fn write_import_library(args: &Args, path: &Path) -> Result<(), String> {
     } else {
         args.output.clone()
     };
+    if args.machine == IMAGE_FILE_MACHINE_I386 {
+        crate::i386::decorate_exports(&mut def.directives.exports);
+    }
     let exports = writer::exports(&def);
     match args.machine {
         IMAGE_FILE_MACHINE_I386 => exports.write_implib::<I386>(&output),

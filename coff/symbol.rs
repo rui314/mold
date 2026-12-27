@@ -226,7 +226,15 @@ fn demangle(name: &[u8]) -> Option<String> {
     demangle_cpp(name)
 }
 
-// Search for all requested C++ names in one parallel pass. Most links
+pub fn c_name<E: Target>(name: &[u8]) -> &[u8] {
+    if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+        name.strip_prefix(b"_").unwrap_or(name)
+    } else {
+        name
+    }
+}
+
+// Search for all requested decorated names in one parallel pass. Most links
 // have no requests. Even a large DLL usually needs only a few names, so
 // keep the matches rather than indexing every overload in every library.
 #[derive(Default)]
@@ -236,12 +244,12 @@ pub struct MangledNames {
 }
 
 impl MangledNames {
-    pub fn find(&mut self, symbols: &SymbolTable, ids: impl Iterator<Item = SymbolId>) {
+    pub fn find<E: Target>(&mut self, symbols: &SymbolTable, ids: impl Iterator<Item = SymbolId>) {
         let old = self.names.len();
         for id in ids {
             let name = symbols[id].name;
             if !name.starts_with(b"?") && !name.contains(&b'@') {
-                self.names.entry(name).or_default();
+                self.names.entry(c_name::<E>(name)).or_default();
             }
         }
         if self.names.is_empty() {
@@ -260,8 +268,13 @@ impl MangledNames {
             .enumerate()
             .skip(self.indexed)
             .filter_map(|(i, sym)| {
-                let rest = sym.name.strip_prefix(b"?")?;
-                let (name, _) = split_once(rest, b'@')?;
+                let name = if let Some(rest) = sym.name.strip_prefix(b"?") {
+                    split_once(rest, b'@')?.0
+                } else if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+                    crate::i386::function_name(sym.name)?
+                } else {
+                    return None;
+                };
                 (sym.is_public() && self.names.contains_key(name)).then(|| (name, SymbolId::new(i)))
             })
             .collect();
@@ -306,8 +319,7 @@ impl SymbolTable {
     // On i386, C names have a leading underscore. Symbols in COFF
     // objects, /include and /alternatename are already decorated.
     pub fn intern_c<E: Target>(&mut self, name: &[u8]) -> SymbolId {
-        if E::MACHINE == IMAGE_FILE_MACHINE_I386 && !name.starts_with(b"?") && !name.contains(&b'@')
-        {
+        if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
             self.intern(&[b"_", name].concat())
         } else {
             self.intern(name)
@@ -557,17 +569,17 @@ mod tests {
         let x = table.intern(b"x");
         let y = table.intern(b"y");
         let cpp_y = table.intern(b"?y@@3HA");
-        names.find(table, [x].into_iter());
+        names.find::<X86_64>(table, [x].into_iter());
         assert!(names.get(b"x").is_empty());
         assert!(!names.names.contains_key(b"y".as_slice()));
         let first = files.len();
         for _ in 0..2 {
             parse_inputs(&mut ctx, rayon::iter::once(object(*b"?x@@3HA\0", 1)));
-            names.find(&ctx.symbols, [x].into_iter());
+            names.find::<X86_64>(&ctx.symbols, [x].into_iter());
             assert_eq!(names.get(b"x"), ctx.files[first].symbols);
         }
         // A new request can refer to an existing symbol.
-        names.find(&ctx.symbols, [y].into_iter());
+        names.find::<X86_64>(&ctx.symbols, [y].into_iter());
         assert_eq!(names.get(b"y"), &[cpp_y]);
         assert_eq!(names.get(b"x"), ctx.files[first].symbols);
     }

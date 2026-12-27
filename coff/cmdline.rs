@@ -80,7 +80,7 @@ pub struct Export {
     /// Filled during symbol resolution. Forwarders and standalone
     /// import libraries have no target in the current image.
     pub symbol: Option<SymbolId>,
-    /// The symbol used by clients of an EXPORTAS or C++ export.
+    /// The client-side symbol if it differs from the DLL export.
     pub import_symbol: Option<String>,
     pub undecorate: bool,
     pub ordinal: Option<u16>,
@@ -487,15 +487,29 @@ impl Export {
         Ok(Self { name: name.into(), target: target.into(), forward_to, ..Self::default() })
     }
 
-    /// An undecorated export such as alias=foo can resolve to ?foo@@YAHH@Z.
-    /// The DLL exports alias, but C++ clients refer to ?alias@@YAHH@Z.
-    pub fn set_mangled(&mut self, decorated: &[u8]) {
-        let symbol = std::str::from_utf8(decorated)
-            .unwrap_or_else(|_| fatal!("invalid UTF-8 in C++ export: {}", display(decorated)));
-        let Some((_, suffix)) = symbol.split_once('@') else { return };
+    /// Preserve the calling convention and argument types in the import
+    /// library. For example, alias=foo exports alias, but its callers may
+    /// refer to ?alias@@YAHH@Z or _alias@4.
+    pub fn set_mangled<E: crate::arch::Target>(&mut self, decorated: &[u8]) {
+        let symbol = std::str::from_utf8(decorated).unwrap_or_else(|_| {
+            fatal!("invalid UTF-8 in decorated export: {}", display(decorated))
+        });
         let name = self.import_symbol.as_deref().unwrap_or(&self.name);
-        self.undecorate = self.import_symbol.is_none();
-        self.import_symbol = Some(format!("?{name}@{suffix}"));
+        let name = if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+            name.strip_prefix('_').unwrap_or(name)
+        } else {
+            name
+        };
+        // __vectorcall has no prefix. The other forms start with
+        // '?' (C++), '_' (__stdcall) or '@' (__fastcall).
+        let (prefix, rest) = if !symbol.starts_with('?') && symbol.contains("@@") {
+            ("", symbol)
+        } else {
+            symbol.split_at(1)
+        };
+        let Some((_, suffix)) = rest.split_once('@') else { return };
+        self.undecorate = name == self.name;
+        self.import_symbol = Some(format!("{prefix}{name}@{suffix}"));
         self.target = symbol.into();
     }
 

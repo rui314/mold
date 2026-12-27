@@ -105,12 +105,12 @@ impl<E: Target> Context<E> {
             safe_seh: i386
                 .then(|| [sym(b"__safe_se_handler_table"), sym(b"__safe_se_handler_count")]),
             guard_flags: sym(b"__guard_flags"),
-            dll_startup: sym(if i386 { b"__DllMainCRTStartup@12" } else { b"_DllMainCRTStartup" }),
+            dll_startup: sym(if i386 { b"_DllMainCRTStartup@12" } else { b"_DllMainCRTStartup" }),
             startup: [
                 (sym(b"main"), sym(b"mainCRTStartup")),
                 (sym(b"wmain"), sym(b"wmainCRTStartup")),
-                (sym(if i386 { b"_WinMain@16" } else { b"WinMain" }), sym(b"WinMainCRTStartup")),
-                (sym(if i386 { b"_wWinMain@16" } else { b"wWinMain" }), sym(b"wWinMainCRTStartup")),
+                (sym(b"WinMain"), sym(b"WinMainCRTStartup")),
+                (sym(b"wWinMain"), sym(b"wWinMainCRTStartup")),
             ],
         };
         Self {
@@ -244,7 +244,7 @@ impl<E: Target> Context<E> {
         defined
     }
 
-    /// A plain /entry or /export can stand for a unique C++ definition.
+    /// A plain /entry or /export can name a unique decorated definition.
     /// Do not make the undecorated name an alias in the symbol table.
     /// Ordinary C references to that name still require a C definition.
     /// Keep the original ID if there is no match. A library added in
@@ -258,7 +258,11 @@ impl<E: Target> Context<E> {
         if self.is_defined(plain) {
             return Ok(plain);
         }
-        let mut matches = names.get(name).iter().copied().filter(|&id| self.is_defined(id));
+        let mut matches = names
+            .get(crate::symbol::c_name::<E>(name))
+            .iter()
+            .copied()
+            .filter(|&id| self.is_defined(id));
         let Some(id) = matches.next() else { return Ok(plain) };
         if let Some(other) = matches.next() {
             return Err(format!(
@@ -329,7 +333,7 @@ mod tests {
         let other = ctx.symbols.intern(b"?answer@ns@@YAHH@Z");
         let missing = ctx.symbols.intern(b"missing");
         let mut names = MangledNames::default();
-        names.find(&ctx.symbols, [plain, other, cpp].into_iter());
+        names.find::<X86_64>(&ctx.symbols, [plain, other, cpp].into_iter());
         ctx.symbols[alt].origin = Origin::Absolute(1);
         ctx.symbols[other].origin = Origin::Alias(missing);
         assert_eq!(ctx.resolve_undecorated(&names, plain).unwrap(), plain);
@@ -348,7 +352,7 @@ mod tests {
         // first. The diagnostic must not depend on symbol ID allocation.
         let overload = ctx.symbols.intern(b"?answer@@YAHF@Z");
         ctx.symbols[overload].origin = Origin::Absolute(4);
-        names.find(&ctx.symbols, [plain].into_iter());
+        names.find::<X86_64>(&ctx.symbols, [plain].into_iter());
         assert_eq!(
             ctx.resolve_undecorated(&names, plain).unwrap_err(),
             "cannot find unique match for symbol answer: ?answer@@YAHF@Z and ?answer@@YAHH@Z"

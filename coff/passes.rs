@@ -505,7 +505,10 @@ fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
         .collect();
     // Emit diagnostics in input order, just as we apply the directives.
     for result in directives {
-        let (d, errors) = result.unwrap_or_else(|err| fatal!("{err}"));
+        let (mut d, errors) = result.unwrap_or_else(|err| fatal!("{err}"));
+        if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+            crate::i386::undecorate_exports(&mut d.exports);
+        }
         for err in errors {
             error!("{err}");
         }
@@ -531,8 +534,8 @@ fn startup<E: Target>(ctx: &Context<E>, state: &mut Resolution) -> (SymbolId, u1
     let entry = state.entry.or(ctx.args.dll.then_some(ctx.syms.dll_startup));
     let known = entry.or_else(|| found.map(|&(_, id)| id));
 
-    // Batch all C++ requests, including possible startup routines if
-    // we still need to infer one from a C++ main function.
+    // Search for decorated names in one pass. Include startup routines
+    // when we still need to infer the subsystem from a main function.
     let candidates = if found.is_none() { choices } else { &[] };
     let wanted = state
         .undecorated
@@ -541,14 +544,16 @@ fn startup<E: Target>(ctx: &Context<E>, state: &mut Resolution) -> (SymbolId, u1
         .chain(known.filter(|_| !ctx.args.no_entry))
         .chain(candidates.iter().flat_map(|&(id, crt)| [id, crt]))
         .filter(|&id| !ctx.is_defined(id));
-    state.cpp.find(&ctx.symbols, wanted);
+    state.mangled.find::<E>(&ctx.symbols, wanted);
 
     // Also recognize a global C++ function, but not a method named main.
     let found = found.or_else(|| {
         choices.iter().find(|&&(id, _)| {
-            let name = ctx.symbols[id].name;
-            state.cpp.get(name).iter().any(|&id| {
-                ctx.symbols[id].name[name.len() + 1..].starts_with(b"@@Y") && defined(id)
+            let name = crate::symbol::c_name::<E>(ctx.symbols[id].name);
+            state.mangled.get(name).iter().any(|&id| {
+                let symbol = ctx.symbols[id].name;
+                (!symbol.starts_with(b"?") || symbol[name.len() + 1..].starts_with(b"@@Y"))
+                    && defined(id)
             })
         })
     });
@@ -570,7 +575,7 @@ struct Resolution {
     exports: Vec<Option<SymbolId>>,
     explicit_exports: usize,
     undecorated: Vec<(usize, SymbolId)>,
-    cpp: MangledNames,
+    mangled: MangledNames,
     imports: Vec<(SymbolId, Option<SymbolId>)>,
 }
 
@@ -579,7 +584,13 @@ impl Resolution {
         if self.entry.is_none()
             && let Some(entry) = &ctx.args.entry
         {
-            self.entry = Some(ctx.symbols.intern_c::<E>(entry.as_bytes()));
+            // /entry:foo@4 names _foo@4 on x86. C++ and __vectorcall
+            // entry points already use their full COFF names.
+            self.entry = Some(if entry.starts_with('?') || entry.contains("@@") {
+                ctx.symbols.intern(entry.as_bytes())
+            } else {
+                ctx.symbols.intern_c::<E>(entry.as_bytes())
+            });
         }
         let args = &mut ctx.args.directives;
         for name in args.includes.drain(..) {
@@ -614,8 +625,8 @@ fn find_roots<E: Target>(
 ) -> (Result<u16, String>, usize) {
     let _t = ctx.timer("find_roots");
     ctx.roots.clear();
-    // Only /export and .def accept undecorated C++ names. A compiler's
-    // .drectve already gives the exact spelling of the symbol.
+    // /export and .def accept undecorated names. A compiler's .drectve
+    // already gives the exact spelling of the symbol.
     let count = std::mem::take(&mut state.explicit_exports);
     for (i, &id) in state.exports[..count].iter().enumerate() {
         if let Some(id) = id
@@ -626,23 +637,23 @@ fn find_roots<E: Target>(
     }
     let (entry, subsystem, provisional) = startup(ctx, state);
     // Other roots can pull in a library with an exact definition.
-    // Defer an ambiguous C++ match until archive extraction is complete.
+    // Defer an ambiguous match until archive extraction is complete.
     let mut result = Ok(subsystem);
     let mut fallbacks = Vec::new();
-    let mut resolve = |plain, index: Option<usize>| match ctx.resolve_undecorated(&state.cpp, plain)
-    {
-        Ok(id) if id != plain || (index.is_none() && provisional) => {
-            fallbacks.push((index, id));
-            None
-        }
-        Ok(id) => Some(id),
-        Err(err) => {
-            if result.is_ok() {
-                result = Err(err);
+    let mut resolve =
+        |plain, index: Option<usize>| match ctx.resolve_undecorated(&state.mangled, plain) {
+            Ok(id) if id != plain || (index.is_none() && provisional) => {
+                fallbacks.push((index, id));
+                None
             }
-            None
-        }
-    };
+            Ok(id) => Some(id),
+            Err(err) => {
+                if result.is_ok() {
+                    result = Err(err);
+                }
+                None
+            }
+        };
     let entry = if ctx.args.no_entry { None } else { resolve(entry, None) };
     for &(i, id) in &state.undecorated {
         state.exports[i] = resolve(id, Some(i));
@@ -665,11 +676,11 @@ fn find_roots<E: Target>(
         && ctx.files.par_iter().any(|file| file.alive && file.is_delayed(&ctx.args))
     {
         let name: &[u8] = if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
-            b"___delayLoadHelper2@8"
+            b"__delayLoadHelper2@8"
         } else {
             b"__delayLoadHelper2"
         };
-        ctx.delay_helper = Some(ctx.symbols.intern(name));
+        ctx.delay_helper = Some(ctx.symbols.intern_c::<E>(name));
     }
     // Visit provisional roots at the same priority as /alternatename.
     let direct = ctx.roots.len();
@@ -903,7 +914,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
     for (i, plain) in state.undecorated {
         let id = state.exports[i].unwrap();
         if id != plain {
-            ctx.args.directives.exports[i].set_mangled(ctx.symbols[id].name);
+            ctx.args.directives.exports[i].set_mangled::<E>(ctx.symbols[id].name);
         }
     }
     for (e, id) in ctx.args.directives.exports.iter_mut().zip(state.exports) {
