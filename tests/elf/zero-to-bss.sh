@@ -6,8 +6,8 @@
 cat <<EOF | $CC -o $t/a.o -c -xc -
 #include <stdio.h>
 
-__attribute__((section(".zero"))) char zero[256];
-__attribute__((section(".const"))) const char konst[256];
+__attribute__((section(".zero"))) char zero[256] = {0};
+__attribute__((section(".const"))) const char konst[256] = {0};
 
 int main() {
   printf("Hello world\n");

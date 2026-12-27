@@ -36,6 +36,7 @@ EOF
 
 cat <<EOF | $CXX -c -o $t/main.o -xc++ -
 #include <iostream>
+#include <stddef.h>
 #include <stdint.h>
 
 struct Foo {

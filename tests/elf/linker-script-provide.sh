@@ -42,7 +42,7 @@ PROVIDE_HIDDEN(hidden_sym = ADDR(.text));
 EOF
 
 cat <<EOF | $CC -o $t/c.o -c -xc -
-char provided, hidden_sym;
+char provided = 0, hidden_sym = 0;
 void *use1(void);
 void *use2(void);
 int main() {

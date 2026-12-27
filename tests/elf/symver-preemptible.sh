@@ -56,7 +56,7 @@ check $t/a.o $t/b.o
 # After GNU ld's -r, as in glibc's libc_pic.os, the references to
 # `foo@VER1` refer to its definition.
 if test_cflags -fuse-ld=bfd; then
-  $CC -fuse-ld=bfd -r -o $t/ab.o $t/a.o $t/b.o
+  $CC -fuse-ld=bfd -nostdlib -r -o $t/ab.o $t/a.o $t/b.o
   check $t/ab.o
 fi
 
