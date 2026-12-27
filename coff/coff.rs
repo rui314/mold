@@ -82,7 +82,7 @@ pub struct FileHeader {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct OptionalHeader {
+pub struct OptionalHeader<Word, BaseOfData> {
     pub magic: U16,
     pub linker_version: [u8; 2],
     pub code_size: U32,
@@ -90,7 +90,9 @@ pub struct OptionalHeader {
     pub uninitialized_size: U32,
     pub entry: U32,
     pub code_base: U32,
-    pub image_base: U64,
+    // PE32+ omits BaseOfData and widens ImageBase to 64 bits.
+    pub data_base: BaseOfData,
+    pub image_base: Word,
     pub section_align: U32,
     pub file_align: U32,
     pub os_version: [U16; 2],
@@ -102,14 +104,17 @@ pub struct OptionalHeader {
     pub checksum: U32,
     pub subsystem: U16,
     pub dll_characteristics: U16,
-    pub stack_reserve: U64,
-    pub stack_commit: U64,
-    pub heap_reserve: U64,
-    pub heap_commit: U64,
+    pub stack_reserve: Word,
+    pub stack_commit: Word,
+    pub heap_reserve: Word,
+    pub heap_commit: Word,
     pub loader_flags: U32,
     pub num_directories: U32,
     pub directories: [[U32; 2]; 16],
 }
+
+pub type OptionalHeader32 = OptionalHeader<U32, U32>;
+pub type OptionalHeader64 = OptionalHeader<U64, ()>;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -283,7 +288,8 @@ macro_rules! file_record {
 }
 
 file_record!(FileHeader, 20);
-file_record!(OptionalHeader, 240);
+file_record!(OptionalHeader32, 224);
+file_record!(OptionalHeader64, 240);
 file_record!(ExportDirectory, 40);
 file_record!(ImportDescriptor, 20);
 file_record!(DelayImportDescriptor, 32);

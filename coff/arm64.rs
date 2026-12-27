@@ -15,6 +15,7 @@ pub struct Arm64;
 
 impl Target for Arm64 {
     const MACHINE: u16 = IMAGE_FILE_MACHINE_ARM64;
+    const WORD_SIZE: u32 = 8;
     const CODEVIEW_CPU: u16 = 0xf6; // CV_CFL_ARM64
     const ADDR32NB_RELOCATION: u16 = IMAGE_REL_ARM64_ADDR32NB;
     const SECTION_RELOCATION: u16 = IMAGE_REL_ARM64_SECTION;
@@ -49,9 +50,9 @@ impl Target for Arm64 {
         if args.image_base.is_some_and(|base| base < 1 << 32) {
             fatal!("/base must be at least 4 GiB for ARM64");
         }
-        if !args.large_address_aware {
+        if args.large_address_aware == Some(false) {
             warn!("ignoring /largeaddressaware:no for ARM64");
-            args.large_address_aware = true;
+            args.large_address_aware = Some(true);
         }
     }
 

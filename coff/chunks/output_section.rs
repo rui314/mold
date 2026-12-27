@@ -538,7 +538,7 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>, mut sections: Vec<Outpu
     let last_code =
         sections.iter().rposition(|s| s.hdr.characteristics.get() & IMAGE_SCN_CNT_CODE != 0);
     let mut pending = Vec::new();
-    ctx.headers_size = align_to(header_size(sections.len()), ctx.args.file_align);
+    ctx.headers_size = align_to(header_size::<E>(sections.len()), ctx.args.file_align);
     ctx.file_size = ctx.headers_size;
     ctx.image_size = align_to(ctx.headers_size, ctx.args.section_align);
 

@@ -79,8 +79,12 @@ impl<E: Target> Context<E> {
     }
 
     pub fn from_inputs(args: Args, files: Vec<InputFile>, timers: Timers) -> Self {
-        let image_base =
-            args.image_base.unwrap_or(if args.dll { 0x180000000 } else { 0x140000000 });
+        let image_base = args.image_base.unwrap_or(match (E::IS_64, args.dll) {
+            (true, false) => 0x140000000,
+            (true, true) => 0x180000000,
+            (false, false) => 0x400000,
+            (false, true) => 0x10000000,
+        });
         let mut symbols = SymbolTable::new();
         let mut sym = |name: &[u8]| symbols.intern(name);
         let syms = SyntheticSymbols {

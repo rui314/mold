@@ -54,6 +54,9 @@ impl Address {
 
 pub trait Target: Copy + Send + Sync + 'static {
     const MACHINE: u16;
+    const WORD_SIZE: u32;
+    const IS_64: bool = Self::WORD_SIZE == 8;
+
     const CODEVIEW_CPU: u16;
     const ADDR32NB_RELOCATION: u16;
     const SECTION_RELOCATION: u16;
@@ -68,6 +71,14 @@ pub trait Target: Copy + Send + Sync + 'static {
     // extension thunks on targets that don't need them.
     const BRANCH_RANGE: u32;
     const THUNK_SIZE: u32;
+
+    fn write_word(buf: &mut [u8], value: u64) {
+        if Self::IS_64 {
+            write_ul64(buf, value);
+        } else {
+            write_ul32(buf, value as u32);
+        }
+    }
 
     fn branch_addend(_ty: u16, _data: &[u8], _offset: u32) -> Option<i32> {
         None

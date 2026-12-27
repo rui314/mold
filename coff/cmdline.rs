@@ -50,6 +50,7 @@ const HELP: &str = "Usage: mold-link [options] file...
   /filealign:N                 Set file alignment
   /fixed[:no]                  Omit base relocations
   /dynamicbase[:no]            Enable address space layout randomization
+  /largeaddressaware[:no]      Allow addresses above 2 GiB
   /nxcompat[:no]               Mark the image as compatible with DEP
   /guard:cf[,ehcont]           Build Control Flow Guard tables
   /debug[:full|none]           Generate debug information
@@ -168,7 +169,7 @@ pub struct Args {
     pub dynamic_base: bool,
     pub nx_compat: bool,
     pub high_entropy_va: bool,
-    pub large_address_aware: bool,
+    pub large_address_aware: Option<bool>,
     pub ts_aware: bool,
     pub allow_bind: bool,
     pub allow_isolation: bool,
@@ -980,7 +981,6 @@ impl Args {
             file_align: 512,
             high_entropy_va: true,
             nx_compat: true,
-            large_address_aware: true,
             allow_bind: true,
             allow_isolation: true,
             debug_ghash: true,
@@ -1067,7 +1067,7 @@ impl Args {
             "fixed" => self.fixed = boolean(value)?,
             "dynamicbase" => opts.dynamic_base = Some(boolean(value)?),
             "highentropyva" => self.high_entropy_va = boolean(value)?,
-            "largeaddressaware" => self.large_address_aware = boolean(value)?,
+            "largeaddressaware" => self.large_address_aware = Some(boolean(value)?),
             "nxcompat" => self.nx_compat = boolean(value)?,
             "tsaware" => opts.ts_aware = Some(boolean(value)?),
             "allowbind" => self.allow_bind = boolean(value)?,

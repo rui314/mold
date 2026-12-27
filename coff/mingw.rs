@@ -440,7 +440,7 @@ pub fn read_dll(input: Input) -> Result<Vec<InputFile>, String> {
     let (optional, sections) = rest
         .split_at_checked(file.optional_header_size.get() as usize)
         .ok_or("truncated PE optional header")?;
-    let (hdr, _) = header::<OptionalHeader>(optional).ok_or("truncated PE32+ header")?;
+    let (hdr, _) = header::<OptionalHeader64>(optional).ok_or("truncated PE32+ header")?;
     if hdr.magic.get() != 0x20b {
         return Err("expected a PE32+ image".into());
     }

@@ -15,11 +15,12 @@ pub const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
 pub const IMAGE_FILE_LINE_NUMS_STRIPPED: u16 = 0x0004;
 pub const IMAGE_FILE_LOCAL_SYMS_STRIPPED: u16 = 0x0008;
 pub const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020;
+pub const IMAGE_FILE_32BIT_MACHINE: u16 = 0x0100;
 pub const IMAGE_FILE_DEBUG_STRIPPED: u16 = 0x0200;
 pub const IMAGE_FILE_SYSTEM: u16 = 0x1000;
 pub const IMAGE_FILE_DLL: u16 = 0x2000;
 
-// DataDirectory indices in IMAGE_OPTIONAL_HEADER64
+// DataDirectory indices in the optional header
 pub const IMAGE_DIRECTORY_ENTRY_EXPORT: usize = 0;
 pub const IMAGE_DIRECTORY_ENTRY_IMPORT: usize = 1;
 pub const IMAGE_DIRECTORY_ENTRY_RESOURCE: usize = 2;

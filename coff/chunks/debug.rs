@@ -209,7 +209,7 @@ fn write_pdb<E: Target>(
         cpu: E::CODEVIEW_CPU,
         page_size: ctx.args.pdb_page_size,
         source_path: ctx.args.pdb_source_path.as_deref(),
-        section_headers: headers::section_headers(image, ctx.output_sections.len()),
+        section_headers: headers::section_headers::<E>(image, ctx.output_sections.len()),
         natvis: &ctx.args.natvis,
         modules,
     };

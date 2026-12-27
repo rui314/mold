@@ -12,6 +12,7 @@ pub struct X86_64;
 
 impl Target for X86_64 {
     const MACHINE: u16 = IMAGE_FILE_MACHINE_AMD64;
+    const WORD_SIZE: u32 = 8;
     const CODEVIEW_CPU: u16 = 0xd0; // CV_CFL_X64
     const ADDR32NB_RELOCATION: u16 = IMAGE_REL_AMD64_ADDR32NB;
     const SECTION_RELOCATION: u16 = IMAGE_REL_AMD64_SECTION;
