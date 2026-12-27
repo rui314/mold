@@ -278,11 +278,11 @@ impl Locations {
                 ChunkId::DelayThunks => {
                     ctx.delay_imports.assign_thunks::<E>(&mut ctx.symbols, loc.addr)
                 }
-                ChunkId::Imports => ctx.imports.assign_data(&mut ctx.symbols, loc.addr),
-                ChunkId::DelayIat => ctx.delay_imports.assign_data(&mut ctx.symbols, loc.addr),
+                ChunkId::Imports => ctx.imports.assign_data::<E>(&mut ctx.symbols, loc.addr),
+                ChunkId::DelayIat => ctx.delay_imports.assign_data::<E>(&mut ctx.symbols, loc.addr),
                 ChunkId::LocalIat => {
                     for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
-                        ctx.symbols[id].addr = Some(loc.addr.plus(i as u32 * 8));
+                        ctx.symbols[id].addr = Some(loc.addr.plus(i as u32 * E::WORD_SIZE));
                     }
                 }
                 _ => (),
@@ -448,26 +448,27 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) -> Vec<OutputSect
         }
     };
 
+    let word = E::WORD_SIZE;
     if ctx.args.mingw {
         // The CRT walks these lists from a -1 marker to a null pointer.
-        add(C::Ctors, b".ctors", 8, 8, RDATA);
-        add(C::CtorsEnd, b".ctors", 8, 8, RDATA);
-        add(C::Dtors, b".dtors", 8, 8, RDATA);
-        add(C::DtorsEnd, b".dtors", 8, 8, RDATA);
+        add(C::Ctors, b".ctors", word, word, RDATA);
+        add(C::CtorsEnd, b".ctors", word, word, RDATA);
+        add(C::Dtors, b".dtors", word, word, RDATA);
+        add(C::DtorsEnd, b".dtors", word, word, RDATA);
         if !ctx.pseudo_relocs.is_empty() {
             let size = 12 * (1 + ctx.pseudo_relocs.len() as u32);
             add(C::PseudoRelocs, b".rdata", size, 4, RDATA);
         }
     }
-    let local_size = u32::try_from(ctx.local_imports.len() * 8)
+    let local_size = u32::try_from(ctx.local_imports.len() * word as usize)
         .unwrap_or_else(|_| fatal!("local import table too large"));
     let delay = &ctx.delay_imports;
-    add(C::LocalIat, b".rdata", local_size, 8, RDATA);
+    add(C::LocalIat, b".rdata", local_size, word, RDATA);
     add(C::DelayThunks, b".text", delay.thunk_size::<E>(), 16, CODE);
     add(C::Thunks, b".text", ctx.imports.thunk_size::<E>(), 16, CODE);
-    add(C::Imports, b".idata", ctx.imports.size(), 8, RDATA);
-    add(C::Delay, b".didat", delay.size(), 8, RDATA);
-    add(C::DelayIat, b".data", delay.data_size(), 8, DATA);
+    add(C::Imports, b".idata", ctx.imports.size(), word, RDATA);
+    add(C::Delay, b".didat", delay.size(), word, RDATA);
+    add(C::DelayIat, b".data", delay.data_size(), word, DATA);
     add(C::DelayPdata, b".pdata", delay.pdata_size::<E>(), 4, RDATA);
     add(C::Exports, b".edata", ctx.exports.size(), 4, RDATA);
     add(C::Guard, b".rdata", ctx.guard.size(), 4, RDATA);
@@ -659,7 +660,7 @@ mod tests {
             ..Args::default()
         });
         let f = Import::test(&mut ctx.symbols, test_import(b"a.dll", b"f", 0), true);
-        ctx.imports = Imports::new(&[f], &[]);
+        ctx.imports = Imports::new::<X86_64>(&[f], &[]);
         let piece = Piece::Synthetic(ChunkId::Thunks);
         let mut out = OutputSection::new(b".text");
         out.push(piece, 16, 16, IMAGE_SCN_CNT_UNINITIALIZED_DATA);

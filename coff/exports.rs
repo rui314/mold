@@ -369,12 +369,11 @@ impl<'a> Archive<'a> {
         self.add(&[&object]);
         self.symbol(b"", null_descriptor);
 
+        let align = if E::IS_64 { IMAGE_SCN_ALIGN_8BYTES } else { IMAGE_SCN_ALIGN_4BYTES };
+        let zero = &[0; 8][..E::WORD_SIZE as usize];
         let object = descriptor_object(
             E::MACHINE,
-            &[
-                (*b".idata$5", IMAGE_SCN_ALIGN_8BYTES, &[0; 8], &[]),
-                (*b".idata$4", IMAGE_SCN_ALIGN_8BYTES, &[0; 8], &[]),
-            ],
+            &[(*b".idata$5", align, zero, &[]), (*b".idata$4", align, zero, &[])],
             &[(&null_thunk, 1, IMAGE_SYM_CLASS_EXTERNAL)],
         );
         self.add(&[&object]);

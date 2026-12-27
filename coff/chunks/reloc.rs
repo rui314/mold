@@ -33,6 +33,7 @@ pub(super) fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
         return Vec::new();
     }
     let _t = ctx.timer("base_relocations");
+    let pointer = if E::IS_64 { IMAGE_REL_BASED_DIR64 } else { IMAGE_REL_BASED_HIGHLOW };
     let mut relocs: Vec<_> = ctx
         .output_sections
         .par_iter()
@@ -51,13 +52,13 @@ pub(super) fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                         }
                     }
                     Piece::Synthetic(ChunkId::LocalIat) => {
-                        for off in (0..member.size).step_by(8) {
-                            v.push((rva + off, IMAGE_REL_BASED_DIR64));
+                        for off in (0..member.size).step_by(E::WORD_SIZE as usize) {
+                            v.push((rva + off, pointer));
                         }
                     }
                     Piece::Synthetic(id @ (ChunkId::Delay | ChunkId::DelayIat)) => {
-                        for off in ctx.delay_imports.base_relocs(id) {
-                            v.push((rva + off, IMAGE_REL_BASED_DIR64));
+                        for off in ctx.delay_imports.base_relocs::<E>(id) {
+                            v.push((rva + off, pointer));
                         }
                     }
                     _ => (),

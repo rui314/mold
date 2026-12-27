@@ -18,8 +18,6 @@
 //! Only the stub modifies the stack. Sharing it across all functions
 //! and DLLs lets us describe the entire sequence with one unwind record.
 
-use mold_common::endian::write_ul64;
-
 use crate::arch::{Address, Target};
 use crate::coff::{DelayImportDescriptor, FileRecord, U32};
 use crate::context::Context;
@@ -47,12 +45,13 @@ impl DelayImports {
             return Self::default();
         }
 
-        let tables = Tables::new(files, &[], DESCRIPTOR_SIZE, true);
+        let tables = Tables::new::<E>(files, &[], DESCRIPTOR_SIZE, true);
         // Append the unwind information and optional unload table to
         // the read-only import names and descriptors. On unload the
         // delay-load helper copies this original IAT over the live one,
         // so the next call starts at the resolver again.
-        let unwind = u64::from(tables.size).next_multiple_of(8);
+        let word = u64::from(E::WORD_SIZE);
+        let unwind = u64::from(tables.size).next_multiple_of(word);
         let mut size = unwind + E::DELAY_UNWIND.len() as u64;
         let mut unload_offset = 0;
         if unload {
@@ -60,7 +59,8 @@ impl DelayImports {
             size += u64::from(tables.table_size);
         }
         // The writable IAT is followed by a module handle for each DLL.
-        let data_size = checked_size(u64::from(tables.table_size) + 8 * tables.dlls.len() as u64);
+        let data_size =
+            checked_size(u64::from(tables.table_size) + word * tables.dlls.len() as u64);
         Self {
             tables,
             unwind: unwind as u32,
@@ -89,7 +89,7 @@ impl DelayImports {
     /// Each IAT entry has one resolver thunk. The null entry at the end
     /// of each DLL's list corresponds to the thunk for that DLL.
     fn resolver_offset<E: Target>(slot: u32) -> u32 {
-        checked_size(u64::from(slot / 8) * u64::from(E::DELAY_THUNK_SIZE))
+        checked_size(u64::from(slot / E::WORD_SIZE) * u64::from(E::DELAY_THUNK_SIZE))
     }
 
     fn stub<E: Target>(&self) -> u32 {
@@ -109,7 +109,9 @@ impl DelayImports {
     /// Before the first call each IAT slot points to a resolver thunk.
     /// CFG needs these targets for address-taken imports in .giats$y.
     pub fn loaders<E: Target>(&self) -> impl Iterator<Item = (SymbolId, u32)> + '_ {
-        self.tables.slots().map(|(slot, import)| (import.iat, Self::resolver_offset::<E>(slot)))
+        self.tables
+            .slots::<E>()
+            .map(|(slot, import)| (import.iat, Self::resolver_offset::<E>(slot)))
     }
 
     pub fn thunk_size<E: Target>(&self) -> u32 {
@@ -119,8 +121,8 @@ impl DelayImports {
         checked_size(u64::from(self.call_thunks::<E>()) + u64::from(self.tables.thunk_size::<E>()))
     }
 
-    pub fn assign_data(&self, symbols: &mut SymbolTable, data: Address) {
-        self.tables.assign_data(symbols, data);
+    pub fn assign_data<E: Target>(&self, symbols: &mut SymbolTable, data: Address) {
+        self.tables.assign_data::<E>(symbols, data);
     }
 
     pub fn assign_thunks<E: Target>(&self, symbols: &mut SymbolTable, text: Address) {
@@ -130,22 +132,22 @@ impl DelayImports {
     /// Return offsets within this chunk. The writable IAT and the
     /// pristine copy restored on unload both contain absolute pointers.
     /// Their null terminators do not need rebasing.
-    pub(super) fn base_relocs(&self, chunk: ChunkId) -> impl Iterator<Item = u32> + '_ {
+    pub(super) fn base_relocs<E: Target>(&self, chunk: ChunkId) -> impl Iterator<Item = u32> + '_ {
         let start = match chunk {
             ChunkId::DelayIat => Some(0),
             ChunkId::Delay if self.unload != 0 => Some(self.unload),
             _ => None,
         };
         start.into_iter().flat_map(|base| {
-            self.tables.dlls.iter().flat_map(Dll::slots).map(move |slot| base + slot)
+            self.tables.dlls.iter().flat_map(Dll::slots::<E>).map(move |slot| base + slot)
         })
     }
 
     /// The IAT and the unload table both hold pointers to the load thunks.
     fn write_iat<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) {
         let base = ctx.image_base + u64::from(ctx.chunk_rva(ChunkId::DelayThunks));
-        for slot in self.tables.dlls.iter().flat_map(Dll::slots) {
-            write_ul64(
+        for slot in self.tables.dlls.iter().flat_map(Dll::slots::<E>) {
+            E::write_word(
                 &mut buf[slot as usize..],
                 base + u64::from(Self::resolver_offset::<E>(slot)),
             );
@@ -159,7 +161,7 @@ impl DelayImports {
         let ro = ctx.chunk_rva(ChunkId::Delay);
         let data = ctx.chunk_rva(ChunkId::DelayIat);
         let t = &self.tables;
-        t.write_names(buf, ro);
+        t.write_names::<E>(buf, ro);
         // The delay-load helper uses the slot's distance from the start
         // of this DLL's IAT as the index into the import name table.
         // The module handle lives next to the IAT so both are writable.
@@ -176,7 +178,7 @@ impl DelayImports {
                 ..Default::default()
             }
             .write(desc);
-            handle += 8;
+            handle += E::WORD_SIZE;
         }
         buf[t.size as usize..self.size as usize].fill(0);
         let u = self.unwind as usize;
@@ -200,8 +202,8 @@ impl DelayImports {
         let text = ctx.chunk_rva(ChunkId::DelayThunks);
         let data = ctx.chunk_rva(ChunkId::DelayIat);
         for dll in &self.tables.dlls {
-            let tail = Self::resolver_offset::<E>(dll.terminator());
-            for slot in dll.slots() {
+            let tail = Self::resolver_offset::<E>(dll.terminator::<E>());
+            for slot in dll.slots::<E>() {
                 let off = Self::resolver_offset::<E>(slot);
                 E::write_delay_thunk(
                     &mut buf[off as usize..],
@@ -261,7 +263,7 @@ mod tests {
         let g = Import::test(&mut ctx.symbols, test_import(b"foo.dll", b"g", 0), true);
         let h = Import::test(&mut ctx.symbols, test_import(b"bar.dll", b"h", 0), false);
         let d = DelayImports::new::<X86_64>(&[g, h, f], true);
-        d.assign_data(&mut ctx.symbols, Address::default());
+        d.assign_data::<X86_64>(&mut ctx.symbols, Address::default());
         d.assign_thunks::<X86_64>(&mut ctx.symbols, Address::default());
         let mut ro = vec![0xff; d.size() as usize];
         let mut data = vec![0xff; d.data_size() as usize];
@@ -295,8 +297,11 @@ mod tests {
         assert_eq!(read_ul64(&data[16..]), 0);
         assert_eq!(&data[32..], &[0; 24]);
         let base = orig as u32;
-        assert_eq!(d.base_relocs(ChunkId::Delay).collect::<Vec<_>>(), [base, base + 8, base + 24]);
-        assert_eq!(d.base_relocs(ChunkId::DelayIat).collect::<Vec<_>>(), [0, 8, 24]);
+        assert_eq!(
+            d.base_relocs::<X86_64>(ChunkId::Delay).collect::<Vec<_>>(),
+            [base, base + 8, base + 24]
+        );
+        assert_eq!(d.base_relocs::<X86_64>(ChunkId::DelayIat).collect::<Vec<_>>(), [0, 8, 24]);
 
         // Decode the leaf thunks, then the shared call to the helper.
         let target = |off: u32| {
@@ -333,7 +338,7 @@ mod tests {
         let mut ro = vec![0xff; d.size() as usize];
         d.write(&ctx, &mut ro);
         assert_eq!(read_ul32(&ro[24..]), 0);
-        assert_eq!(d.base_relocs(ChunkId::Delay).next(), None);
-        assert_eq!(d.base_relocs(ChunkId::DelayIat).collect::<Vec<_>>(), [0]);
+        assert_eq!(d.base_relocs::<X86_64>(ChunkId::Delay).next(), None);
+        assert_eq!(d.base_relocs::<X86_64>(ChunkId::DelayIat).collect::<Vec<_>>(), [0]);
     }
 }

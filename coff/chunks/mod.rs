@@ -11,7 +11,6 @@ pub mod output_section;
 pub mod reloc;
 pub mod resources;
 
-use mold_common::endian::write_ul64;
 use mold_common::fatal;
 
 use crate::arch::{Address, Target};
@@ -50,12 +49,14 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
     let rva = loc.addr.rva;
     match id {
         ChunkId::LocalIat => {
-            for (&(_, target), slot) in ctx.local_imports.iter().zip(buf.chunks_mut(8)) {
+            for (&(_, target), slot) in
+                ctx.local_imports.iter().zip(buf.chunks_mut(E::WORD_SIZE as usize))
+            {
                 let addr = ctx.symbol_addr(target).unwrap();
-                write_ul64(slot, ctx.image_base + u64::from(addr.rva));
+                E::write_word(slot, ctx.image_base + u64::from(addr.rva));
             }
         }
-        ChunkId::Imports => ctx.imports.write(buf, rva),
+        ChunkId::Imports => ctx.imports.write::<E>(buf, rva),
         ChunkId::Thunks => ctx.imports.write_thunks::<E>(buf, rva, ctx.chunk_rva(ChunkId::Imports)),
         ChunkId::Delay => ctx.delay_imports.write(ctx, buf),
         ChunkId::DelayIat => ctx.delay_imports.write_data(ctx, buf),

@@ -541,7 +541,7 @@ mod tests {
         *ctx.symbols[f].referenced.get_mut() = true;
         (ctx.imports, ctx.delay_imports) = crate::chunks::imports::Imports::collect(&ctx);
         ctx.guard = GuardTables::collect(&ctx);
-        ctx.delay_imports.assign_data(&mut ctx.symbols, RDATA);
+        ctx.delay_imports.assign_data::<X86_64>(&mut ctx.symbols, RDATA);
         ctx.delay_imports.assign_thunks::<X86_64>(&mut ctx.symbols, TEXT.plus(16));
         ctx.chunk_location_mut(ChunkId::Guard).addr = RDATA.plus(128);
         GuardTables::finalize(&mut ctx);

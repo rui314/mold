@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 use hashbrown::HashMap;
 use mold_common::bytes::{display, write_cstr};
-use mold_common::endian::{write_ul16, write_ul64};
+use mold_common::endian::write_ul16;
 use mold_common::fatal;
 use rayon::prelude::*;
 
@@ -28,7 +28,6 @@ use crate::input_files::{FileKind, ImportTableSymbol};
 use crate::symbol::{SymbolId, SymbolTable};
 
 const DESCRIPTOR_SIZE: u32 = size_of::<ImportDescriptor>() as u32;
-const ORDINAL_FLAG: u64 = 1 << 63;
 
 /// The import directory, lookup tables, IAT and strings, in a single
 /// read-only chunk aligned to the size of a pointer.
@@ -76,7 +75,7 @@ impl Imports {
                 _ => (),
             }
         }
-        let mut imports = Imports::new(&regular, &table_symbols);
+        let mut imports = Imports::new::<E>(&regular, &table_symbols);
         let mut delay = DelayImports::new::<E>(&delays, ctx.args.delay_unload);
         if ctx.args.guard_cf {
             imports.align_thunks();
@@ -86,8 +85,11 @@ impl Imports {
         (imports, delay)
     }
 
-    pub(super) fn new(files: &[Import], symbols: &[(SymbolId, ImportTableSymbol)]) -> Self {
-        Self { tables: Tables::new(files, symbols, DESCRIPTOR_SIZE, false) }
+    pub(super) fn new<E: Target>(
+        files: &[Import],
+        symbols: &[(SymbolId, ImportTableSymbol)],
+    ) -> Self {
+        Self { tables: Tables::new::<E>(files, symbols, DESCRIPTOR_SIZE, false) }
     }
 
     pub fn size(&self) -> u32 {
@@ -106,8 +108,8 @@ impl Imports {
         self.tables.align_thunks = true;
     }
 
-    pub fn assign_data(&self, symbols: &mut SymbolTable, data: Address) {
-        self.tables.assign_data(symbols, data);
+    pub fn assign_data<E: Target>(&self, symbols: &mut SymbolTable, data: Address) {
+        self.tables.assign_data::<E>(symbols, data);
     }
 
     pub fn assign_thunks<E: Target>(&self, symbols: &mut SymbolTable, text: Address) {
@@ -122,9 +124,9 @@ impl Imports {
         self.tables.write_thunks::<E>(buf, thunk_rva, idata_rva);
     }
 
-    pub fn write(&self, buf: &mut [u8], rva: u32) {
+    pub fn write<E: Target>(&self, buf: &mut [u8], rva: u32) {
         let t = &self.tables;
-        t.write_names(buf, rva);
+        t.write_names::<E>(buf, rva);
 
         // Each IMAGE_IMPORT_DESCRIPTOR points to the DLL name and its
         // two parallel arrays. The timestamp and forwarder chain stay 0
@@ -179,13 +181,13 @@ pub(super) struct Dll {
 }
 
 impl Dll {
-    pub fn terminator(&self) -> u32 {
-        self.first + 8 * self.imports.len() as u32
+    pub fn terminator<E: Target>(&self) -> u32 {
+        self.first + E::WORD_SIZE * self.imports.len() as u32
     }
 
     /// Offsets of the non-null entries in this DLL's address table.
-    pub fn slots(&self) -> impl Iterator<Item = u32> + '_ {
-        (self.first..self.terminator()).step_by(8)
+    pub fn slots<E: Target>(&self) -> impl Iterator<Item = u32> + '_ {
+        (self.first..self.terminator::<E>()).step_by(E::WORD_SIZE as usize)
     }
 }
 
@@ -225,7 +227,7 @@ pub(super) fn checked_size(size: u64) -> u32 {
 }
 
 impl Tables {
-    pub(super) fn new(
+    pub(super) fn new<E: Target>(
         files: &[Import],
         symbols: &[(SymbolId, ImportTableSymbol)],
         descriptor_size: u32,
@@ -272,21 +274,22 @@ impl Tables {
         // Reserve a null descriptor after the last DLL and a null pointer
         // after each DLL's last lookup and address entry.
         let directory_size = checked_size(u64::from(descriptor_size) * (dlls.len() as u64 + 1));
-        let lookup = checked_size(u64::from(directory_size).next_multiple_of(8));
-        let lookup_size = checked_size(8 * (files.len() as u64 + dlls.len() as u64));
+        let word = u64::from(E::WORD_SIZE);
+        let lookup = checked_size(u64::from(directory_size).next_multiple_of(word));
+        let lookup_size = checked_size(word * (files.len() as u64 + dlls.len() as u64));
         let end = u64::from(lookup) + u64::from(lookup_size);
         let iat = if delay { 0 } else { checked_size(end) };
         let mut pos = 0;
         for dll in &mut dlls {
             dll.first = pos;
-            pos = dll.terminator() + 8;
+            pos = dll.terminator::<E>() + E::WORD_SIZE;
         }
         debug_assert_eq!(pos, lookup_size);
 
         let mut tables =
             Self { dlls, directory_size, lookup, iat, table_size: lookup_size, ..Self::default() };
         if !symbols.is_empty() {
-            tables.assign_table_symbols(symbols, &indices);
+            tables.assign_table_symbols::<E>(symbols, &indices);
         }
 
         let mut strings = if delay { end } else { end + u64::from(tables.table_size) };
@@ -302,7 +305,7 @@ impl Tables {
                 {
                     tables.thunks.push((id, pos));
                 }
-                pos += 8;
+                pos += E::WORD_SIZE;
 
                 // Ordinals are stored directly in the lookup table.
                 // Each name record consists of a 16-bit hint, a string
@@ -322,7 +325,7 @@ impl Tables {
     // library defines for the directory and the two terminators. Resolve
     // them to the same entries that the loader will see. Delay imports
     // have a separate directory and do not define these symbols.
-    fn assign_table_symbols(
+    fn assign_table_symbols<E: Target>(
         &mut self,
         symbols: &[(SymbolId, ImportTableSymbol)],
         indices: &HashMap<Vec<u8>, usize>,
@@ -330,7 +333,7 @@ impl Tables {
         let mut terminators = HashMap::new();
         for dll in &self.dlls {
             let stem = dll_stem(dll.name).to_ascii_lowercase();
-            terminators.entry(stem).or_insert(dll.terminator());
+            terminators.entry(stem).or_insert(dll.terminator::<E>());
         }
         for &(id, symbol) in symbols {
             let offset = match symbol {
@@ -343,7 +346,7 @@ impl Tables {
                     // slot but does not force a DLL descriptor.
                     let slot = *terminators.entry(stem.to_ascii_lowercase()).or_insert_with(|| {
                         let slot = self.table_size;
-                        self.table_size = checked_size(u64::from(slot) + 8);
+                        self.table_size = checked_size(u64::from(slot) + u64::from(E::WORD_SIZE));
                         slot
                     });
                     checked_size(u64::from(self.iat) + u64::from(slot))
@@ -353,8 +356,8 @@ impl Tables {
         }
     }
 
-    pub fn slots(&self) -> impl Iterator<Item = (u32, &Import)> {
-        self.dlls.iter().flat_map(|dll| dll.slots().zip(&dll.imports))
+    pub fn slots<E: Target>(&self) -> impl Iterator<Item = (u32, &Import)> {
+        self.dlls.iter().flat_map(|dll| dll.slots::<E>().zip(&dll.imports))
     }
 
     fn stride<E: Target>(&self) -> u32 {
@@ -367,11 +370,11 @@ impl Tables {
         }
     }
 
-    pub fn assign_data(&self, symbols: &mut SymbolTable, data: Address) {
+    pub fn assign_data<E: Target>(&self, symbols: &mut SymbolTable, data: Address) {
         for &(id, offset) in &self.table_symbols {
             symbols[id].addr = Some(data.plus(offset));
         }
-        for (slot, import) in self.slots() {
+        for (slot, import) in self.slots::<E>() {
             let addr = data.plus(self.iat + slot);
             symbols[import.iat].addr = Some(addr);
             // IMPORT_CONST defines two names for the same slot.
@@ -406,7 +409,7 @@ impl Tables {
 
     /// Write the lookup entries and strings common to both formats.
     /// Clearing the chunk also initializes the terminators and padding.
-    pub fn write_names(&self, buf: &mut [u8], rva: u32) {
+    pub fn write_names<E: Target>(&self, buf: &mut [u8], rva: u32) {
         let buf = &mut buf[..self.size as usize];
         buf.fill(0);
         let mut strings = (self.lookup.max(self.iat) + self.table_size) as usize;
@@ -417,7 +420,7 @@ impl Tables {
                 // loader uses the hint as a fast path into the DLL's
                 // export name table and searches by name on a mismatch.
                 let entry = if sym.name.is_empty() {
-                    ORDINAL_FLAG | u64::from(sym.hint)
+                    (1 << (E::WORD_SIZE * 8 - 1)) | u64::from(sym.hint)
                 } else {
                     let addr = rva + strings as u32;
                     write_ul16(&mut buf[strings..], sym.hint);
@@ -426,8 +429,8 @@ impl Tables {
                     strings = strings.next_multiple_of(2);
                     u64::from(addr)
                 };
-                write_ul64(&mut buf[off..], entry);
-                off += 8;
+                E::write_word(&mut buf[off..], entry);
+                off += E::WORD_SIZE as usize;
             }
             debug_assert_eq!(strings, dll.name_offset as usize);
             strings += write_cstr(&mut buf[strings..], dll.name);
@@ -477,12 +480,12 @@ mod tests {
 
     #[test]
     fn no_imports() {
-        let imports = Imports::new(&[], &[]);
+        let imports = Imports::new::<X86_64>(&[], &[]);
         assert_eq!(imports.size(), 0);
         assert_eq!(imports.directory(), (0, 0));
         assert_eq!(imports.iat(), (0, 0));
         assert_eq!(imports.thunk_size::<X86_64>(), 0);
-        imports.write(&mut [], 0);
+        imports.write::<X86_64>(&mut [], 0);
     }
 
     #[test]
@@ -496,10 +499,10 @@ mod tests {
             (desc_id, ImportTableSymbol::NullDescriptor),
             (slot_id, ImportTableSymbol::NullThunk(b"provider")),
         ];
-        let imports = Imports::new(&[], &symbols);
+        let imports = Imports::new::<X86_64>(&[], &symbols);
         let mut bytes = vec![0xff; imports.size() as usize];
-        imports.write(&mut bytes, 0x2000);
-        imports.assign_data(&mut table, Address::default());
+        imports.write::<X86_64>(&mut bytes, 0x2000);
+        imports.assign_data::<X86_64>(&mut table, Address::default());
         let desc = table[desc_id].addr.unwrap().offset as usize;
         let slot = table[slot_id].addr.unwrap().offset as usize;
         assert_eq!(imports.directory(), (0, 0));
@@ -513,9 +516,9 @@ mod tests {
         let mut table = SymbolTable::new();
         let f = Import::test(&mut table, test_import(b"a.dll", b"f", 0), true);
         let g = Import::test(&mut table, test_import(b"a.dll", b"g", 0), true);
-        let mut imports = Imports::new(&[f, g], &[]);
+        let mut imports = Imports::new::<X86_64>(&[f, g], &[]);
         imports.align_thunks();
-        imports.assign_data(&mut table, Address::default());
+        imports.assign_data::<X86_64>(&mut table, Address::default());
         imports.assign_thunks::<X86_64>(&mut table, Address::default());
         assert_eq!(imports.thunk_size::<X86_64>(), 32);
         assert_eq!(table[g.direct.unwrap()].addr.unwrap().offset, 16);
@@ -534,9 +537,9 @@ mod tests {
         let mut obj = test_import(b"a.dll", b"f", 0);
         obj.ty = crate::coff::IMPORT_CONST;
         let f = Import::test(&mut table, obj, true);
-        let imports = Imports::new(&[f], &[]);
+        let imports = Imports::new::<X86_64>(&[f], &[]);
         let data = Address { rva: 0x2010, section: 2, offset: 16 };
-        imports.assign_data(&mut table, data);
+        imports.assign_data::<X86_64>(&mut table, data);
         assert_eq!(table[f.iat].addr, Some(data.plus(imports.iat().0)));
         assert_eq!(table[f.direct.unwrap()].addr, table[f.iat].addr);
         assert_eq!(imports.thunk_size::<X86_64>(), 0);
@@ -555,10 +558,10 @@ mod tests {
         let alias = Import::test(&mut table, alias, false);
         let data = Import::test(&mut table, data, false);
         let ordinal = Import::test(&mut table, ordinal, true);
-        let imports = Imports::new(&[alias, data, ordinal], &[]);
+        let imports = Imports::new::<X86_64>(&[alias, data, ordinal], &[]);
         let rva = 0x2000;
         let mut buf = vec![0xff; imports.size() as usize];
-        imports.write(&mut buf, rva);
+        imports.write::<X86_64>(&mut buf, rva);
 
         // Two directories and a terminator. The first live member of z.dll
         // precedes other.dll and determines the casing of its name.
@@ -573,7 +576,7 @@ mod tests {
         assert_eq!((offset(0), offset(20)), (64, 88));
         assert_eq!((offset(16), offset(36)), (104, 128));
         assert_eq!(&buf[64..104], &buf[104..144]);
-        assert_eq!(read_ul64(&buf[104..]), ORDINAL_FLAG | 1024);
+        assert_eq!(read_ul64(&buf[104..]), (1 << 63) | 1024);
         assert_eq!(read_ul16(&buf[offset(112)..]), 7);
         assert_eq!(cstr_at(&buf, offset(112) + 2), b"target");
         assert_eq!(read_ul64(&buf[120..]), 0);
@@ -583,7 +586,7 @@ mod tests {
 
         // Only the directly called function needs a thunk. Test a jump
         // with a negative displacement from .text to its IAT slot.
-        imports.assign_data(&mut table, Address::default());
+        imports.assign_data::<X86_64>(&mut table, Address::default());
         imports.assign_thunks::<X86_64>(&mut table, Address::default());
         let offset = |id: SymbolId| table[id].addr.unwrap().offset;
         assert_eq!(offset(ordinal.iat), 104);
@@ -597,7 +600,7 @@ mod tests {
         assert_eq!(0x4006 + read_il32(&thunk[2..]), 0x2000 + 104);
 
         let mut other = vec![0; buf.len()];
-        Imports::new(&[alias, ordinal, data], &[]).write(&mut other, rva);
+        Imports::new::<X86_64>(&[alias, ordinal, data], &[]).write::<X86_64>(&mut other, rva);
         assert_eq!(buf, other);
     }
 }
