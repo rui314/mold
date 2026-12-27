@@ -356,7 +356,7 @@ pub fn emulation_to_target(emulation: &str) -> Option<&'static str> {
         "elf32lriscv" => "riscv32",
         "elf32briscv" => "riscv32be",
         "elf32ppc" | "elf32ppclinux" => "ppc32",
-        "elf64ppc" => "ppc64v1be",
+        "elf64ppc" => "ppc64be",
         "elf64lppc" => "ppc64v2le",
         "ppc64v2be" => "ppc64v2be",
         "elf64_s390" => "s390x",

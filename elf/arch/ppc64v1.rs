@@ -305,6 +305,16 @@ impl Target for Ppc64V1 {
         ppc64_rel_to_string(r_type)
     }
 
+    fn eflags(ctx: &Context<Self>) -> u32 {
+        // Leave the ABI unspecified if every input is ABI-neutral so
+        // that the output of -r can still be linked with ELFv2 objects.
+        let objs = ctx.objs.iter().map(|f| &f.base);
+        let dsos = ctx.dsos.iter().map(|f| &f.base);
+        u32::from(
+            objs.chain(dsos).any(|f| crate::filetype::get_elf_target(f.data()) == Some(Self::NAME)),
+        )
+    }
+
     fn rewrite_input_sections(ctx: &mut Context<Self>) {
         rewrite_opd(ctx);
     }

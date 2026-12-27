@@ -12,7 +12,7 @@ use mold_common::bytes::{display, os_str};
 use mold_common::linker_script::{self, syntax_error, tokenize, unquote, unquote_pattern};
 use mold_common::mapped_file::{MappedFile, apply_chroot, must_open_file};
 use mold_common::path::clean_path;
-use mold_common::{error, fatal, warn};
+use mold_common::{error, fatal};
 
 use crate::arch::Target;
 use crate::chunks::ChunkId;
@@ -148,18 +148,7 @@ fn resolve_path<E: Target>(
     // Opens `path`, to which --chroot has already been applied.
     let open = |path: &Path| -> Option<&'static MappedFile> {
         let mf = MappedFile::open(path)?;
-        if check_target
-            && let Some(target) = reader::get_machine_type(ctx, rctx, mf)
-            && target != E::NAME
-        {
-            warn!(
-                "{}: skipping incompatible file: {target} (e_machine {})",
-                path.display(),
-                E::E_MACHINE
-            );
-            return None;
-        }
-        Some(mf)
+        if check_target { reader::check_library(ctx, rctx, mf) } else { Some(mf) }
     };
     let in_sysroot = |suffix: &[u8]| {
         let mut path = ctx.args.sysroot.as_os_str().to_os_string();
@@ -195,33 +184,41 @@ fn resolve_path<E: Target>(
     syntax_error(mf, tok, &format!("library not found: {}", display(s)));
 }
 
-/// The target a script produces output for: the one `OUTPUT_FORMAT`
-/// names, or else that of the first file it names.
+/// Infer the target from `OUTPUT_FORMAT` or the first input that
+/// identifies it unambiguously.
 pub fn output_target<E: Target>(
     ctx: &Context<E>,
     rctx: &ReaderContext,
     mf: &'static MappedFile,
 ) -> Option<&'static str> {
     let tokens = tokenize(mf);
-    let tok: &[&'static [u8]] = &tokens;
+    let (tok, mut target) = match tokens.as_slice() {
+        [b"OUTPUT_FORMAT", b"(", b"elf64-x86-64", ..] => return Some("x86_64"),
+        [b"OUTPUT_FORMAT", b"(", b"elf32-i386", ..] => return Some("i386"),
+        // elf64-powerpc does not distinguish between ELFv1 and ELFv2.
+        [b"OUTPUT_FORMAT", b"(", b"elf64-powerpc", b")", rest @ ..] => (rest, Some("ppc64be")),
+        rest => (rest, None),
+    };
 
-    if let [b"OUTPUT_FORMAT", b"(", format, ..] = tok {
-        match *format {
-            b"elf64-x86-64" => return Some("x86_64"),
-            b"elf32-i386" => return Some("i386"),
-            _ => {}
+    let mut depth = 0;
+    for &t in tok {
+        match t {
+            b"INPUT" | b"GROUP" | b"AS_NEEDED" => continue,
+            b"(" => depth += 1,
+            _ if depth == 0 => break,
+            b")" => depth -= 1,
+            path => {
+                let named = resolve_path(ctx, rctx, mf, path, false);
+                if let Some(t) = reader::get_machine_type(ctx, rctx, named) {
+                    if t != "ppc64be" {
+                        return Some(t);
+                    }
+                    target = Some(t);
+                }
+            }
         }
     }
-
-    if let [b"INPUT" | b"GROUP", b"(", rest @ ..] = tok {
-        let path = match rest {
-            [b"AS_NEEDED", b"(", path, ..] | [path, ..] => *path,
-            [] => return None,
-        };
-        let named = resolve_path(ctx, rctx, mf, path, false);
-        return reader::get_machine_type(ctx, rctx, named);
-    }
-    None
+    target
 }
 
 impl<'a, E: Target> Script<'a, E> {

@@ -50,23 +50,36 @@ pub fn get_machine_type<E: Target>(
 ) -> Option<&'static str> {
     match get_file_type(ctx, mf) {
         FileType::Text => crate::linker_script::output_target(ctx, rctx, mf),
-        _ => filetype::get_machine_type(&ctx.args, mf),
+        ty => filetype::get_machine_type(&ctx.args, mf, ty),
     }
 }
 
-fn check_machine_type<E: Target>(ctx: &Context<E>, mf: &'static MappedFile) {
-    let target = filetype::get_machine_type(&ctx.args, mf);
-    match target {
-        None => fatal!("{}: unknown machine type", mf.name.display()),
-        Some(t) if t != ctx.args.emulation => {
-            fatal!(
-                "{}: incompatible file type: {} is expected but got {t}",
-                mf.name.display(),
-                ctx.args.emulation
-            )
-        }
-        _ => {}
+// An unmarked big-endian PPC64 object can be used with either ABI.
+fn compatible(emulation: &str, target: &str) -> bool {
+    match (emulation, target) {
+        ("", _) => true,
+        ("ppc64be", "ppc64v1be" | "ppc64v2be") | ("ppc64v1be" | "ppc64v2be", "ppc64be") => true,
+        _ => emulation == target,
     }
+}
+
+pub(crate) fn check_machine_type<E: Target>(mf: &MappedFile, lto: bool) {
+    let Some(target) = filetype::get_elf_target(mf.data()) else {
+        fatal!("{}: unknown machine type", mf.name.display());
+    };
+    if compatible(E::NAME, target) {
+        return;
+    }
+    if lto && E::NAME == "ppc64v1be" && target == "ppc64v2be" {
+        fatal!(
+            "LTO produced a PPC64 ELFv2 object for an ELFv1 link. Use -m ppc64v2be to select ELFv2"
+        );
+    }
+    fatal!(
+        "{}: incompatible file type: {} is expected but got {target}",
+        mf.name.display(),
+        E::NAME
+    );
 }
 
 fn new_object_file<E: Target>(
@@ -78,7 +91,7 @@ fn new_object_file<E: Target>(
     static COUNT: Counter = Counter::new("parsed_objs");
     COUNT.increment();
 
-    check_machine_type(ctx, mf);
+    check_machine_type::<E>(mf, false);
     let mut file = ObjectFile::<E>::new(mf, archive_name);
     file.base.as_needed =
         rctx.in_lib || (!archive_name.as_os_str().is_empty() && !rctx.whole_archive);
@@ -95,7 +108,7 @@ fn new_shared_file<E: Target>(
     if rctx.is_static {
         fatal!("{}: attempted static link of a dynamic object", mf.name.display());
     }
-    check_machine_type(ctx, mf);
+    check_machine_type::<E>(mf, false);
     let mut file = SharedFile::<E>::new(mf, &mut ctx.symbol_bin());
     file.base.as_needed = rctx.as_needed;
     file.base.set_reachable(!file.base.as_needed);
@@ -204,47 +217,62 @@ pub fn read_file<E: Target>(
     }
 }
 
-/// Deduces the target from the first recognizable input file.
-pub fn detect_machine_type<E: Target>(ctx: &Context<E>, jobs: &[ReaderJob]) -> &'static str {
-    for job in jobs {
-        if job.is_lib {
-            continue;
-        }
-        if let Some(mf) = open_file(&ctx.args.chroot, &job.name)
-            && get_file_type(ctx, mf) != FileType::Text
-            && let Some(target) = filetype::get_machine_type(&ctx.args, mf)
-        {
-            return target;
+/// Prefer ordinary files over linker scripts when inferring the target.
+pub fn detect_machine_type<E: Target>(ctx: &mut Context<E>, jobs: &[ReaderJob]) {
+    for script in [false, true] {
+        for job in jobs.iter().filter(|job| !job.is_lib) {
+            let Some(mf) = open_file(&ctx.args.chroot, &job.name) else { continue };
+            let ty = get_file_type(ctx, mf);
+            if (ty == FileType::Text) != script {
+                continue;
+            }
+            let target = if script {
+                crate::linker_script::output_target(ctx, &job.rctx, mf)
+            } else {
+                filetype::get_machine_type(&ctx.args, mf, ty)
+            };
+            if let Some(t) = target
+                && compatible(ctx.args.emulation, t)
+            {
+                ctx.args.emulation = t;
+                if t != "ppc64be" {
+                    return;
+                }
+            }
         }
     }
-    for job in jobs {
-        if job.is_lib {
-            continue;
-        }
-        if let Some(mf) = open_file(&ctx.args.chroot, &job.name)
-            && get_file_type(ctx, mf) == FileType::Text
-            && let Some(target) = crate::linker_script::output_target(ctx, &job.rctx, mf)
-        {
-            return target;
+
+    // Big-endian PPC64 assembly may be ABI-neutral. Look at libraries
+    // before falling back to ELFv1.
+    if ctx.args.emulation.is_empty() {
+        fatal!("-m option is missing");
+    }
+    for job in jobs.iter().filter(|job| job.is_lib) {
+        let mf = find_library(ctx, &job.rctx, job.name.as_os_str());
+        if let Some(t @ ("ppc64v1be" | "ppc64v2be")) = get_machine_type(ctx, &job.rctx, mf) {
+            ctx.args.emulation = t;
+            return;
         }
     }
-    fatal!("-m option is missing");
+    ctx.args.emulation = "ppc64v1be";
 }
 
-fn open_library<E: Target>(
+pub fn check_library<E: Target>(
     ctx: &Context<E>,
     rctx: &ReaderContext,
-    path: &std::path::Path,
+    mf: &'static MappedFile,
 ) -> Option<&'static MappedFile> {
-    let mf = open_file(&ctx.args.chroot, path)?;
     if let Some(target) = get_machine_type(ctx, rctx, mf)
-        && target != E::NAME
+        && !compatible(ctx.args.emulation, target)
     {
-        warn!(
-            "{}: skipping incompatible file: {target} (e_machine {})",
-            path.display(),
-            E::E_MACHINE
-        );
+        // Don't warn while we're still determining the target.
+        if ctx.args.emulation == E::NAME {
+            warn!(
+                "{}: skipping incompatible file: {target} (e_machine {})",
+                mf.name.display(),
+                E::E_MACHINE
+            );
+        }
         return None;
     }
     Some(mf)
@@ -256,11 +284,12 @@ pub fn find_library<E: Target>(
     rctx: &ReaderContext,
     name: &std::ffi::OsStr,
 ) -> &'static MappedFile {
+    let open = |path: &Path| check_library(ctx, rctx, open_file(&ctx.args.chroot, path)?);
     if let Some(exact) = name.as_encoded_bytes().strip_prefix(b":") {
         let exact = std::path::Path::new(mold_common::bytes::os_str(exact));
         let exact = exact.strip_prefix("/").unwrap_or(exact);
         for dir in &ctx.args.library_paths {
-            if let Some(mf) = open_library(ctx, rctx, &dir.join(exact)) {
+            if let Some(mf) = open(&dir.join(exact)) {
                 return mf;
             }
         }
@@ -276,7 +305,7 @@ pub fn find_library<E: Target>(
         archive.push(".a");
         for dir in &ctx.args.library_paths {
             for filename in shared.iter().chain(std::iter::once(&archive)) {
-                if let Some(mf) = open_library(ctx, rctx, &dir.join(filename)) {
+                if let Some(mf) = open(&dir.join(filename)) {
                     return mf;
                 }
             }

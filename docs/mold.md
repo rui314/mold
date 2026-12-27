@@ -417,6 +417,11 @@ point symbol in a script.
   `aarch64linux`. If this option is not given, `mold` infers the target from
   the input object files.
 
+  On big-endian PowerPC64, `-m elf64ppc` selects ELFv1 or ELFv2 based on the
+  input files. If the ABI cannot be determined, `mold` defaults to ELFv1.
+  Use `-m ppc64v2be` to select ELFv2 in that case, for example when all input
+  files are LLVM bitcode.
+
 * `-n`, `--nmagic`, `--no-nmagic`:
   Do not align sections to page boundaries.
 

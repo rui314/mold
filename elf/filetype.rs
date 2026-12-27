@@ -180,6 +180,29 @@ pub fn get_file_type(args: &Args, mf: &MappedFile) -> FileType {
     FileType::Unknown
 }
 
+// Big-endian PPC64 files with no ABI specified in e_flags may have
+// function descriptors (ELFv1) or local entry points (ELFv2). Assembly
+// files with neither can be used with either ABI.
+fn infer_ppc64_abi(data: &[u8]) -> &'static str {
+    let Some((shdrs, idx)) = section_headers::<arch::Ppc64V1>(data) else { return "ppc64be" };
+    if let Some(names) = shdrs.get(idx).and_then(|s| contents(data, s))
+        && shdrs
+            .iter()
+            .any(|s| s.sh_size.get() != 0 && cstr_at(names, s.sh_name.get() as usize) == b".opd")
+    {
+        return "ppc64v1be";
+    }
+    for shdr in shdrs {
+        if matches!(shdr.sh_type.get(), SHT_SYMTAB | SHT_DYNSYM)
+            && let Some(syms) = symbols(data, shdr)
+            && syms.iter().any(|sym| sym.ppc64_local_entry() != 0)
+        {
+            return "ppc64v2be";
+        }
+    }
+    "ppc64be"
+}
+
 /// Returns the target name of an ELF file, or `None` if its machine type
 /// is not one we recognize.
 pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
@@ -216,7 +239,8 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
         EM_PPC => "ppc32",
         EM_PPC64 => match (is_le, e_flags & EF_PPC64_ABI) {
             (true, 0 | 2) => "ppc64v2le",
-            (false, 0 | 1) => "ppc64v1be",
+            (false, 0) => infer_ppc64_abi(data),
+            (false, 1) => "ppc64v1be",
             (false, 2) => "ppc64v2be",
             _ => return None,
         },
@@ -232,16 +256,25 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
     Some(name)
 }
 
-// Reads the beginning of a given file and returns its target name
-// (e.g. "x86_64" or "i386").
-pub fn get_machine_type(args: &Args, mf: &'static MappedFile) -> Option<&'static str> {
-    match get_file_type(args, mf) {
+pub fn get_machine_type(
+    args: &Args,
+    mf: &'static MappedFile,
+    ty: FileType,
+) -> Option<&'static str> {
+    match ty {
         FileType::ElfObj | FileType::ElfDso | FileType::ElfLtoObj => get_elf_target(mf.data()),
-        FileType::Ar | FileType::ThinAr => archive_file::read_archive_members(&args.chroot, mf)
-            .find(|child| {
-                matches!(get_file_type(args, child), FileType::ElfObj | FileType::ElfLtoObj)
-            })
-            .and_then(|child| get_elf_target(child.data())),
+        FileType::Ar | FileType::ThinAr => {
+            let mut target = None;
+            for child in archive_file::read_archive_members(&args.chroot, mf) {
+                if matches!(get_file_type(args, child), FileType::ElfObj | FileType::ElfLtoObj) {
+                    target = get_elf_target(child.data());
+                    if target != Some("ppc64be") {
+                        break;
+                    }
+                }
+            }
+            target
+        }
         _ => None,
     }
 }

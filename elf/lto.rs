@@ -292,6 +292,7 @@ pub fn run_plugin<E: Target>(ctx: &mut Context<E>) {
     }
 
     for mf in plugin::compile() {
+        crate::reader::check_machine_type::<E>(mf, true);
         let mut file = ObjectFile::<E>::new(mf, std::path::Path::new(""));
         file.origin = ObjectOrigin::LtoOutput;
         file.base.set_reachable(true);

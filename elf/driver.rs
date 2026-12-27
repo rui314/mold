@@ -77,9 +77,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     let cmdline::ParsedArgs { args, jobs, .. } = parsed;
     let mut ctx = Context::<E>::new(args, cmdline);
 
-    // If no -m option is given, deduce it from input files.
-    if ctx.args.emulation.is_empty() {
-        ctx.args.emulation = crate::reader::detect_machine_type(&ctx, &jobs);
+    // -m elf64ppc specifies the byte order but leaves the ABI open.
+    if matches!(ctx.args.emulation, "" | "ppc64be") {
+        crate::reader::detect_machine_type(&mut ctx, &jobs);
     }
 
     // Redo if -m does not match our speculation.
