@@ -57,7 +57,7 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
             }
         }
         ChunkId::Imports => ctx.imports.write::<E>(buf, rva),
-        ChunkId::Thunks => ctx.imports.write_thunks::<E>(buf, rva, ctx.chunk_rva(ChunkId::Imports)),
+        ChunkId::Thunks => ctx.imports.write_thunks(ctx, buf, rva, ctx.chunk_rva(ChunkId::Imports)),
         ChunkId::Delay => ctx.delay_imports.write(ctx, buf),
         ChunkId::DelayIat => ctx.delay_imports.write_data(ctx, buf),
         ChunkId::DelayThunks => ctx.delay_imports.write_thunks(ctx, buf),

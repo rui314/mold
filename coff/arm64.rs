@@ -56,7 +56,7 @@ impl Target for Arm64 {
         }
     }
 
-    fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
+    fn write_import_thunk(_ctx: &Context<Self>, buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
         // adrp x16, slot
         // ldr  x16, [x16, :lo12:slot]
         // br   x16
@@ -65,11 +65,11 @@ impl Target for Arm64 {
         write_ul32(&mut buf[8..], 0xd61f_0200);
     }
 
-    fn write_delay_thunk(buf: &mut [u8], rva: u32, slot: u32, tail: u32) {
+    fn write_delay_thunk(_ctx: &Context<Self>, buf: &mut [u8], rva: u32, slot: u32, tail: u32) {
         write_leaf(buf, rva, 16, slot, tail);
     }
 
-    fn write_delay_tail(buf: &mut [u8], rva: u32, desc: u32, stub: u32) {
+    fn write_delay_tail(_ctx: &Context<Self>, buf: &mut [u8], rva: u32, desc: u32, stub: u32) {
         write_leaf(buf, rva, 17, desc, stub);
     }
 

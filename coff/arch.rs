@@ -7,6 +7,7 @@ use rayon::prelude::*;
 pub use crate::arm64::Arm64;
 use crate::cmdline::Args;
 use crate::context::Context;
+pub use crate::i386::I386;
 pub use crate::x86_64::X86_64;
 
 /// A resolved address. Section indices are one-based. An absolute
@@ -90,12 +91,12 @@ pub trait Target: Copy + Send + Sync + 'static {
 
     fn check_options(_args: &mut Args) {}
 
-    fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32);
+    fn write_import_thunk(ctx: &Context<Self>, buf: &mut [u8], thunk_rva: u32, iat_rva: u32);
 
     // On the first call, a function thunk jumps to its DLL's tail thunk,
     // which jumps to the one shared stub that calls __delayLoadHelper2.
-    fn write_delay_thunk(buf: &mut [u8], rva: u32, slot: u32, tail: u32);
-    fn write_delay_tail(buf: &mut [u8], rva: u32, desc: u32, stub: u32);
+    fn write_delay_thunk(ctx: &Context<Self>, buf: &mut [u8], rva: u32, slot: u32, tail: u32);
+    fn write_delay_tail(ctx: &Context<Self>, buf: &mut [u8], rva: u32, desc: u32, stub: u32);
     fn write_delay_stub(buf: &mut [u8], rva: u32, helper: u32);
     fn write_delay_pdata(buf: &mut [u8], start: u32, unwind: u32);
     fn sort_pdata(buf: &mut [u8]);
@@ -131,6 +132,16 @@ pub fn write_addr32(buf: &mut [u8], va: u64) -> Result<(), &'static str> {
 pub fn write_rel32(buf: &mut [u8], rva: i64, end: i64) -> Result<(), &'static str> {
     let v = rva.wrapping_sub(end).wrapping_add(i64::from(read_il32(buf)));
     write_il32(buf, i32::try_from(v).map_err(|_| "REL32 relocation out of range")?);
+    Ok(())
+}
+
+#[inline]
+pub fn write_secrel7(buf: &mut [u8], target: Address, place: Address) -> Result<(), &'static str> {
+    let v = target.section_offset(place)?.wrapping_add(u32::from(buf[0] & 127));
+    if v >= 128 {
+        return Err("SECREL7 relocation out of range");
+    }
+    buf[0] = buf[0] & 128 | v as u8;
     Ok(())
 }
 

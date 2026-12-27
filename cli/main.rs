@@ -91,6 +91,8 @@ const MACHO_TARGETS: &[(&str, MachoLinkFn)] = &[
 const COFF_TARGETS: &[(&str, CoffLinkFn)] = &[
     #[cfg(feature = "coff-arm64")]
     ("arm64", mold_coff_arm64::link),
+    #[cfg(feature = "coff-i386")]
+    ("i386", mold_coff_i386::link),
     #[cfg(feature = "coff-x86_64")]
     ("x86_64", mold_coff_x86_64::link),
 ];

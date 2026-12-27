@@ -292,6 +292,7 @@ dependencies = [
  "mimalloc",
  "mold-coff",
  "mold-coff-arm64",
+ "mold-coff-i386",
  "mold-coff-x86_64",
  "mold-common",
  "mold-elf",
@@ -343,6 +344,13 @@ dependencies = [
 
 [[package]]
 name = "mold-coff-arm64"
+version = "3.1.0"
+dependencies = [
+ "mold-coff",
+]
+
+[[package]]
+name = "mold-coff-i386"
 version = "3.1.0"
 dependencies = [
  "mold-coff",

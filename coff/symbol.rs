@@ -16,7 +16,8 @@ use mold_common::symbol_map::{Bins, SymbolMap};
 use msvc_demangler::DemangleFlags;
 use rayon::prelude::*;
 
-use crate::arch::Address;
+use crate::arch::{Address, Target};
+use crate::coff::IMAGE_FILE_MACHINE_I386;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::SectionId;
 
@@ -300,6 +301,17 @@ impl SymbolTable {
 
     pub fn lookup(&self, name: &[u8]) -> Option<SymbolId> {
         self.names.lookup(name)
+    }
+
+    // On i386, C names have a leading underscore. Symbols in COFF
+    // objects, /include and /alternatename are already decorated.
+    pub fn intern_c<E: Target>(&mut self, name: &[u8]) -> SymbolId {
+        if E::MACHINE == IMAGE_FILE_MACHINE_I386 && !name.starts_with(b"?") && !name.contains(&b'@')
+        {
+            self.intern(&[b"_", name].concat())
+        } else {
+            self.intern(name)
+        }
     }
 
     pub fn intern(&mut self, name: &[u8]) -> SymbolId {

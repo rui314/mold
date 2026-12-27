@@ -132,6 +132,15 @@ pub const IMPORT_NAME_NOPREFIX: u16 = 2;
 pub const IMPORT_NAME_UNDECORATE: u16 = 3;
 pub const IMPORT_NAME_EXPORTAS: u16 = 4;
 
+// i386 relocations
+pub const IMAGE_REL_I386_ABSOLUTE: u16 = 0;
+pub const IMAGE_REL_I386_DIR32: u16 = 6;
+pub const IMAGE_REL_I386_DIR32NB: u16 = 7;
+pub const IMAGE_REL_I386_SECTION: u16 = 10;
+pub const IMAGE_REL_I386_SECREL: u16 = 11;
+pub const IMAGE_REL_I386_SECREL7: u16 = 13;
+pub const IMAGE_REL_I386_REL32: u16 = 20;
+
 // AMD64 relocations
 pub const IMAGE_REL_AMD64_ABSOLUTE: u16 = 0;
 pub const IMAGE_REL_AMD64_ADDR64: u16 = 1;

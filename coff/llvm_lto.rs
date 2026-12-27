@@ -18,7 +18,7 @@ use mold_common::mem::leak_bytes;
 use rayon::prelude::*;
 
 use crate::cmdline::Args;
-use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64};
+use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386};
 use crate::input_files::InputFile;
 use crate::symbol::{Kind, NamedSymbol, SymbolTable};
 
@@ -288,6 +288,7 @@ fn bitcode(mut data: &[u8]) -> Option<&[u8]> {
 pub fn machine(triple: &[u8]) -> Option<u16> {
     let mut parts = triple.split(|&b| b == b'-');
     let machine = match parts.next()? {
+        b"i386" | b"i486" | b"i586" | b"i686" => IMAGE_FILE_MACHINE_I386,
         b"x86_64" => IMAGE_FILE_MACHINE_AMD64,
         b"aarch64" => IMAGE_FILE_MACHINE_ARM64,
         _ => return None,
@@ -722,8 +723,11 @@ mod tests {
 
     #[test]
     fn targets() {
+        let x86 = b"i686-pc-windows-msvc19.41.0";
         let x64 = b"x86_64-pc-windows-msvc19.41.0";
         let arm64 = b"aarch64-pc-windows-msvc";
+        assert!(check_target(x86, IMAGE_FILE_MACHINE_I386).is_ok());
+        assert!(check_target(x86, IMAGE_FILE_MACHINE_AMD64).is_err());
         assert!(check_target(x64, IMAGE_FILE_MACHINE_AMD64).is_ok());
         assert!(check_target(arm64, IMAGE_FILE_MACHINE_ARM64).is_ok());
         assert!(check_target(arm64, IMAGE_FILE_MACHINE_AMD64).is_err());

@@ -579,7 +579,7 @@ impl Resolution {
         if self.entry.is_none()
             && let Some(entry) = &ctx.args.entry
         {
-            self.entry = Some(ctx.symbols.intern(entry.as_bytes()));
+            self.entry = Some(ctx.symbols.intern_c::<E>(entry.as_bytes()));
         }
         let args = &mut ctx.args.directives;
         for name in args.includes.drain(..) {
@@ -664,7 +664,12 @@ fn find_roots<E: Target>(
         && !ctx.args.delay_loads.is_empty()
         && ctx.files.par_iter().any(|file| file.alive && file.is_delayed(&ctx.args))
     {
-        ctx.delay_helper = Some(ctx.symbols.intern(b"__delayLoadHelper2"));
+        let name: &[u8] = if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
+            b"___delayLoadHelper2@8"
+        } else {
+            b"__delayLoadHelper2"
+        };
+        ctx.delay_helper = Some(ctx.symbols.intern(name));
     }
     // Visit provisional roots at the same priority as /alternatename.
     let direct = ctx.roots.len();

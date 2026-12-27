@@ -1,6 +1,6 @@
 # Linking Windows programs with mold
 
-mold supports x86-64 and ARM64 Windows programs. `mold-link.exe`
+mold supports x86, x86-64 and ARM64 Windows programs. `mold-link.exe`
 replaces Microsoft's `link.exe`. Use `mold-lib.exe` to create static
 libraries for `mold-link.exe`.
 
@@ -25,10 +25,13 @@ of supported options.
 
 `mold-link` infers the target from standalone object files. When
 linking only libraries or creating an import library from a `.def`
-file, specify `/machine:x64` or `/machine:arm64`. The same
-requirement applies to `mold-lib /def`.
+file, specify `/machine:x86`, `/machine:x64` or `/machine:arm64`. The
+same requirement applies to `mold-lib /def`.
 
-ARM64 support is experimental.
+Support for 32-bit x86 and ARM64 is experimental. You can use the same
+`mold-link.exe` for all three targets. To build a 32-bit program on
+x64 Windows, run the commands above in an x86 developer shell so that
+`cl.exe` and the SDK libraries target x86.
 
 ## Static libraries
 

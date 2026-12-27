@@ -16,6 +16,7 @@ use crate::chunks::output_section::OutputSection;
 use crate::chunks::resources::Resources;
 use crate::chunks::{ChunkId, Location};
 use crate::cmdline::Args;
+use crate::coff::IMAGE_FILE_MACHINE_I386;
 use crate::exports::Exports;
 use crate::input_files::{FileId, InputFile};
 use crate::input_sections::{InputSection, SectionId};
@@ -86,7 +87,8 @@ impl<E: Target> Context<E> {
             (false, true) => 0x10000000,
         });
         let mut symbols = SymbolTable::new();
-        let mut sym = |name: &[u8]| symbols.intern(name);
+        let mut sym = |name: &[u8]| symbols.intern_c::<E>(name);
+        let i386 = E::MACHINE == IMAGE_FILE_MACHINE_I386;
         let syms = SyntheticSymbols {
             image_base: sym(b"__ImageBase"),
             enclave_config: sym(b"__enclave_config"),
@@ -100,12 +102,12 @@ impl<E: Target> Context<E> {
                 [sym(b"__guard_eh_cont_table"), sym(b"__guard_eh_cont_count")],
             ],
             guard_flags: sym(b"__guard_flags"),
-            dll_startup: sym(b"_DllMainCRTStartup"),
+            dll_startup: sym(if i386 { b"__DllMainCRTStartup@12" } else { b"_DllMainCRTStartup" }),
             startup: [
                 (sym(b"main"), sym(b"mainCRTStartup")),
                 (sym(b"wmain"), sym(b"wmainCRTStartup")),
-                (sym(b"WinMain"), sym(b"WinMainCRTStartup")),
-                (sym(b"wWinMain"), sym(b"wWinMainCRTStartup")),
+                (sym(if i386 { b"_WinMain@16" } else { b"WinMain" }), sym(b"WinMainCRTStartup")),
+                (sym(if i386 { b"_wWinMain@16" } else { b"wWinMain" }), sym(b"wWinMainCRTStartup")),
             ],
         };
         Self {

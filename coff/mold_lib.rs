@@ -15,25 +15,28 @@ use mold_common::perf::Timers;
 use mold_common::{error, fatal, out};
 use rayon::prelude::*;
 
-use crate::arch::{Arm64, X86_64};
+use crate::arch::{Arm64, I386, X86_64};
 use crate::cmdline::{self, Export, host_path, option};
-use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN};
+use crate::coff::{
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
+    IMAGE_FILE_MACHINE_UNKNOWN,
+};
 use crate::{driver, reader, writer};
 
 const HELP: &str = "Usage: mold-lib [options] file...
 
-  /?                     Show this help
-  --version              Show version information
-  @FILE                  Read options and inputs from FILE
-  /out:FILE              Write the library to FILE
-  /libpath:DIR           Search DIR for inputs
-  /llvmlibthin           Store paths to the objects in a thin archive
-  /llvmlibempty          Allow an empty library
-  /machine:{x64|arm64}   Set the import library target
-  /def:FILE              Create an import library from FILE
-  /export:NAME[=SYMBOL]  Add an export to the import library
-  /threads:N             Use N threads
-  /time                  Print timing information";
+  /?                        Show this help
+  --version                 Show version information
+  @FILE                     Read options and inputs from FILE
+  /out:FILE                 Write the library to FILE
+  /libpath:DIR              Search DIR for inputs
+  /llvmlibthin              Store paths to the objects in a thin archive
+  /llvmlibempty             Allow an empty library
+  /machine:{x86|x64|arm64}  Set the import library target
+  /def:FILE                 Create an import library from FILE
+  /export:NAME[=SYMBOL]     Add an export to the import library
+  /threads:N                Use N threads
+  /time                     Print timing information";
 
 #[derive(Default)]
 struct Args {
@@ -167,6 +170,7 @@ fn write_import_library(args: &Args, path: &Path) -> Result<(), String> {
     };
     let exports = writer::exports(&def);
     match args.machine {
+        IMAGE_FILE_MACHINE_I386 => exports.write_implib::<I386>(&output),
         IMAGE_FILE_MACHINE_AMD64 => exports.write_implib::<X86_64>(&output),
         IMAGE_FILE_MACHINE_ARM64 => exports.write_implib::<Arm64>(&output),
         _ => unreachable!(),

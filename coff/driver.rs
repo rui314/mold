@@ -9,7 +9,10 @@ use mold_common::{error, fatal};
 use crate::arch::Target;
 use crate::chunks::output_section;
 use crate::cmdline::Args;
-use crate::coff::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_UNKNOWN};
+use crate::coff::{
+    IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386,
+    IMAGE_FILE_MACHINE_UNKNOWN,
+};
 use crate::context::Context;
 use crate::input_files::InputFile;
 use crate::reader::{self, Reader};
@@ -85,6 +88,7 @@ fn run(mut args: Args, link_for_target: impl Fn(&str, LinkInput)) {
             .unwrap_or_else(|| fatal!("cannot infer target machine, specify /machine"));
     }
     let target = match args.machine {
+        IMAGE_FILE_MACHINE_I386 => "i386",
         IMAGE_FILE_MACHINE_AMD64 => "x86_64",
         IMAGE_FILE_MACHINE_ARM64 => "arm64",
         m => fatal!("unsupported machine type {m:#x}"),

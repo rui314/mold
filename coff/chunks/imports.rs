@@ -21,7 +21,7 @@ use mold_common::fatal;
 use rayon::prelude::*;
 
 use super::delay_imports::DelayImports;
-use crate::arch::{Address, Target};
+use crate::arch::{Address, I386, Target};
 use crate::coff::{FileRecord, IMPORT_CODE, ImportDescriptor, ImportObject, U32, dll_stem};
 use crate::context::Context;
 use crate::input_files::{FileKind, ImportTableSymbol};
@@ -120,8 +120,18 @@ impl Imports {
         self.tables.thunk_size::<E>()
     }
 
-    pub fn write_thunks<E: Target>(&self, buf: &mut [u8], thunk_rva: u32, idata_rva: u32) {
-        self.tables.write_thunks::<E>(buf, thunk_rva, idata_rva);
+    pub fn write_thunks<E: Target>(
+        &self,
+        ctx: &Context<E>,
+        buf: &mut [u8],
+        thunk_rva: u32,
+        idata_rva: u32,
+    ) {
+        self.tables.write_thunks(ctx, buf, thunk_rva, idata_rva);
+    }
+
+    pub(super) fn i386_relocs(&self) -> impl Iterator<Item = u32> + '_ {
+        self.tables.i386_relocs()
     }
 
     pub fn write<E: Target>(&self, buf: &mut [u8], rva: u32) {
@@ -397,12 +407,29 @@ impl Tables {
         checked_size(self.thunks.len() as u64 * u64::from(self.stride::<E>()))
     }
 
-    pub fn write_thunks<E: Target>(&self, buf: &mut [u8], thunk_rva: u32, data_rva: u32) {
+    // On i386 each direct-call thunk jumps through an absolute IAT address.
+    pub fn i386_relocs(&self) -> impl Iterator<Item = u32> + '_ {
+        let stride = self.stride::<I386>();
+        (0..self.thunks.len() as u32).map(move |i| i * stride + 2)
+    }
+
+    pub fn write_thunks<E: Target>(
+        &self,
+        ctx: &Context<E>,
+        buf: &mut [u8],
+        thunk_rva: u32,
+        data_rva: u32,
+    ) {
         let size = self.stride::<E>();
         for (i, (&(_, offset), out)) in
             self.thunks.iter().zip(buf.chunks_mut(size as usize)).enumerate()
         {
-            E::write_import_thunk(out, thunk_rva + i as u32 * size, data_rva + self.iat + offset);
+            E::write_import_thunk(
+                ctx,
+                out,
+                thunk_rva + i as u32 * size,
+                data_rva + self.iat + offset,
+            );
             out[E::IMPORT_THUNK_SIZE as usize..].fill(E::PADDING);
         }
     }
@@ -523,7 +550,12 @@ mod tests {
         assert_eq!(imports.thunk_size::<X86_64>(), 32);
         assert_eq!(table[g.direct.unwrap()].addr.unwrap().offset, 16);
         let mut text = [0; 32];
-        imports.write_thunks::<X86_64>(&mut text, 0x1000, 0x2000);
+        imports.write_thunks::<X86_64>(
+            &Context::new(Default::default()),
+            &mut text,
+            0x1000,
+            0x2000,
+        );
         assert_eq!(&text[6..16], &[0xcc; 10]);
         assert_eq!(&text[16..18], &[0xff, 0x25]);
         let slot = table[g.iat].addr.unwrap().offset;
@@ -595,7 +627,7 @@ mod tests {
         assert_eq!(offset(ordinal.direct.unwrap()), 0);
         assert_eq!(imports.thunk_size::<X86_64>(), 6);
         let mut thunk = [0; 6];
-        imports.write_thunks::<X86_64>(&mut thunk, 0x4000, rva);
+        imports.write_thunks::<X86_64>(&Context::new(Default::default()), &mut thunk, 0x4000, rva);
         assert_eq!(&thunk[..2], &[0xff, 0x25]);
         assert_eq!(0x4006 + read_il32(&thunk[2..]), 0x2000 + 104);
 

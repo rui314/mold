@@ -26,18 +26,18 @@ impl Target for X86_64 {
     const BRANCH_RANGE: u32 = 0;
     const THUNK_SIZE: u32 = 0;
 
-    fn write_import_thunk(buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
+    fn write_import_thunk(_ctx: &Context<Self>, buf: &mut [u8], thunk_rva: u32, iat_rva: u32) {
         // jmp *disp32(%rip)
         buf[..2].copy_from_slice(&[0xff, 0x25]);
         write_ul32(&mut buf[2..], iat_rva.wrapping_sub(thunk_rva + 6));
     }
 
-    fn write_delay_thunk(buf: &mut [u8], rva: u32, slot: u32, tail: u32) {
+    fn write_delay_thunk(_ctx: &Context<Self>, buf: &mut [u8], rva: u32, slot: u32, tail: u32) {
         // The per-function thunk puts &IAT[i] in r11.
         write_leaf(buf, rva, 0x1d, slot, tail);
     }
 
-    fn write_delay_tail(buf: &mut [u8], rva: u32, desc: u32, stub: u32) {
+    fn write_delay_tail(_ctx: &Context<Self>, buf: &mut [u8], rva: u32, desc: u32, stub: u32) {
         // The per-DLL thunk puts the descriptor in r10.
         write_leaf(buf, rva, 0x15, desc, stub);
     }
@@ -106,13 +106,7 @@ impl Target for X86_64 {
             IMAGE_REL_AMD64_SECREL => {
                 write_ul32(buf, target.section_offset(place)?.wrapping_add(read_ul32(buf)));
             }
-            IMAGE_REL_AMD64_SECREL7 => {
-                let v = target.section_offset(place)?.wrapping_add(u32::from(buf[0] & 127));
-                if v >= 128 {
-                    return Err("SECREL7 relocation out of range");
-                }
-                buf[0] = buf[0] & 128 | v as u8;
-            }
+            IMAGE_REL_AMD64_SECREL7 => arch::write_secrel7(buf, target, place)?,
             _ => unreachable!(),
         }
         Ok(())

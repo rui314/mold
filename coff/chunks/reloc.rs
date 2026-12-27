@@ -51,6 +51,14 @@ pub(super) fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                             }
                         }
                     }
+                    Piece::Synthetic(ChunkId::Thunks) if E::MACHINE == IMAGE_FILE_MACHINE_I386 => {
+                        v.extend(ctx.imports.i386_relocs().map(|off| (rva + off, pointer)));
+                    }
+                    Piece::Synthetic(ChunkId::DelayThunks)
+                        if E::MACHINE == IMAGE_FILE_MACHINE_I386 =>
+                    {
+                        v.extend(ctx.delay_imports.i386_relocs().map(|off| (rva + off, pointer)));
+                    }
                     Piece::Synthetic(ChunkId::LocalIat) => {
                         for off in (0..member.size).step_by(E::WORD_SIZE as usize) {
                             v.push((rva + off, pointer));

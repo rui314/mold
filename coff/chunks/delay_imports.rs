@@ -5,9 +5,10 @@
 //!
 //! Three pieces of generated code participate in the first call. The
 //! optional call thunk for foo jumps through __imp_foo as usual.
-//! The resolver thunks put the arguments for __delayLoadHelper2 in two
-//! scratch registers. A shared stub saves the caller's arguments, calls
-//! the helper, restores the arguments and jumps to the returned address.
+//! The resolvers pass the slot and descriptor on the stack on i386 and
+//! in two scratch registers on x64 and ARM64. A shared stub saves the
+//! caller's arguments, calls the helper, restores the arguments and jumps
+//! to the returned address.
 //!
 //! ```text
 //!     foo -> [__imp_foo] -> resolver for foo
@@ -15,10 +16,10 @@
 //!                                -> shared stub -> real foo
 //! ```
 //!
-//! Only the stub modifies the stack. Sharing it across all functions
-//! and DLLs lets us describe the entire sequence with one unwind record.
+//! On 64-bit targets only the stub modifies the stack, so one unwind
+//! record suffices for all functions and DLLs.
 
-use crate::arch::{Address, Target};
+use crate::arch::{Address, I386, Target};
 use crate::coff::{DelayImportDescriptor, FileRecord, U32};
 use crate::context::Context;
 use crate::symbol::{SymbolId, SymbolTable};
@@ -143,6 +144,15 @@ impl DelayImports {
         })
     }
 
+    // On i386 both the per-function and per-DLL resolvers start with
+    // push imm32. The call thunks follow the shared stub.
+    pub(super) fn i386_relocs(&self) -> impl Iterator<Item = u32> + '_ {
+        let calls = self.call_thunks::<I386>();
+        (1..self.stub::<I386>())
+            .step_by(I386::DELAY_THUNK_SIZE as usize)
+            .chain(self.tables.i386_relocs().map(move |off| calls + off))
+    }
+
     /// The IAT and the unload table both hold pointers to the load thunks.
     fn write_iat<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) {
         let base = ctx.image_base + u64::from(ctx.chunk_rva(ChunkId::DelayThunks));
@@ -206,20 +216,21 @@ impl DelayImports {
             for slot in dll.slots::<E>() {
                 let off = Self::resolver_offset::<E>(slot);
                 E::write_delay_thunk(
+                    ctx,
                     &mut buf[off as usize..],
                     text + off,
                     data + slot,
                     text + tail,
                 );
             }
-            E::write_delay_tail(&mut buf[tail as usize..], text + tail, desc, text + stub);
+            E::write_delay_tail(ctx, &mut buf[tail as usize..], text + tail, desc, text + stub);
             desc += DESCRIPTOR_SIZE;
         }
 
         let call_thunks = self.call_thunks::<E>();
         let helper = ctx.delay_helper.and_then(|id| ctx.symbol_addr(id)).map_or(0, |a| a.rva);
         E::write_delay_stub(&mut buf[stub as usize..call_thunks as usize], text + stub, helper);
-        self.tables.write_thunks::<E>(&mut buf[call_thunks as usize..], text + call_thunks, data);
+        self.tables.write_thunks(ctx, &mut buf[call_thunks as usize..], text + call_thunks, data);
     }
 
     pub fn write_pdata<E: Target>(&self, ctx: &Context<E>, buf: &mut [u8]) {

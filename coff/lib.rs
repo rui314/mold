@@ -11,6 +11,7 @@ pub mod driver;
 pub(crate) mod exports;
 pub(crate) mod gc_sections;
 pub(crate) mod gcc_lto;
+mod i386;
 pub(crate) mod icf;
 pub(crate) mod input_files;
 pub(crate) mod input_sections;
