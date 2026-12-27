@@ -213,7 +213,7 @@ fn write_archive(args: &Args) -> Result<(), String> {
     let files: Vec<_> = args
         .inputs
         .par_iter()
-        .map(|p| reader::find_input(&args.libpaths, p, Member::open))
+        .map(|p| reader::find_file(&args.libpaths, p, true, Member::open))
         .collect();
 
     // lib.exe ignores repeated command-line paths but keeps all the

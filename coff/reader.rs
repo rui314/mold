@@ -62,7 +62,7 @@ fn try_open<T>(path: &Path, open: fn(&Path) -> io::Result<T>) -> Option<T> {
     }
 }
 
-fn find_file<T>(
+pub(crate) fn find_file<T>(
     libpaths: &[PathBuf],
     path: &Path,
     search_cwd: bool,
@@ -103,26 +103,9 @@ fn find_file<T>(
     fatal!("cannot open {}", path.display());
 }
 
-// link.exe and lib.exe assume .obj for a positional input. Keep
-// accepting literal extensionless Unix paths.
-pub(crate) fn find_input<T>(
-    libpaths: &[PathBuf],
-    path: &Path,
-    open: fn(&Path) -> io::Result<T>,
-) -> T {
-    if path.extension().is_some() {
-        return find_file(libpaths, path, true, open);
-    }
-    #[cfg(not(windows))]
-    if let Some(input) = try_open(path, open) {
-        return input;
-    }
-    find_file(libpaths, &path.with_extension("obj"), true, open)
-}
-
 fn open(libpaths: &[PathBuf], path: &Path, default: bool) -> Input {
     if !default {
-        return find_input(libpaths, path, Input::open);
+        return find_file(libpaths, path, true, Input::open);
     }
     let path = library_name(path);
     if let Some(path) = repro::rooted(&path) {
@@ -349,21 +332,17 @@ mod tests {
     }
 
     #[test]
-    fn default_extensions() {
+    fn default_library_extension() {
         let root = std::env::temp_dir().join(format!("mold-coff-ext-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let libpaths = [root.clone()];
         let name = Path::new("mold-reader-ext");
         let input = root.join(name);
-        let obj = input.with_extension("obj");
         let lib = input.with_extension("lib");
-        std::fs::write(&obj, b"object").unwrap();
-        std::fs::write(&lib, b"library").unwrap();
-        assert_eq!(open(&libpaths, name, false).path(), obj);
-        assert_eq!(open(&libpaths, name, true).path(), lib);
-
         std::fs::write(&input, b"extensionless").unwrap();
-        assert_eq!(open(&libpaths, &input, false).path(), if cfg!(windows) { obj } else { input });
+        std::fs::write(&lib, b"library").unwrap();
+        assert_eq!(open(&libpaths, name, false).path(), input);
+        assert_eq!(open(&libpaths, name, true).path(), lib);
         std::fs::remove_dir_all(root).unwrap();
     }
 

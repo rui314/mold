@@ -23,3 +23,6 @@ cc main.c -DEXPECTED=2 -Llib -Wl,-Bstatic -lfoo -Wl,-Bdynamic -o main.exe
 ./main.exe
 cc main.c -DEXPECTED=2 -Llib -l:libfoo.a -o main.exe
 ./main.exe
+mv lib/libfoo.a lib/other
+cc main.c -DEXPECTED=2 -Llib -l:other -o main.exe
+./main.exe

@@ -1025,10 +1025,8 @@ impl Args {
                 if raw.is_none() {
                     self.whole_archive = true;
                 } else {
-                    // "foo /wholearchive:foo" names both foo.obj and
-                    // foo.lib. Distinguish them before combining inputs.
                     let mut p = path()?;
-                    if p.extension().is_none() && (cfg!(windows) || !p.is_file()) {
+                    if p.extension().is_none() {
                         p.set_extension("lib");
                     }
                     self.whole_archive_files.push(p.clone());
@@ -1310,7 +1308,13 @@ fn parse(mut argv: Vec<OsString>, use_env: bool) -> Result<Args> {
                 continue;
             }
         }
-        args.inputs.push(host_path(arg.as_encoded_bytes()));
+        // Only link.exe supplies a default extension for positional
+        // inputs. "foo /wholearchive:foo" names foo.obj and foo.lib.
+        let mut path = host_path(arg.as_encoded_bytes());
+        if path.extension().is_none() {
+            path.set_extension("obj");
+        }
+        args.inputs.push(path);
     }
     if use_env {
         add_libpaths(&mut args.libpaths);
@@ -1379,9 +1383,12 @@ mod tests {
     }
 
     #[test]
-    fn whole_archive_default_extension() {
+    fn default_input_extensions() {
         let a = options(&["input", "/wholearchive:input", "/wholearchive:other.a"]).unwrap();
-        assert_eq!(a.inputs, [Path::new("input"), Path::new("input.lib"), Path::new("other.a")]);
+        assert_eq!(
+            a.inputs,
+            [Path::new("input.obj"), Path::new("input.lib"), Path::new("other.a")]
+        );
         assert_eq!(a.whole_archive_files, [Path::new("input.lib"), Path::new("other.a")]);
     }
 
@@ -1403,7 +1410,7 @@ mod tests {
         assert_eq!(a.inputs[0], Path::new("/tmp/foo.dir/Main.obj"));
         assert_eq!(a.inputs[1], Path::new("/Other.lib"));
         assert_eq!(a.inputs[2], Path::new("Mine.LIB"));
-        assert_eq!(a.inputs[3].as_os_str(), OsStr::new("/threads:12"));
+        assert_eq!(a.inputs[3].as_os_str(), OsStr::new("/threads:12.obj"));
         assert_eq!(a.whole_archive_files, [Path::new("Mine.LIB")]);
         assert_eq!(a.libpaths, [Path::new("With Spaces"), Path::new(r"C:\SDK\Lib")]);
         assert_eq!(a.entry.as_deref(), Some("MyEntry"));
