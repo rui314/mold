@@ -25,13 +25,15 @@ use crate::input_sections::FdeRecord;
 #[derive(Debug)]
 pub struct EhFrameSection {
     pub hdr: ChunkHeader,
+    /// Indices into ctx.fdes in output order.
+    pub fde_indices: Vec<usize>,
 }
 
 impl EhFrameSection {
     pub fn new() -> Self {
         let mut hdr = ChunkHeader::new(b"__TEXT", b"__eh_frame");
         hdr.p2align = 3;
-        Self { hdr }
+        Self { hdr, fde_indices: Vec::new() }
     }
 }
 
@@ -48,50 +50,25 @@ impl Default for EhFrameSection {
 /// offset; an FDE it can't reach draws a warning (see
 /// warn_eh_frame_too_large).
 pub fn construct<E: Target>(ctx: &mut Context<E>) {
-    // FDEs of folded copies duplicate their leader's; drop them, and
-    // remap the unwind records' FDE indices around the removals as the
-    // dead-strip pass does, so that none points past the shortened
-    // table.
-    let mut fde_map = vec![usize::MAX; ctx.fdes.len()];
-    let mut kept_fdes = Vec::new();
-    for (i, fde) in std::mem::take(&mut ctx.fdes).into_iter().enumerate() {
-        if ctx.isecs[fde.isec as usize].replacement == crate::input_sections::NO_REPLACEMENT {
-            fde_map[i] = kept_fdes.len();
-            kept_fdes.push(fde);
+    // Keep only the FDEs we will emit. Unwind records refer to the
+    // original indices, so leave the input FDEs in place.
+    for (i, fde) in ctx.fdes.iter().enumerate() {
+        if ctx.isecs[fde.isec].is_emitted() {
+            ctx.eh_frame.fde_indices.push(i);
+            ctx.cies[fde.cie as usize].is_alive = true;
         }
     }
-    ctx.fdes = kept_fdes;
-    let num_records = ctx.unwind_records.len();
-    ctx.unwind_records.retain_mut(|rec| {
-        if rec.fde_idx == crate::input_sections::UNWIND_NONE {
-            return true;
-        }
-        let mapped = fde_map[rec.fde_idx as usize];
-        if mapped == usize::MAX {
-            // A folded copy's record; its leader has its own.
-            return false;
-        }
-        rec.fde_idx = mapped as u32;
-        true
-    });
-    // The compaction moved the surviving records; refresh the
-    // subsections' ranges, which the __unwind_info encoding reads.
-    if ctx.unwind_records.len() < num_records {
-        crate::input_files::refresh_unwind_ranges(ctx);
-    }
-    if ctx.fdes.is_empty() {
+    if ctx.eh_frame.fde_indices.is_empty() {
         return;
     }
 
-    for fde in &ctx.fdes {
-        ctx.cies[fde.cie as usize].is_alive = true;
-    }
     let mut off = 0;
     for cie in ctx.cies.iter_mut().filter(|cie| cie.is_alive) {
         cie.output_offset = off;
         off += cie.data.len() as u32;
     }
-    for fde in &mut ctx.fdes {
+    for &i in &ctx.eh_frame.fde_indices {
+        let fde = &mut ctx.fdes[i];
         fde.output_offset = off;
         off += fde.data.len() as u32;
     }
@@ -147,7 +124,8 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         }
     }
 
-    for fde in &ctx.fdes {
+    for &i in &ctx.eh_frame.fde_indices {
+        let fde = &ctx.fdes[i];
         let off = base_off + fde.output_offset as usize;
         let cie = &ctx.cies[fde.cie as usize];
         buf[off..off + fde.data.len()].copy_from_slice(fde.data);

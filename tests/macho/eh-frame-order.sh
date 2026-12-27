@@ -19,8 +19,25 @@ _f$i:
 .subsections_via_symbols
 EOF
 done
+
+# An unloaded member between two live objects leaves a gap in the
+# input FDEs. Its CIE and personality must not reach the output.
+cat <<EOF | $CC -o $t/unused.o -c -xassembler -
+.text
+.globl _unused
+.p2align 2
+_unused:
+  .cfi_startproc
+  .cfi_personality 155, _missing_personality
+  .cfi_escape 0x0
+  ret
+  .cfi_endproc
+.subsections_via_symbols
+EOF
+rm -f $t/lib.a
+ar rcs $t/lib.a $t/unused.o
 echo 'void f1(void), f2(void); int main() { f1(); f2(); }' | $CC -o $t/a.o -c -xc -
-$CC --ld-path=$mold -o $t/exe $t/a.o $t/1.o $t/2.o
+$CC --ld-path=$mold -o $t/exe $t/a.o $t/1.o $t/lib.a $t/2.o
 $RUN $t/exe
 
 objdump --macho --unwind-info $t/exe > $t/unwind
@@ -48,3 +65,7 @@ offs = {e & 0xffffff for e in encs if (e >> 24) & 0xf == mode}
 assert offs == fdes, (offs, fdes)
 EOF
 [ "$(cat $t/records)" = 'CIE CIE FDE FDE ' ]
+
+# The same FDE can also be discarded from a loaded object by -dead_strip.
+$CC --ld-path=$mold -o $t/stripped $t/a.o $t/1.o $t/unused.o $t/2.o -Wl,-dead_strip
+$RUN $t/stripped

@@ -484,6 +484,11 @@ impl InputSection {
     pub fn kill(&mut self) {
         *self.flags.get_mut() &= !IS_ALIVE;
     }
+    /// Marks the subsection dead through a shared reference.
+    #[inline]
+    pub fn kill_atomic(&self) {
+        self.flags.fetch_and(!IS_ALIVE, std::sync::atomic::Ordering::Relaxed);
+    }
     /// Atomically sets the visited bit; true if this call set it.
     #[inline]
     pub fn visit(&self) -> bool {

@@ -382,7 +382,7 @@ fn encode_page<E: Target>(ctx: &Context<E>, records: &[UnwindRecord], page: &Pag
 /// Whether the image has __unwind_info: whether any of its functions
 /// has unwind info.
 pub fn is_needed<E: Target>(ctx: &Context<E>) -> bool {
-    !ctx.unwind_records.is_empty()
+    ctx.unwind_records.iter().any(|rec| ctx.isecs[rec.isec].is_alive())
 }
 
 /// Whether __unwind_info covers addresses outside __TEXT, its own
@@ -401,8 +401,9 @@ pub fn covers_other_segments<E: Target>(ctx: &Context<E>) -> bool {
     };
     code_elsewhere
         || ctx.unwind_records.par_iter().any(|rec| {
-            elsewhere(rec.isec as usize)
-                || rec.function_lsda(ctx).is_some_and(|(isec, _)| elsewhere(isec))
+            ctx.isecs[rec.isec].is_emitted()
+                && (elsewhere(rec.isec as usize)
+                    || rec.function_lsda(ctx).is_some_and(|(isec, _)| elsewhere(isec)))
         })
 }
 

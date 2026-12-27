@@ -122,7 +122,7 @@ pub fn link<E: Target>(parsed: ParsedArgs) {
 
     // Now that we know which object files are to be included to the
     // final output, we can remove unnecessary files.
-    timed!("remove_unreachable_files", passes::remove_unreachable_files(&mut ctx));
+    timed!("remove_unreachable_files", passes::remove_unreachable_files(&ctx));
     passes::remove_swift_reflection_metadata(&mut ctx);
 
     // Handle -r. Since the linker's behavior is quite different from the

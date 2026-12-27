@@ -853,7 +853,8 @@ impl<'a, E: Target> Builder<'a, E> {
                 records.push((cie.output_offset, None, i));
             }
         }
-        for (i, fde) in ctx.fdes.iter().enumerate() {
+        for &i in &ctx.eh_frame.fde_indices {
+            let fde = &ctx.fdes[i];
             records.push((fde.output_offset, Some(i), fde.cie as usize));
         }
         records.sort_by_key(|r| r.0);

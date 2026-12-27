@@ -545,17 +545,7 @@ fn sweep<E: Target>(ctx: &mut Context<E>) {
         }
     });
 
-    crate::input_files::remove_dead_unwind_info(ctx);
-    for rec in &ctx.unwind_records {
-        if let Some(id) = rec.personality() {
-            ctx.symbols[id].mark_used();
-        }
-    }
-    for fde in &ctx.fdes {
-        if let Some(id) = ctx.cies[fde.cie as usize].personality {
-            ctx.symbols[id].mark_used();
-        }
-    }
+    crate::input_files::unwind_personalities(ctx).for_each(|id| ctx.symbols[id].mark_used());
     crate::objc::drop_dead_objc_stubs(ctx);
     if let Some(id) = ctx.objc_stubs.msgsend_sym {
         ctx.symbols[id].mark_used();
