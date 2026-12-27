@@ -602,46 +602,75 @@ fn dylib_search_order(ranks: &[u64], first: usize) -> Vec<usize> {
 /// member for a tentative definition, which loses to it (mold's
 /// common_ref).
 fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    use crate::symbol::NONE;
+
     let _t = ctx.timer("mark_live_objects");
-    // Resolution runs in rounds (auto-linking, LTO), and a file live
-    // after one stays so, with the -why_load reason it was loaded for.
-    let mut queue: Vec<usize> = (0..ctx.objs.len()).filter(|&i| ctx.objs[i].is_reachable).collect();
+
+    // NONE means unvisited. Otherwise record the symbol that first
+    // reached this object. Roots are already live, so any non-NONE
+    // value will do for them.
+    let mut roots = Vec::new();
+    let mut live = Vec::with_capacity(ctx.objs.len());
+    for (i, obj) in ctx.objs.iter().enumerate() {
+        if obj.is_reachable {
+            roots.push(i);
+        }
+        live.push(AtomicU32::new(if obj.is_reachable { 0 } else { NONE }));
+    }
+
+    // The symbol owners are fixed for the duration of the walk. Only
+    // the worker that claims a member needs to visit it.
+    let load = |id: SymbolId, queue: &mut Vec<usize>| {
+        if let Some(FileId::Obj(i)) = ctx.symbols[id].file() {
+            let flag = &live[i as usize];
+            if flag.load(Relaxed) == NONE
+                && flag.compare_exchange(NONE, id, Relaxed, Relaxed).is_ok()
+            {
+                queue.push(i as usize);
+            }
+        }
+    };
 
     // The entry point, -u symbols and -alias bases can pull in members
     // even if no object refers to them by name.
-    let roots: Vec<_> = crate::dead_strip::initial_undefines(ctx).collect();
-    for id in roots {
-        load_owner(ctx, id, &mut queue);
+    for id in crate::dead_strip::initial_undefines(ctx) {
+        load(id, &mut roots);
     }
 
-    while let Some(obj_idx) = queue.pop() {
-        for i in ctx.objs[obj_idx].global_range() {
-            let msym = ctx.objs[obj_idx].mach_syms[i];
-            if !msym.is_undef() {
-                continue;
+    let walk = |queue: &mut Vec<usize>| {
+        while let Some(i) = queue.pop() {
+            let obj = &ctx.objs[i];
+            let r = obj.global_range();
+            for (msym, &id) in obj.mach_syms[r.clone()].iter().zip(&obj.symbols[r]) {
+                if msym.is_undef() && !(msym.is_common() && ctx.symbols[id].is_common()) {
+                    load(id, queue);
+                }
             }
-            let sym_id = ctx.objs[obj_idx].symbols[i];
-            if msym.is_common() && ctx.symbols[sym_id].is_common() {
-                continue;
+            for &(_, id) in &obj.aliases {
+                load(id, queue);
             }
-            load_owner(ctx, sym_id, &mut queue);
         }
-        for i in 0..ctx.objs[obj_idx].aliases.len() {
-            let target = ctx.objs[obj_idx].aliases[i].1;
-            load_owner(ctx, target, &mut queue);
-        }
-    }
-}
+    };
 
-/// Makes live the archive member that defines a symbol something live
-/// wants, if it is not yet.
-fn load_owner<E: Target>(ctx: &mut Context<E>, sym_id: SymbolId, queue: &mut Vec<usize>) {
-    if let Some(FileId::Obj(owner)) = ctx.symbols[sym_id].file() {
-        let owner = owner as usize;
-        if !ctx.objs[owner].is_reachable {
-            ctx.objs[owner].is_reachable = true;
-            ctx.why_load.insert(owner, ctx.symbols[sym_id].name());
-            queue.push(owner);
+    // -why_load reports the first reference in depth-first order.
+    if ctx.args.why_load {
+        walk(&mut roots);
+    } else {
+        roots.into_par_iter().for_each_init(Vec::new, |queue, i| {
+            queue.push(i);
+            walk(queue);
+        });
+    }
+
+    for (i, (obj, id)) in ctx.objs.iter_mut().zip(live).enumerate() {
+        let id = id.into_inner();
+        if !obj.is_reachable && id != NONE {
+            obj.is_reachable = true;
+            if ctx.args.why_load {
+                ctx.why_load.insert(i, ctx.symbols[id].name());
+            }
         }
     }
 }

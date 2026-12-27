@@ -25,3 +25,22 @@ for n in 1 4; do
     -Wl,--threads=$n,-why_load 2> $t/log
   grep -Fq "'_value' caused load of $t/b.a(3.o)" $t/log
 done
+
+# Both roots reach the same member through different symbols. Its own
+# reference brings in a second member. -why_load must keep the reason
+# found by visiting the last root first.
+echo 'int a(void); int main(void) { return a() != 1; }' | $CC -c -xc - -o $t/main.o
+echo 'int b(void); int f(void) { return b(); }' | $CC -c -xc - -o $t/other.o
+echo 'int value(void); int a(void) { return value(); } int b(void) { return 2; }' |
+  $CC -c -xc - -o $t/both.o
+rm -f $t/c.a
+ar rcs $t/c.a $t/1.o $t/both.o
+
+for n in 1 4; do
+  $CC --ld-path=$mold -o $t/exe $t/main.o $t/other.o $t/c.a -Wl,--threads=$n
+  $RUN $t/exe
+  $CC --ld-path=$mold -o $t/exe $t/main.o $t/other.o $t/c.a \
+    -Wl,--threads=$n,-why_load 2> $t/log
+  grep -Fq "'_b' caused load of $t/c.a(both.o)" $t/log
+  grep -Fq "'_value' caused load of $t/c.a(1.o)" $t/log
+done
