@@ -317,4 +317,35 @@ mod tests {
             assert!(apply(2).is_err());
         }
     }
+
+    #[test]
+    fn branch_to_thunk() {
+        use crate::chunks::output_section::OutputSection;
+
+        let mut ctx = Context::<Arm64>::new(Default::default());
+        let base = Address { section: 1, rva: 0x1000, offset: 0 };
+        let range = Arm64::BRANCH_RANGE;
+        let sym = base.plus(4);
+        let target = sym.rva + 4;
+        let mut text = OutputSection::new(b".text");
+        text.hdr.virtual_address.set(base.rva);
+        text.thunks = vec![
+            thunks::Entry { target, offset: range + 32 },
+            thunks::Entry { target, offset: 3 * range + 16 },
+        ];
+        ctx.output_sections.push(text);
+
+        let apply = |off, insn: u32| {
+            let mut buf = insn.to_le_bytes();
+            Arm64::relocate(&ctx, &mut buf, IMAGE_REL_ARM64_BRANCH26, sym, base.plus(off))
+                .map(|_| read_ul32(&buf))
+        };
+        // Branch directly to sym+4 at the negative limit. One word
+        // farther away, use a thunk and don't add 4 to its address.
+        assert_eq!(apply(range + 8, 0x1400_0001), Ok(0x1600_0000));
+        assert_eq!(apply(range + 12, 0x9400_0001), Ok(0x9400_0005));
+        // Only the second entry is in range, and neither is for sym.
+        assert_eq!(apply(3 * range, 0x1400_0001), Ok(0x1400_0004));
+        assert!(apply(3 * range, 0x1400_0000).is_err());
+    }
 }

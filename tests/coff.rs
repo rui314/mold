@@ -57,7 +57,7 @@ pub fn run(dir: &Path, mold: &Path) -> ExitCode {
     tests.retain(|(name, _)| name != "common");
     let targets = vec![Target {
         label: triple.to_owned(),
-        arch: None,
+        arch: Some(triple.split('-').next().unwrap().to_owned()),
         // Keep the SDK paths, but let each test supply its own compiler
         // and linker options, including those set by lib-env.ps1.
         env: vec![
