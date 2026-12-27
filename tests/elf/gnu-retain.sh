@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 
 cat <<EOF | $CC -c -o $t/a.o -xc - -ffunction-sections 2> /dev/null
  __attribute__((retain)) int foo() {}

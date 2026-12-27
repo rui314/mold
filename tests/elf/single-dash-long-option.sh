@@ -3,9 +3,9 @@
 
 # -entry=foo is --entry=foo, not -e ntry=foo.
 
-# On PPC64, a given entry point address is set to .opd, and the
+# On PPC64V1, a given entry point address is set to .opd, and the
 # address in .opd is set to the ELF header.
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 
 cat <<EOF | $CC -o $t/a.o -c -x assembler -
 .globl foo

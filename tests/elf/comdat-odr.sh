@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 # ppc64v1 reports a bad .opd relocation before reaching this error.
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 command -v $GXX >& /dev/null || skip
 
 # GCC puts all destructor variants in one COMDAT group, unlike Clang.

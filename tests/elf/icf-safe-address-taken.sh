@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 # See icf.sh.
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 
 # See icf-safe.sh.
 if [ $MACHINE = s390x ]; then

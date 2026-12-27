@@ -3,7 +3,7 @@
 
 # On PPC64V1, function pointers refer to function descriptors in .opd
 # instead of directly referring to .text section.
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 
 cat <<EOF | $CC -c -o $t/a.o -ffunction-sections -fPIC -xc -
 void local_fn(void) {}

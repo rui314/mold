@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 
 # Test if grep supports backreferences
 echo abab | grep -E '(ab)\1' || skip

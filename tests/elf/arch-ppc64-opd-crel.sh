@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 . $(dirname $0)/common.inc
 
+is_ppc64v1 || skip
+
 # A relocation in a non-allocated section may refer to a function
 # descriptor in .opd. It must be redirected to the function's entry point
 # even if it's in a CREL table. GNU as can't emit CREL, so we rewrite a

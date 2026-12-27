@@ -88,6 +88,10 @@ test_cxxflags() {
   echo 'int main() {}' | $CXX -B. "$@" -o /dev/null -xc++ - >& /dev/null
 }
 
+is_ppc64v1() {
+  [ "$MACHINE" = ppc64 ] && $CC -dM -E -xc /dev/null | grep '^#define _CALL_ELF 1$' > /dev/null
+}
+
 is_musl() {
   { ldd --version; true; } |& grep musl > /dev/null
 }

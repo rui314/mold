@@ -6,7 +6,7 @@
 # for each symbol. So function pointer comparison on two different
 # symbols is always the same, even if their function bodies are at the
 # same location.
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 
 cat <<EOF | $CC -c -o $t/a.o -ffunction-sections -fdata-sections -xc -
 #include <stdio.h>

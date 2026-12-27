@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 # See icf.sh.
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 
 # These targets store addends in the relocated places, so the contents of
 # f1 and f2 differ. GNU as does so for Power10's PC-relative instructions

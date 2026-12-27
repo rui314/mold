@@ -3,7 +3,7 @@
 
 # On PPC64V1, function pointers do not refer to function entry addresses
 # but instead refer to "function descriptors" in .opd.
-[ $MACHINE = ppc64 ] && skip
+is_ppc64v1 && skip
 
 # The crt*.o compiled with B26 caused far from GOT.
 [[ $MACHINE = loongarch* ]] && skip
