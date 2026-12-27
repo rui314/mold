@@ -2,6 +2,8 @@
 //! and .CRT$XCZ are three ordered contributions to a single .CRT, even
 //! when a /merge option puts the entire list in .rdata.
 
+use std::ops::Range;
+
 use hashbrown::HashMap;
 use mold_common::bytes::display;
 use mold_common::fatal;
@@ -10,8 +12,9 @@ use mold_common::parallel::{extend_batches, for_each_range_mut};
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
+use crate::chunks::guard::GuardTables;
 use crate::chunks::headers::header_size;
-use crate::chunks::{self, ChunkId, Location, debug};
+use crate::chunks::{self, ChunkId, Location, debug, reloc};
 use crate::cmdline::Args;
 use crate::coff::*;
 use crate::context::Context;
@@ -444,16 +447,43 @@ fn merge_sections(sections: &mut Vec<OutputSection>, args: &Args) {
 
 pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("assign_addresses");
-    merge_sections(&mut ctx.output_sections, &ctx.args);
-    ctx.output_sections
-        .sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
-    ctx.output_sections.par_iter_mut().for_each(|s| s.compute_size(&ctx.args));
-    // Reserve a header slot for the base relocation table. Its
-    // exact size depends on the RVAs we are about to assign.
-    ctx.headers_size = align_to(header_size(ctx.output_sections.len() + 1), ctx.args.file_align);
+    let sections = &mut ctx.output_sections;
+    merge_sections(sections, &ctx.args);
+
+    // GNU strip removes DWARF without moving the remaining sections.
+    // Reserve a place for .reloc before DWARF so stripping leaves no gap.
+    sections.push(OutputSection::new(b".reloc"));
+    sections.sort_by(|a, b| order(&a.name).cmp(&order(&b.name)).then(a.name.cmp(&b.name)));
+    let i = sections.iter().rposition(|s| s.name == b".reloc").unwrap();
+    sections.par_iter_mut().enumerate().for_each(|(j, out)| {
+        if j != i {
+            out.compute_size(&ctx.args);
+        }
+    });
+
+    ctx.headers_size = align_to(header_size(sections.len()), ctx.args.file_align);
     ctx.file_size = ctx.headers_size;
     ctx.image_size = align_to(ctx.headers_size, ctx.args.section_align);
-    for out in &mut ctx.output_sections {
+
+    // Only the sections before .reloc contribute base relocations.
+    // Once we know their RVAs, we can size .reloc and place the rest.
+    place_sections(ctx, 0..i);
+    assign_synthetic_addresses(ctx);
+    ctx.relocs = reloc::collect(ctx, &ctx.output_sections[..i]);
+    if ctx.relocs.is_empty() {
+        ctx.output_sections.remove(i);
+    } else {
+        let size = u32::try_from(ctx.relocs.len())
+            .unwrap_or_else(|_| fatal!("base relocation table too large"));
+        let out = &mut ctx.output_sections[i];
+        out.push(Piece::Synthetic(ChunkId::Reloc), size, 4, RDATA | IMAGE_SCN_MEM_DISCARDABLE);
+        out.compute_size(&ctx.args);
+    }
+    place_sections(ctx, i..ctx.output_sections.len());
+}
+
+fn place_sections<E: Target>(ctx: &mut Context<E>, range: Range<usize>) {
+    for out in &mut ctx.output_sections[range.clone()] {
         out.hdr.virtual_address.set(ctx.image_size);
         if out.hdr.size.get() != 0 {
             out.hdr.data_offset.set(ctx.file_size);
@@ -462,10 +492,7 @@ pub fn assign_addresses<E: Target>(ctx: &mut Context<E>) {
         ctx.image_size =
             align_to(add(ctx.image_size, out.hdr.virtual_size.get()), ctx.args.section_align);
     }
-    assign_members(ctx);
-}
 
-fn assign_members<E: Target>(ctx: &mut Context<E>) {
     // Assign input addresses in parallel both across and within
     // output sections. Only the linker-created pieces and the
     // extent of the exception directory need a second pass.
@@ -476,11 +503,10 @@ fn assign_members<E: Target>(ctx: &mut Context<E>) {
     }
 
     let files = &ctx.files;
-    let parts: Vec<_> = ctx
-        .output_sections
-        .par_iter()
-        .enumerate()
-        .flat_map(|(i, out)| {
+    let parts: Vec<_> = range
+        .into_par_iter()
+        .flat_map(|i| {
+            let out = &ctx.output_sections[i];
             let base =
                 Address { rva: out.hdr.virtual_address.get(), section: i as u16 + 1, offset: 0 };
             let members = out.members.par_iter().with_min_len(GROUP_SIZE);
@@ -513,29 +539,20 @@ fn assign_members<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-pub fn add_relocs<E: Target>(ctx: &mut Context<E>) {
-    let size = u32::try_from(ctx.relocs.len())
-        .unwrap_or_else(|_| fatal!("base relocation table too large"));
-    if size == 0 {
-        return;
+// An empty guard table has an absolute null pointer. Resolve imports
+// and guard tables before deciding which pointers need rebasing.
+fn assign_synthetic_addresses<E: Target>(ctx: &mut Context<E>) {
+    let local_iat = ctx.chunk_location(ChunkId::LocalIat).addr;
+    for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
+        ctx.symbols[id].addr = Some(local_iat.plus(i as u32 * 8));
     }
-    let mut out = OutputSection::new(b".reloc");
-    out.push(Piece::Synthetic(ChunkId::Reloc), size, 4, RDATA | IMAGE_SCN_MEM_DISCARDABLE);
-    out.compute_size(&ctx.args);
-    out.hdr.virtual_address.set(ctx.image_size);
-    out.hdr.data_offset.set(ctx.file_size);
-    *ctx.chunk_location_mut(ChunkId::Reloc) = Location {
-        addr: Address {
-            section: ctx.output_sections.len() as u16 + 1,
-            rva: ctx.image_size,
-            offset: 0,
-        },
-        file_offset: ctx.file_size,
-        size,
-    };
-    ctx.file_size = add(ctx.file_size, out.hdr.size.get());
-    ctx.image_size = align_to(add(ctx.image_size, size), ctx.args.section_align);
-    ctx.output_sections.push(out);
+    let idata = ctx.chunk_location(ChunkId::Imports).addr;
+    let thunks = ctx.chunk_location(ChunkId::Thunks).addr;
+    ctx.imports.assign_addresses::<E>(&mut ctx.symbols, idata, thunks);
+    let iat = ctx.chunk_location(ChunkId::DelayIat).addr;
+    let thunks = ctx.chunk_location(ChunkId::DelayThunks).addr;
+    ctx.delay_imports.assign_addresses::<E>(&mut ctx.symbols, iat, thunks);
+    GuardTables::finalize(ctx);
 }
 
 #[cfg(test)]

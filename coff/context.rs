@@ -272,8 +272,7 @@ impl<E: Target> Context<E> {
         self.symbols.lookup(name).and_then(|id| self.symbol_addr(id))
     }
 
-    // Base relocation collection and CodeView segment references only
-    // need the section number. Do not compute a local symbol's address.
+    // CodeView segment references only need the section number.
     pub fn symbol_section(&self, file: FileId, raw: u32) -> Option<u16> {
         let obj = &self.files[file.index()];
         let id = obj.symbols[raw as usize];

@@ -10,8 +10,8 @@
 //! ordinary input sections, assign RVAs to all the pieces, then write
 //! and relocate each piece directly in its final position in the image.
 //! The base relocation table is an exception. It groups relocations by
-//! page, so we can only compute its size once we know their RVAs. Put
-//! .reloc last so adding it cannot move any other section.
+//! page, so we can only compute its size once we know their RVAs. Only
+//! DWARF sections, which need no base relocations, follow .reloc.
 
 use std::io::{BufWriter, Write};
 
@@ -21,7 +21,6 @@ use mold_common::{error, fatal};
 use rayon::prelude::*;
 
 use crate::arch::{Address, Target};
-use crate::chunks::ChunkId;
 use crate::chunks::guard::GuardTables;
 use crate::chunks::imports::Imports;
 use crate::chunks::resources::Resources;
@@ -77,20 +76,9 @@ pub fn assign_symbol_addresses<E: Target>(ctx: &mut Context<E>) {
             }
             // The image base is relocatable, but outside the sections.
             Origin::ImageBase => Some(Address { rva: 0, offset: 0, section: u16::MAX }),
-            _ => None,
+            _ => return,
         }
     });
-    let local_iat = ctx.chunk_location(ChunkId::LocalIat).addr;
-    for (i, &(id, _)) in ctx.local_imports.iter().enumerate() {
-        ctx.symbols[id].addr = Some(local_iat.plus(i as u32 * 8));
-    }
-    let idata = ctx.chunk_location(ChunkId::Imports).addr;
-    let thunks = ctx.chunk_location(ChunkId::Thunks).addr;
-    ctx.imports.assign_addresses::<E>(&mut ctx.symbols, idata, thunks);
-    let iat = ctx.chunk_location(ChunkId::DelayIat).addr;
-    let thunks = ctx.chunk_location(ChunkId::DelayThunks).addr;
-    ctx.delay_imports.assign_addresses::<E>(&mut ctx.symbols, iat, thunks);
-    GuardTables::finalize(ctx);
 }
 
 fn write_sections<E: Target>(ctx: &Context<E>, image: &mut [u8]) {

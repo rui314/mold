@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use mold_common::{error, fatal};
 
 use crate::arch::Target;
-use crate::chunks::{output_section, reloc};
+use crate::chunks::output_section;
 use crate::cmdline::Args;
 use crate::context::Context;
 use crate::reader::Reader;
@@ -124,8 +124,6 @@ fn link_image<E: Target>(ctx: &mut Context<E>) -> writer::Image {
     output_section::create_output_sections(ctx);
     output_section::assign_addresses(ctx);
     writer::assign_symbol_addresses(ctx);
-    ctx.relocs = reloc::collect(ctx);
-    output_section::add_relocs(ctx);
     error::checkpoint();
     drop(t_before_copy);
 

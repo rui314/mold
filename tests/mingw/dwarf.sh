@@ -35,6 +35,11 @@ addr=$(awk '$2 == "foo" { print $3 }' main.map)
 addr2line -e main.exe "$addr" | grep 'foo.c:1'
 objdump -s -j .debug_test main.exe | grep '00000000 00000000'
 
+# GNU strip preserves the RVAs of the sections it keeps. Windows
+# rejects an image with a gap where DWARF used to be.
+strip -o external.exe main.exe
+./external.exe
+
 cc main.o foo.o dead.s -Wl,--gc-sections,-S -o stripped.exe
 objdump -h stripped.exe > dump
 if grep '\.debug_' dump; then

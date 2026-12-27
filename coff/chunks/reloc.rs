@@ -6,21 +6,35 @@ use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::chunks::ChunkId;
-use crate::chunks::output_section::{Piece, add};
+use crate::chunks::output_section::{OutputSection, Piece, add};
 use crate::coff::*;
 use crate::context::Context;
+use crate::input_files::FileId;
+use crate::symbol::Origin;
 
-pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
+// The target can be in DWARF, which has no address yet. A reference
+// to a section moves with the image regardless of its final RVA.
+fn needs_base_reloc<E: Target>(ctx: &Context<E>, file: FileId, raw: u32) -> bool {
+    let obj = &ctx.files[file.index()];
+    let id = obj.symbols[raw as usize];
+    if !id.is_global() {
+        return matches!(obj.local_origin(file, raw), Origin::Section(..));
+    }
+    let sym = &ctx.symbols[ctx.canonical(id)];
+    match sym.origin {
+        Origin::Section(..) | Origin::ImageBase => true,
+        Origin::Chunk(id) | Origin::ChunkEnd(id) => ctx.chunk_location(id).size != 0,
+        _ => sym.addr.is_some_and(|a| a.section != 0),
+    }
+}
+
+pub(super) fn collect<E: Target>(ctx: &Context<E>, sections: &[OutputSection]) -> Vec<u8> {
     if ctx.args.fixed {
         return Vec::new();
     }
     let _t = ctx.timer("base_relocations");
-    let mut relocs: Vec<_> = ctx
-        .output_sections
+    let mut relocs: Vec<_> = sections
         .par_iter()
-        // DWARF addresses refer to the preferred image base. The
-        // debugger accounts for the load address when reading them.
-        .filter(|out| !out.name.starts_with(b".debug_"))
         .flat_map(|out| {
             out.members.par_iter().fold(Vec::new, |mut v, member| {
                 let rva = out.hdr.virtual_address.get() + member.offset;
@@ -29,8 +43,7 @@ pub fn collect<E: Target>(ctx: &Context<E>) -> Vec<u8> {
                         let file = &ctx.files[id.file.index()];
                         for r in ctx.section(id).relocs(file) {
                             if let Some(ty) = E::base_reloc(r.ty.get())
-                                && let Some(section) = ctx.symbol_section(id.file, r.symbol.get())
-                                && section != 0
+                                && needs_base_reloc(ctx, id.file, r.symbol.get())
                             {
                                 v.push((add(rva, r.offset.get()), ty));
                             }
