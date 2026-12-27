@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use hashbrown::HashSet;
@@ -104,59 +104,34 @@ fn relative(path: &Path) -> PathBuf {
     archive_path(Path::new("files"), &abs).unwrap()
 }
 
+// An absolute name in a .lib or .obj uses the path syntax of the
+// original build, even if we replay the link elsewhere.
 fn archive_path(root: &Path, path: &Path) -> Option<PathBuf> {
     let mut out = root.to_path_buf();
-    // A Windows path embedded in a .lib or .obj still has its drive
-    // letter and backslashes when we replay the link on a Unix host.
-    #[cfg(not(windows))]
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let sep = |&c: &u8| matches!(c, b'/' | b'\\');
+
+    // Resolve ".." within the drive or share before appending to out.
+    let mut tail = PathBuf::from("/");
+    if let [drive, b':', b'/' | b'\\', rest @ ..] = bytes.strip_prefix(br"\\?\").unwrap_or(bytes)
+        && drive.is_ascii_alphabetic()
     {
-        let bytes = path.as_os_str().as_encoded_bytes();
-        let bytes = bytes.strip_prefix(br"\\?\").unwrap_or(bytes);
-        let tail = match bytes {
-            [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => {
-                out.push((drive.to_ascii_uppercase() as char).to_string());
-                Some(&bytes[2..])
-            }
-            [b'\\', b'\\', ..] | [b'U', b'N', b'C', b'\\', ..] => {
-                out.push("UNC");
-                Some(bytes.strip_prefix(b"UNC").unwrap_or(bytes))
-            }
-            _ => None,
-        };
-        if let Some(tail) = tail {
-            let mut tail = tail.to_vec();
-            for c in &mut tail {
-                if *c == b'\\' {
-                    *c = b'/';
-                }
-            }
-            let tail = clean_path(Path::new(os_str(&tail)));
-            out.push(tail.strip_prefix("/").unwrap());
-            return Some(out);
-        }
+        out.push((drive.to_ascii_uppercase() as char).to_string());
+        tail.extend(rest.split(sep).map(os_str));
+    } else if let Some(unc) = bytes
+        .strip_prefix(br"\\?\UNC\")
+        .or_else(|| bytes.strip_prefix(br"\\"))
+        .or_else(|| bytes.strip_prefix(b"//"))
+    {
+        let mut parts = unc.split(sep).map(os_str);
+        out.push("UNC");
+        out.push(parts.next()?);
+        out.push(parts.next()?);
+        tail.extend(parts);
+    } else {
+        tail.push(path.strip_prefix("/").ok()?);
     }
-    if !path.is_absolute() {
-        return None;
-    }
-    for component in clean_path(path).components() {
-        match component {
-            Component::Normal(name) => out.push(name),
-            #[cfg(windows)]
-            Component::Prefix(p) => {
-                use std::path::Prefix;
-                match p.kind() {
-                    Prefix::Disk(c) | Prefix::VerbatimDisk(c) => out.push((c as char).to_string()),
-                    Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share) => {
-                        out.push("UNC");
-                        out.push(host);
-                        out.push(share);
-                    }
-                    _ => fatal!("{}: unsupported prefix in /repro", path.display()),
-                }
-            }
-            _ => {}
-        }
-    }
+    out.push(clean_path(&tail).strip_prefix("/").ok()?);
     Some(out)
 }
 
@@ -265,13 +240,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_paths() {
+    fn archive_paths() {
         let root = Path::new("files");
         for (path, name) in [
             (r"c:\work\x.obj", "C/work/x.obj"),
             ("C:/obj/../x.obj", "C/x.obj"),
             (r"\\?\C:\build\x.obj", "C/build/x.obj"),
             (r"\\server\share\dir\x.obj", "UNC/server/share/dir/x.obj"),
+            ("//server/share/x.obj", "UNC/server/share/x.obj"),
+            (r"\\?\UNC\server\share\..\x.obj", "UNC/server/share/x.obj"),
+            (r"C:\..\x.obj", "C/x.obj"),
+            ("/work/dir/../x.obj", "work/x.obj"),
         ] {
             assert_eq!(archive_path(root, Path::new(path)).unwrap(), root.join(name));
         }
