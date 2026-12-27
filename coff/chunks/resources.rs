@@ -104,7 +104,7 @@ impl<T> Directory<T> {
 impl Resources {
     pub fn collect<E: Target>(ctx: &Context<E>) -> Self {
         let mut resources = Self::default();
-        for file in ctx.files.iter().filter(|f| f.alive) {
+        for file in ctx.other_files() {
             let result = match file.kind {
                 FileKind::Resource => resources.parse(file.input.data, &file.input.to_string()),
                 FileKind::ResourceObject(obj) => {

@@ -46,7 +46,7 @@ impl Imports {
         let mut table_symbols = vec![];
         let mut delays = vec![];
         let live = |id| !ctx.args.gc || ctx.symbols[id].referenced.load(Relaxed);
-        for file in ctx.files.iter().filter(|f| f.alive) {
+        for file in ctx.other_files() {
             match file.kind {
                 FileKind::ImportTable(_, symbol) => {
                     let id = file.symbols[0];

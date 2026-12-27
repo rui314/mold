@@ -402,16 +402,6 @@ fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
 fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("eliminate_comdats");
     let files = &ctx.files;
-    // Archive extraction and LTO have finished. Keep the original file
-    // IDs for symbol lookups, but only divide the selected objects among
-    // workers. A long tail of import members can dwarf that list.
-    ctx.object_ids = files
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.alive && f.object().is_some())
-        .map(|(i, _)| FileId(i as u32))
-        .collect();
-
     let mut groups = vec![Vec::new(); files.len()];
     par_objects_mut(&ctx.object_ids, &mut groups).for_each(|(id, groups)| {
         let file = &files[id.index()];
@@ -886,6 +876,16 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>, mut reader: Reader) {
         }
     }
     ctx.symbols.finish_gather();
+
+    // Archive extraction and LTO have finished. Group the live files now
+    // so later passes can skip the long tail of unused import members.
+    (ctx.object_ids, ctx.other_ids) = ctx
+        .files
+        .par_iter()
+        .enumerate()
+        .filter(|(_, f)| f.alive)
+        .map(|(i, _)| FileId(i as u32))
+        .partition(|id| ctx.files[id.index()].object().is_some());
     eliminate_comdats(ctx);
 
     // Resolve the selected definitions using the compacted section IDs.

@@ -37,9 +37,10 @@ pub struct SyntheticSymbols {
 pub struct Context<E: Target> {
     pub args: Args,
     pub files: Vec<InputFile>,
-    /// Selected regular objects in input order after archive extraction
-    /// and LTO. Keep the original IDs so symbol references stay valid.
+    /// Live files in input order after archive extraction and LTO.
+    /// Keep regular objects separate from imports and resources.
     pub object_ids: Vec<FileId>,
+    pub other_ids: Vec<FileId>,
     pub symbols: SymbolTable,
     pub syms: SyntheticSymbols,
     pub roots: Vec<SymbolId>,
@@ -103,6 +104,7 @@ impl<E: Target> Context<E> {
             args,
             files: vec![],
             object_ids: vec![],
+            other_ids: vec![],
             symbols,
             syms,
             roots: vec![],
@@ -160,6 +162,10 @@ impl<E: Target> Context<E> {
 
     pub fn par_objects(&self) -> impl IndexedParallelIterator<Item = (FileId, &InputFile)> {
         self.object_ids.par_iter().map(|&id| (id, &self.files[id.index()]))
+    }
+
+    pub fn other_files(&self) -> impl Iterator<Item = &InputFile> {
+        self.other_ids.iter().map(|id| &self.files[id.index()])
     }
 
     #[inline]

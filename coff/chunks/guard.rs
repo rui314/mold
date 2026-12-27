@@ -487,6 +487,7 @@ mod tests {
             data: leak_bytes([header.as_bytes(), b"f\0lib.dll\0"].concat()),
         };
         crate::reader::parse_inputs::<X86_64>(&mut ctx, rayon::iter::once((input, false)));
+        ctx.other_ids.push(FileId(1));
         let id = ctx.symbols.lookup(b"__imp_f").unwrap();
         ctx.symbols[id].origin = Origin::Import(FileId(1), false);
         ctx.symbols[id].addr = Some(RDATA.plus(128));
