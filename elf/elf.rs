@@ -309,6 +309,9 @@ pub trait SymbolRecord: FileRecord + fmt::Debug {
     fn set_visibility(&mut self, visibility: u32);
     fn arm64_variant_pcs(&self) -> bool;
     fn set_arm64_variant_pcs(&mut self, value: bool);
+    fn mips_pic(&self) -> bool;
+    fn set_mips_pic(&mut self, value: bool);
+    fn set_mips_plt(&mut self, value: bool);
     fn riscv_variant_cc(&self) -> bool;
     fn set_riscv_variant_cc(&mut self, value: bool);
     fn ppc64_local_entry(&self) -> u8;
@@ -368,6 +371,7 @@ macro_rules! impl_symbol_record {
             fn st_bind(&self) -> u32 { u32::from(self.st_info >> 4) }
             fn st_visibility(&self) -> u32 { u32::from(self.st_other & 3) }
             fn arm64_variant_pcs(&self) -> bool { self.st_other & 0x80 != 0 }
+            fn mips_pic(&self) -> bool { self.st_other & STO_MIPS_PIC as u8 != 0 }
             fn riscv_variant_cc(&self) -> bool { self.st_other & 0x80 != 0 }
             fn ppc64_local_entry(&self) -> u8 { self.st_other >> 5 }
 
@@ -385,6 +389,16 @@ macro_rules! impl_symbol_record {
 
             fn set_arm64_variant_pcs(&mut self, v: bool) {
                 self.st_other = (self.st_other & !0x80) | (u8::from(v) << 7);
+            }
+
+            fn set_mips_pic(&mut self, v: bool) {
+                let mask = STO_MIPS_PIC as u8;
+                self.st_other = (self.st_other & !mask) | if v { mask } else { 0 };
+            }
+
+            fn set_mips_plt(&mut self, v: bool) {
+                let mask = STO_MIPS_PLT as u8;
+                self.st_other = (self.st_other & !mask) | if v { mask } else { 0 };
             }
 
             fn set_riscv_variant_cc(&mut self, v: bool) {
@@ -612,6 +626,84 @@ impl<E: Target> RelRecord for ElfRelNoAddend<E> {
 //
 // Target-specific ELF data types
 //
+
+/// An N64 dynamic relocation. The symbol index uses the target byte order.
+/// Both byte orders store the following four bytes as ssym, type3, type2,
+/// type1, so reading them as a big-endian integer puts type1 in the low byte.
+/// This makes `r_type()` independent of byte order. Consumers that need
+/// the original eight bytes, such as the Android relocation packer, use
+/// `r_info()` to read the whole word in the target's byte order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Elf64MipsRel<E: Target> {
+    r_offset: U64<E>,
+    r_sym: U32<E>,
+    r_type: [u8; 4],
+}
+
+/// An N64 relocation in a relocatable object.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Elf64MipsRela<E: Target> {
+    rel: Elf64MipsRel<E>,
+    r_addend: I64<E>,
+}
+
+// SAFETY: all fields are byte-backed integers or bytes, and `repr(C)` does
+// not insert padding between fields with alignment one.
+unsafe impl<E: Target> FileRecord for Elf64MipsRel<E> {}
+// SAFETY: see Elf64MipsRel.
+unsafe impl<E: Target> FileRecord for Elf64MipsRela<E> {}
+
+const _: () = assert!(size_of::<Elf64MipsRel<X86_64>>() == 16);
+const _: () = assert!(size_of::<Elf64MipsRela<X86_64>>() == 24);
+const _: () = assert!(align_of::<Elf64MipsRel<X86_64>>() == 1);
+const _: () = assert!(align_of::<Elf64MipsRela<X86_64>>() == 1);
+
+#[rustfmt::skip]
+impl<E: Target> RelRecord for Elf64MipsRel<E> {
+    const IS_RELA: bool = false;
+
+    fn new(r_offset: u64, r_type: u32, r_sym: u32, _r_addend: i64) -> Self {
+        Self {
+            r_offset: U64::new(r_offset),
+            r_sym: U32::new(r_sym),
+            r_type: r_type.to_be_bytes(),
+        }
+    }
+
+    fn r_offset(&self) -> u64 { self.r_offset.get() }
+    fn set_r_offset(&mut self, value: u64) { self.r_offset.set(value) }
+    fn r_info(&self) -> u64 { E::read_u64(&self.as_bytes()[8..]) }
+    fn r_type(&self) -> u32 { u32::from_be_bytes(self.r_type) }
+    fn set_r_type(&mut self, value: u32) { self.r_type = value.to_be_bytes() }
+    fn r_sym(&self) -> u32 { self.r_sym.get() }
+    fn set_r_sym(&mut self, value: u32) { self.r_sym.set(value) }
+    fn r_addend(&self) -> i64 { 0 }
+    fn set_r_addend(&mut self, _value: i64) {}
+}
+
+#[rustfmt::skip]
+impl<E: Target> RelRecord for Elf64MipsRela<E> {
+    const IS_RELA: bool = true;
+
+    fn new(r_offset: u64, r_type: u32, r_sym: u32, r_addend: i64) -> Self {
+        Self {
+            rel: Elf64MipsRel::new(r_offset, r_type, r_sym, 0),
+            r_addend: I64::new(r_addend),
+        }
+    }
+
+    fn r_offset(&self) -> u64 { self.rel.r_offset() }
+    fn set_r_offset(&mut self, value: u64) { self.rel.set_r_offset(value) }
+    fn r_info(&self) -> u64 { self.rel.r_info() }
+    fn r_type(&self) -> u32 { self.rel.r_type() }
+    fn set_r_type(&mut self, value: u32) { self.rel.set_r_type(value) }
+    fn r_sym(&self) -> u32 { self.rel.r_sym() }
+    fn set_r_sym(&mut self, value: u32) { self.rel.set_r_sym(value) }
+    fn r_addend(&self) -> i64 { self.r_addend.get() }
+    fn set_r_addend(&mut self, value: i64) { self.r_addend.set(value) }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -882,3 +974,61 @@ unsafe impl<E: Target> FileRecord for SFrameFdeIdx<E> {}
 
 const _: () = assert!(size_of::<SFrameFdeIdx<I386>>() == 16);
 const _: () = assert!(align_of::<SFrameFdeIdx<I386>>() == 1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mips64_relocation_layout() {
+        fn check<R: RelRecord>(ty: u32, info: u64, bytes: &[u8]) {
+            let offset = 0x0102030405060708;
+            let sym = 0x11223344;
+            let r = R::parse(bytes);
+            assert_eq!(r.r_offset(), offset);
+            assert_eq!(r.r_sym(), sym);
+            assert_eq!(r.r_type(), ty);
+            assert_eq!(r.r_info(), info);
+            assert_eq!(r.r_addend(), if R::IS_RELA { -2 } else { 0 });
+
+            assert_eq!(R::new(offset, ty, sym, -2).as_bytes(), bytes);
+            let mut r = R::default();
+            r.set_r_offset(offset);
+            r.set_r_type(ty);
+            r.set_r_sym(sym);
+            r.set_r_addend(-2);
+            assert_eq!(r.as_bytes(), bytes);
+        }
+
+        // Only the byte order of the target matters to these records.
+        let rel = R_MIPS_REL32 | R_MIPS_64 << 8;
+        check::<Elf64MipsRel<X86_64>>(
+            rel,
+            0x0312_0000_1122_3344,
+            &[8, 7, 6, 5, 4, 3, 2, 1, 0x44, 0x33, 0x22, 0x11, 0, 0, 18, 3],
+        );
+        check::<Elf64MipsRel<Sparc64>>(
+            rel,
+            0x1122_3344_0000_1203,
+            &[1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x22, 0x33, 0x44, 0, 0, 18, 3],
+        );
+
+        let rela = R_MIPS_GPREL16 | R_MIPS_SUB << 8 | R_MIPS_HI16 << 16 | RSS_GP << 24;
+        check::<Elf64MipsRela<X86_64>>(
+            rela,
+            0x0718_0501_1122_3344,
+            &[
+                8, 7, 6, 5, 4, 3, 2, 1, 0x44, 0x33, 0x22, 0x11, 1, 5, 24, 7, 0xfe, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff,
+            ],
+        );
+        check::<Elf64MipsRela<Sparc64>>(
+            rela,
+            0x1122_3344_0105_1807,
+            &[
+                1, 2, 3, 4, 5, 6, 7, 8, 0x11, 0x22, 0x33, 0x44, 1, 5, 24, 7, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xfe,
+            ],
+        );
+    }
+}
