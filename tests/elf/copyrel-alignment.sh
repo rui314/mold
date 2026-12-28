@@ -10,7 +10,7 @@ __attribute__((aligned(32))) int foo = 5;
 EOF
 
 cat <<EOF | $CC -fPIC -shared -o $t/b.so -xc -
-__attribute__((aligned(8))) int foo = 5;
+__attribute__((aligned(8), section(".foo"))) int foo = 5;
 EOF
 
 cat <<EOF | $CC -fPIC -shared -o $t/c.so -xc -
