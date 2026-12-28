@@ -87,10 +87,11 @@ fn symidx_addend<'a, E: Target>(
     rel: &ElfRel<E>,
     cache: &mut FragmentLookup<'a>,
 ) -> (u32, i64) {
+    let addend = || isec.rel_addend(rel);
     // A relocation without a symbol keeps its addend. For example,
     // R_RISCV_ALIGN's addend is the size of its NOP padding.
     if rel.r_sym() == 0 {
-        return (0, isec.rel_addend(rel));
+        return (0, addend());
     }
 
     let file = &ctx.objs[isec.file.index()];
@@ -108,9 +109,7 @@ fn symidx_addend<'a, E: Target>(
             let msec = &ctx.merged_sections[frag.section.index()];
             return (
                 msec.hdr.shndx,
-                msec.fragments.get(frag.entry).offset() as i64
-                    + sym.value as i64
-                    + isec.rel_addend(rel),
+                msec.fragments.get(frag.entry).offset() as i64 + sym.value as i64 + addend(),
             );
         }
     } else if !sym.is_in_symtab(ctx)
@@ -119,7 +118,7 @@ fn symidx_addend<'a, E: Target>(
         return (0, 0);
     }
     // A dead debug section can refer to a COMDAT-eliminated section.
-    output_symidx_addend(ctx, sym, || isec.rel_addend(rel)).unwrap_or((0, 0))
+    output_symidx_addend(ctx, sym, addend).unwrap_or((0, 0))
 }
 
 /// Writes the relocations. With `-r` on a REL target, the addends are
