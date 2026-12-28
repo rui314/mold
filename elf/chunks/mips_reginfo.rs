@@ -17,17 +17,26 @@ use crate::arch::Target;
 use crate::chunks::{ChunkHeader, ChunkId};
 use crate::context::Context;
 use crate::elf::*;
+use crate::input_files::ObjId;
 
 #[derive(Debug)]
 pub struct MipsReginfoSection<E: Target> {
     pub hdr: ChunkHeader<E>,
     gprmask: u32,
     cprmask: [u32; 4],
+    gp0: Vec<u64>,
+}
+
+// A local GP-relative relocation computes S + A + GP0 - GP. An object
+// with no register information uses zero for GP0.
+pub fn gp0<E: Target>(ctx: &Context<E>, file: ObjId) -> u64 {
+    ctx.mips_reginfo.as_ref().map_or(0, |sec| sec.gp0[file.index()])
 }
 
 pub fn create<E: Target>(ctx: &mut Context<E>) {
     let mut gprmask = 0;
     let mut cprmask = [0; 4];
+    let mut gp0 = vec![0; ctx.objs.pool_len()];
     let mut found = false;
 
     for file in &ctx.objs {
@@ -69,7 +78,8 @@ pub fn create<E: Target>(ctx: &mut Context<E>) {
                 data = rest;
             }
         }
-        if input_gp.is_some() {
+        if let Some(gp) = input_gp {
+            gp0[file.id().index()] = gp;
             found = true;
         }
     }
@@ -89,7 +99,7 @@ pub fn create<E: Target>(ctx: &mut Context<E>) {
     hdr.shdr.sh_size.set(if E::IS_64 { 40 } else { 24 });
     hdr.shdr.sh_entsize.set(if E::IS_64 { 1 } else { 24 });
     hdr.shdr.sh_addralign.set(E::WORD_SIZE as u64);
-    ctx.mips_reginfo = Some(MipsReginfoSection { hdr, gprmask, cprmask });
+    ctx.mips_reginfo = Some(MipsReginfoSection { hdr, gprmask, cprmask, gp0 });
     if !ctx.args.oformat_binary {
         ctx.chunks.push(ChunkId::MipsReginfo);
     }

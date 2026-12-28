@@ -81,13 +81,22 @@ pub fn output_symidx_addend<E: Target>(
 // Translates an input relocation's symbol reference into the {r_sym, addend}
 // pair that is valid in the output file. The returned r_sym is either an output
 // section index (for section-relative relocs) or an output symbol table index.
+// Pass the rest of the relocation table so that MIPS O32 can find the LO16
+// needed to recompute a HI16 when the section offset changes.
 fn symidx_addend<'a, E: Target>(
     ctx: &'a Context<E>,
     isec: &InputSection<E>,
-    rel: &ElfRel<E>,
+    rels: &[ElfRel<E>],
     cache: &mut FragmentLookup<'a>,
 ) -> (u32, i64) {
-    let addend = || isec.rel_addend(rel);
+    let rel = &rels[0];
+    let addend = || {
+        if E::IS_MIPS {
+            crate::arch::mips::output_addend(ctx, isec, rels)
+        } else {
+            isec.rel_addend(rel)
+        }
+    };
     // A relocation without a symbol keeps its addend. For example,
     // R_RISCV_ALIGN's addend is the size of its NOP padding.
     if rel.r_sym() == 0 {
@@ -138,8 +147,9 @@ pub fn copy_buf<E: Target>(
         let file = &ctx.objs[isec.file.index()];
         let base = sec.offsets[mi] as usize;
         let mut cache = FragmentLookup::default();
-        for (j, rel) in isec.rels(file).iter().enumerate() {
-            let (symidx, addend) = symidx_addend(ctx, isec, rel, &mut cache);
+        let rels = isec.rels(file);
+        for (j, rel) in rels.iter().enumerate() {
+            let (symidx, addend) = symidx_addend(ctx, isec, &rels[j..], &mut cache);
             let mut r_offset = osec.hdr.shdr.sh_addr.get() + isec.offset() + rel.r_offset();
             if E::IS_RISCV || E::IS_LOONGARCH {
                 // On RISC-V and LoongArch, relaxation may have deleted instructions,

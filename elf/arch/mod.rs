@@ -12,6 +12,7 @@ pub mod arm64;
 pub mod i386;
 pub mod loongarch;
 pub mod m68k;
+pub mod mips;
 pub mod ppc32;
 pub mod ppc64v1;
 pub mod ppc64v2;
