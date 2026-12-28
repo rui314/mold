@@ -21,12 +21,17 @@ ubuntu | pop | linuxmint | debian | raspbian | neon | zorin)
     gcc-s390x-linux-gnu g++-s390x-linux-gnu \
     gcc-sparc64-linux-gnu g++-sparc64-linux-gnu \
     gcc-m68k-linux-gnu g++-m68k-linux-gnu \
-    gcc-mips-linux-gnu g++-mips-linux-gnu \
-    gcc-mipsel-linux-gnu g++-mipsel-linux-gnu \
-    gcc-mips64-linux-gnuabi64 g++-mips64-linux-gnuabi64 \
-    gcc-mips64el-linux-gnuabi64 g++-mips64el-linux-gnuabi64 \
     gcc-sh4-linux-gnu g++-sh4-linux-gnu \
     gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
+
+  # Ubuntu 26.04 no longer ships the MIPS cross compilers.
+  if apt-cache show gcc-mips-linux-gnu 2>/dev/null | grep -q '^Package:'; then
+    apt-get install -y \
+      gcc-mips-linux-gnu g++-mips-linux-gnu \
+      gcc-mipsel-linux-gnu g++-mipsel-linux-gnu \
+      gcc-mips64-linux-gnuabi64 g++-mips64-linux-gnuabi64 \
+      gcc-mips64el-linux-gnuabi64 g++-mips64el-linux-gnuabi64
+  fi
   ;;
 fedora | fedora-* | amzn | rhel | centos)
   dnf install -y curl gcc-c++ glibc-static libstdc++-static diffutils util-linux tar
