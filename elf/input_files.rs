@@ -3026,39 +3026,37 @@ fn should_write_to_local_symtab<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bo
     true
 }
 
-// Returns the value of a CIE's fde_ptr_size member by parsing the
-// augmentation string. We need this member to remove FDE records referring
-// to an empty segment from the output .eh_frame_hdr.
-fn parse_fde_encoding<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>, data: &[u8]) -> u8 {
-    // Returns the size in bytes of a value in the DWARF exception header
-    // encoding `enc`.
-    let ptr_size = |enc: u8| -> u8 {
-        match enc as u32 & 0xf {
-            DW_EH_PE_absptr => E::WORD_SIZE as u8,
-            DW_EH_PE_udata4 | DW_EH_PE_sdata4 => 4,
-            DW_EH_PE_udata8 | DW_EH_PE_sdata8 => 8,
-            _ => fatal!("{}: unsupported FDE pointer encoding: {enc}", isec.display(file)),
-        }
-    };
+// Return the size of a pointer with the given DWARF exception header encoding.
+pub(crate) fn cie_ptr_size<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>, enc: u8) -> u8 {
+    match enc as u32 & 0xf {
+        DW_EH_PE_absptr => E::WORD_SIZE as u8,
+        DW_EH_PE_udata4 | DW_EH_PE_sdata4 => 4,
+        DW_EH_PE_udata8 | DW_EH_PE_sdata8 => 8,
+        _ => fatal!("{}: unsupported FDE pointer encoding: {enc}", isec.display(file)),
+    }
+}
 
+/// The augmentation letter and the offset of its pointer encoding byte
+/// within the CIE. The personality routine's encoding is followed by the
+/// pointer itself, so we have to decode it to find the next byte.
+pub(crate) fn cie_encodings<E: Target>(
+    file: &ObjectFile<E>,
+    isec: &InputSection<E>,
+    data: &[u8],
+) -> impl Iterator<Item = (u8, usize)> {
     // Skip the length, CIE ID and version fields.
     let version = data[8];
     if version != 1 && version != 3 {
         fatal!("{}: unsupported CIE version: {version}", isec.display(file));
     }
     let mut rest = &data[9..];
-    // Read the augmentation string
     let aug_len = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
     let aug = &rest[..aug_len];
     rest = &rest[(aug_len + 1).min(rest.len())..];
 
-    let enc = 'enc: {
-        // An empty augmentation string means FDE pointers are raw absolute
-        // addresses. A string not starting with 'z' denotes some legacy
-        // augmentation (e.g. "eh") whose layout we don't know.
-        if aug.is_empty() {
-            break 'enc DW_EH_PE_absptr as u8;
-        }
+    // An empty string means raw absolute addresses. A nonempty string
+    // without 'z' denotes a legacy augmentation whose layout we don't know.
+    if !aug.is_empty() {
         if aug[0] != b'z' {
             fatal!("{}: unsupported CIE augmentation string: {}", isec.display(file), display(aug));
         }
@@ -3073,41 +3071,38 @@ fn parse_fde_encoding<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>, d
             read_uleb(&mut rest);
         }
         read_uleb(&mut rest); // augmentation data length
+    }
 
-        // Walk the augmentation data, looking for 'R', whose data byte
-        // specifies how FDE pointers are encoded.
-        for &c in &aug[1..] {
-            match c {
-                b'R' => break 'enc rest[0],
-                b'L' => {
-                    // A byte specifying the LSDA pointer encoding
-                    rest = &rest[1..];
-                }
-                b'P' => {
-                    // A byte specifying the personality function pointer encoding,
-                    // followed by the pointer itself
-                    rest = &rest[ptr_size(rest[0]) as usize + 1..];
-                }
-                b'S' | b'B' | b'G' => {
-                    // 'S' (signal frame), 'B' (AArch64 pointer authentication) and
-                    // 'G' (AArch64 memory tagging) are not followed by data
-                }
-                _ => fatal!(
-                    "{}: unsupported CIE augmentation string: {}",
-                    isec.display(file),
-                    display(aug)
-                ),
-            }
+    aug.iter().skip(1).filter_map(move |&c| {
+        let offset = data.len() - rest.len();
+        match c {
+            b'R' | b'L' => rest = &rest[1..], // FDE or LSDA
+            b'P' => rest = &rest[1 + cie_ptr_size(file, isec, rest[0]) as usize..],
+            // Signal frame, AArch64 pointer authentication and memory
+            // tagging have no augmentation data.
+            b'S' | b'B' | b'G' => return None,
+            _ => fatal!(
+                "{}: unsupported CIE augmentation string: {}",
+                isec.display(file),
+                display(aug)
+            ),
         }
-        // Without 'R', FDE pointers are raw absolute addresses.
-        DW_EH_PE_absptr as u8
-    };
+        Some((c, offset))
+    })
+}
+
+// We need the pointer size to remove FDEs covering an empty range
+// from the output .eh_frame_hdr.
+fn parse_fde_encoding<E: Target>(file: &ObjectFile<E>, isec: &InputSection<E>, data: &[u8]) -> u8 {
+    let enc = cie_encodings(file, isec, data)
+        .find(|&(c, _)| c == b'R')
+        .map_or(DW_EH_PE_absptr as u8, |(_, i)| data[i]);
 
     // We support only raw absolute and PC-relative pointers.
     if enc & 0xf0 != 0 && enc as u32 & 0xf0 != DW_EH_PE_pcrel {
         fatal!("{}: unsupported FDE pointer encoding: {enc}", isec.display(file));
     }
-    ptr_size(enc)
+    cie_ptr_size(file, isec, enc)
 }
 
 // Returns the byte length of the SFrame FRE block at offset `offset`:
