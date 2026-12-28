@@ -54,6 +54,7 @@ Usage: mold-link [options] file...
   /dynamicbase[:no]            Enable address space layout randomization
   /largeaddressaware[:no]      Allow addresses above 2 GiB
   /nxcompat[:no]               Mark the image as compatible with DEP
+  /dependentloadflag:N         Set load flags for imported DLLs
   /guard:cf[,ehcont]           Build Control Flow Guard tables
   /safeseh[:no]                Require or disable safe exception handlers on x86
   /debug[:full|none]           Generate debug information
@@ -178,6 +179,7 @@ pub struct Args {
     pub allow_isolation: bool,
     pub app_container: bool,
     pub integrity_check: bool,
+    pub dependent_load_flags: u16,
     pub no_seh: bool,
     pub safe_seh: Option<bool>,
     pub wdm_driver: bool,
@@ -1064,6 +1066,7 @@ impl Args {
             "allowisolation" => self.allow_isolation = boolean(value)?,
             "appcontainer" => self.app_container = boolean(value)?,
             "integritycheck" => self.integrity_check = boolean(value)?,
+            "dependentloadflag" => self.dependent_load_flags = sized_number(required(value)?)?,
             "cetcompat" => self.cet_compat = boolean(value)?,
             "debug" => {
                 for kind in value.unwrap_or("full").to_ascii_lowercase().split(',') {
@@ -1539,7 +1542,8 @@ mod tests {
             "/driver",
             "/kernel",
             "/force:unresolved",
-            "/dependentloadflag:0x800",
+            "/dependentloadflag",
+            "/dependentloadflag:0x10000",
             "/exclude-symbols:foo",
         ] {
             assert!(options(&["a.obj", bad]).is_err(), "{bad}");

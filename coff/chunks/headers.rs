@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use mold_common::bytes::write_cstr;
-use mold_common::endian::{read_ul16, read_ul32, write_ul32};
+use mold_common::endian::{read_ul16, read_ul32, write_ul16, write_ul32};
 use mold_common::{fatal, warn};
 use rayon::prelude::*;
 
@@ -141,10 +141,24 @@ pub fn write<E: Target>(ctx: &Context<E>, image: &mut [u8], names: &[u8]) {
         if len as usize > available {
             fatal!("invalid _load_config_used size: {len}");
         }
-        GuardTables::check_load_config(ctx, sec.alignment(), off, &data[..len as usize]);
+        let data = &mut data[..len as usize];
+        if ctx.args.dependent_load_flags != 0 {
+            let pos = if E::IS_64 { 78 } else { 54 };
+            if let Some(field) = data.get_mut(pos..pos + 2) {
+                write_ul16(field, ctx.args.dependent_load_flags);
+            } else {
+                warn!("'_load_config_used' structure too small to include DependentLoadFlags");
+            }
+        }
+        GuardTables::check_load_config(ctx, sec.alignment(), off, data);
         dirs[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG] = (addr.rva, len);
-    } else if ctx.args.guard_cf {
-        warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
+    } else {
+        if ctx.args.guard_cf {
+            warn!("Control Flow Guard is enabled but '_load_config_used' is missing");
+        }
+        if ctx.args.dependent_load_flags != 0 {
+            warn!("/dependentloadflag specified but '_load_config_used' is missing");
+        }
     }
     let symbol_offset = if names.is_empty() {
         0
