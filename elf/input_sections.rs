@@ -898,9 +898,9 @@ impl<E: Target> InputSection<E> {
         // If a relocation refers to a linker-synthesized symbol for a
         // section fragment, it's always been resolved.
         let sym_idx = rel.r_sym() as usize;
-        if sym_idx >= file.base.elf_syms.len() {
+        let Some(esym) = file.base.elf_syms.get(sym_idx) else {
             return false;
-        }
+        };
         let sym_id = file.base.symbols[sym_idx];
         let sym = &ctx.symbols[sym_id];
 
@@ -913,6 +913,16 @@ impl<E: Target> InputSection<E> {
             if !self.is_alloc() && self.name(file).starts_with(b".debug_") {
                 return false;
             }
+
+            // LLVM can emit a weak alias in just one copy of a COMDAT.
+            // Its profile record permits a null function address.
+            if esym.is_weak()
+                && esym.st_type() == STT_FUNC
+                && E::is_absrel(rel)
+                && self.name(file) == b"__llvm_prf_data"
+            {
+                return false;
+            }
             self.report_discarded_comdat(ctx, file, rel, sym);
             return true;
         }
@@ -923,7 +933,6 @@ impl<E: Target> InputSection<E> {
         //
         // Every ELF file has an absolute local symbol as its first symbol.
         // Referring to that symbol is always valid.
-        let esym = &file.base.elf_syms[sym_idx];
         let st_bind = esym.st_bind();
         let is_undef = esym.st_shndx() == SHN_UNDEF && st_bind != STB_WEAK && sym.sym_idx() != 0;
 
