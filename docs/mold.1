@@ -215,6 +215,8 @@ Search for \fBlib\fR\fIlibname\fR\fB\.so\fR or \fBlib\fR\fIlibname\fR\fB\.a\fR i
 Link for \fItarget\fR, which is an emulation name such as \fBelf_x86_64\fR or \fBaarch64linux\fR\. If this option is not given, \fBmold\fR infers the target from the input object files\.
 .IP
 On big\-endian PowerPC64, \fB\-m elf64ppc\fR selects ELFv1 or ELFv2 based on the input files\. If the ABI cannot be determined, \fBmold\fR defaults to ELFv1\. Use \fB\-m ppc64v2be\fR to select ELFv2 in that case, for example when all input files are LLVM bitcode\.
+.IP
+On MIPS, \fBelf32btsmip\fR and \fBelf32ltsmip\fR select the O32 ABI in big\-endian and little\-endian byte order, respectively\. The corresponding N64 emulations are \fBelf64btsmip\fR and \fBelf64ltsmip\fR\. Use \fB\-G0\fR when compiling to disable small data\. If the GOT entries needed by a single object file exceed the range of a 16\-bit offset, try recompiling it with \fB\-mxgot\fR\.
 .TP
 \fB\-n\fR, \fB\-\-nmagic\fR, \fB\-\-no\-nmagic\fR
 Do not align sections to page boundaries\.
@@ -370,6 +372,8 @@ Create a \fB\.gdb_index\fR section to speed up the GNU debugger\. To use this, y
 .TP
 \fB\-\-hash\-style\fR=[ \fBsysv\fR | \fBgnu\fR | \fBboth\fR | \fBnone\fR ]
 Choose the format of the hash table for dynamic symbols: \fBsysv\fR creates a \fB\.hash\fR section, \fBgnu\fR creates a \fB\.gnu\.hash\fR section, \fBboth\fR creates both, and \fBnone\fR creates neither\. The default is \fBboth\fR\.
+.IP
+On MIPS, \fBmold\fR uses the SysV hash table unless you specify \fBnone\fR\. The MIPS ABI requires a particular order for dynamic symbols that can conflict with the order required by the GNU hash table\.
 .TP
 \fB\-\-icf\fR=[ \fBsafe\fR | \fBall\fR | \fBnone\fR ], \fB\-\-no\-icf\fR
 It is not uncommon for a program to contain many identical functions that differ only in name\. For example, a C++ template \fBstd::vector\fR is very likely to be instantiated into identical code for \fBstd::vector<int>\fR and \fBstd::vector<unsigned>\fR because the container cares only about the size of the parameter type\. Identical Code Folding (ICF) is a size optimization to identify and merge such identical functions\.
@@ -524,6 +528,8 @@ Generate an ARM64 PLT that authenticates function addresses read from \fB\.got\.
 .TP
 \fB\-z now\fR, \fB\-z lazy\fR
 By default, references to functions in other ELF modules are resolved by the dynamic linker when the functions are called for the first time\. \fB\-z now\fR marks an executable or a shared library file so that all dynamic symbols are resolved when the file is loaded into memory\. \fB\-z lazy\fR restores the default behavior\.
+.IP
+On MIPS, \fBmold\fR always uses \fB\-z now\fR\.
 .TP
 \fB\-z origin\fR
 Mark the object as requiring immediate \fB$ORIGIN\fR processing at runtime\.
