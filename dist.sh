@@ -221,6 +221,7 @@ triple=${TARGET//-/_}
 export "CC_$triple=/build/gcc"
 export "AR_$triple=/build/ar"
 export "CARGO_TARGET_${triple^^}_LINKER=/build/gcc"
+export "CARGO_TARGET_${triple^^}_RUNNER=chroot /target"
 
 cargo build --release --locked --package mold --target "$TARGET"
 out=$CARGO_TARGET_DIR/$TARGET
@@ -236,8 +237,8 @@ CARGO_TARGET_DIR=$out DESTDIR=/build PREFIX=/$DEST ./install-mold.sh
 chroot /target strip --strip-unneeded "/build/$DEST/bin/mold"
 
 cp "/build/$DEST/bin/mold" /build/stage1/ld.bfd
-env "CARGO_TARGET_${triple^^}_RUNNER=chroot /target" \
-  cargo test --release --frozen --target "$TARGET"
+cargo test --release --frozen --target "$TARGET" --lib
+cargo test --release --frozen --target "$TARGET" --test integration -- --timeout 180
 
 chroot /target bash -eo pipefail <<'EOF'
 cd /build
