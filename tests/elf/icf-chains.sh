@@ -18,4 +18,4 @@ awk 'BEGIN {
 $CC -B. -o $t/exe $t/a.o -Wl,--icf=all
 $QEMU $t/exe
 nm $t/exe > $t/nm
-[ "$(awk '/ f8_/ {print $1}' $t/nm | sort -u | wc -l)" -eq 3 ]
+[ "$(awk '/ f8_[0-9]+$/ {print $1}' $t/nm | sort -u | wc -l)" -eq 3 ]
