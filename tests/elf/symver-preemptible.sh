@@ -64,5 +64,5 @@ fi
 # symbol resolution.
 if test_cflags -flto; then
   $CC -fPIC -flto -c -o $t/b.o $t/b.c
-  check -flto $t/a.o $t/b.o
+  check -fPIC -flto $t/a.o $t/b.o
 fi
