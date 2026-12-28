@@ -17,14 +17,14 @@ int foo = 3;
 void bar() {}
 EOF
 
-cat <<EOF | $CC -o $t/b.o -c -xc - -fno-PIC
+cat <<EOF | $CC -o $t/b.o -c -xc - $nonpic
 extern int foo;
 void bar();
 int *const foo1 = &foo;
 void (*const bar1)() = bar;
 EOF
 
-cat <<EOF | $CC -o $t/c.o -c -xc - -fno-PIC
+cat <<EOF | $CC -o $t/c.o -c -xc - $nonpic
 #include <stdio.h>
 
 extern int foo;

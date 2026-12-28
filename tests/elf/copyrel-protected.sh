@@ -5,7 +5,7 @@
 [ $MACHINE = ppc64le ] && skip
 [[ $MACHINE = loongarch* ]] && skip
 
-cat <<EOF | $CC -o $t/a.o -c -xc -fno-PIE -
+cat <<EOF | $CC -o $t/a.o -c -xc $nonpic -
 extern int foo;
 
 int main() {

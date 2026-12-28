@@ -4,7 +4,7 @@
 [[ $MACHINE = ppc64* ]] && skip
 [[ $MACHINE = loongarch* ]] && skip
 
-cat <<EOF | $CC -o $t/a.o -c -xc -fno-PIE -
+cat <<EOF | $CC -o $t/a.o -c -xc $nonpic -
 #include <stdio.h>
 
 extern char msg[100];

@@ -12,7 +12,7 @@ cat <<EOF | $CC -fPIC -c -o $t/a.o -xassembler -
 foo = 3;
 EOF
 
-cat <<EOF | $CC -fno-PIC -c -o $t/b.o -xc -
+cat <<EOF | $CC $nonpic -c -o $t/b.o -xc -
 #include <stdio.h>
 extern char foo;
 int main() { printf("foo=%p\n", &foo); }

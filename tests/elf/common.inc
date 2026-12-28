@@ -58,6 +58,8 @@ if [ "$CPU" = power10 ]; then
   [ -z "$QEMU" ] || QEMU="$QEMU -cpu power10"
 fi
 
+nonpic=-fno-PIC
+
 testname=$(basename "$0" .sh)
 t=$TESTDIR/$testname
 mkdir -p $t

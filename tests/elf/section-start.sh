@@ -8,9 +8,10 @@ is_ppc64v1 && skip
 # The crt*.o compiled with B26 caused far from GOT.
 [[ $MACHINE = loongarch* ]] && skip
 
-[ $MACHINE = arm ] && flags=-marm
+flags=-fno-PIC
+[ $MACHINE = arm ] && flags="$flags -marm"
 
-cat <<EOF | $CC -o $t/a.o -c -xc -fno-PIC $flags -
+cat <<EOF | $CC -o $t/a.o -c -xc $flags -
 #include <stdio.h>
 
 __attribute__((section(".fn1"))) void fn1() { printf(" fn1"); }

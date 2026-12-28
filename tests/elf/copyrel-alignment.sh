@@ -17,7 +17,7 @@ cat <<EOF | $CC -fPIC -shared -o $t/c.so -xc -
 __attribute__((aligned(256))) int foo = 5;
 EOF
 
-cat <<EOF | $CC -fno-PIE -o $t/d.o -c -xc -
+cat <<EOF | $CC $nonpic -o $t/d.o -c -xc -
 #include <stdio.h>
 extern int foo;
 int main() { printf("%d %p\n", foo, &foo); }

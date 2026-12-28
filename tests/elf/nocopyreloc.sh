@@ -14,7 +14,7 @@ int foo = 3;
 int bar = 5;
 EOF
 
-cat <<EOF | $CC -fno-PIC -c -o $t/b.o -xc -
+cat <<EOF | $CC $nonpic -c -o $t/b.o -xc -
 #include <stdio.h>
 
 extern int foo;
