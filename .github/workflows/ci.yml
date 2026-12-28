@@ -96,14 +96,8 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
     - uses: rui314/setup-mold@staging
     - run: cargo test --locked --lib
-    - name: test COFF with MSVC
-      run: |
-        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
-        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
-        $env:PATH = "$vs\VC\Tools\Llvm\x64\bin;$env:PATH"
-        Get-Command clang.exe, llvm-ar.exe -ErrorAction Stop | Out-Null
-        cargo test --locked --test integration -- --timeout 180
+    - run: cargo test --locked --test integration -- --timeout 180
+      shell: pwsh -File .github/workflows/msvc.ps1 x64 "{0}"
     - uses: msys2/setup-msys2@v2
       with:
         msystem: UCRT64

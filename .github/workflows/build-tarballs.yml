@@ -64,6 +64,8 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
 
     - run: cargo build --release --locked --package mold
+    - run: cargo test --release --locked --lib
+    - run: cargo test --release --locked --test integration -- --timeout 180
 
     - name: Create the macOS tarball
       run: |
@@ -89,6 +91,9 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
 
     - run: cargo build --release --locked --package mold
+    - run: cargo test --release --locked --lib
+    - run: cargo test --release --locked --test integration -- --timeout 180
+      shell: pwsh -File .github/workflows/msvc.ps1 x64 "{0}"
 
     - name: Create the Windows archive
       shell: pwsh
