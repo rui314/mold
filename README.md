@@ -20,6 +20,45 @@ LoongArch 32/64, SPARC64, m68k, and SH-4.
 mold can also link programs for macOS and [Windows](coff/README.md). These two
 are still in beta.
 
+## Build and install
+
+To build mold, use Rust 1.99 or later and a C compiler such as GCC or Clang.
+You can install Rust and Cargo with [rustup](https://rustup.rs/).
+
+### Install with Cargo
+
+```shell
+cargo install mold
+ln -s mold ~/.cargo/bin/ld.mold
+ln -s mold ~/.cargo/bin/ld64.mold
+```
+
+The symlinks let GCC and Clang find mold when you pass `-fuse-ld=mold`.
+For Windows, see [coff/README.md](coff/README.md).
+
+### Install system-wide on Unix
+
+```shell
+git clone --branch stable https://github.com/rui314/mold.git
+cd mold
+cargo build --release
+sudo ./install-mold.sh
+```
+
+The last command installs mold, its symlinks and the man page under
+`/usr/local`. To install under `/usr`, run `sudo PREFIX=/usr ./install-mold.sh`.
+
+You can also skip the last command and run `target/release/mold` directly.
+
+### Prebuilt binaries
+
+Prebuilt binaries for Linux, macOS and Windows are attached to each
+[GitHub release](https://github.com/rui314/mold/releases).
+
+mold is also available from the following package repositories.
+
+[![Packaging status](https://repology.org/badge/vertical-allrepos/mold.svg)](https://repology.org/project/mold/versions)
+
 ## Why does linking speed matter?
 
 If you are using a compiled language such as C, C++, or Rust, a build consists
@@ -122,51 +161,6 @@ mold owes its speed to pervasive parallelism and to efficient data structures
 and algorithms. For details, read our paper "mold: A Massively Parallel
 Linker" (ASPLOS 2027), available at https://arxiv.org/abs/2608.23228.
 
-## Installation
-
-Binary packages for the following systems are currently available:
-
-[![Packaging status](https://repology.org/badge/vertical-allrepos/mold.svg)](https://repology.org/project/mold/versions)
-
-Prebuilt binaries for Linux, macOS and Windows are attached to each
-[GitHub release](https://github.com/rui314/mold/releases).
-
-You can also install mold from [crates.io](https://crates.io/crates/mold) if
-you have Rust 1.99 or later and a C compiler:
-
-```shell
-cargo install mold
-ln -s mold ~/.cargo/bin/ld.mold
-```
-
-The symbolic link is needed for the compiler's `-fuse-ld=mold` option, which
-looks for `ld.mold`. On macOS, name the link `ld64.mold` instead.
-
-## How to Build
-
-mold is written in Rust and built with Cargo. It requires Rust 1.99 or later;
-if your system's Rust is older, install the stable toolchain with
-[rustup](https://rustup.rs/). You also need Git and a C compiler such as GCC or
-Clang, which you can install with your system's package manager.
-
-### Compile mold
-
-```shell
-git clone https://github.com/rui314/mold.git
-cd mold
-cargo build --release
-```
-
-The executable is `target/release/mold`.
-
-### Install mold
-
-Run `sudo ./install-mold.sh` to install mold under `/usr/local`. To install it
-under a different prefix, set `PREFIX`, as in
-`sudo PREFIX=/usr ./install-mold.sh`.
-
-You can also run `target/release/mold` directly without installing it.
-
 ## How to use
 
 <details><summary>A classic way to use mold</summary>
@@ -187,10 +181,9 @@ to use mold instead of `/usr/bin/ld`:
   valid argument, so you need to use the `-B` option instead. The `-B` option
   tells GCC where to look for external commands like `ld`.
 
-  If you installed mold using the script above, there is a directory named
-  `/usr/local/libexec/mold`, and the `ld` command there is a symlink to mold.
-  Pass `-B/usr/local/libexec/mold` to GCC. If you installed under another
-  prefix, use that prefix instead.
+  `install-mold.sh` creates a symlink to mold at `/usr/local/libexec/mold/ld`.
+  Pass `-B/usr/local/libexec/mold` to GCC. Adjust the path if you used a
+  different installation prefix.
 
 If you haven't installed `ld.mold` to any `$PATH`, you can still pass
 `-fuse-ld=/absolute/path/to/mold` to clang to use mold. However, GCC does not
