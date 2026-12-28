@@ -62,10 +62,7 @@ pub(crate) fn prepare<E: Target>(ctx: &mut Context<E>) -> Option<Box<Sections>> 
         }
         if let Some((_, sec)) = entries.iter_mut().find(|(n, _)| n.as_bytes() == name) {
             let id = chunk.as_output_section()?;
-            if sec.id.replace(id).is_some()
-                || hdr.is_alloc()
-                || hdr.shdr.sh_type.get() != SHT_PROGBITS
-            {
+            if sec.id.replace(id).is_some() || !super::is_dwarf_section(hdr) {
                 return None;
             }
         } else if !matches!(

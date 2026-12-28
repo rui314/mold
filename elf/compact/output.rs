@@ -21,7 +21,7 @@ pub(super) fn load<E: Target>(ctx: &Context<E>, sections: &mut Sections) -> Opti
     let mut strings =
         ctx.chunks.iter().map(|&id| ctx.chunk_header(id)).filter(|hdr| hdr.name == b".debug_str");
     if let Some(hdr) = strings.next() {
-        if strings.next().is_some() || hdr.is_alloc() || hdr.shdr.sh_type.get() != SHT_PROGBITS {
+        if strings.next().is_some() || !super::is_dwarf_section(hdr) {
             return None;
         }
         sections.string_size = usize::try_from(hdr.shdr.sh_size.get()).ok()?;
@@ -44,10 +44,11 @@ pub(super) fn load<E: Target>(ctx: &Context<E>, sections: &mut Sections) -> Opti
 /// Replaces the original chunks with ones that own the rewritten buffers.
 /// Until this point we can discard the buffers and emit the original sections.
 pub(super) fn install<E: Target>(ctx: &mut Context<E>, sections: &mut Sections) {
+    let ty = ctx.output_section(sections.info.id.unwrap()).hdr.shdr.sh_type.get();
     let mut added = false;
     for (name, sec) in sections.entries() {
         let id = ChunkId::Compacted(ctx.compacted_sections.len() as u32);
-        let mut hdr = ChunkHeader::<E>::new(name, SHT_PROGBITS, 0);
+        let mut hdr = ChunkHeader::<E>::new(name, ty, 0);
         if let Some(old) = sec.id {
             let orig = &ctx.output_sections[old.index()].hdr;
             hdr.shdr = orig.shdr;

@@ -23,12 +23,17 @@ mod scopes;
 mod strings;
 
 use crate::arch::Target;
-use crate::chunks::OutputSectionId;
+use crate::chunks::{ChunkHeader, OutputSectionId};
 use crate::context::Context;
+use crate::elf::SHT_PROGBITS;
 use mold_common::leb128::encode_uleb as write_uleb;
 use std::ops::Range;
 
 pub(crate) use prefix::prepare;
+
+fn is_dwarf_section<E: Target>(hdr: &ChunkHeader<E>) -> bool {
+    !hdr.is_alloc() && hdr.shdr.sh_type.get() == SHT_PROGBITS
+}
 
 // DW_AT_addr_base belongs to the CU. DIEs, range lists and location
 // lists all use the same address table.
