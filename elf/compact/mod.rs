@@ -25,14 +25,15 @@ mod strings;
 use crate::arch::Target;
 use crate::chunks::{ChunkHeader, OutputSectionId};
 use crate::context::Context;
-use crate::elf::SHT_PROGBITS;
+use crate::elf::{SHT_MIPS_DWARF, SHT_PROGBITS};
 use mold_common::leb128::encode_uleb as write_uleb;
 use std::ops::Range;
 
 pub(crate) use prefix::prepare;
 
 fn is_dwarf_section<E: Target>(hdr: &ChunkHeader<E>) -> bool {
-    !hdr.is_alloc() && hdr.shdr.sh_type.get() == SHT_PROGBITS
+    let ty = hdr.shdr.sh_type.get();
+    !hdr.is_alloc() && (ty == SHT_PROGBITS || E::IS_MIPS && ty == SHT_MIPS_DWARF)
 }
 
 // DW_AT_addr_base belongs to the CU. DIEs, range lists and location
