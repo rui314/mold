@@ -110,6 +110,9 @@ pub trait Target: Copy + Default + fmt::Debug + Send + Sync + 'static {
     type Phdr: PhdrRecord;
     type Chdr: ChdrRecord;
     type Rel: RelRecord;
+    // Some targets use different relocation formats in object files and
+    // in the dynamic relocation tables (e.g. RELA and REL on MIPS64).
+    type DynRel: RelRecord;
     const IS_64: bool = size_of::<Self::Word>() == 8;
     const IS_RELA: bool = <Self::Rel as RelRecord>::IS_RELA;
     const WORD_SIZE: usize = std::mem::size_of::<Self::Word>();
@@ -132,6 +135,7 @@ pub trait Target: Copy + Default + fmt::Debug + Send + Sync + 'static {
     const R_GLOB_DAT: u32;
     const R_JUMP_SLOT: u32;
     const R_ABS: u32;
+    const R_DYN_ABS: u32 = Self::R_ABS;
     const R_RELATIVE: u32;
     const R_DTPOFF: u32;
     const R_TPOFF: u32;

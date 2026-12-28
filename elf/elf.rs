@@ -658,6 +658,7 @@ impl RelRecord for Sparc64Rela {
 }
 
 pub type ElfRel<E> = <E as Target>::Rel;
+pub type ElfDynRel<E> = <E as Target>::DynRel;
 
 /// Relocation records as they are laid out in a file, read as they are
 /// used rather than copied out. Input files hold tens of millions of
