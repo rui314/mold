@@ -4,6 +4,9 @@
 # SPARC has no .got.plt, so .rela.plt does not set sh_info or SHF_INFO_LINK.
 [ $MACHINE = sparc64 ] && skip
 
+# MIPS PIC calls go through the GOT with no PLT.
+[[ $MACHINE = mips* ]] && CC="$CC $nonpic -no-pie"
+
 cat <<EOF | $CC -c -o $t/a.o -xc -
 #include <stdio.h>
 int main(void) { return puts("hello") < 0; }

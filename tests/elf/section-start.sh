@@ -10,6 +10,7 @@ is_ppc64v1 && skip
 
 flags=-fno-PIC
 [ $MACHINE = arm ] && flags="$flags -marm"
+[[ $MACHINE = mips* ]] && flags=-fPIC
 
 cat <<EOF | $CC -o $t/a.o -c -xc $flags -
 #include <stdio.h>

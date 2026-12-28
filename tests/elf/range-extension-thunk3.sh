@@ -32,6 +32,8 @@ echo 'int main() {' >> $t/c.c
 seq 1 10000 | sed 's/.*/func&();/' >> $t/c.c
 echo '}' >> $t/c.c
 
+# One function makes 10000 calls, more than fit in a single N64 GOT.
+[[ $MACHINE = mips64* ]] && CC="$CC -mxgot"
 $CC -c -o $t/d.o $t/c.c
 $CC -B. -o $t/exe $t/d.o $t/b.so
 $QEMU $t/exe

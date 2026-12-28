@@ -18,6 +18,9 @@
 # test passes on a real POWER10 machine.
 on_qemu && [ "$CPU" = power10 ] && skip
 
+# R_MIPS_26 cannot cross a 256 MiB boundary. Use GOT calls instead.
+[[ $MACHINE = mips* ]] && CC="$CC -fPIC"
+
 cat <<EOF > $t/a.c
 #include <stdio.h>
 

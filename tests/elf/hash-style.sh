@@ -10,7 +10,11 @@ EOF
 ./mold -shared -o $t/b.so $t/a.o
 
 readelf -WS $t/b.so | grep -F ' .hash'
-readelf -WS $t/b.so | grep -F ' .gnu.hash'
+if [[ $MACHINE = mips* ]]; then
+  readelf -WS $t/b.so | not grep -F ' .gnu.hash'
+else
+  readelf -WS $t/b.so | grep -F ' .gnu.hash'
+fi
 
 ./mold -shared -o $t/c.so $t/a.o --hash-style=both --hash-style=none
 

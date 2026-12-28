@@ -19,6 +19,8 @@ int main() {
 }
 EOF
 
+# Some MIPS glibc startup objects explicitly request an executable stack.
+[[ $MACHINE = mips* ]] && CC="$CC -Wl,-z,execstack-if-needed"
 $CC -B. -o $t/exe $t/a.o $t/b.o -Wl,--fatal-warnings
 $QEMU $t/exe | grep '0 5 42'
 
