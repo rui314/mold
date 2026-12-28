@@ -3,6 +3,7 @@
 //! determine its priority even if the jobs finish out of order.
 
 use std::ffi::OsString;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -17,7 +18,7 @@ use crate::arch::Target;
 use crate::cmdline::Args;
 use crate::coff::{FileType, get_file_type};
 use crate::context::Context;
-use crate::input_files::{FileId, Input, InputFile};
+use crate::input_files::{FileId, Input, InputFile, keep_for_scan};
 use crate::repro;
 
 fn library_name(path: &Path) -> PathBuf {
@@ -36,13 +37,38 @@ fn library_key(path: &Path) -> OsString {
 /// link.exe ignores repeated objects, while GNU ld processes each
 /// occurrence. Compare resolved paths so aliases of a library also
 /// agree on whether /wholearchive applies.
-fn input_key(args: &Args, path: &Path, ty: FileType) -> Option<PathBuf> {
+fn input_key(args: &Args, _file: &File, path: &Path, ty: FileType) -> Option<PathBuf> {
     match ty {
         FileType::Object | FileType::Bitcode if !args.mingw => (),
         FileType::Archive | FileType::ThinArchive => (),
         _ => return None,
     }
+
+    #[cfg(windows)]
+    if let Some(path) = final_path(_file) {
+        return Some(path);
+    }
     Some(path.canonicalize().unwrap_or_else(|_| mold_common::path::clean_path(path)))
+}
+
+// Path::canonicalize opens the file again to call GetFinalPathNameByHandleW.
+// Reuse our handle and leave unusually long paths to the standard library.
+#[cfg(windows)]
+fn final_path(file: &File) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFinalPathNameByHandleW(file: RawHandle, buf: *mut u16, size: u32, flags: u32) -> u32;
+    }
+
+    let mut buf = [0u16; 512];
+    // SAFETY: The file is open and the size is in UTF-16 code units.
+    let n = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    (n > 0 && n < buf.len()).then(|| OsString::from_wide(&buf[..n]).into())
 }
 
 // Try opening the file directly. On the usual successful path this
@@ -79,7 +105,7 @@ pub(crate) fn find_file<T>(
     fatal!("cannot open {}", path.display());
 }
 
-fn open(libpaths: &[PathBuf], path: &Path, default: bool) -> Input {
+fn open(libpaths: &[PathBuf], path: &Path, default: bool) -> (Input, File) {
     if !default {
         return find_file(libpaths, path, true, Input::open);
     }
@@ -145,9 +171,11 @@ impl Reader {
         let opened: Vec<_> = paths
             .par_iter()
             .map(|p| {
-                let input = open(&args.libpaths, p, default);
+                let (input, file) = open(&args.libpaths, p, default);
                 let ty = get_file_type(input.data);
-                (input, ty, input_key(args, input.path(), ty))
+                let key = input_key(args, &file, input.path(), ty);
+                keep_for_scan(file, input.data);
+                (input, ty, key)
             })
             .collect();
 
@@ -317,8 +345,8 @@ mod tests {
         let lib = input.with_extension("lib");
         std::fs::write(&input, b"extensionless").unwrap();
         std::fs::write(&lib, b"library").unwrap();
-        assert_eq!(open(&libpaths, name, false).path(), input);
-        assert_eq!(open(&libpaths, name, true).path(), lib);
+        assert_eq!(open(&libpaths, name, false).0.path(), input);
+        assert_eq!(open(&libpaths, name, true).0.path(), lib);
         std::fs::remove_dir_all(root).unwrap();
     }
 

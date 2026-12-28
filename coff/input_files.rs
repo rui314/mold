@@ -78,19 +78,30 @@ pub fn close_files() {
     files.into_par_iter().for_each(drop);
 }
 
-pub fn read(path: &Path) -> io::Result<&'static [u8]> {
+fn open_file(path: &Path) -> io::Result<(File, &'static [u8])> {
     let file = File::open(path)?;
     let metadata = file.metadata()?;
     if metadata.is_dir() {
         return Err(io::ErrorKind::IsADirectory.into());
     }
     let data = read_contents(&file, &metadata, path);
+    Ok((file, data))
+}
+
+pub fn keep_for_scan(file: File, data: &[u8]) {
+    #[cfg(not(windows))]
+    let _ = (file, data);
     #[cfg(windows)]
     if data.len() >= MIN_READ
         && let Some(files) = &mut *OPEN_FILES.write().unwrap()
     {
         files.insert(data.as_ptr().addr(), (data.len(), file));
     }
+}
+
+pub fn read(path: &Path) -> io::Result<&'static [u8]> {
+    let (file, data) = open_file(path)?;
+    keep_for_scan(file, data);
     Ok(data)
 }
 
@@ -125,11 +136,11 @@ pub fn read_for_scan(data: &[u8], min_size: usize) -> Cow<'_, [u8]> {
 }
 
 impl Input {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        let data = read(path)?;
+    pub fn open(path: &Path) -> io::Result<(Self, File)> {
+        let (file, data) = open_file(path)?;
         repro::record(path, data);
         let name = leak_bytes(path.as_os_str().as_encoded_bytes().to_vec());
-        Ok(Self { name, archive: None, data })
+        Ok((Self { name, archive: None, data }, file))
     }
 
     pub fn path(&self) -> &'static Path {
@@ -157,9 +168,10 @@ impl Input {
                 } else {
                     path.with_file_name(name)
                 };
-                let file = Self::open(&path)
+                let (input, file) = Self::open(&path)
                     .unwrap_or_else(|e| fatal!("cannot open {}: {e}", path.display()));
-                Self { archive, ..file }
+                keep_for_scan(file, input.data);
+                Self { archive, ..input }
             } else {
                 Self { name: m.name, archive, data: m.data }
             }
