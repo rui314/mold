@@ -3674,7 +3674,7 @@ impl<E: Target> ObjectFile<E> {
         in_archive: bool,
     ) {
         let esym = &self.base.elf_syms[i];
-        if esym.is_undef() {
+        if esym.is_undef() || (self.is_lto_input() && self.lto_comdat_discarded[i]) {
             return;
         }
 

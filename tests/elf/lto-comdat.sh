@@ -24,3 +24,8 @@ EOF
 
 clang -B. -o $t/exe -flto $t/a.bc $t/b.bc $t/c.o
 $QEMU $t/exe | grep 42
+
+# A discarded IR definition must not preempt the native COMDAT.
+clang -c -o $t/d.o $t/a.ll
+clang -B. -o $t/exe -flto $t/a.bc $t/d.o $t/c.o
+$QEMU $t/exe | grep 42
