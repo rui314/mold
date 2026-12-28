@@ -119,6 +119,24 @@ jobs:
         name: test-results-windows
         path: target/debug/**/mold-test/out/test
 
+  test-coff-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh -File .github/workflows/msvc.ps1 arm64 "{0}"
+    steps:
+    - uses: actions/checkout@v7
+    - uses: dtolnay/rust-toolchain@stable
+    - run: cargo test --locked --lib
+    - run: cargo test --locked --test integration -- --timeout 180
+    - name: archive COFF test results
+      uses: actions/upload-artifact@v7
+      if: failure()
+      with:
+        name: test-results-windows-arm64
+        path: target/debug/**/mold-test/out/test
+
   test-sanitizers:
     strategy:
       matrix:
