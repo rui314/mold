@@ -6,7 +6,7 @@ use mold_common::error;
 use mold_common::leb128::encode_uleb;
 
 use crate::arch::{Family, Target};
-use crate::chunks::{ChunkHeader, ChunkId};
+use crate::chunks::{ChunkHeader, ChunkId, mips_abiflags};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::{FileId, parse_attributes};
@@ -19,6 +19,7 @@ pub struct GnuAttributesSection<E: Target> {
 
 pub fn supported<E: Target>() -> bool {
     E::IS_PPC64
+        || E::IS_MIPS
         || matches!(E::FAMILY, Family::Ppc32 | Family::S390x | Family::Sparc64 | Family::M68k)
 }
 
@@ -43,6 +44,12 @@ fn merge<E: Target>(ctx: &Context<E>, file: FileId, tag: u64, a: u64, b: u64) ->
         (Family::Ppc32, 12) if b == 3 => a,
         (Family::Ppc32, 12) => check(a, b, "struct return"),
         (Family::M68k, 4) => check(a, b, "floating-point"),
+        // The MIPS ABI flags merger checks both encodings of the FP ABI.
+        (Family::Mips, 4) => match &ctx.mips_abiflags {
+            Some(sec) => sec.fp_abi(),
+            None => mips_abiflags::merge_fp_abi(a, b).unwrap_or(a),
+        },
+        (Family::Mips, 8) => check(a, b, "MSA"),
         _ if a == 0 => b,
         _ => a,
     }

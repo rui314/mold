@@ -26,6 +26,8 @@ pub mod gotplt;
 pub mod hash;
 pub mod interp;
 pub mod merged;
+pub mod mips_abiflags;
+pub mod mips_reginfo;
 pub mod note_package;
 pub mod note_property;
 pub mod opd;
@@ -118,6 +120,8 @@ pub enum ChunkId {
     GnuAttributes,
     RiscvAttributes,
     ArmExidx,
+    MipsAbiFlags,
+    MipsReginfo,
     Ppc64SaveRestore,
     Ppc64Opd,
     GdbIndex,
@@ -436,6 +440,14 @@ fn create_phdr<E: Target>(ctx: &Context<E>) -> Vec<ElfPhdr<E>> {
     // Create a PT_INTERP.
     if let Some(osec) = &ctx.interp {
         define(&mut vec, PT_INTERP, PF_R, &osec.shdr);
+    }
+
+    if let Some(sec) = &ctx.mips_abiflags {
+        define(&mut vec, PT_MIPS_ABIFLAGS, PF_R, &sec.hdr.shdr);
+    }
+    if let Some(sec) = &ctx.mips_reginfo {
+        let ty = if E::IS_64 { PT_MIPS_OPTIONS } else { PT_MIPS_REGINFO };
+        define(&mut vec, ty, PF_R, &sec.hdr.shdr);
     }
 
     // Readers use p_align to find the next note, so notes with
@@ -762,6 +774,8 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         }
         ChunkId::Interp => interp::copy_buf(ctx, buf),
         ChunkId::Got => got::copy_buf(ctx, buf),
+        ChunkId::MipsAbiFlags => mips_abiflags::copy_buf(ctx, buf),
+        ChunkId::MipsReginfo => mips_reginfo::copy_buf(ctx, buf),
         ChunkId::GotPlt => gotplt::copy_buf(ctx, buf),
         ChunkId::RelPlt => relplt::copy_buf(ctx, buf),
         ChunkId::RelDyn => reldyn::copy_buf(ctx, buf),

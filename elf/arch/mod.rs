@@ -60,6 +60,7 @@ pub enum Family {
     S390x,
     Sparc64,
     M68k,
+    Mips,
     Sh4,
     LoongArch,
 }
@@ -155,6 +156,7 @@ pub trait Target: Copy + Default + fmt::Debug + Send + Sync + 'static {
     const IS_X86: bool = matches!(Self::FAMILY, Family::X86_64 | Family::I386);
     const IS_ARM: bool = matches!(Self::FAMILY, Family::Arm64 | Family::Arm32);
     const IS_PPC64: bool = matches!(Self::FAMILY, Family::Ppc64V1 | Family::Ppc64V2);
+    const IS_MIPS: bool = matches!(Self::FAMILY, Family::Mips);
     const IS_SPARC: bool = matches!(Self::FAMILY, Family::Sparc64);
     const IS_RISCV: bool = matches!(Self::FAMILY, Family::RiscV);
     const IS_LOONGARCH: bool = matches!(Self::FAMILY, Family::LoongArch);

@@ -977,6 +977,7 @@ fn is_known_section_type<E: Target>(shdr: &ElfShdr<E>) -> bool {
         Family::X86_64 if ty == SHT_X86_64_UNWIND => true,
         Family::Arm32 if ty == SHT_ARM_EXIDX || ty == SHT_ARM_ATTRIBUTES => true,
         Family::RiscV if ty == SHT_RISCV_ATTRIBUTES => true,
+        Family::Mips if ty == SHT_MIPS_DWARF => true,
         _ => false,
     }
 }
@@ -1764,6 +1765,12 @@ impl<E: Target> ObjectFile<E> {
             if E::IS_RISCV && sh_type == SHT_RISCV_ATTRIBUTES {
                 let contents = self.base.section_contents_from_shdr(shdr);
                 self.read_riscv_attributes(contents);
+                continue;
+            }
+            // MIPS merges these records after archive member selection.
+            if E::IS_MIPS
+                && matches!(sh_type, SHT_MIPS_ABIFLAGS | SHT_MIPS_REGINFO | SHT_MIPS_OPTIONS)
+            {
                 continue;
             }
 

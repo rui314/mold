@@ -294,6 +294,10 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     passes::remove_unneeded_dsos(&mut ctx);
 
     // Only the DSOs we keep contribute to .gnu.attributes.
+    if E::IS_MIPS {
+        chunks::mips_abiflags::create(&mut ctx);
+        chunks::mips_reginfo::create(&mut ctx);
+    }
     chunks::gnu_attributes::create(&mut ctx);
 
     // Warn if symbols with different types are defined under the same name.

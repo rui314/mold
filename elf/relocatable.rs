@@ -120,6 +120,10 @@ fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.note_property = Some(NotePropertySection::<E>::new());
         ctx.chunks.push(ChunkId::NoteProperty);
     }
+    if E::IS_MIPS {
+        chunks::mips_abiflags::create(ctx);
+        chunks::mips_reginfo::create(ctx);
+    }
     chunks::gnu_attributes::create(ctx);
     if E::IS_RISCV {
         ctx.riscv_attributes = Some(RiscvAttributesSection::new());
