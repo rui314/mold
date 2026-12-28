@@ -473,6 +473,8 @@ pub trait RelRecord: FileRecord + fmt::Debug {
 
     fn r_offset(&self) -> u64;
     fn set_r_offset(&mut self, value: u64);
+    /// Returns the entire on-disk r_info word in the target's byte order.
+    fn r_info(&self) -> u64;
     fn r_type(&self) -> u32;
     fn set_r_type(&mut self, value: u32);
     /// Returns the symbol index without decoding the other relocation fields.
@@ -576,6 +578,7 @@ impl<E: Target> RelRecord for ElfRela<E> {
 
     fn r_offset(&self) -> u64 { self.r_offset.get() }
     fn set_r_offset(&mut self, value: u64) { self.r_offset.set(value) }
+    fn r_info(&self) -> u64 { self.r_info.get() }
     fn r_type(&self) -> u32 { r_info_type::<E>(self.r_info.get()) }
     fn set_r_type(&mut self, value: u32) { self.r_info.set(r_info::<E>(self.r_sym(), value)) }
     fn r_sym(&self) -> u32 { r_info_sym::<E>(self.r_info.get()) }
@@ -597,6 +600,7 @@ impl<E: Target> RelRecord for ElfRelNoAddend<E> {
 
     fn r_offset(&self) -> u64 { self.r_offset.get() }
     fn set_r_offset(&mut self, value: u64) { self.r_offset.set(value) }
+    fn r_info(&self) -> u64 { self.r_info.get() }
     fn r_type(&self) -> u32 { r_info_type::<E>(self.r_info.get()) }
     fn set_r_type(&mut self, value: u32) { self.r_info.set(r_info::<E>(self.r_sym(), value)) }
     fn r_sym(&self) -> u32 { r_info_sym::<E>(self.r_info.get()) }
@@ -644,6 +648,7 @@ impl RelRecord for Sparc64Rela {
 
     fn r_offset(&self) -> u64 { self.r_offset.get() }
     fn set_r_offset(&mut self, value: u64) { self.r_offset.set(value) }
+    fn r_info(&self) -> u64 { Sparc64::read_u64(&self.as_bytes()[8..]) }
     fn r_type(&self) -> u32 { u32::from(self.r_type) }
     fn set_r_type(&mut self, value: u32) { self.r_type = value as u8 }
     fn r_sym(&self) -> u32 { self.r_sym.get() }

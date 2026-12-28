@@ -219,14 +219,6 @@ pub fn encode_android<E: Target>(mut rels: Vec<ElfRel<E>>) -> Vec<u8> {
     const GROUPED_BY_OFFSET_DELTA: i64 = 2;
     const GROUP_HAS_ADDEND: i64 = 8;
 
-    let r_info = |r: &ElfRel<E>| -> i64 {
-        if E::IS_64 {
-            (((r.r_sym() as u64) << 32) | r.r_type() as u64) as i64
-        } else {
-            (((r.r_sym() as u64) << 8) | (r.r_type() & 0xff) as u64) as i64
-        }
-    };
-
     let mut buf = b"APS2".to_vec();
     encode_sleb(&mut buf, rels.len() as i64);
     encode_sleb(&mut buf, 0); // initial offset state
@@ -247,13 +239,13 @@ pub fn encode_android<E: Target>(mut rels: Vec<ElfRel<E>>) -> Vec<u8> {
     let mut i = 0;
     while i < rels.len() {
         let offset_delta = rels[i].r_offset() as i64 - prev_offset;
-        let cur_info = r_info(&rels[i]);
+        let cur_info = rels[i].r_info();
 
         // Greedily extend the group while consecutive relocations share the
         // same offset_delta and r_info.
         let mut j = i + 1;
         while j < rels.len()
-            && r_info(&rels[j]) == cur_info
+            && rels[j].r_info() == cur_info
             && rels[j].r_offset() as i64 - rels[j - 1].r_offset() as i64 == offset_delta
         {
             j += 1;
@@ -270,7 +262,7 @@ pub fn encode_android<E: Target>(mut rels: Vec<ElfRel<E>>) -> Vec<u8> {
         encode_sleb(&mut buf, size);
         encode_sleb(&mut buf, flags);
         encode_sleb(&mut buf, offset_delta);
-        encode_sleb(&mut buf, cur_info);
+        encode_sleb(&mut buf, cur_info as i64);
 
         if E::IS_RELA {
             for r in &rels[i..j] {
