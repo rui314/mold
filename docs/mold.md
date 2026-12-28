@@ -422,6 +422,12 @@ point symbol in a script.
   Use `-m ppc64v2be` to select ELFv2 in that case, for example when all input
   files are LLVM bitcode.
 
+  On MIPS, `elf32btsmip` and `elf32ltsmip` select the O32 ABI in big-endian
+  and little-endian byte order, respectively. The corresponding N64
+  emulations are `elf64btsmip` and `elf64ltsmip`. Use `-G0` when compiling
+  to disable small data. If the GOT entries needed by a single object file
+  exceed the range of a 16-bit offset, try recompiling it with `-mxgot`.
+
 * `-n`, `--nmagic`, `--no-nmagic`:
   Do not align sections to page boundaries.
 
@@ -674,6 +680,10 @@ point symbol in a script.
   Choose the format of the hash table for dynamic symbols: `sysv` creates a
   `.hash` section, `gnu` creates a `.gnu.hash` section, `both` creates both,
   and `none` creates neither. The default is `both`.
+
+  On MIPS, `mold` uses the SysV hash table unless you specify `none`.
+  The MIPS ABI requires a particular order for dynamic symbols that can
+  conflict with the order required by the GNU hash table.
 
 * `--icf`=[ `safe` | `all` | `none` ], `--no-icf`:
   It is not uncommon for a program to contain many identical functions that
@@ -952,6 +962,8 @@ point symbol in a script.
   now` marks an executable or a shared library file so that all dynamic
   symbols are resolved when the file is loaded into memory. `-z lazy` restores
   the default behavior.
+
+  On MIPS, `mold` always uses `-z now`.
 
 * `-z origin`:
   Mark the object as requiring immediate `$ORIGIN` processing at runtime.

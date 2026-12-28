@@ -69,6 +69,14 @@ const ELF_TARGETS: &[(&str, LinkFn)] = &[
     ("sparc64", mold_elf_sparc64::link),
     #[cfg(feature = "m68k")]
     ("m68k", mold_elf_m68k::link),
+    #[cfg(feature = "mips")]
+    ("mips", mold_elf_mips::link),
+    #[cfg(feature = "mipsel")]
+    ("mipsel", mold_elf_mipsel::link),
+    #[cfg(feature = "mips64")]
+    ("mips64", mold_elf_mips64::link),
+    #[cfg(feature = "mips64el")]
+    ("mips64el", mold_elf_mips64el::link),
     #[cfg(feature = "sh4")]
     ("sh4", mold_elf_sh4::link),
     #[cfg(feature = "sh4be")]

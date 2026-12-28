@@ -247,6 +247,19 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
         EM_S390X => "s390x",
         EM_SPARC64 => "sparc64",
         EM_68K => "m68k",
+        EM_MIPS if !is_64 && e_flags & EF_MIPS_ABI2 != 0 => {
+            if is_le {
+                "mipsn32el"
+            } else {
+                "mipsn32"
+            }
+        }
+        EM_MIPS => match (is_le, is_64) {
+            (true, true) => "mips64el",
+            (true, false) => "mipsel",
+            (false, true) => "mips64",
+            (false, false) => "mips",
+        },
         EM_SH if is_le => "sh4",
         EM_SH => "sh4be",
         EM_LOONGARCH if is_64 => "loongarch64",

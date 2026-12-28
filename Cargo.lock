@@ -304,6 +304,10 @@ dependencies = [
  "mold-elf-loongarch32",
  "mold-elf-loongarch64",
  "mold-elf-m68k",
+ "mold-elf-mips",
+ "mold-elf-mips64",
+ "mold-elf-mips64el",
+ "mold-elf-mipsel",
  "mold-elf-ppc32",
  "mold-elf-ppc64v1",
  "mold-elf-ppc64v2",
@@ -453,6 +457,34 @@ dependencies = [
 
 [[package]]
 name = "mold-elf-m68k"
+version = "3.1.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-mips"
+version = "3.1.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-mips64"
+version = "3.1.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-mips64el"
+version = "3.1.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-mipsel"
 version = "3.1.0"
 dependencies = [
  "mold-elf",

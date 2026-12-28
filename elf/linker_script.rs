@@ -195,6 +195,10 @@ pub fn output_target<E: Target>(
     let (tok, mut target) = match tokens.as_slice() {
         [b"OUTPUT_FORMAT", b"(", b"elf64-x86-64", ..] => return Some("x86_64"),
         [b"OUTPUT_FORMAT", b"(", b"elf32-i386", ..] => return Some("i386"),
+        [b"OUTPUT_FORMAT", b"(", b"elf32-tradbigmips", ..] => return Some("mips"),
+        [b"OUTPUT_FORMAT", b"(", b"elf32-tradlittlemips", ..] => return Some("mipsel"),
+        [b"OUTPUT_FORMAT", b"(", b"elf64-tradbigmips", ..] => return Some("mips64"),
+        [b"OUTPUT_FORMAT", b"(", b"elf64-tradlittlemips", ..] => return Some("mips64el"),
         // elf64-powerpc does not distinguish between ELFv1 and ELFv2.
         [b"OUTPUT_FORMAT", b"(", b"elf64-powerpc", b")", rest @ ..] => (rest, Some("ppc64be")),
         rest => (rest, None),
