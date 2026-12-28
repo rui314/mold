@@ -4010,6 +4010,9 @@ pub fn set_osec_offsets<E: Target>(ctx: &mut Context<E>) -> u64 {
 // from word-size data references to IFUNC symbols that don't resolve to
 // a canonical PLT address.
 fn num_irelative_relocs<E: Target>(ctx: &Context<E>) -> u64 {
+    if !E::SUPPORTS_IFUNC {
+        return 0;
+    }
     let got = ctx.got.got_syms.iter().filter(|&&id| ctx.symbols[id].is_ifunc()).count();
     let data = ctx
         .output_sections
