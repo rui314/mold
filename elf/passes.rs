@@ -46,8 +46,8 @@ use crate::input_files::{
 use crate::input_sections::{InputSection, InputSectionId, SectionRef};
 use crate::linker_script::VersionPattern;
 use crate::symbol::{
-    NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC, NEEDS_TLSGD,
-    Symbol, SymbolId, is_c_identifier,
+    NEEDS_CANONICAL, NEEDS_GOT, NEEDS_GOTTP, NEEDS_LA25, NEEDS_PLT, NEEDS_PPC_OPD, NEEDS_TLSDESC,
+    NEEDS_TLSGD, Symbol, SymbolId, is_c_identifier,
 };
 
 pub fn apply_exclude_libs<E: Target>(ctx: &mut Context<E>) {
@@ -98,7 +98,9 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
 
     if E::IS_MIPS {
         ctx.mips_got = Some(Box::new(chunks::mips_got::new()));
+        ctx.mips_la25 = Some(chunks::mips_la25::new());
         chunks.push(ChunkId::MipsGot);
+        chunks.push(ChunkId::MipsLa25);
     } else {
         chunks.push(ChunkId::Got);
     }
@@ -2838,6 +2840,9 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
                     _ => false,
                 };
             copyrel::add_symbol(ctx, relro, id);
+        }
+        if E::IS_MIPS && flags & NEEDS_LA25 != 0 {
+            chunks::mips_la25::add_symbol(ctx, id);
         }
         if E::FAMILY == Family::Ppc64V1 && flags & NEEDS_PPC_OPD != 0 {
             crate::chunks::opd::add_symbol(ctx, id);

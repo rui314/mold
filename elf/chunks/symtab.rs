@@ -239,6 +239,17 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
 
     match E::FAMILY {
         Family::Arm64 => esym.set_arm64_variant_pcs(sym.esym(ctx).arm64_variant_pcs()),
+        Family::Mips if ctx.args.relocatable => {
+            // A mixed PIC/non-PIC link clears EF_MIPS_PIC. Mark the PIC
+            // definitions so the next link can still create LA25 stubs.
+            if ctx.e_flags & EF_MIPS_PIC == 0 {
+                esym.set_mips_pic(crate::arch::mips::is_pic(ctx, sym));
+            }
+        }
+        // An undefined function symbol can have a nonzero st_value.
+        // STO_MIPS_PLT tells the loader that this address is the
+        // canonical function pointer and can be used for comparisons.
+        Family::Mips => esym.set_mips_plt(sym.is_canonical()),
         Family::RiscV => esym.set_riscv_variant_cc(sym.esym(ctx).riscv_variant_cc()),
         Family::Ppc64V2 => esym.set_ppc64_local_entry(sym.esym(ctx).ppc64_local_entry()),
         _ => {}

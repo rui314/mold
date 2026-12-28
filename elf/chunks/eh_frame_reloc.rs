@@ -51,7 +51,9 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8], mut eh_frame_buf: O
                     eh_frame_buf: &mut Option<&mut [u8]>| {
         let isec = file.section_at(shndx);
         let sym = &ctx.symbols[file.base.symbols[r.r_sym() as usize]];
-        let mut rel = ElfRel::<E>::new(ctx.eh_frame.shdr.sh_addr.get() + offset, r.r_type(), 0, 0);
+        let ty =
+            if E::IS_MIPS { crate::arch::mips::eh_reloc_type(ctx, r.r_type()) } else { r.r_type() };
+        let mut rel = ElfRel::<E>::new(ctx.eh_frame.shdr.sh_addr.get() + offset, ty, 0, 0);
 
         let is_section = sym.st_type() == STT_SECTION;
         let (r_sym, addend) = crate::chunks::reloc::output_symidx_addend(ctx, sym, || {

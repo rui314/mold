@@ -2669,7 +2669,9 @@ impl<E: Target> ObjectFile<E> {
         for cie in &self.cies {
             for rel in cie.rels(self) {
                 let sym = &ctx.symbols[self.base.symbols[rel.r_sym() as usize]];
-                if ctx.args.pic && rel.r_type() == E::R_ABS {
+                // On MIPS we convert absolute pointers to PC-relative
+                // ones when writing .eh_frame. See mips::rewrite_cie.
+                if ctx.args.pic && !E::IS_MIPS && rel.r_type() == E::R_ABS {
                     error!(
                         "{self}: relocation {} in .eh_frame can not be used when making a position-independent output; recompile with -fPIE or -fPIC",
                         rel.type_name::<E>()

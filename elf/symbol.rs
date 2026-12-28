@@ -139,6 +139,7 @@ pub const NEEDS_GOTTP: u8 = 1 << 3;
 pub const NEEDS_TLSGD: u8 = 1 << 4;
 pub const NEEDS_TLSDESC: u8 = 1 << 5;
 pub const NEEDS_PPC_OPD: u8 = 1 << 6; // for PPCv1
+pub const NEEDS_LA25: u8 = 1 << 7; // for MIPS
 
 // Flags for Symbol::addr_with()
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,6 +168,7 @@ pub struct SymbolAux {
     pub plt_idx: u32,
     pub pltgot_idx: u32,
     pub opd_idx: u32,
+    pub la25_idx: u32,
     // The .dynsym index and the GNU hash of the name are assigned to all
     // dynamic symbols in parallel through shared records.
     pub dynsym_idx: AtomicU32,
@@ -188,6 +190,7 @@ impl Default for SymbolAux {
             plt_idx: u32::MAX,
             pltgot_idx: u32::MAX,
             opd_idx: u32::MAX,
+            la25_idx: u32::MAX,
             dynsym_idx: AtomicU32::new(u32::MAX),
             djb_hash: AtomicU32::new(0),
             thunk_addrs: Vec::new(),
@@ -741,6 +744,11 @@ impl Symbol {
         (idx != u32::MAX).then_some(idx)
     }
 
+    pub fn la25_idx(&self, symbols: &SymbolTable) -> Option<u32> {
+        let idx = self.aux(symbols)?.la25_idx;
+        (idx != u32::MAX).then_some(idx)
+    }
+
     #[inline]
     pub fn has_plt(&self, symbols: &SymbolTable) -> bool {
         self.aux(symbols).is_some_and(|a| a.plt_idx != u32::MAX || a.pltgot_idx != u32::MAX)
@@ -768,6 +776,10 @@ impl Symbol {
 
     pub fn has_opd(&self, symbols: &SymbolTable) -> bool {
         self.opd_idx(symbols).is_some()
+    }
+
+    pub fn has_la25(&self, symbols: &SymbolTable) -> bool {
+        self.la25_idx(symbols).is_some()
     }
 
     #[inline]
@@ -1124,6 +1136,12 @@ impl Symbol {
 
     pub fn opd_addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
         ctx.opd_addr(self.opd_idx(&ctx.symbols).unwrap())
+    }
+
+    pub fn la25_addr<E: Target>(&self, ctx: &Context<E>) -> u64 {
+        let sec = ctx.mips_la25.as_ref().unwrap();
+        let idx = self.la25_idx(&ctx.symbols).unwrap();
+        sec.hdr.shdr.sh_addr.get() + idx as u64 * crate::chunks::mips_la25::entry_size::<E>()
     }
 
     pub fn got_pltgot_addr<E: Target>(&self, ctx: &Context<E>) -> u64 {

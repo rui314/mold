@@ -317,6 +317,26 @@ pub(crate) struct GotGroup {
     pageref_indices: HashMap<u64, usize>,
 }
 
+impl GotGroup {
+    pub fn gp<E: Target>(&self, ctx: &Context<E>) -> u64 {
+        gp(ctx) + (self.start * E::WORD_SIZE) as u64
+    }
+
+    pub fn disp<E: Target>(&self, ctx: &Context<E>, key: GotKey) -> i64 {
+        let idx = if let GotKey::PageRef(id, a) = key {
+            // Absolute symbols must not share a slot subject to a base
+            // relocation, even if the rounded addresses happen to match.
+            *self.indices.get(&key).unwrap_or_else(|| {
+                let addr = ctx.symbols[id].addr(ctx).wrapping_add_signed(a);
+                &self.pageref_indices[&pageref_value::<E>(addr)]
+            })
+        } else {
+            self.indices[&key.canonical(ctx)]
+        };
+        (idx * E::WORD_SIZE) as i64 - GP_OFFSET
+    }
+}
+
 // The initial contents of one word of .got. A two-word TLS entry has
 // two slots but only one GotKey, which points to the first slot.
 #[derive(Clone, Copy, Debug)]
@@ -389,6 +409,15 @@ pub fn gp<E: Target>(ctx: &Context<E>) -> u64 {
 }
 
 impl<E: Target> MipsGotSection<E> {
+    pub(crate) fn for_section(&self, ctx: &Context<E>, isec: &InputSection<E>) -> &GotGroup {
+        let idx = match section_name(ctx, isec) {
+            b".init" => self.init_group,
+            b".fini" => self.fini_group,
+            _ => self.file_groups[isec.file.index()],
+        };
+        &self.groups[idx as usize]
+    }
+
     fn add_rel(&mut self, idx: usize, ty: u32, sym: Option<SymbolId>) {
         self.rels.push(DynRel { offset: (idx * E::WORD_SIZE) as u64, ty, sym });
     }

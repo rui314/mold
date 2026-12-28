@@ -92,6 +92,7 @@ macro_rules! chunk_header {
             ChunkId::ArmExidx => &$($mutable)? $ctx.arm_exidx.$borrow().expect("chunk does not exist").hdr,
             ChunkId::MipsAbiFlags => &$($mutable)? $ctx.mips_abiflags.$borrow().expect("chunk does not exist").hdr,
             ChunkId::MipsGot => &$($mutable)? $ctx.mips_got.$borrow().expect("chunk does not exist").hdr,
+            ChunkId::MipsLa25 => &$($mutable)? $ctx.mips_la25.$borrow().expect("chunk does not exist").hdr,
             ChunkId::MipsReginfo => &$($mutable)? $ctx.mips_reginfo.$borrow().expect("chunk does not exist").hdr,
             ChunkId::MipsRldMap => $ctx.mips_rld_map.$borrow().expect("chunk does not exist"),
             ChunkId::Ppc64SaveRestore => $ctx
@@ -259,6 +260,7 @@ pub struct Context<E: Target> {
     pub arm_exidx: Option<crate::chunks::arm_exidx::ArmExidxSection<E>>,
     pub mips_abiflags: Option<crate::chunks::mips_abiflags::MipsAbiFlagsSection<E>>,
     pub mips_got: Option<Box<crate::chunks::mips_got::MipsGotSection<E>>>,
+    pub mips_la25: Option<crate::chunks::mips_la25::MipsLa25Section<E>>,
     pub mips_reginfo: Option<crate::chunks::mips_reginfo::MipsReginfoSection<E>>,
     pub mips_rld_map: Option<ChunkHeader<E>>,
     pub ppc64_save_restore: Option<ChunkHeader<E>>,
@@ -372,6 +374,7 @@ impl<E: Target> Context<E> {
             arm_exidx: None,
             mips_abiflags: None,
             mips_got: None,
+            mips_la25: None,
             mips_reginfo: None,
             mips_rld_map: None,
             ppc64_save_restore: None,

@@ -17,7 +17,7 @@ pub fn new_header<E: Target>(args: &crate::cmdline::Args) -> ChunkHeader<E> {
 }
 
 pub fn header_size<E: Target>() -> u64 {
-    let words = if E::FAMILY == Family::Ppc64V2 { 2 } else { 3 };
+    let words = if E::FAMILY == Family::Ppc64V2 || E::IS_MIPS { 2 } else { 3 };
     words * E::WORD_SIZE as u64
 }
 
@@ -27,7 +27,11 @@ pub fn entry_size<E: Target>() -> u64 {
 }
 
 pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
-    let size = header_size::<E>() + ctx.plt.symbols.len() as u64 * entry_size::<E>();
+    let size = if E::IS_MIPS && ctx.plt.symbols.is_empty() {
+        0
+    } else {
+        header_size::<E>() + ctx.plt.symbols.len() as u64 * entry_size::<E>()
+    };
     ctx.gotplt.shdr.sh_size.set(size);
 }
 
@@ -36,6 +40,11 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     // section. The dynamic loader finds the address of the first PLT entry
     // via DT_PPC64_GLINK and assumes that each PLT entry is 4 bytes long.
     if E::IS_PPC64 {
+        return;
+    }
+    // MIPS uses eager binding. The loader fills every jump slot.
+    if E::IS_MIPS {
+        buf.fill(0);
         return;
     }
     let w = E::WORD_SIZE;

@@ -28,6 +28,7 @@ pub mod interp;
 pub mod merged;
 pub mod mips_abiflags;
 pub mod mips_got;
+pub mod mips_la25;
 pub mod mips_reginfo;
 pub mod mips_rld_map;
 pub mod note_package;
@@ -124,6 +125,7 @@ pub enum ChunkId {
     ArmExidx,
     MipsAbiFlags,
     MipsGot,
+    MipsLa25,
     MipsReginfo,
     MipsRldMap,
     Ppc64SaveRestore,
@@ -280,6 +282,9 @@ fn write_ehdr<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     ehdr.e_ident[EI_CLASS as usize] = if E::IS_64 { ELFCLASS64 } else { ELFCLASS32 } as u8;
     ehdr.e_ident[EI_DATA as usize] = if E::IS_LITTLE { ELFDATA2LSB } else { ELFDATA2MSB } as u8;
     ehdr.e_ident[EI_VERSION as usize] = EV_CURRENT as u8;
+    if E::IS_MIPS && !ctx.plt.symbols.is_empty() {
+        ehdr.e_ident[EI_ABIVERSION as usize] = 1;
+    }
     ehdr.e_machine.set(E::E_MACHINE as u16);
     ehdr.e_version.set(EV_CURRENT);
     ehdr.e_entry.set(entry_addr(ctx));
@@ -786,6 +791,7 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, id: ChunkId, buf: &mut [u8]) {
         ChunkId::Got => got::copy_buf(ctx, buf),
         ChunkId::MipsAbiFlags => mips_abiflags::copy_buf(ctx, buf),
         ChunkId::MipsGot => mips_got::copy_buf(ctx, buf),
+        ChunkId::MipsLa25 => mips_la25::copy_buf(ctx, buf),
         ChunkId::MipsReginfo => mips_reginfo::copy_buf(ctx, buf),
         ChunkId::MipsRldMap => mips_rld_map::copy_buf(ctx, buf),
         ChunkId::GotPlt => gotplt::copy_buf(ctx, buf),

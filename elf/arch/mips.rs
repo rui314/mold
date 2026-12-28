@@ -32,9 +32,11 @@
 //! name `-multigot`. Thirty years later, here we are implementing the
 //! same workaround.
 //!
-//! A PIC function normally computes `$gp` from its entry address in `$25`,
-//! then loads GOT entries using signed 16-bit offsets. A call through
-//! the GOT loads the callee's address into `$25` before jumping to it.
+//! A PIC function normally computes `$gp` from its entry address in
+//! `$25`, then loads GOT entries using signed 16-bit offsets. A call
+//! through the GOT loads the callee's address into `$25` before jumping
+//! to it. For direct calls from non-PIC code, `mips_la25` supplies a stub
+//! that sets `$25` on the caller's behalf.
 //!
 //! An input file can use a different GOT from the file that defines the
 //! symbol. Both the GOT allocator and the relocation writer use `got_key`
@@ -46,14 +48,58 @@
 //! reverse order in the instruction stream. The order that matters is the
 //! order of the relocation records. N64 has explicit addends.
 
-use crate::arch::Target;
+use mold_common::bits::sign_extend;
+use mold_common::{error, fatal};
+
+use crate::arch::{Class, ElfClass, Family, Target};
 use crate::chunks::mips_got::GotKey;
-use crate::chunks::{mips_got, mips_reginfo};
+use crate::chunks::{eh_frame, mips_abiflags, mips_got, mips_la25, mips_reginfo};
 use crate::context::Context;
 use crate::elf::*;
-use crate::input_files::ObjectFile;
-use crate::input_sections::InputSection;
-use crate::symbol::Symbol;
+use crate::input_files::{ObjectFile, cie_encodings, cie_ptr_size};
+use crate::input_sections::{
+    CieRecord, InputSection, NonAllocReloc, check_tlsle, scan_absrel, scan_pcrel,
+};
+use crate::symbol::{NEEDS_LA25, NEEDS_PLT, Symbol};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MipsTarget<const LE: bool, const IS_64: bool>;
+
+pub type Mips = MipsTarget<false, false>;
+pub type Mipsel = MipsTarget<true, false>;
+pub type Mips64 = MipsTarget<false, true>;
+pub type Mips64el = MipsTarget<true, true>;
+
+// O32 uses standard ELF32 REL records. N64 uses its own packing of
+// r_info, with an explicit addend only in relocatable object files.
+pub trait MipsClass: ElfClass {
+    type Rel<E: Target>: RelRecord;
+    type DynRel<E: Target>: RelRecord;
+}
+
+impl MipsClass for Class<false> {
+    type Rel<E: Target> = ElfRelNoAddend<E>;
+    type DynRel<E: Target> = ElfRelNoAddend<E>;
+}
+
+impl MipsClass for Class<true> {
+    type Rel<E: Target> = Elf64MipsRela<E>;
+    type DynRel<E: Target> = Elf64MipsRel<E>;
+}
+
+// N64 can compose up to three operations in a single relocation.
+// RelRecord::r_type puts the first operation in the low byte on both
+// big- and little-endian targets. We handle each supported combination
+// as a single relocation type.
+//
+// For example, %hi(%neg(%gp_rel(foo))) computes the offset of foo from
+// $gp, negates it and takes the high half. The prologue of foo combines
+// it with the low half and adds $25 (the address of foo) to obtain $gp.
+// In GP_64 and PC_64 the second operation selects a 64-bit result.
+const GP_HI: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_HI16 << 16);
+const GP_LO: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_LO16 << 16);
+const GP_64: u32 = R_MIPS_GPREL32 | (R_MIPS_64 << 8);
+const PC_64: u32 = R_MIPS_PC32 | (R_MIPS_64 << 8);
 
 /// The binding in the input file determines the meaning of GOT16.
 /// A dummy symbol for a mergeable section replaces a local section symbol.
@@ -61,6 +107,51 @@ use crate::symbol::Symbol;
 fn is_local<E: Target>(file: &ObjectFile<E>, rel: &ElfRel<E>) -> bool {
     let i = rel.r_sym() as usize;
     i < file.base.first_global || i >= file.base.elf_syms.len()
+}
+
+// The format of an implicit addend. In particular, GOT_HI16 and
+// GOT_LO16 both store the entire 16-bit offset of the referenced symbol.
+// It is the displacement of the GOT entry that gets split at link time.
+enum AddendField {
+    None,
+    Word,
+    DoubleWord,
+    High,
+    Unsigned,
+    Signed(u32, u32), // width and shift
+}
+
+fn addend_field(ty: u32) -> AddendField {
+    match ty {
+        R_MIPS_32 | R_MIPS_REL32 | R_MIPS_GPREL32 | R_MIPS_PC32 | R_MIPS_EH
+        | R_MIPS_TLS_DTPMOD32 | R_MIPS_TLS_DTPREL32 | R_MIPS_TLS_TPREL32 => AddendField::Word,
+        R_MIPS_64 | R_MIPS_TLS_DTPMOD64 | R_MIPS_TLS_DTPREL64 | R_MIPS_TLS_TPREL64 => {
+            AddendField::DoubleWord
+        }
+        R_MIPS_HI16
+        | R_MIPS_GOT16
+        | R_MIPS_PCHI16
+        | R_MIPS_TLS_DTPREL_HI16
+        | R_MIPS_TLS_TPREL_HI16 => AddendField::High,
+        R_MIPS_CALL16 | R_MIPS_GOT_DISP | R_MIPS_GOT_PAGE | R_MIPS_GOT_OFST | R_MIPS_GOT_HI16
+        | R_MIPS_GOT_LO16 | R_MIPS_CALL_HI16 | R_MIPS_CALL_LO16 => AddendField::Unsigned,
+        R_MIPS_26 | R_MIPS_PC26_S2 => AddendField::Signed(26, 2),
+        R_MIPS_PC21_S2 => AddendField::Signed(21, 2),
+        R_MIPS_PC19_S2 => AddendField::Signed(19, 2),
+        R_MIPS_PC18_S3 => AddendField::Signed(18, 3),
+        R_MIPS_PC16 | R_MIPS_GNU_REL16_S2 => AddendField::Signed(16, 2),
+        R_MIPS_16
+        | R_MIPS_LO16
+        | R_MIPS_PCLO16
+        | R_MIPS_GPREL16
+        | R_MIPS_LITERAL
+        | R_MIPS_TLS_GD
+        | R_MIPS_TLS_LDM
+        | R_MIPS_TLS_GOTTPREL
+        | R_MIPS_TLS_DTPREL_LO16
+        | R_MIPS_TLS_TPREL_LO16 => AddendField::Signed(16, 0),
+        _ => AddendField::None,
+    }
 }
 
 /// Decode the O32 addend of `rels[0]`. For a high half, also return the
@@ -184,4 +275,536 @@ pub(crate) fn got_key<E: Target>(
         R_MIPS_TLS_GOTTPREL => (GotKey::GotTp(id()), true),
         _ => return None,
     })
+}
+
+// Replace a field at the low end of a 32-bit instruction. The existing
+// bits may encode an implicit addend in O32.
+fn write_field<E: Target>(loc: &mut [u8], val: u64, bits: u32) {
+    let mask = (1u32 << bits) - 1;
+    E::write_u32(loc, (E::read_u32(loc) & !mask) | (val as u32 & mask));
+}
+
+fn hi(val: u64) -> u64 {
+    // The instruction adding the low half sign-extends its immediate.
+    val.wrapping_add(0x8000) >> 16
+}
+
+// Redirect calls to the function's entry point only. PC-relative
+// branches are relative to PC+4, so their addend includes a bias.
+fn calls_entry(ty: u32, addend: i64) -> bool {
+    addend == if ty == R_MIPS_26 { 0 } else { -4 }
+}
+
+// A partial link can mix PIC and non-PIC code. In that case only
+// the symbol's STO_MIPS_PIC flag identifies a PIC definition.
+pub(crate) fn is_pic<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
+    sym.input_section().is_some_and(|isec| {
+        ctx.objs[isec.file().index()].base.e_flags & EF_MIPS_PIC != 0 || sym.esym(ctx).mips_pic()
+    })
+}
+
+// MIPS assemblers use absolute pointers even in position-independent
+// .eh_frame. Keep the width of each pointer and make it PC-relative, so
+// the loader needn't relocate the read-only unwind tables. The actual
+// pointers are written by apply_eh_reloc.
+pub(crate) fn rewrite_cie<E: Target>(file: &ObjectFile<E>, cie: &CieRecord, dst: &mut [u8]) {
+    let isec = file.section_at(cie.section);
+    let mut has_fde_encoding = false;
+    for (c, i) in cie_encodings(file, isec, cie.contents::<E>()) {
+        has_fde_encoding |= c == b'R';
+        let enc = dst[i];
+        if enc & 0x70 == 0 {
+            let size = cie_ptr_size(file, isec, enc);
+            let fmt = if size == 4 { DW_EH_PE_sdata4 } else { DW_EH_PE_sdata8 };
+            // Preserve the indirect bit of a personality pointer.
+            dst[i] = (enc & 0x80) | (DW_EH_PE_pcrel | fmt) as u8;
+        }
+    }
+    if !has_fde_encoding {
+        fatal!("{}: no FDE pointer encoding for position-independent output", isec.display(file));
+    }
+}
+
+// Keep the types in --emit-relocs consistent with the pointers
+// we actually write. A partial link keeps the original encodings.
+pub(crate) fn eh_reloc_type<E: Target>(ctx: &Context<E>, ty: u32) -> u32 {
+    if !ctx.args.pic || ctx.args.relocatable {
+        return ty;
+    }
+    match ty {
+        R_MIPS_32 => R_MIPS_PC32,
+        R_MIPS_64 => PC_64,
+        _ => ty,
+    }
+}
+
+impl<const LE: bool, const IS_64: bool> Target for MipsTarget<LE, IS_64>
+where
+    Class<IS_64>: MipsClass,
+{
+    const IS_LITTLE: bool = LE;
+    type Word = <Class<IS_64> as ElfClass>::Word<Self>;
+    type Sym = <Class<IS_64> as ElfClass>::Sym<Self>;
+    type Phdr = <Class<IS_64> as ElfClass>::Phdr<Self>;
+    type Chdr = <Class<IS_64> as ElfClass>::Chdr<Self>;
+    type Rel = <Class<IS_64> as MipsClass>::Rel<Self>;
+    type DynRel = <Class<IS_64> as MipsClass>::DynRel<Self>;
+
+    type InputSectionExtra = ();
+
+    const NAME: &'static str = match (IS_64, LE) {
+        (false, false) => "mips",
+        (false, true) => "mipsel",
+        (true, false) => "mips64",
+        (true, true) => "mips64el",
+    };
+    const FAMILY: Family = Family::Mips;
+    const PAGE_SIZE: u64 = 65536;
+    const E_MACHINE: u32 = EM_MIPS;
+    const PLTGOT_SIZE: u64 = 0;
+    // break
+    const TRAP: &'static [u8] = if LE { &[13, 0, 0, 0] } else { &[0, 0, 0, 13] };
+
+    const R_COPY: u32 = R_MIPS_COPY;
+    const R_GLOB_DAT: u32 = R_MIPS_GLOB_DAT;
+    const R_JUMP_SLOT: u32 = R_MIPS_JUMP_SLOT;
+    const R_ABS: u32 = if IS_64 { R_MIPS_64 } else { R_MIPS_32 };
+    // We use REL32 with symbol index zero to add the load bias and
+    // with a global symbol index to add the resolved symbol address.
+    // In both cases the loader reads the addend from the relocated word.
+    const R_RELATIVE: u32 = if IS_64 { R_MIPS_REL32 | (R_MIPS_64 << 8) } else { R_MIPS_REL32 };
+    const R_DYN_ABS: u32 = Self::R_RELATIVE;
+    const R_DTPOFF: u32 = if IS_64 { R_MIPS_TLS_DTPREL64 } else { R_MIPS_TLS_DTPREL32 };
+    const R_TPOFF: u32 = if IS_64 { R_MIPS_TLS_TPREL64 } else { R_MIPS_TLS_TPREL32 };
+    const R_DTPMOD: u32 = if IS_64 { R_MIPS_TLS_DTPMOD64 } else { R_MIPS_TLS_DTPMOD32 };
+    const R_FUNCALL: &'static [u32] = &[
+        R_MIPS_26,
+        R_MIPS_PC16,
+        R_MIPS_PC21_S2,
+        R_MIPS_PC26_S2,
+        R_MIPS_JALR,
+        R_MIPS_CALL16,
+        R_MIPS_CALL_HI16,
+        R_MIPS_CALL_LO16,
+    ];
+
+    fn rel_to_string(ty: u32) -> std::borrow::Cow<'static, str> {
+        if ty < 256 {
+            return mips_rel_to_string(ty);
+        }
+        let [t, t2, t3, ssym] = ty.to_le_bytes();
+        let name = |t| mips_rel_to_string(u32::from(t));
+        let mut out = format!("{}/{}/{}", name(t), name(t2), name(t3));
+        if ssym != 0 {
+            out.push_str(&format!(" (ssym={ssym})"));
+        }
+        out.into()
+    }
+
+    fn eflags(ctx: &Context<Self>) -> u32 {
+        mips_abiflags::eflags(ctx)
+    }
+
+    // PLT entries are used for direct calls from position-dependent code.
+    // With immediate binding we can jump straight through the .got.plt slot.
+    fn plt_entry_offset(_ctx: &Context<Self>, idx: u32) -> u64 {
+        u64::from(idx) * mips_la25::entry_size::<Self>()
+    }
+
+    fn write_plt_header(_ctx: &Context<Self>, _buf: &mut [u8]) {}
+
+    fn write_plt_entry(ctx: &Context<Self>, buf: &mut [u8], sym: &Symbol) {
+        if ctx.args.pic {
+            fatal!("MIPS: cannot create a PLT entry for {sym} in position-independent output");
+        }
+        mips_la25::write_stub::<Self>(buf, sym.gotplt_addr(ctx), true);
+    }
+
+    fn write_pltgot_entry(_ctx: &Context<Self>, _buf: &mut [u8], _sym: &Symbol) {
+        unreachable!("MIPS has no .plt.got")
+    }
+
+    fn apply_eh_reloc(
+        ctx: &Context<Self>,
+        isec: &InputSection<Self>,
+        rel: &ElfRel<Self>,
+        loc: &mut [u8],
+        p: u64,
+        val: u64,
+    ) {
+        match eh_reloc_type(ctx, rel.r_type()) {
+            R_NONE => {}
+            R_MIPS_32 => Self::write_u32(loc, val as u32),
+            R_MIPS_64 => Self::write_u64(loc, val),
+            R_MIPS_PC32 => {
+                let delta = val.wrapping_sub(p);
+                if IS_64 {
+                    eh_frame::check_range(ctx, isec, rel, delta as i64, -(1 << 31), 1 << 31);
+                }
+                Self::write_u32(loc, delta as u32);
+            }
+            PC_64 => Self::write_u64(loc, val.wrapping_sub(p)),
+            _ => eh_frame::unsupported::<Self>(rel),
+        }
+    }
+
+    // Decide which references require a PLT entry, a copy relocation
+    // or an LA25 stub. These decisions can turn a reference to an
+    // imported symbol into a local GOT entry. The GOT allocator scans
+    // the references by input file once those decisions are final.
+    fn scan_relocations(ctx: &Context<Self>, isec: &InputSection<Self>) {
+        let file = &ctx.objs[isec.file.index()];
+        let rels = isec.rels(file);
+        for (i, rel) in rels.iter().enumerate() {
+            let ty = rel.r_type();
+            if ty == R_NONE || isec.record_undef_error_with_file(ctx, file, rel) {
+                continue;
+            }
+            let id = file.base.symbols[rel.r_sym() as usize];
+            let sym = &ctx.symbols[id];
+            if sym.ty() == STT_GNU_IFUNC {
+                error!("{sym}: GNU ifunc symbol is not supported on MIPS");
+            }
+
+            match ty {
+                // Word-size absolute relocations are handled by the
+                // output section. The other widths must be resolved now.
+                _ if Self::is_absrel(rel) => {}
+                R_MIPS_HI16 | R_MIPS_LO16 if Some(id) == ctx.syms.gp_disp => {}
+                // A local LO16 may be paired with GOT16 in PIC code.
+                R_MIPS_LO16 if is_local(file, rel) => {}
+                R_MIPS_16 | R_MIPS_32 | R_MIPS_64 | R_MIPS_HI16 | R_MIPS_LO16 | R_MIPS_HIGHER
+                | R_MIPS_HIGHEST => scan_absrel(ctx, isec, sym, rel),
+                R_MIPS_26 | R_MIPS_PC16 | R_MIPS_GNU_REL16_S2 | R_MIPS_PC21_S2 | R_MIPS_PC26_S2 => {
+                    if ctx.args.pic && (ty == R_MIPS_26 || sym.is_imported()) {
+                        error!(
+                            "{}: relocation {} against {sym} cannot be used in position-independent output",
+                            isec.display(file),
+                            rel.type_name::<Self>()
+                        );
+                    } else if sym.is_imported() {
+                        sym.add_flags(NEEDS_PLT);
+                    } else if !ctx.args.pic
+                        && file.base.e_flags & EF_MIPS_PIC == 0
+                        && calls_entry(ty, full_addend(ctx, isec, &rels[i..]))
+                        && is_pic(ctx, sym)
+                    {
+                        sym.add_flags(NEEDS_LA25);
+                    }
+                }
+                // Some versions of Clang emit a 64-bit relocation for
+                // .gpword on N64 but reserve only four bytes for it.
+                GP_64 if rel.r_offset().saturating_add(8) > isec.sh_size => error!(
+                    "{}: relocation {} extends past the end of the section",
+                    isec.display(file),
+                    rel.type_name::<Self>()
+                ),
+                R_MIPS_PC32 | PC_64 | R_MIPS_PC18_S3 | R_MIPS_PC19_S2 | R_MIPS_PCHI16
+                | R_MIPS_PCLO16 | R_MIPS_GPREL16 | R_MIPS_GPREL32 | GP_64 | R_MIPS_LITERAL => {
+                    scan_pcrel(ctx, isec, sym, rel)
+                }
+                R_MIPS_TLS_TPREL_HI16
+                | R_MIPS_TLS_TPREL_LO16
+                | R_MIPS_TLS_TPREL32
+                | R_MIPS_TLS_TPREL64 => check_tlsle(ctx, isec, sym, rel),
+                R_MIPS_TLS_GD | R_MIPS_TLS_LDM | R_MIPS_TLS_GOTTPREL => {
+                    if isec.rel_addend(rel) != 0 {
+                        error!(
+                            "{}: nonzero addend for {} against {sym}",
+                            isec.display(file),
+                            rel.type_name::<Self>()
+                        );
+                    }
+                }
+                R_MIPS_GOT16
+                | R_MIPS_GOT_DISP
+                | R_MIPS_CALL16
+                | R_MIPS_GOT_PAGE
+                | R_MIPS_GOT_OFST
+                | R_MIPS_GOT_HI16
+                | R_MIPS_GOT_LO16
+                | R_MIPS_CALL_HI16
+                | R_MIPS_CALL_LO16
+                | R_MIPS_TLS_DTPREL_HI16
+                | R_MIPS_TLS_DTPREL_LO16
+                | R_MIPS_TLS_DTPREL32
+                | R_MIPS_TLS_DTPREL64
+                | GP_HI
+                | GP_LO
+                | R_MIPS_JALR => {}
+                _ => error!(
+                    "{}: unknown relocation: {}",
+                    isec.display(file),
+                    rel.type_name::<Self>()
+                ),
+            }
+        }
+    }
+
+    fn apply_reloc_alloc(
+        ctx: &Context<Self>,
+        isec: &InputSection<Self>,
+        rels: &mut [ElfRel<Self>],
+        buf: &mut [u8],
+    ) {
+        let file = &ctx.objs[isec.file.index()];
+        let addr = isec.addr(ctx);
+        let got = ctx.mips_got.as_ref().unwrap().for_section(ctx, isec);
+        let gp = got.gp(ctx);
+
+        for (i, rel) in rels.iter().enumerate() {
+            let ty = rel.r_type();
+            // JALR is a hint that an indirect call could be relaxed
+            // to a direct branch. We leave the original call in place.
+            if matches!(ty, R_NONE | R_MIPS_JALR) || Self::is_absrel(rel) {
+                continue;
+            }
+            let id = file.base.symbols[rel.r_sym() as usize];
+            let sym = &ctx.symbols[id];
+            let loc = &mut buf[rel.r_offset() as usize..];
+            let check = |val: i64, bits: u32| {
+                let limit = 1i64 << (bits - 1);
+                isec.check_range(ctx, rel, val, -limit, limit);
+            };
+            // On N64, LUI sign-extends the high half too. The signed
+            // low half shifts the representable interval down by 0x8000.
+            let check_pair = |val: i64| {
+                if IS_64 {
+                    isec.check_range(ctx, rel, val, -0x8000_8000, 0x7fff_8000);
+                }
+            };
+
+            if let Some((key, short)) = got_key(ctx, isec, &rels[i..]) {
+                let disp = got.disp(ctx, key);
+                if short {
+                    check(disp, 16);
+                } else {
+                    check_pair(disp);
+                }
+                let val = if matches!(ty, R_MIPS_GOT_HI16 | R_MIPS_CALL_HI16) {
+                    hi(disp as u64)
+                } else {
+                    disp as u64
+                };
+                write_field::<Self>(loc, val, 16);
+                continue;
+            }
+
+            let a = full_addend(ctx, isec, &rels[i..]);
+            let p = addr + rel.r_offset();
+            let sa = sym.addr(ctx).wrapping_add_signed(a);
+            let gprel = || {
+                let mut val = sa.wrapping_sub(gp);
+                if is_local(file, rel) {
+                    val = val.wrapping_add(mips_reginfo::gp0(ctx, isec.file));
+                }
+                val
+            };
+            let branch_target = || {
+                // A PIC caller of the same symbol already supplies $25.
+                if !ctx.args.pic
+                    && file.base.e_flags & EF_MIPS_PIC == 0
+                    && calls_entry(ty, a)
+                    && sym.has_la25(&ctx.symbols)
+                {
+                    return sym.la25_addr(ctx).wrapping_add_signed(a);
+                }
+                sa
+            };
+            let check_alignment = |val: u64, shift: u32| {
+                if val & ((1 << shift) - 1) != 0 {
+                    error!(
+                        "{}: unaligned target for {} against {sym}",
+                        isec.display(file),
+                        rel.type_name::<Self>()
+                    );
+                }
+            };
+
+            let imm = match ty {
+                R_MIPS_16 => {
+                    check(sa as i64, 16);
+                    sa
+                }
+                R_MIPS_32 => {
+                    isec.check_range(ctx, rel, sa as i64, -(1 << 31), 1 << 32);
+                    Self::write_u32(loc, sa as u32);
+                    continue;
+                }
+                R_MIPS_64 => {
+                    Self::write_u64(loc, sa);
+                    continue;
+                }
+                R_MIPS_HI16 | R_MIPS_LO16 => {
+                    // O32's .cpload uses a pair of instructions at P and
+                    // P+4 to compute the distance from the first to $gp.
+                    let val = if Some(id) == ctx.syms.gp_disp {
+                        let bias = if ty == R_MIPS_LO16 { 4 } else { 0 };
+                        gp.wrapping_sub(p).wrapping_add_signed(a).wrapping_add(bias)
+                    } else if Some(id) == ctx.syms.gnu_local_gp {
+                        gp.wrapping_add_signed(a)
+                    } else {
+                        sa
+                    };
+                    if ty == R_MIPS_HI16 { hi(val) } else { val }
+                }
+                // A 64-bit address can be built from four 16-bit pieces.
+                // Each lower piece is added as a signed immediate, so
+                // account for a possible carry from each of them.
+                R_MIPS_HIGHER => sa.wrapping_add(0x8000_8000) >> 32,
+                R_MIPS_HIGHEST => sa.wrapping_add(0x8000_8000_8000) >> 48,
+                GP_HI | GP_LO => {
+                    let val = gprel().wrapping_neg();
+                    check_pair(val as i64);
+                    if ty == GP_HI { hi(val) } else { val }
+                }
+                R_MIPS_GPREL16 | R_MIPS_LITERAL => {
+                    let val = gprel();
+                    check(val as i64, 16);
+                    val
+                }
+                R_MIPS_GPREL32 => {
+                    let val = gprel();
+                    if IS_64 {
+                        check(val as i64, 32);
+                    }
+                    Self::write_u32(loc, val as u32);
+                    continue;
+                }
+                GP_64 => {
+                    Self::write_u64(loc, gprel());
+                    continue;
+                }
+                // GOT_OFST supplies the low 16 bits of the address.
+                // For a preemptible symbol, got_key arranged for the
+                // GOT load to supply the full symbol address already.
+                R_MIPS_GOT_OFST if dynamic(sym) => {
+                    check(a, 16);
+                    a as u64
+                }
+                R_MIPS_GOT_OFST => sa,
+                R_MIPS_26 => {
+                    let target = branch_target();
+                    // J and JAL replace the low 28 bits of PC+4. Even
+                    // adjacent instructions can straddle this boundary.
+                    let mask = if IS_64 { u64::MAX } else { u32::MAX as u64 };
+                    if ((target ^ p.wrapping_add(4)) & mask) >> 28 != 0 {
+                        error!(
+                            "{}: relocation R_MIPS_26 against {sym} out of range: {target:#x} is outside the 256 MiB region of PC+4 ({:#x})",
+                            isec.display(file),
+                            p.wrapping_add(4)
+                        );
+                    }
+                    check_alignment(target, 2);
+                    write_field::<Self>(loc, target >> 2, 26);
+                    continue;
+                }
+                R_MIPS_PC16 | R_MIPS_GNU_REL16_S2 | R_MIPS_PC21_S2 | R_MIPS_PC26_S2
+                | R_MIPS_PC18_S3 | R_MIPS_PC19_S2 => {
+                    let (value, width, shift) = match ty {
+                        R_MIPS_PC18_S3 => (sa.wrapping_sub(p & !7), 18, 3),
+                        R_MIPS_PC19_S2 => (sa.wrapping_sub(p), 19, 2),
+                        R_MIPS_PC21_S2 => (branch_target().wrapping_sub(p), 21, 2),
+                        R_MIPS_PC26_S2 => (branch_target().wrapping_sub(p), 26, 2),
+                        _ => (branch_target().wrapping_sub(p), 16, 2),
+                    };
+                    check_alignment(value, shift);
+                    check(value as i64, width + shift);
+                    write_field::<Self>(loc, value >> shift, width);
+                    continue;
+                }
+                R_MIPS_PCHI16 => hi(sa.wrapping_sub(p)),
+                R_MIPS_PCLO16 => sa.wrapping_sub(p),
+                R_MIPS_PC32 => {
+                    let val = sa.wrapping_sub(p);
+                    if IS_64 {
+                        check(val as i64, 32);
+                    }
+                    Self::write_u32(loc, val as u32);
+                    continue;
+                }
+                PC_64 => {
+                    Self::write_u64(loc, sa.wrapping_sub(p));
+                    continue;
+                }
+                R_MIPS_TLS_TPREL_HI16 => hi(sa.wrapping_sub(ctx.tp_addr)),
+                R_MIPS_TLS_TPREL_LO16 => sa.wrapping_sub(ctx.tp_addr),
+                R_MIPS_TLS_DTPREL_HI16 => hi(sa.wrapping_sub(ctx.dtp_addr)),
+                R_MIPS_TLS_DTPREL_LO16 => sa.wrapping_sub(ctx.dtp_addr),
+                R_MIPS_TLS_DTPREL32 | R_MIPS_TLS_TPREL32 => {
+                    let base = if ty == R_MIPS_TLS_TPREL32 { ctx.tp_addr } else { ctx.dtp_addr };
+                    Self::write_u32(loc, sa.wrapping_sub(base) as u32);
+                    continue;
+                }
+                R_MIPS_TLS_DTPREL64 | R_MIPS_TLS_TPREL64 => {
+                    let base = if ty == R_MIPS_TLS_TPREL64 { ctx.tp_addr } else { ctx.dtp_addr };
+                    Self::write_u64(loc, sa.wrapping_sub(base));
+                    continue;
+                }
+                _ => unreachable!("unexpected relocation {}", rel.type_name::<Self>()),
+            };
+            write_field::<Self>(loc, imm, 16);
+        }
+    }
+
+    fn apply_reloc_nonalloc(ctx: &Context<Self>, isec: &InputSection<Self>, buf: &mut [u8]) {
+        let file = &ctx.objs[isec.file.index()];
+        let mut cache = crate::input_sections::FragmentLookup::default();
+        for rel in isec.relocations(ctx) {
+            let Some(NonAllocReloc { sym, s, a, frag }) =
+                isec.resolve_nonalloc(ctx, file, &rel, &mut cache)
+            else {
+                continue;
+            };
+            let val = s.wrapping_add(a);
+            let tombstone = isec.tombstone(ctx, sym, frag);
+            let loc = &mut buf[rel.r_offset() as usize..];
+            match rel.r_type() {
+                R_MIPS_32 => Self::write_u32(loc, tombstone.unwrap_or(val) as u32),
+                R_MIPS_64 => Self::write_u64(loc, tombstone.unwrap_or(val)),
+                R_MIPS_TLS_DTPREL32 => {
+                    Self::write_u32(loc, tombstone.unwrap_or(val.wrapping_sub(ctx.dtp_addr)) as u32)
+                }
+                R_MIPS_TLS_DTPREL64 => {
+                    Self::write_u64(loc, tombstone.unwrap_or(val.wrapping_sub(ctx.dtp_addr)))
+                }
+                _ => fatal!(
+                    "{}: invalid relocation for non-allocated sections: {}",
+                    isec.display(file),
+                    rel.type_name::<Self>()
+                ),
+            }
+        }
+    }
+
+    // Read a single field. implicit_addend combines the two halves of a
+    // split addend when the rest of the relocation table is available.
+    fn get_addend(loc: &[u8], rel: &ElfRel<Self>) -> i64 {
+        if Self::IS_RELA {
+            return rel.r_addend();
+        }
+        match addend_field(rel.r_type()) {
+            AddendField::None => 0,
+            AddendField::Word => Self::read_i32(loc) as i64,
+            AddendField::DoubleWord => Self::read_i64(loc),
+            AddendField::High => (Self::read_u32(loc) as i16 as i64) << 16,
+            AddendField::Unsigned => Self::read_u32(loc) as u16 as i64,
+            AddendField::Signed(bits, shift) => {
+                sign_extend(Self::read_u32(loc) as u64, bits) << shift
+            }
+        }
+    }
+
+    // Write an updated implicit addend when combining objects with -r.
+    fn write_addend(loc: &mut [u8], val: i64, rel: &ElfRel<Self>) {
+        let (width, bits) = match addend_field(rel.r_type()) {
+            AddendField::None => return,
+            AddendField::Word => return Self::write_i32(loc, val as i32),
+            AddendField::DoubleWord => return Self::write_i64(loc, val),
+            AddendField::High => (16, (val + 0x8000) >> 16),
+            AddendField::Unsigned => (16, val),
+            AddendField::Signed(bits, shift) => (bits, val >> shift),
+        };
+        write_field::<Self>(loc, bits as u64, width);
+    }
 }

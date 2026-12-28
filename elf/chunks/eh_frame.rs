@@ -193,6 +193,9 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8], hdr_buf: Option<&mu
         if ctx.args.relocatable {
             return;
         }
+        if E::IS_MIPS && ctx.args.pic {
+            crate::arch::mips::rewrite_cie(file, cie, dst);
+        }
         for rel in cie.rels(file) {
             let sym = &ctx.symbols[file.base.symbols[rel.r_sym() as usize]];
             let loc = (rel.r_offset() - cie.input_offset as u64) as usize;

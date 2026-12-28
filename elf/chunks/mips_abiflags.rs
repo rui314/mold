@@ -20,6 +20,84 @@ use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::parse_attributes;
 
+// The architecture codes increase with the ISA level, except that MIPS32
+// branches off at MIPS II and Release 6 breaks backwards compatibility.
+fn compatible_isa(a: u32, b: u32) -> bool {
+    let (lo, hi) = (a.min(b), a.max(b));
+    if hi >= EF_MIPS_ARCH_32R6 {
+        return lo >= EF_MIPS_ARCH_32R6;
+    }
+    !matches!(
+        (lo, hi),
+        (EF_MIPS_ARCH_3..=EF_MIPS_ARCH_5, EF_MIPS_ARCH_32 | EF_MIPS_ARCH_32R2)
+            | (EF_MIPS_ARCH_64, EF_MIPS_ARCH_32R2)
+    )
+}
+
+// Check the ABI of every input, including shared libraries. Only the
+// object files contribute code to this output, so only their flags
+// contribute to its ISA level and PIC requirements.
+pub fn eflags<E: Target>(ctx: &Context<E>) -> u32 {
+    let mut out = None;
+    let objs = ctx
+        .objs
+        .iter()
+        .filter(|f| !f.base.shdrs.is_empty())
+        .map(|f| (f.id().into(), f.base.e_flags));
+    let dsos = ctx.dsos.iter().map(|f| (f.id().into(), f.base.e_flags));
+    for (id, flags) in objs.chain(dsos) {
+        let file = ctx.file_display(id);
+        let abi = flags & EF_MIPS_ABI;
+        let arch = flags & EF_MIPS_ARCH;
+        if flags & EF_MIPS_ABI2 != 0 {
+            fatal!("{file}: MIPS N32 ABI is not supported");
+        }
+        if abi != 0 && (E::IS_64 || abi != EF_MIPS_ABI_O32) {
+            fatal!("{file}: unsupported MIPS ABI: 0x{abi:x}");
+        }
+        if flags & EF_MIPS_ARCH_ASE_M16 != 0 {
+            fatal!("{file}: MIPS16 is not supported");
+        }
+        if flags & EF_MIPS_ARCH_ASE_MICROMIPS != 0 {
+            fatal!("{file}: microMIPS is not supported");
+        }
+        if arch > EF_MIPS_ARCH_64R6 {
+            fatal!("{file}: unknown MIPS architecture: 0x{arch:x}");
+        }
+
+        let prev = out.unwrap_or(flags);
+        if (prev ^ flags) & EF_MIPS_NAN2008 != 0 {
+            error!("{file}: cannot mix NaN2008 and legacy NaN encodings");
+        }
+        if (prev ^ flags) & EF_MIPS_FP64 != 0 {
+            error!("{file}: incompatible floating-point ABI (EF_MIPS_FP64)");
+        }
+        if !compatible_isa(prev & EF_MIPS_ARCH, arch) {
+            error!("{file}: incompatible MIPS ISA");
+        }
+        if id.is_dso() {
+            continue;
+        }
+        if prev & EF_MIPS_MACH != 0
+            && flags & EF_MIPS_MACH != 0
+            && (prev ^ flags) & EF_MIPS_MACH != 0
+        {
+            error!("{file}: incompatible MIPS processor extensions");
+        }
+
+        // PIC requires every input to be PIC. CPIC denotes the ABI calling
+        // convention, which is needed if any input uses it.
+        let mut merged = (prev | flags) & !(EF_MIPS_ARCH | EF_MIPS_PIC);
+        merged |= (prev & EF_MIPS_ARCH).max(arch);
+        merged |= prev & flags & EF_MIPS_PIC;
+        if (prev | flags) & EF_MIPS_PIC != 0 {
+            merged |= EF_MIPS_CPIC;
+        }
+        out = Some(merged);
+    }
+    out.unwrap_or(0)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct AbiFlags<E: Target> {
