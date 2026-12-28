@@ -193,8 +193,9 @@ pub fn sort<E: Target>(ctx: &Context<E>, buf: &mut [u8]) -> u64 {
     // We group IFUNC relocations at the end of .rel.dyn because we want to
     // apply all the other relocations before running user-supplied IFUNC
     // resolvers.
+    // MIPS uses REL32 both with and without a symbol.
     let rank = |r: &ElfDynRel<E>| -> u32 {
-        if r.r_type() == E::R_RELATIVE {
+        if r.r_type() == E::R_RELATIVE && (!E::IS_MIPS || r.r_sym() == 0) {
             0
         } else if Some(r.r_type()) == E::R_IRELATIVE {
             2

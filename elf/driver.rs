@@ -519,6 +519,9 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Assign actual addresses to linker-synthesized symbols.
     let t = ctx.timer("fix_synthetic_symbols");
     passes::fix_synthetic_symbols(&mut ctx);
+    if E::IS_MIPS {
+        chunks::mips_got::finalize_pagerefs(&mut ctx);
+    }
     drop(t);
     chunks::sframe::sort(&mut ctx);
 

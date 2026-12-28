@@ -91,7 +91,9 @@ macro_rules! chunk_header {
             ChunkId::RiscvAttributes => &$($mutable)? $ctx.riscv_attributes.$borrow().expect("chunk does not exist").hdr,
             ChunkId::ArmExidx => &$($mutable)? $ctx.arm_exidx.$borrow().expect("chunk does not exist").hdr,
             ChunkId::MipsAbiFlags => &$($mutable)? $ctx.mips_abiflags.$borrow().expect("chunk does not exist").hdr,
+            ChunkId::MipsGot => &$($mutable)? $ctx.mips_got.$borrow().expect("chunk does not exist").hdr,
             ChunkId::MipsReginfo => &$($mutable)? $ctx.mips_reginfo.$borrow().expect("chunk does not exist").hdr,
+            ChunkId::MipsRldMap => $ctx.mips_rld_map.$borrow().expect("chunk does not exist"),
             ChunkId::Ppc64SaveRestore => $ctx
                 .ppc64_save_restore
                 .$borrow()
@@ -127,6 +129,8 @@ pub struct SyntheticSymbols {
     pub fini_array_end: Option<SymbolId>,
     pub fini_array_start: Option<SymbolId>,
     pub global_pointer: Option<SymbolId>,
+    pub gp_disp: Option<SymbolId>,
+    pub gnu_local_gp: Option<SymbolId>,
     pub init_array_end: Option<SymbolId>,
     pub init_array_start: Option<SymbolId>,
     pub preinit_array_end: Option<SymbolId>,
@@ -254,7 +258,9 @@ pub struct Context<E: Target> {
     pub riscv_attributes: Option<RiscvAttributesSection<E>>,
     pub arm_exidx: Option<crate::chunks::arm_exidx::ArmExidxSection<E>>,
     pub mips_abiflags: Option<crate::chunks::mips_abiflags::MipsAbiFlagsSection<E>>,
+    pub mips_got: Option<Box<crate::chunks::mips_got::MipsGotSection<E>>>,
     pub mips_reginfo: Option<crate::chunks::mips_reginfo::MipsReginfoSection<E>>,
+    pub mips_rld_map: Option<ChunkHeader<E>>,
     pub ppc64_save_restore: Option<ChunkHeader<E>>,
     pub ppc64_opd: Option<crate::chunks::opd::Ppc64OpdSection<E>>,
     /// Whether any input uses Power10 PC-relative calls, which decides
@@ -365,7 +371,9 @@ impl<E: Target> Context<E> {
             riscv_attributes: None,
             arm_exidx: None,
             mips_abiflags: None,
+            mips_got: None,
             mips_reginfo: None,
+            mips_rld_map: None,
             ppc64_save_restore: None,
             ppc64_opd: None,
             is_power10: AtomicBool::new(false),

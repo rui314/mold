@@ -14,7 +14,7 @@
 use mold_common::fatal;
 
 use crate::arch::Target;
-use crate::chunks::{ChunkHeader, ChunkId};
+use crate::chunks::{ChunkHeader, ChunkId, mips_got};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::ObjId;
@@ -119,6 +119,8 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     for (i, mask) in sec.cprmask.iter().enumerate() {
         E::write_u32(&mut data[E::WORD_SIZE + i * 4..], *mask);
     }
-    let gp = ctx.syms.global_pointer.map_or(0, |id| ctx.symbols[id].value);
+    // There is room for a single GP in the output record. With multiple
+    // GOTs we publish the first group's GP, the value of the _gp symbol.
+    let gp = if ctx.args.relocatable { 0 } else { mips_got::gp(ctx) };
     Word::<E>::new(gp).write(&mut data[E::WORD_SIZE + 16..]);
 }

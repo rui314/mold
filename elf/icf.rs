@@ -39,6 +39,11 @@ fn is_eligible<E: Target>(ctx: &Context<E>, isec: &InputSection<E>) -> bool {
     if isec.sh_flags & SHF_EXECINSTR as u64 != 0 {
         return name != b".init" && name != b".fini";
     }
+    // A MIPS jump table holds offsets from the caller's $gp. Identical
+    // tables in different files may end up using different GOTs.
+    if E::IS_MIPS && isec.rels(file).iter().any(|r| r.r_type() & 0xff == R_MIPS_GPREL32) {
+        return false;
+    }
     let is_readonly = isec.sh_flags & SHF_WRITE as u64 == 0;
     let is_relro = name.starts_with(b".data.rel.ro");
     is_readonly || is_relro || is_gcc_except_table(name)

@@ -96,7 +96,12 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    chunks.push(ChunkId::Got);
+    if E::IS_MIPS {
+        ctx.mips_got = Some(Box::new(chunks::mips_got::new()));
+        chunks.push(ChunkId::MipsGot);
+    } else {
+        chunks.push(ChunkId::Got);
+    }
     if !E::IS_SPARC {
         chunks.push(ChunkId::GotPlt);
     }
@@ -173,6 +178,10 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
     {
         ctx.dynamic = Some(chunks::dynamic::new_header::<E>(&ctx.args));
         chunks.push(ChunkId::Dynamic);
+        if E::IS_MIPS && !ctx.args.shared {
+            ctx.mips_rld_map = Some(chunks::mips_rld_map::new_header());
+            chunks.push(ChunkId::MipsRldMap);
+        }
         // If .dynamic exists, .dynsym and .dynstr must exist as well
         // since .dynamic refers to them.
         ctx.dynstr.add_string(b"");
@@ -1446,6 +1455,13 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
 
     if E::SUPPORTS_TLSDESC {
         ctx.syms.tls_module_base = Some(add(ctx, b"_TLS_MODULE_BASE_", STT_TLS));
+    }
+    if E::IS_MIPS {
+        ctx.syms.global_pointer = Some(s(ctx, "_gp"));
+        if !E::IS_64 {
+            ctx.syms.gp_disp = Some(s(ctx, "_gp_disp"));
+            ctx.syms.gnu_local_gp = Some(s(ctx, "__gnu_local_gp"));
+        }
     }
     if E::IS_RISCV {
         let id = s(ctx, "__global_pointer$");
@@ -2888,9 +2904,14 @@ pub fn sort_dynsyms<E: Target>(ctx: &mut Context<E>) {
     let mut first_exported = syms.len();
     let mut dynstr_entries = vec![dynsym::DynstrEntry::default(); syms.len() + 1];
 
-    // Cache contiguous sort keys instead of chasing symbol pointers in each
-    // comparison. The names are reused by both dynamic-table output passes.
-    if let Some(gnu_hash) = &mut ctx.gnu_hash {
+    if E::IS_MIPS {
+        // The tail of .dynsym must match the global GOT entries. Sorting
+        // by hash bucket would break that correspondence.
+        debug_assert!(ctx.gnu_hash.is_none());
+        chunks::mips_got::sort_dynsyms(ctx, &mut syms[num_locals..]);
+    } else if let Some(gnu_hash) = &mut ctx.gnu_hash {
+        // Cache contiguous sort keys instead of chasing symbol pointers in each
+        // comparison. The names are reused by both dynamic-table output passes.
         first_exported = num_locals
             + stable_partition(&mut syms[num_locals..], |&id| !ctx.symbols[id].is_exported());
         let exported = &mut syms[first_exported..];
@@ -3592,7 +3613,7 @@ fn sort_output_sections_regular<E: Target>(ctx: &mut Context<E>) {
             _ if hdr.name == b".fini" => -3,
             _ if hdr.name == b".text.startup" => -2,
             _ if hdr.name == b".text.exit" => -1,
-            ChunkId::Got => 2,
+            ChunkId::Got | ChunkId::MipsGot => 2,
             _ if hdr.name == b".toc" => 3,
             ChunkId::RelroPadding => i64::MAX,
             _ => 0,
@@ -4154,8 +4175,16 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     // _GLOBAL_OFFSET_TABLE_. I don't know why, but for the sake of
     // compatibility with existing code, it must be set to the beginning of
     // .got.plt instead of .got only on i386 and x86-64.
-    let got = if E::IS_X86 { ChunkId::GotPlt } else { ChunkId::Got };
-    start(ctx, ctx.syms.global_offset_table, Some(got), 0);
+    let (got, bias) = if E::IS_X86 {
+        (ChunkId::GotPlt, 0)
+    } else if E::IS_MIPS {
+        // Like DT_PLTGOT, this symbol points at the first reserved
+        // word. Private entries such as TLS pairs may precede it.
+        (ChunkId::MipsGot, ctx.mips_got.as_ref().unwrap().primary_offset as i64)
+    } else {
+        (ChunkId::Got, 0)
+    };
+    start(ctx, ctx.syms.global_offset_table, Some(got), bias);
 
     // _PROCEDURE_LINKAGE_TABLE_. We need this on SPARC.
     if ctx.plt.hdr.shndx != 0 {
@@ -4180,8 +4209,18 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     let eh_frame_hdr = ctx.eh_frame_hdr.as_ref().map(|_| ChunkId::EhFrameHdr);
     start(ctx, ctx.syms.gnu_eh_frame_hdr, eh_frame_hdr, 0);
 
+    if E::IS_MIPS {
+        // The first $gp is always relative to the start of .got, even
+        // when the primary GOT starts later. For _gp_disp and
+        // __gnu_local_gp, apply_reloc_alloc uses the referring group's GP.
+        for sym in [ctx.syms.global_pointer, ctx.syms.gp_disp, ctx.syms.gnu_local_gp] {
+            start(ctx, sym, Some(ChunkId::MipsGot), chunks::mips_got::GP_OFFSET);
+        }
+    }
     // RISC-V's __global_pointer$
-    if let Some(sym) = ctx.syms.global_pointer {
+    if E::IS_RISCV
+        && let Some(sym) = ctx.syms.global_pointer
+    {
         match find(ctx, b".sdata") {
             Some(c) => start(ctx, Some(sym), Some(c), 0x800),
             None => start(ctx, Some(sym), first, 0),

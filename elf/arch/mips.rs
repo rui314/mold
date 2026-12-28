@@ -1,16 +1,59 @@
 //! MIPS O32 and N64.
 //!
+//! The MIPS psABIs are in a sad state due to a lack of ownership. The
+//! last major Unix vendor in the MIPS market was Silicon Graphics, whose
+//! heyday was already over by the late 1990s. In 1998, even SGI announced
+//! plans to switch to Intel processors.
+//!
+//! MIPS has lived on in routers and other embedded systems, and the MIPS
+//! business has changed hands several times since then, but nobody seems
+//! to have taken responsibility for maintaining the Unix psABIs.
+//!
+//! The last published O32 psABI dates back to 1996. The ABI has evolved
+//! since then, but to find out what the ABI actually is today, we often
+//! have to read the source code of GCC, binutils and glibc.
+//!
+//! In some respects, the MIPS ABIs are still stuck in the 1990s. In
+//! particular, compilers still generate PIC code by default under the
+//! assumption that the entire GOT is accessible from `$gp` with a signed
+//! 16-bit displacement. This allows the compiler to load an address from
+//! the GOT with a single instruction. Apparently, 64 KiB was considered
+//! large enough for a GOT. Even when pointers doubled in size, the
+//! displacement remained 16 bits, effectively halving the number of
+//! addressable entries.
+//!
+//! If the GOT grows too large, it is the linker's responsibility to split
+//! it into multiple GOTs, assign different `$gp` values to different
+//! input files and replicate GOT entries as necessary. This complicates
+//! the linker quite a bit just to save a couple of instructions on the
+//! compiler side.
+//!
+//! SGI's 1996 MIPSpro manual already describes this workaround under the
+//! name `-multigot`. Thirty years later, here we are implementing the
+//! same workaround.
+//!
+//! A PIC function normally computes `$gp` from its entry address in `$25`,
+//! then loads GOT entries using signed 16-bit offsets. A call through
+//! the GOT loads the callee's address into `$25` before jumping to it.
+//!
+//! An input file can use a different GOT from the file that defines the
+//! symbol. Both the GOT allocator and the relocation writer use `got_key`
+//! to identify the entry. The section containing the reference determines
+//! which GOT to look it up in. See `elf/chunks/mips_got.rs`.
+//!
 //! O32 uses REL relocations. The addend of a HI16 relocation is split
 //! between two instructions, which may be far apart and even appear in
-//! reverse order in the instruction stream. The order that matters is
-//! the order of the relocation records. N64 has explicit addends.
+//! reverse order in the instruction stream. The order that matters is the
+//! order of the relocation records. N64 has explicit addends.
 
 use crate::arch::Target;
-use crate::chunks::mips_reginfo;
+use crate::chunks::mips_got::GotKey;
+use crate::chunks::{mips_got, mips_reginfo};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::ObjectFile;
 use crate::input_sections::InputSection;
+use crate::symbol::Symbol;
 
 /// The binding in the input file determines the meaning of GOT16.
 /// A dummy symbol for a mergeable section replaces a local section symbol.
@@ -96,9 +139,49 @@ pub(crate) fn output_addend<E: Target>(
     }
     let a = full_addend(ctx, isec, rels);
     if matches!(rel.r_type() & 0xff, R_MIPS_GPREL16 | R_MIPS_GPREL32 | R_MIPS_LITERAL) {
-        let gp = ctx.syms.global_pointer.map_or(0, |id| ctx.symbols[id].value);
+        let gp = if ctx.args.relocatable { 0 } else { mips_got::gp(ctx) };
         let gp0 = mips_reginfo::gp0(ctx, isec.file);
         return a.wrapping_add(gp0.wrapping_sub(gp) as i64);
     }
     a
+}
+
+// A copy relocation or a canonical PLT entry gives an imported symbol
+// an address in the executable. GOT references must use that address
+// too, so that pointers to the same symbol compare equal.
+pub(crate) fn dynamic(sym: &Symbol) -> bool {
+    sym.is_imported() && !sym.has_copyrel() && !sym.is_canonical()
+}
+
+// Return the GOT entry needed by rels[0], if any. The bool tells the
+// allocator whether the displacement from $gp must fit in 16 bits.
+// For example, GOT_DISP and a GOT_HI16/GOT_LO16 pair for the same
+// address share an entry, but only GOT_DISP constrains its placement.
+pub(crate) fn got_key<E: Target>(
+    ctx: &Context<E>,
+    isec: &InputSection<E>,
+    rels: &[ElfRel<E>],
+) -> Option<(GotKey, bool)> {
+    let file = &ctx.objs[isec.file.index()];
+    let rel = &rels[0];
+    let id = || file.base.symbols[rel.r_sym() as usize];
+    let addend = || full_addend(ctx, isec, rels);
+    Some(match rel.r_type() {
+        // A local GOT16 is paired with LO16. The input binding determines
+        // whether the assembler emitted this pair, even for a global
+        // symbol that the linker subsequently makes local.
+        R_MIPS_GOT16 if is_local(file, rel) => (GotKey::PageRef(id(), addend()), true),
+        // For a preemptible symbol we cannot round its address at link
+        // time. Load its full address and leave the addend for GOT_OFST.
+        R_MIPS_GOT_PAGE if dynamic(&ctx.symbols[id()]) => (GotKey::Addr(id(), 0), true),
+        R_MIPS_GOT_PAGE => (GotKey::PageRef(id(), addend()), true),
+        R_MIPS_GOT16 | R_MIPS_GOT_DISP | R_MIPS_CALL16 => (GotKey::Addr(id(), addend()), true),
+        R_MIPS_GOT_HI16 | R_MIPS_GOT_LO16 | R_MIPS_CALL_HI16 | R_MIPS_CALL_LO16 => {
+            (GotKey::Addr(id(), addend()), false)
+        }
+        R_MIPS_TLS_GD => (GotKey::TlsGd(id()), true),
+        R_MIPS_TLS_LDM => (GotKey::TlsLd, true),
+        R_MIPS_TLS_GOTTPREL => (GotKey::GotTp(id()), true),
+        _ => return None,
+    })
 }
