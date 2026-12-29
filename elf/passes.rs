@@ -1524,10 +1524,15 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     {
         for (name, _) in sec.labels() {
             // A shared tail may contain an entry point defined by an input.
+            // Keep that definition if it survived garbage collection.
             let id = ctx.get_symbol(name.as_bytes());
-            if !matches!(ctx.symbols[id].file(), Some(FileId::Obj(_))) {
-                s(ctx, name);
+            let sym = &ctx.symbols[id];
+            if let Some(FileId::Obj(file)) = sym.file()
+                && ctx.objs[file.index()].is_symbol_alive(ctx, sym)
+            {
+                continue;
             }
+            s(ctx, name);
         }
     }
 

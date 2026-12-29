@@ -2744,6 +2744,23 @@ impl<E: Target> ObjectFile<E> {
         }
     }
 
+    /// Whether a symbol in this object survives section garbage collection.
+    pub(crate) fn is_symbol_alive(&self, ctx: &Context<E>, sym: &Symbol) -> bool {
+        // A mergeable section dies when split into fragments, but its
+        // symbols live on. Symbols in a section folded by ICF point to
+        // its leader.
+        match sym.origin() {
+            OriginValue::Fragment(frag) => ctx.fragment(frag).is_alive(),
+            OriginValue::InputSection(section) => {
+                let isec = ctx.input_section(section);
+                let is_merged = self.merge_info(isec.shndx as usize).is_some();
+                isec.is_alive() || isec.is_icf_removed() || is_merged
+            }
+            _ if sym.is_undef() => !ctx.args.gc_sections || sym.is_gc_marked(),
+            _ => true,
+        }
+    }
+
     /// Decides which symbols go to the output symbol table and sizes the
     /// file's block of `.symtab` and `.strtab`.
     pub fn plan_symtab(&self, ctx: &Context<E>, id: ObjId) -> SymtabPlan {
@@ -2753,23 +2770,6 @@ impl<E: Target> ObjectFile<E> {
         };
         let file_id = FileId::Obj(id);
 
-        // Symbols in dead sections and fragments are dropped along with them.
-        // A mergeable section dies when it is split into fragments, but its
-        // symbols live on; their values are computed from the fragments.
-        // Likewise, symbols of a section folded by ICF point to its leader.
-        let is_alive = |sym: &Symbol| -> bool {
-            match sym.origin() {
-                OriginValue::Fragment(frag) => ctx.fragment(frag).is_alive(),
-                OriginValue::InputSection(section) => {
-                    let isec = ctx.input_section(section);
-                    let is_merged = self.merge_info(isec.shndx as usize).is_some();
-                    isec.is_alive() || isec.is_icf_removed() || is_merged
-                }
-                _ if sym.is_undef() => !ctx.args.gc_sections || sym.is_gc_marked(),
-                _ => true,
-            }
-        };
-
         // Compute the size of local symbols
         if !ctx.args.discard_all && !ctx.args.strip_all && ctx.args.retain_symbols_file.is_none() {
             for i in 1..self.base.first_global.min(self.base.elf_syms.len()) {
@@ -2778,7 +2778,7 @@ impl<E: Target> ObjectFile<E> {
                 }
                 let sym_id = self.base.symbols[i];
                 let sym = &ctx.symbols[sym_id];
-                if is_alive(sym) && should_write_to_local_symtab(ctx, sym) {
+                if self.is_symbol_alive(ctx, sym) && should_write_to_local_symtab(ctx, sym) {
                     plan.strtab_size += sym.name().len() as u64 + 1;
                     plan.output_sym_indices[i] = plan.num_local_symtab as i32;
                     plan.num_local_symtab += 1;
@@ -2794,7 +2794,7 @@ impl<E: Target> ObjectFile<E> {
             // file share a Symbol. With -r, emit only the selected entry.
             if sym.file() == Some(file_id)
                 && (!ctx.args.relocatable || sym.sym_idx() as usize == i)
-                && is_alive(sym)
+                && self.is_symbol_alive(ctx, sym)
                 && (ctx.args.retain_symbols_file.is_none() || sym.is_retained())
             {
                 let suffix = self.symtab_suffix(ctx, i);

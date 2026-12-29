@@ -44,6 +44,10 @@ $OBJDUMP -t $t/exe | grep -E '\.text[[:space:]].* _savegpr0_31$'
 $OBJCOPY -O binary --only-section=.save_restore_regs $t/exe $t/code2
 cmp $t/code $t/code2
 
+# If GC discards the input definition, label the instruction as usual.
+./mold --gc-sections -e foo -o $t/exe $t/b.o $t/c.o
+$OBJDUMP -t $t/exe | grep -E '\.save_restore_regs[[:space:]].* _savegpr0_31$'
+
 # Drop both calls with foo, but keep the entry requested by -u.
 # These routines must be local even if a DSO exports the same name.
 ./mold -shared -o $t/c.so $t/c.o
