@@ -495,20 +495,28 @@ pub fn layout<E: Target>(msec: &mut MergedSection<E>) {
     debug_assert!(msec.resolved);
     let frags = &msec.fragments;
 
+    // If we don't have an order yet, enumerate each shard as we lay
+    // it out to avoid a separate parallel pass over the shards.
     let shards = &mut msec.shards;
-    if shards.is_empty() {
-        *shards = (0..NUM_SHARDS).into_par_iter().map(|i| frags.sorted_entries(i)).collect();
+    let needs_init = shards.is_empty();
+    if needs_init {
+        shards.resize_with(NUM_SHARDS, Vec::new);
     }
 
     // Within a shard, fragments that must be reachable with 32-bit
     // relocations come first; the 32-bit halves of all shards precede the
     // other halves.
     let (near, far): (Vec<_>, Vec<_>) = shards
-        .par_iter()
-        .map(|fragments| {
+        .par_iter_mut()
+        .enumerate()
+        .map(|(i, fragments)| {
+            if needs_init {
+                *fragments = frags.sorted_entries(i);
+            }
+
             let mut near_size = 0;
             let mut far_size = 0;
-            for &entry in fragments {
+            for &entry in fragments.iter() {
                 let frag = frags.get(entry);
                 if !frag.is_alive() {
                     continue;
