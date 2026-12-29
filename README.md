@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/mold.svg" width="50%" alt="mold logo"></p>
+
 # mold: A Modern Linker
 
 mold is a high-performance drop-in replacement for existing Unix linkers,
