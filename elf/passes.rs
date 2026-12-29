@@ -2825,31 +2825,21 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
         if let Some(aux) = syms.get(i + 16).and_then(|&id| ctx.symbols[id].aux(&ctx.symbols)) {
             mold_common::prefetch(std::ptr::from_ref(aux).cast());
         }
-        let flags = ctx.symbols[id].flags();
-        let (is_imported, is_exported, ty) = {
-            let sym = &ctx.symbols[id];
-            (sym.is_imported(), sym.is_exported(), sym.ty())
-        };
+        let sym = &ctx.symbols[id];
+        let flags = sym.flags();
+        let needs_canonical = flags & NEEDS_CANONICAL != 0;
+        let ty = sym.ty();
 
         // An executable without .dynamic has no dynamic symbol table even
         // if a version script exports symbols.
-        if (is_imported || is_exported) && ctx.dynamic.is_some() {
+        if (sym.is_imported() || sym.is_exported()) && ctx.dynamic.is_some() {
             ctx.dynsym.add_symbol(&mut ctx.symbols, id);
         }
         if flags & NEEDS_GOT != 0 {
             crate::chunks::got::add_got_symbol(ctx, id);
         }
-        if flags & NEEDS_CANONICAL != 0 && ty == STT_FUNC {
-            let sym = &mut ctx.symbols[id];
-            sym.set_canonical(true);
-
-            // A canonical PLT needs to be visible from DSOs.
-            sym.set_exported(true);
-
-            // We can't use .plt.got for a canonical PLT because otherwise
-            // .plt.got and .got would refer to each other, resulting in an
-            // infinite loop at runtime.
-            crate::chunks::plt::add_symbol(ctx, id);
+        if needs_canonical && ty == STT_FUNC {
+            crate::chunks::plt::add_canonical_symbol(ctx, id);
         } else if flags & NEEDS_PLT != 0 {
             if flags & NEEDS_GOT != 0 {
                 crate::chunks::pltgot::add_symbol(ctx, id);
@@ -2866,13 +2856,8 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
         if flags & NEEDS_TLSDESC != 0 {
             crate::chunks::got::add_tlsdesc_symbol(ctx, id);
         }
-        if flags & NEEDS_CANONICAL != 0 && ty != STT_FUNC {
-            let relro = ctx.args.z_relro
-                && match ctx.symbols[id].file() {
-                    Some(FileId::Dso(dso)) => ctx.dsos[dso.index()].is_readonly(&ctx.symbols[id]),
-                    _ => false,
-                };
-            copyrel::add_symbol(ctx, relro, id);
+        if needs_canonical && ty != STT_FUNC {
+            copyrel::add_symbol(ctx, id);
         }
         if E::IS_MIPS && flags & NEEDS_LA25 != 0 {
             chunks::mips_la25::add_symbol(ctx, id);

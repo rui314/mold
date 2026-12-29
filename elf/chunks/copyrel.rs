@@ -27,7 +27,7 @@ impl<E: Target> CopyrelSection<E> {
     }
 }
 
-pub fn add_symbol<E: Target>(ctx: &mut Context<E>, relro: bool, id: SymbolId) {
+pub fn add_symbol<E: Target>(ctx: &mut Context<E>, id: SymbolId) {
     debug_assert!(!ctx.args.shared);
     let sym = &ctx.symbols[id];
     if sym.has_copyrel() {
@@ -53,6 +53,7 @@ pub fn add_symbol<E: Target>(ctx: &mut Context<E>, relro: bool, id: SymbolId) {
         return;
     }
 
+    let relro = ctx.args.z_relro && dso.is_readonly(sym);
     let alignment = dso.alignment(sym);
     let size = sym.esym(ctx).st_size();
     // We need to create dynamic symbols not only for this particular symbol

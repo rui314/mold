@@ -49,6 +49,18 @@ pub fn add_symbol<E: Target>(ctx: &mut Context<E>, sym: SymbolId) {
     ctx.dynsym.add_symbol(&mut ctx.symbols, sym);
 }
 
+pub fn add_canonical_symbol<E: Target>(ctx: &mut Context<E>, id: SymbolId) {
+    // A canonical PLT needs to be visible from DSOs.
+    let sym = &mut ctx.symbols[id];
+    sym.set_canonical(true);
+    sym.set_exported(true);
+
+    // We can't use .plt.got for a canonical PLT because otherwise
+    // .plt.got and .got would refer to each other, resulting in an
+    // infinite loop at runtime.
+    add_symbol(ctx, id);
+}
+
 pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     let n = ctx.plt.symbols.len() as u32;
     ctx.plt.hdr.shdr.sh_size.set(if n == 0 {
