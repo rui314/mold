@@ -33,7 +33,7 @@ const HELP: &str = "mold MinGW linker
 Usage: ld -m EMULATION [options] file...
 
 Input and output
-  -m EMULATION                   Select i386pep, arm64pe or aarch64pe
+  -m EMULATION                   Select i386pe, i386pep, arm64pe or aarch64pe
   -o FILE                        Write the image to FILE
   -e SYMBOL                      Set the entry point
   -u SYMBOL                      Require SYMBOL
@@ -167,6 +167,7 @@ fn build_id(style: &str) -> Result<Option<BuildId>, String> {
 pub fn mingw_linker(name: &[u8]) -> Option<u16> {
     match name.strip_suffix(b".mold").unwrap_or(name) {
         b"mingw" | b"x86_64-w64-mingw32-ld" => Some(IMAGE_FILE_MACHINE_AMD64),
+        b"i686-w64-mingw32-ld" | b"i386-w64-mingw32-ld" => Some(IMAGE_FILE_MACHINE_I386),
         b"aarch64-w64-mingw32-ld" => Some(IMAGE_FILE_MACHINE_ARM64),
         _ => None,
     }
@@ -174,6 +175,7 @@ pub fn mingw_linker(name: &[u8]) -> Option<u16> {
 
 fn machine(emulation: &[u8]) -> Option<u16> {
     match emulation {
+        b"i386pe" => Some(IMAGE_FILE_MACHINE_I386),
         b"i386pep" => Some(IMAGE_FILE_MACHINE_AMD64),
         b"arm64pe" | b"aarch64pe" => Some(IMAGE_FILE_MACHINE_ARM64),
         _ => None,
@@ -203,7 +205,6 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
     args.output = "a.exe".into();
     args.manifest = Manifest::No;
     args.stack = (2 * 1024 * 1024, 4096);
-    args.directives.alternate_names.push(("__image_base__".into(), "__ImageBase".into()));
     opts.gc = Some(false);
     opts.icf = Some(false);
     opts.ts_aware = Some(false);
@@ -287,8 +288,7 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--minor-os-version" => os_version.1 = sized_number(take()?)?,
             "--major-subsystem-version" => subsystem_version.0 = sized_number(take()?)?,
             "--minor-subsystem-version" => subsystem_version.1 = sized_number(take()?)?,
-            // Accept options shared with 32-bit builds. The Win64 ABI
-            // has no stdcall name decoration.
+            // Accepted for compatibility. We don't rewrite stdcall names.
             "--kill-at"
             | "--add-stdcall-alias"
             | "--enable-stdcall-fixup"
@@ -430,14 +430,19 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
     args.os_version = Some(os_version);
     args.directives.subsystem_version = Some(subsystem_version);
     args.no_implib = args.implib.is_none();
+    let i386 = args.machine == IMAGE_FILE_MACHINE_I386;
+    let image_base = if i386 { "___ImageBase" } else { "__ImageBase" };
+    args.directives.alternate_names.push(("__image_base__".into(), image_base.into()));
     args.directives.subsystem.get_or_insert(Some(IMAGE_SUBSYSTEM_WINDOWS_CUI));
     args.directives.entry.get_or_insert_with(|| {
-        if args.dll {
-            "DllMainCRTStartup"
-        } else if args.directives.subsystem == Some(Some(IMAGE_SUBSYSTEM_WINDOWS_GUI)) {
-            "WinMainCRTStartup"
-        } else {
-            "mainCRTStartup"
+        let gui = args.directives.subsystem == Some(Some(IMAGE_SUBSYSTEM_WINDOWS_GUI));
+        match (i386, args.dll, gui) {
+            (true, true, _) => "_DllMainCRTStartup@12",
+            (false, true, _) => "DllMainCRTStartup",
+            (true, _, true) => "_WinMainCRTStartup",
+            (false, _, true) => "WinMainCRTStartup",
+            (true, _, _) => "_mainCRTStartup",
+            (false, _, _) => "mainCRTStartup",
         }
         .into()
     });
@@ -608,7 +613,8 @@ pub fn read_imports(files: &mut [InputFile]) {
             let Ok(data) = obj.section_data(&obj.sections[index]) else {
                 fatal!("{}: invalid import slot", file.input)
             };
-            if data.len() != 8 || data[7] != 0x80 {
+            let word = if obj.machine == IMAGE_FILE_MACHINE_I386 { 4 } else { 8 };
+            if data.len() != word || data[word - 1] != 0x80 {
                 fatal!("{}: invalid import by ordinal", file.input);
             }
             (read_ul16(data), &[][..], IMPORT_ORDINAL)
@@ -627,16 +633,15 @@ pub fn read_imports(files: &mut [InputFile]) {
 
 // libgcc and libmingw32 contain empty fallback lists. Define these
 // symbols before archive extraction so we don't pull those members in.
-pub fn define_crt_symbols(symbols: &mut SymbolTable, files: &[InputFile]) {
+pub fn define_crt_symbols<E: Target>(symbols: &mut SymbolTable, files: &[InputFile]) {
     for (name, origin) in [
         ("__CTOR_LIST__", Origin::Chunk(ChunkId::Ctors)),
         ("__DTOR_LIST__", Origin::Chunk(ChunkId::Dtors)),
         ("__RUNTIME_PSEUDO_RELOC_LIST__", Origin::Chunk(ChunkId::PseudoRelocs)),
         ("__RUNTIME_PSEUDO_RELOC_LIST_END__", Origin::ChunkEnd(ChunkId::PseudoRelocs)),
     ] {
-        if let Some(id) = symbols.lookup(name.as_bytes())
-            && symbols[id].owner().is_none_or(|d| !files[d.file.index()].alive)
-        {
+        let id = symbols.intern_c::<E>(name.as_bytes());
+        if symbols[id].owner().is_none_or(|d| !files[d.file.index()].alive) {
             symbols[id].define_synthetic(origin);
         }
     }
@@ -852,7 +857,11 @@ fn pseudo_reloc_bits(machine: u16, ty: u16) -> Option<u32> {
     match (machine, ty) {
         (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR64)
         | (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR64) => Some(64),
-        (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32)
+        (
+            IMAGE_FILE_MACHINE_I386,
+            IMAGE_REL_I386_DIR32 | IMAGE_REL_I386_DIR32NB | IMAGE_REL_I386_REL32,
+        )
+        | (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32)
         | (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5)
         | (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32) => Some(32),
         _ => None,
@@ -964,9 +973,33 @@ mod tests {
 
     #[test]
     fn targets() {
+        check_target("i386", "i386pe", IMAGE_FILE_MACHINE_I386);
+        check_target("i686", "i386pe", IMAGE_FILE_MACHINE_I386);
         check_target("x86_64", "i386pep", IMAGE_FILE_MACHINE_AMD64);
         check_target("aarch64", "arm64pe", IMAGE_FILE_MACHINE_ARM64);
         check_target("aarch64", "aarch64pe", IMAGE_FILE_MACHINE_ARM64);
+    }
+
+    #[test]
+    fn i386_entry() {
+        for (option, entry) in [
+            ("--subsystem=console", "_mainCRTStartup"),
+            ("--subsystem=windows", "_WinMainCRTStartup"),
+            ("-shared", "_DllMainCRTStartup@12"),
+            ("-e_start", "_start"),
+        ] {
+            let a = args(&["-m", "i386pe", option, "a.o"]).unwrap();
+            assert_eq!(a.entry.as_deref(), Some(entry));
+        }
+    }
+
+    #[test]
+    fn i386_pseudo_relocs() {
+        let bits = |ty| pseudo_reloc_bits(IMAGE_FILE_MACHINE_I386, ty);
+        assert_eq!(bits(IMAGE_REL_I386_DIR32), Some(32));
+        assert_eq!(bits(IMAGE_REL_I386_DIR32NB), Some(32));
+        assert_eq!(bits(IMAGE_REL_I386_REL32), Some(32));
+        assert_eq!(bits(IMAGE_REL_I386_SECTION), None);
     }
 
     #[test]

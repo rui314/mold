@@ -262,7 +262,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     }
 
     if ctx.args.mingw {
-        crate::mingw::define_crt_symbols(&mut ctx.symbols, files);
+        crate::mingw::define_crt_symbols::<E>(&mut ctx.symbols, files);
     }
 
     // Bind the weak references used by aliases before /entry, /export
@@ -584,13 +584,14 @@ impl Resolution {
         if self.entry.is_none()
             && let Some(entry) = &ctx.args.entry
         {
-            // /entry:foo@4 names _foo@4 on x86. C++ and __vectorcall
-            // entry points already use their full COFF names.
-            self.entry = Some(if entry.starts_with('?') || entry.contains("@@") {
-                ctx.symbols.intern(entry.as_bytes())
-            } else {
-                ctx.symbols.intern_c::<E>(entry.as_bytes())
-            });
+            // /entry:foo@4 names _foo@4 on x86. MinGW -e, C++ and
+            // __vectorcall entry points use their full COFF names.
+            self.entry =
+                Some(if ctx.args.mingw || entry.starts_with('?') || entry.contains("@@") {
+                    ctx.symbols.intern(entry.as_bytes())
+                } else {
+                    ctx.symbols.intern_c::<E>(entry.as_bytes())
+                });
         }
         let args = &mut ctx.args.directives;
         for name in args.includes.drain(..) {
