@@ -114,6 +114,7 @@ macro_rules! chunk_header {
 #[derive(Debug, Default)]
 pub struct SyntheticSymbols {
     pub dynamic: Option<SymbolId>,
+    pub dso_base: Option<SymbolId>,
     pub global_offset_table: Option<SymbolId>,
     pub procedure_linkage_table: Option<SymbolId>,
     pub tls_module_base: Option<SymbolId>,

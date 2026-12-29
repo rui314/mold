@@ -1465,6 +1465,14 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     ctx.syms.preinit_array_start = Some(s(ctx, "__preinit_array_start"));
     ctx.syms.preinit_array_end = Some(s(ctx, "__preinit_array_end"));
     ctx.syms.dynamic = Some(s(ctx, "_DYNAMIC"));
+    if ctx.args.bind_by_offset && ctx.args.shared && !ctx.args.soname.is_empty() {
+        let name = [b".", ctx.args.soname.as_encoded_bytes()].concat();
+        let id = add(ctx, &name, STT_NOTYPE);
+        if ctx.symbols[id].file().is_some() {
+            fatal!("--bind-by-offset: symbol {} is already defined", ctx.symbols[id]);
+        }
+        ctx.syms.dso_base = Some(id);
+    }
     ctx.syms.global_offset_table = Some(s(ctx, "_GLOBAL_OFFSET_TABLE_"));
     ctx.syms.procedure_linkage_table = Some(s(ctx, "_PROCEDURE_LINKAGE_TABLE_"));
     ctx.syms.bss_start = Some(s(ctx, "__bss_start"));
@@ -1566,6 +1574,13 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     }
 
     resolve_internal_symbols(ctx);
+
+    // Make the DSO base visible even with a version script that localizes
+    // all symbols except the public API.
+    if let Some(id) = ctx.syms.dso_base {
+        ctx.symbols[id].set_exported(true);
+        ctx.symbols[id].ver_idx = VER_NDX_GLOBAL as u16;
+    }
 
     // Give synthetic symbols a dummy output section and bind them locally.
     // PROVIDE symbols have their own sections and may be preemptible.
@@ -2741,6 +2756,12 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
 pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("scan_relocations");
 
+    if ctx.args.bind_by_offset {
+        for file in &mut ctx.dsos {
+            file.base_symbol = file.find_base_symbol(&ctx.symbols);
+        }
+    }
+
     // Scan relocations to find dynamic symbols.
     ctx.objs.par_iter().for_each(|file| file.scan_relocations(ctx));
     // Exit if there was a relocation that refers to an undefined symbol.
@@ -2839,14 +2860,28 @@ pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
             mold_common::prefetch(std::ptr::from_ref(aux).cast());
         }
         let sym = &ctx.symbols[id];
-        let flags = sym.flags();
+        let mut flags = sym.flags();
         let needs_canonical = flags & NEEDS_CANONICAL != 0;
         let ty = sym.ty();
 
         // An executable without .dynamic has no dynamic symbol table even
         // if a version script exports symbols.
         if (sym.is_imported() || sym.is_exported()) && ctx.dynamic.is_some() {
-            ctx.dynsym.add_symbol(&mut ctx.symbols, id);
+            if ctx.args.bind_by_offset
+                && !needs_canonical
+                && let Some((base, _)) = sym.offset_binding(ctx)
+            {
+                // Use .plt.got so that even a call through the PLT is
+                // resolved by an absolute relocation in .rel[a].dyn.
+                if flags & NEEDS_PLT != 0 {
+                    flags |= NEEDS_GOT;
+                }
+                ctx.symbols[base].set_weak(false);
+                ctx.symbols[base].set_imported(true);
+                ctx.dynsym.add_symbol(&mut ctx.symbols, base);
+            } else {
+                ctx.dynsym.add_symbol(&mut ctx.symbols, id);
+            }
         }
         if flags & NEEDS_GOT != 0 {
             crate::chunks::got::add_got_symbol(ctx, id);
@@ -4207,6 +4242,9 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     // _DYNAMIC
     let dynamic = ctx.dynamic.as_ref().map(|_| ChunkId::Dynamic);
     start(ctx, ctx.syms.dynamic, dynamic, 0);
+    // Use a nonzero, section-relative value. glibc skips ordinary symbols
+    // with st_value == 0 during symbol lookup.
+    start(ctx, ctx.syms.dso_base, dynamic, 0);
 
     // _GLOBAL_OFFSET_TABLE_. I don't know why, but for the sake of
     // compatibility with existing code, it must be set to the beginning of

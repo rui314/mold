@@ -1,5 +1,6 @@
 //! `.plt`, stubs for runtime lazy symbol resolution.
 
+use mold_common::error;
 use rayon::prelude::*;
 
 use crate::arch::{Family, Target};
@@ -50,6 +51,11 @@ pub fn add_symbol<E: Target>(ctx: &mut Context<E>, sym: SymbolId) {
 }
 
 pub fn add_canonical_symbol<E: Target>(ctx: &mut Context<E>, id: SymbolId) {
+    let sym = &ctx.symbols[id];
+    if ctx.args.bind_by_offset && sym.offset_binding(ctx).is_some() {
+        error!("cannot use --bind-by-offset for symbol {sym}; recompile with -fPIC");
+    }
+
     // A canonical PLT needs to be visible from DSOs.
     let sym = &mut ctx.symbols[id];
     sym.set_canonical(true);

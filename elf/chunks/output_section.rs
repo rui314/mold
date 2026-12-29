@@ -45,6 +45,19 @@ pub struct AbsRel {
     pub kind: AbsRelKind,
 }
 
+impl AbsRel {
+    // Choose the target at write time. A copy relocation for an alias
+    // can move this symbol into the executable after the relocation scan.
+    fn dynamic_target<E: Target>(&self, ctx: &Context<E>) -> (SymbolId, i64) {
+        if ctx.args.bind_by_offset
+            && let Some((base, offset)) = ctx.symbols[self.sym].offset_binding(ctx)
+        {
+            return (base, self.addend.wrapping_add(offset));
+        }
+        (self.sym, self.addend)
+    }
+}
+
 // OutputSection represents the usual output section that contains input
 // sections read from object files.
 #[derive(Debug)]
@@ -257,7 +270,7 @@ fn apply_abs_rels<E: Target>(
             AbsRelKind::BaseRel => (can_relr() || apply_dynamic_relocs).then(|| s.wrapping_add(a)),
             AbsRelKind::IFunc => (E::SUPPORTS_IFUNC && apply_dynamic_relocs)
                 .then(|| sym.addr_with(ctx, AddrFlags::NO_PLT).wrapping_add(a)),
-            AbsRelKind::DynRel => apply_dynamic_relocs.then_some(a),
+            AbsRelKind::DynRel => apply_dynamic_relocs.then(|| r.dynamic_target(ctx).1 as u64),
         };
         if let Some(value) = value {
             Word::<E>::new(value).write(&mut buf[loc as usize..]);
@@ -358,12 +371,11 @@ pub fn write_dynrels<E: Target>(ctx: &Context<E>, id: OutputSectionId, out: &mut
                         let val = sym.addr_with(ctx, AddrFlags::NO_PLT).wrapping_add(a as u64);
                         ElfDynRel::<E>::new(p, r_type, 0, val as i64)
                     }),
-                    AbsRelKind::DynRel => Some(ElfDynRel::<E>::new(
-                        p,
-                        E::R_DYN_ABS,
-                        sym.dynsym_idx(&ctx.symbols).unwrap_or(0),
-                        a,
-                    )),
+                    AbsRelKind::DynRel => {
+                        let (id, addend) = r.dynamic_target(ctx);
+                        let idx = ctx.symbols[id].dynsym_idx(&ctx.symbols).unwrap_or(0);
+                        Some(ElfDynRel::<E>::new(p, E::R_DYN_ABS, idx, addend))
+                    }
                 };
                 if let Some(rel) = rel {
                     slots[i] = rel;

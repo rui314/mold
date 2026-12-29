@@ -83,6 +83,8 @@ Options:
   --as-needed                 Only set DT_NEEDED if used
     --no-as-needed
   --audit LIBNAME             Set DT_AUDIT to the specified value
+  --bind-by-offset            Bind symbols by their offsets within shared libraries
+    --no-bind-by-offset
   --build-id [none,md5,sha1,sha256,fast,uuid,HEXSTRING]
                               Generate build ID
     --no-build-id
@@ -469,6 +471,7 @@ pub struct Args {
     pub allow_multiple_definition: bool,
     pub allow_shlib_undefined: bool,
     pub apply_dynamic_relocs: bool,
+    pub bind_by_offset: bool,
     pub default_symver: bool,
     pub detach: bool,
     pub discard_all: bool,
@@ -619,6 +622,7 @@ impl Default for Args {
             allow_multiple_definition: false,
             allow_shlib_undefined: true,
             apply_dynamic_relocs: true,
+            bind_by_offset: false,
             default_symver: false,
             detach: true,
             discard_all: false,
@@ -1424,6 +1428,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             cursor.read_switch("apply-dynamic-relocs", "no-apply-dynamic-relocs")
         {
             a.apply_dynamic_relocs = value;
+        } else if let Some(value) = cursor.read_switch("bind-by-offset", "no-bind-by-offset") {
+            a.bind_by_offset = value;
         } else if cursor.read_flag("trace") || cursor.read_flag("t") {
             a.trace = true;
         } else if let Some(value) = cursor.read_switch("eh-frame-hdr", "no-eh-frame-hdr") {
@@ -2063,6 +2069,9 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
     // Bind eagerly so that calls through secondary GOTs work the same
     // way as calls through the primary GOT.
     if target.family == Family::Mips {
+        if a.bind_by_offset {
+            fatal!("--bind-by-offset is not supported on {}", target.name);
+        }
         a.hash_style_sysv |= a.hash_style_gnu;
         a.hash_style_gnu = false;
         a.z_now = true;

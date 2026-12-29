@@ -3148,6 +3148,8 @@ fn sframe_fre_block_size<E: Target>(data: &[u8], offset: usize) -> usize {
 pub struct SharedFile<E: Target> {
     pub base: InputFile<E>,
     pub soname: &'static [u8],
+    /// The definition of .<SONAME> used by --bind-by-offset.
+    pub base_symbol: Option<SymbolId>,
     pub version_strings: Vec<&'static [u8]>,
 
     /// Explicitly versioned symbols for default-version definitions and
@@ -3183,6 +3185,7 @@ impl<E: Target> SharedFile<E> {
         let mut file = Self {
             base,
             soname: b"",
+            base_symbol: None,
             version_strings: Vec::new(),
             symbols2: Vec::new(),
             versyms: Vec::new(),
@@ -3218,6 +3221,21 @@ impl<E: Target> SharedFile<E> {
             mf.name.file_name().unwrap_or_default()
         };
         name.as_encoded_bytes()
+    }
+
+    // Use the actual DT_SONAME here. The filename fallback used for
+    // DT_NEEDED doesn't identify a DSO built with --bind-by-offset.
+    pub fn find_base_symbol(&self, symbols: &SymbolTable) -> Option<SymbolId> {
+        let soname = self.dynamic_strings(DT_SONAME as u64).next()?;
+        let id = symbols.lookup(&[b".", soname].concat())?;
+
+        // A filter's symbols may resolve to definitions in another DSO.
+        if self.dynamic_strings(DT_FILTER as u64).next().is_some()
+            || self.dynamic_strings(DT_AUXILIARY as u64).next().is_some()
+        {
+            return None;
+        }
+        (symbols[id].file() == Some(FileId::Dso(self.id()))).then_some(id)
     }
 
     /// The value of GNU_PROPERTY_AARCH64_FEATURE_1_AND in this file's

@@ -52,6 +52,11 @@ pub fn add_symbol<E: Target>(ctx: &mut Context<E>, id: SymbolId) {
         );
         return;
     }
+    // Even if this symbol isn't bound by offset, an alias of it may be.
+    // Such references would keep pointing to the original definition.
+    if ctx.args.bind_by_offset && dso.base_symbol.is_some() {
+        error!("cannot use --bind-by-offset for symbol {sym}; recompile with -fPIC");
+    }
 
     let relro = ctx.args.z_relro && dso.is_readonly(sym);
     let alignment = dso.alignment(sym);

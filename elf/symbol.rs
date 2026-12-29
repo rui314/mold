@@ -943,6 +943,24 @@ impl Symbol {
         self.ty() == STT_GNU_IFUNC && !self.is_imported()
     }
 
+    /// An imported symbol can be expressed as a constant offset from
+    /// its DSO's base symbol if both addresses move by the load bias.
+    /// Use st_type() here as ty() treats imported IFUNCs as functions.
+    pub fn offset_binding<E: Target>(&self, ctx: &Context<E>) -> Option<(SymbolId, i64)> {
+        if self.is_exported() {
+            return None;
+        }
+        let FileId::Dso(file) = self.file()? else { return None };
+        let base = ctx.dsos[file.index()].base_symbol?;
+        if !matches!(self.st_type(), STT_FUNC | STT_OBJECT)
+            || self.st_bind() == STB_GNU_UNIQUE
+            || self.esym(ctx).is_abs()
+        {
+            return None;
+        }
+        Some((base, self.value.wrapping_sub(ctx.symbols[base].value) as i64))
+    }
+
     // A remaining weak undefined symbol is promoted to a dynamic symbol
     // in a DSO and resolved to 0 in an executable. This function returns
     // true if it's the latter.

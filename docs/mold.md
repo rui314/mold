@@ -532,6 +532,27 @@ point symbol in a script.
   The `--no-as-needed` option restores the default behavior for subsequent
   files.
 
+* `--bind-by-offset`, `--no-bind-by-offset`:
+  Bind imported functions and data by their offsets within shared libraries.
+  This can reduce the number of symbol lookups at startup and the size of
+  the dynamic symbol table. The option is disabled by default.
+
+  Pass `--bind-by-offset` when linking both a shared library and its users.
+  A library with a SONAME of `libfoo.so.1`, for example, exports an extra
+  symbol named `.libfoo.so.1`. When linking against that library, `mold`
+  expresses references to its symbols as offsets from `.libfoo.so.1`.
+  The dynamic linker can then reuse the result of a single symbol lookup.
+  Libraries without a SONAME or the extra symbol and libraries with
+  `DT_FILTER` or `DT_AUXILIARY` still use ordinary symbol lookup, as do
+  thread-local variables and GNU indirect functions (IFUNCs).
+
+  Use this option only if the runtime libraries are identical to the ones
+  used at link time. Replacing a library with another build with the same
+  SONAME can silently invalidate the offsets. References bound by offset
+  are resolved at load time and cannot be interposed, e.g. by `LD_PRELOAD`.
+  Compile with `-fPIC` to avoid copy relocations and canonical PLT entries,
+  which are incompatible with binding by offset. MIPS is not supported.
+
 * `--build-id`=[ `md5` | `sha1` | `sha256` | `fast` | `uuid` | `0x`_hexstring_ | `none` ]:
   Create a `.note.gnu.build-id` section containing a byte string to uniquely
   identify an output file. `sha256` computes a 256-bit cryptographic hash of
