@@ -2051,16 +2051,6 @@ pub fn convert_zero_to_bss<E: Target>(ctx: &mut Context<E>) {
     });
 }
 
-fn has_dso_definition<E: Target>(ctx: &Context<E>, id: SymbolId) -> bool {
-    ctx.dsos.pool_iter().any(|dso| {
-        dso.base
-            .symbols
-            .iter()
-            .zip(dso.base.elf_syms.iter())
-            .any(|(&s, esym)| s == id && !esym.is_undef())
-    })
-}
-
 // If --no-allow-shlib-undefined is specified, we report errors on
 // unresolved symbols in shared libraries. This is useful when you are
 // creating a final executable and want to make sure that all symbols
@@ -2078,27 +2068,49 @@ pub fn check_shlib_undefined<E: Target>(ctx: &Context<E>) {
     let complete =
         ctx.dsos.iter().all(|dso| dso.dt_needed().all(|needed| ctx.dso_sonames.contains(needed)));
 
-    if complete {
-        ctx.dsos.par_iter().for_each(|file| {
-            // Check if all undefined symbols have been resolved.
-            for i in 0..file.base.elf_syms.len() {
+    if !complete {
+        return;
+    }
+
+    let unresolved: Vec<_> = ctx
+        .dsos
+        .par_iter()
+        .flat_map_iter(|file| {
+            (0..file.base.elf_syms.len()).filter_map(move |i| {
                 let esym = &file.base.elf_syms[i];
+                if !esym.is_undef() || esym.is_weak() {
+                    return None;
+                }
+                // SPARC dynamic symbol tables contain bogus register entries.
+                if E::IS_SPARC && esym.st_type() == STT_SPARC_REGISTER {
+                    return None;
+                }
                 let id = file.base.symbols[i];
                 let sym = &ctx.symbols[id];
-                // The dynamic symbol table for SPARC contains bogus entries
-                // which we need to ignore
-                let is_sparc_register = E::IS_SPARC && esym.st_type() == STT_SPARC_REGISTER;
-                let defined = sym.file().is_some() && sym.visibility() != STV_HIDDEN;
-                if esym.is_undef()
-                    && !esym.is_weak()
-                    && !is_sparc_register
-                    && !defined
-                    && !has_dso_definition(ctx, id)
-                {
-                    error!("{file}: --no-allow-shlib-undefined: undefined symbol: {sym}");
-                }
+                (sym.file().is_none() || sym.visibility() == STV_HIDDEN).then_some((file, id))
+            })
+        })
+        .collect();
+    if unresolved.is_empty() {
+        return;
+    }
+
+    // A hidden definition in an object file can mask a definition in a
+    // DSO, even one dropped by --as-needed. Search the full DSO pool once
+    // for all such references, keeping each referring file for diagnostics.
+    let mut missing: hashbrown::HashSet<_> = unresolved.iter().map(|&(_, id)| id).collect();
+    for file in ctx.dsos.pool_iter() {
+        for (&id, esym) in file.base.symbols.iter().zip(file.base.elf_syms.iter()) {
+            if !esym.is_undef() && missing.remove(&id) && missing.is_empty() {
+                return;
             }
-        });
+        }
+    }
+
+    for (file, id) in unresolved {
+        if missing.contains(&id) {
+            error!("{file}: --no-allow-shlib-undefined: undefined symbol: {}", ctx.symbols[id]);
+        }
     }
 }
 
