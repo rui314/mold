@@ -68,7 +68,7 @@ fn final_path(file: &File) -> Option<PathBuf> {
     let n = unsafe {
         GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
     } as usize;
-    (n > 0 && n < buf.len()).then(|| OsString::from_wide(&buf[..n]).into())
+    (0 < n && n < buf.len()).then(|| OsString::from_wide(&buf[..n]).into())
 }
 
 // Try opening the file directly. On the usual successful path this

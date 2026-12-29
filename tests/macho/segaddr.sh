@@ -144,7 +144,7 @@ fi
 link -o $t/exe16 -segaddr __AAA 0x300000000 -segaddr __CCC 0x300008000
 [ $(hex $(addr $t/exe16 __CCC)) = 0x300008000 ]
 [ $(($(end $t/exe16 __BBB))) -le $((0x300008000)) ] ||
-  [ $(($(addr $t/exe16 __BBB))) -ge $(($(end $t/exe16 __CCC))) ]
+  [ $(($(end $t/exe16 __CCC))) -le $(($(addr $t/exe16 __BBB))) ]
 
 # A -static image's mach header moves with -rename_segment __TEXT, and
 # a -segaddr for its new segment places it; -image_base then only

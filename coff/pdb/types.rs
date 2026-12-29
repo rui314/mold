@@ -197,7 +197,7 @@ fn next_record<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], String> {
         return Err("truncated CodeView type record".into());
     }
     let len = read_ul16(bytes) as usize + 2;
-    if len < 4 || len > bytes.len() || len.next_multiple_of(4) - 2 > u16::MAX as usize {
+    if len < 4 || bytes.len() < len || len.next_multiple_of(4) - 2 > u16::MAX as usize {
         return Err("invalid CodeView type record size".into());
     }
     let (record, rest) = bytes.split_at(len);

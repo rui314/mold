@@ -12,8 +12,8 @@ foreach ($line in $log) {
     if ($line -match '^\s*(\w+)=(\d+)$') { $stats[$Matches[1]] = [long]$Matches[2] }
 }
 if ($stats.input_files -ne 3 -or $stats.selected_files -ne 2) { throw "wrong file counts: $log" }
-if (!$stats.live_sections -or $stats.live_sections -gt $stats.selected_sections -or
-    $stats.selected_sections -ge $stats.input_sections) { throw "wrong section counts: $log" }
+if (!$stats.live_sections -or $stats.selected_sections -lt $stats.live_sections -or
+    $stats.input_sections -le $stats.selected_sections) { throw "wrong section counts: $log" }
 if (!$stats.relocations) { throw "missing relocations: $log" }
 
 '__declspec(dllimport) int g(void); int start(void) { return g(); }' | New-TestObject main.c /Zl /GS-

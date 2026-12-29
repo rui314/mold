@@ -4791,7 +4791,7 @@ pub fn rewrite_endbr<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
         // loop.
         let Some(isec) = isec else { return };
         let size = isec.contents().len() as i64;
-        if isec.sh_flags & SHF_EXECINSTR as u64 == 0 || offset < 0 || offset > size - 4 {
+        if isec.sh_flags & SHF_EXECINSTR as u64 == 0 || offset < 0 || size - 4 < offset {
             return;
         }
         let Some(base) = output_offset(isec) else {

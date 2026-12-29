@@ -106,7 +106,7 @@ const R_PC_64: u32 = R_MIPS_PC32 | (R_MIPS_64 << 8);
 #[inline]
 fn is_local<E: Target>(file: &ObjectFile<E>, rel: &ElfRel<E>) -> bool {
     let i = rel.r_sym() as usize;
-    i < file.base.first_global || i >= file.base.elf_syms.len()
+    i < file.base.first_global || file.base.elf_syms.len() <= i
 }
 
 // The format of an implicit addend. In particular, GOT_HI16 and

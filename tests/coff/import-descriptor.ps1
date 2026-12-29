@@ -26,7 +26,7 @@ int main(void) {
   IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
   IMAGE_IMPORT_DESCRIPTOR *desc = &__IMPORT_DESCRIPTOR_provider;
   BYTE *end = base + dir.VirtualAddress + dir.Size;
-  if ((BYTE *)desc < base + dir.VirtualAddress || (BYTE *)desc >= end) return 1;
+  if ((BYTE *)desc < base + dir.VirtualAddress || end <= (BYTE *)desc) return 1;
   if ((BYTE *)(&__NULL_IMPORT_DESCRIPTOR + 1) != end) return 2;
   if (__NULL_IMPORT_DESCRIPTOR.Name || last) return 3;
   if (strcmp((char *)(base + desc->Name), "provider.dll")) return 4;

@@ -383,7 +383,7 @@ impl SymbolTable {
         // mimalloc copies the allocation when shrinking it to less than
         // half its size. Move large tables in parallel, preserving symbol IDs.
         let len = self.symbols.len();
-        if len >= 16384 && len * 2 < self.symbols.capacity() {
+        if 16384 <= len && len * 2 < self.symbols.capacity() {
             self.symbols = self.symbols.par_drain(..).collect();
         } else {
             self.symbols.shrink_to_fit();

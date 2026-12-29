@@ -546,7 +546,7 @@ impl<'input> Pass<'_, 'input> {
                 return Err("short symbol header");
             }
             let size = read_ul16(data) as usize + 2;
-            if size < 4 || size > data.len() {
+            if size < 4 || data.len() < size {
                 return Err("invalid symbol length");
             }
             let (sym, rest) = data.split_at(size);

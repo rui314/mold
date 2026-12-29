@@ -220,7 +220,7 @@ impl<E: Target> Builder<'_, E> {
             let off = rec.1 + field;
             let entry = self.entry(rec.0);
             if off < 0
-                || off + 8 > entry.size as i64
+                || (entry.size as i64) < off + 8
                 || entry.fixups.iter().any(|f| f.offset as i64 == off)
             {
                 continue;

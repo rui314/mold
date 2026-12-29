@@ -545,7 +545,7 @@ fn base64_offset(digits: &[u8]) -> Option<u32> {
 
 #[inline]
 fn string_at(strings: &[u8], offset: u32) -> Result<&[u8], String> {
-    if offset < 4 || offset as usize >= strings.len() {
+    if offset < 4 || strings.len() <= offset as usize {
         return Err(format!("invalid COFF string table offset {offset:#x}"));
     }
     Ok(cstr_at(strings, offset as usize))

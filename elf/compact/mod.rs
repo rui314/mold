@@ -225,7 +225,7 @@ fn contribution<E: Target>(data: &[u8], min: usize) -> Option<(Format, usize)> {
         n => (Format::Dwarf32, n as usize),
     };
     let size = fmt.len_size().checked_add(len)?;
-    (len >= min && size <= data.len()).then_some((fmt, size))
+    (min <= len && size <= data.len()).then_some((fmt, size))
 }
 
 // DWARF 4 puts the address size after the abbreviation offset.
@@ -259,7 +259,7 @@ fn unit_header<E: Target>(data: &[u8]) -> Option<(Header, usize)> {
         _ => return None,
     };
     let h = Header { fmt, version, addr_size: addr_size as usize };
-    (size <= u32::MAX as usize && size > h.size() && matches!(addr_size, 4 | 8))
+    (h.size() < size && size <= u32::MAX as usize && matches!(addr_size, 4 | 8))
         .then_some((h, size))
 }
 

@@ -40,7 +40,7 @@ int f(void);
 extern char *end_ptr;
 int main() {
   char *start = (char *)ptrauth_strip(&f, ptrauth_key_function_pointer);
-  printf("%d %s\n", f(), end_ptr > start && end_ptr - start <= 16 ? "ok" : "bad");
+  printf("%d %s\n", f(), start < end_ptr && end_ptr - start <= 16 ? "ok" : "bad");
 }
 EOF
 

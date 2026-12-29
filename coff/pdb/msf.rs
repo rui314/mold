@@ -168,11 +168,11 @@ pub(super) fn read_stream(data: &[u8], index: u32) -> Result<Vec<u8>, String> {
     let map_page = read_ul32(&data[52..]) as usize;
     if !size.is_power_of_two()
         || !(512..=32768).contains(&size)
-        || pages > data.len() / size
-        || map_page >= pages
+        || pages <= map_page
+        || data.len() / size < pages
         || dir_len < 4
+        || size * (size / 4) < dir_len
         || !dir_len.is_multiple_of(4)
-        || dir_len > size * (size / 4)
     {
         return Err("invalid MSF header".into());
     }
@@ -195,7 +195,7 @@ pub(super) fn read_stream(data: &[u8], index: u32) -> Result<Vec<u8>, String> {
     let dir = unpack(&data[map_page * size..], dir_len)?;
     let num = read_ul32(&dir) as usize;
     let index = index as usize;
-    if index >= num || num > (dir_len - 4) / 4 {
+    if num <= index || (dir_len - 4) / 4 < num {
         return Err(format!("missing PDB stream {index}"));
     }
     let mut map = &dir[4 + num * 4..];

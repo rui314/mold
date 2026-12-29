@@ -1689,7 +1689,7 @@ impl<E: Target> ObjectFile<E> {
 
         while !data.is_empty() {
             let sz = E::read_u32(data) as usize;
-            if data.len() < sz || sz < 4 {
+            if sz < 4 || data.len() < sz {
                 fatal!("{self}: corrupted .riscv.attributes section");
             }
             let mut p = &data[4..sz];

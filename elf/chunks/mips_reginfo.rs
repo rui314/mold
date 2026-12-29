@@ -68,7 +68,7 @@ pub fn create<E: Target>(ctx: &mut Context<E>) {
             // GNU ld -r can emit several ODK_REGINFO descriptors.
             let mut data = file.base.section_contents(i);
             while !data.is_empty() {
-                if data.len() < 8 || data[1] < 8 || data[1] as usize > data.len() {
+                if data.len() < 8 || data[1] < 8 || data.len() < data[1] as usize {
                     fatal!("{file}: malformed .MIPS.options section");
                 }
                 let (opt, rest) = data.split_at(data[1] as usize);

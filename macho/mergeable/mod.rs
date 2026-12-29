@@ -381,7 +381,7 @@ impl Fixup {
         let usage = extras_usage(self.kind);
         let kind = self.kind as u32;
         let addend = self.addend;
-        let fits = |bits: u32| addend >= -(1 << (bits - 1)) && addend < 1 << (bits - 1);
+        let fits = |bits: u32| -(1 << (bits - 1)) <= addend && addend < 1 << (bits - 1);
         let (low, high) = (addend as u32 & 0x1f_ffff, addend as u32 >> 21);
         let extras = match usage {
             1 => self.from.unwrap_or(0),

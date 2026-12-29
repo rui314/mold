@@ -5139,7 +5139,7 @@ fn place_segments<E: Target>(
             fileoff = layout_segment(ctx, i, fileoff, addr);
             prev_end = addr + segment_span(ctx, &ctx.segments[i]);
             let span = addr..prev_end;
-            if addr < floating_end && prev_end > floor && !pins.contains(&span) {
+            if addr < floating_end && floor < prev_end && !pins.contains(&span) {
                 pins.push(span.clone());
             }
             used.push(span);

@@ -204,7 +204,7 @@ impl Table<'_, '_> {
         }
         for (i, &live) in used.iter().enumerate() {
             let end = offset(buf, i + 1)?;
-            if end <= start || end > buf.len() {
+            if end <= start || buf.len() < end {
                 return fallback;
             }
             // When rewriting is mandatory, rewrite_list itself checks

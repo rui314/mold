@@ -73,7 +73,7 @@ pub(super) fn list_offset<E: Target>(
     let count = read32::<E>(table, 4)? as usize;
     let slots = &table[8..];
     let width = fmt.offset_size();
-    if index >= count || count > slots.len() / width {
+    if count <= index || slots.len() / width < count {
         return None;
     }
     let rel = fmt.read::<E>(slots, width * index)?;
