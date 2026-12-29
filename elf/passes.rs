@@ -661,31 +661,11 @@ fn parse_input_sections<E: Target>(ctx: &mut Context<E>) {
     drop(t);
 }
 
-pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
-    let _t = ctx.timer("resolve_symbols");
-    gather_symbols(ctx);
-
-    let files: Vec<FileId> = ctx
-        .objs
-        .iter()
-        .map(|file| FileId::Obj(file.id()))
-        .chain(ctx.dsos.iter().map(|file| FileId::Dso(file.id())))
-        .collect();
-
-    // Call resolve_symbols() to find the most appropriate file for each
-    // symbol, and then mark reachable objects to decide which files to
-    // include in the output.
-    resolve_symbols_pass(ctx, &files, false);
-    let t = ctx.timer("mark_live_objects");
-    mark_live_objects(ctx);
-    drop(t);
-
-    // Symbols with hidden visibility need to be resolved within the
-    // output file. If a hidden symbol was resolved to a DSO, we resolve
-    // that symbol again, skipping DSOs. Its new definition may be in an
-    // archive member that is not reachable yet; making it reachable can
-    // change other symbols' visibility, so we repeat until no hidden
-    // symbol resolves to a DSO. This should be rare.
+// A hidden symbol must be defined within the output file. If it resolved
+// to a DSO, resolve it again, skipping DSOs. Extracting an archive member
+// for its new definition can hide other symbols, so repeat until no
+// hidden symbol resolves to a DSO.
+fn resolve_hidden_symbols<E: Target>(ctx: &mut Context<E>) {
     loop {
         let hidden = ctx.symbols.par_find_globals(|sym| {
             matches!(sym.file(), Some(FileId::Dso(dso))
@@ -712,6 +692,31 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
         }
         mark_live_files(ctx, roots);
     }
+}
+
+pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
+    let _t = ctx.timer("resolve_symbols");
+    gather_symbols(ctx);
+
+    let files: Vec<FileId> = ctx
+        .objs
+        .iter()
+        .map(|file| FileId::Obj(file.id()))
+        .chain(ctx.dsos.iter().map(|file| FileId::Dso(file.id())))
+        .collect();
+
+    // Call resolve_symbols() to find the most appropriate file for each
+    // symbol, and then mark reachable objects to decide which files to
+    // include in the output.
+    resolve_symbols_pass(ctx, &files, false);
+    let t = ctx.timer("mark_live_objects");
+    mark_live_objects(ctx);
+    drop(t);
+
+    let has_live_dsos = ctx.dsos.iter().any(|file| file.base.is_reachable());
+    if has_live_dsos {
+        resolve_hidden_symbols(ctx);
+    }
 
     // Now that we know the exact set of input files that are to be
     // included in the output file, we want to redo symbol resolution.
@@ -731,10 +736,11 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     // Redo symbol resolution
     resolve_symbols_pass(ctx, &files, true);
 
-    // Only now is it known which file each symbol is resolved to.
-    let t = ctx.timer("resolve_default_symver");
-    resolve_default_symver(ctx);
-    drop(t);
+    // Only DSOs create proxies for symbols with a default version.
+    if has_live_dsos {
+        let _t = ctx.timer("resolve_default_symver");
+        resolve_default_symver(ctx);
+    }
 }
 
 /// Removes unreachable files from the live file lists.
@@ -2101,6 +2107,9 @@ pub fn check_shlib_undefined<E: Target>(ctx: &Context<E>) {
 /// needed only if an object file refers to it or another needed DSO
 /// depends on it (see mark_dsos_needed_by_dsos).
 pub fn remove_unneeded_dsos<E: Target>(ctx: &mut Context<E>) {
+    if !ctx.dsos.iter().any(|file| file.base.as_needed) {
+        return;
+    }
     let _t = ctx.timer("remove_unneeded_dsos");
     for file in &ctx.dsos {
         file.base.set_reachable(!file.base.as_needed);
