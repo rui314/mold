@@ -114,27 +114,27 @@ fn is_local<E: Target>(file: &ObjectFile<E>, rel: &ElfRel<E>) -> bool {
 // It is the displacement of the GOT entry that gets split at link time.
 enum AddendField {
     None,
-    Word,
-    DoubleWord,
-    High,
-    Unsigned,
+    Word32,
+    Word64,
+    Hi16,
+    Unsigned16,
     Signed(u32, u32), // width and shift
 }
 
 fn addend_field(ty: u32) -> AddendField {
     match ty {
         R_MIPS_32 | R_MIPS_REL32 | R_MIPS_GPREL32 | R_MIPS_PC32 | R_MIPS_EH
-        | R_MIPS_TLS_DTPMOD32 | R_MIPS_TLS_DTPREL32 | R_MIPS_TLS_TPREL32 => AddendField::Word,
+        | R_MIPS_TLS_DTPMOD32 | R_MIPS_TLS_DTPREL32 | R_MIPS_TLS_TPREL32 => AddendField::Word32,
         R_MIPS_64 | R_MIPS_TLS_DTPMOD64 | R_MIPS_TLS_DTPREL64 | R_MIPS_TLS_TPREL64 => {
-            AddendField::DoubleWord
+            AddendField::Word64
         }
         R_MIPS_HI16
         | R_MIPS_GOT16
         | R_MIPS_PCHI16
         | R_MIPS_TLS_DTPREL_HI16
-        | R_MIPS_TLS_TPREL_HI16 => AddendField::High,
+        | R_MIPS_TLS_TPREL_HI16 => AddendField::Hi16,
         R_MIPS_CALL16 | R_MIPS_GOT_DISP | R_MIPS_GOT_PAGE | R_MIPS_GOT_OFST | R_MIPS_GOT_HI16
-        | R_MIPS_GOT_LO16 | R_MIPS_CALL_HI16 | R_MIPS_CALL_LO16 => AddendField::Unsigned,
+        | R_MIPS_GOT_LO16 | R_MIPS_CALL_HI16 | R_MIPS_CALL_LO16 => AddendField::Unsigned16,
         R_MIPS_26 | R_MIPS_PC26_S2 => AddendField::Signed(26, 2),
         R_MIPS_PC21_S2 => AddendField::Signed(21, 2),
         R_MIPS_PC19_S2 => AddendField::Signed(19, 2),
@@ -785,10 +785,10 @@ where
         }
         match addend_field(rel.r_type()) {
             AddendField::None => 0,
-            AddendField::Word => Self::read_i32(loc) as i64,
-            AddendField::DoubleWord => Self::read_i64(loc),
-            AddendField::High => (Self::read_u32(loc) as i16 as i64) << 16,
-            AddendField::Unsigned => Self::read_u32(loc) as u16 as i64,
+            AddendField::Word32 => Self::read_i32(loc) as i64,
+            AddendField::Word64 => Self::read_i64(loc),
+            AddendField::Hi16 => (Self::read_u32(loc) as i16 as i64) << 16,
+            AddendField::Unsigned16 => Self::read_u32(loc) as u16 as i64,
             AddendField::Signed(bits, shift) => {
                 sign_extend(Self::read_u32(loc) as u64, bits) << shift
             }
@@ -799,10 +799,10 @@ where
     fn write_addend(loc: &mut [u8], val: i64, rel: &ElfRel<Self>) {
         let (width, bits) = match addend_field(rel.r_type()) {
             AddendField::None => return,
-            AddendField::Word => return Self::write_i32(loc, val as i32),
-            AddendField::DoubleWord => return Self::write_i64(loc, val),
-            AddendField::High => (16, (val + 0x8000) >> 16),
-            AddendField::Unsigned => (16, val),
+            AddendField::Word32 => return Self::write_i32(loc, val as i32),
+            AddendField::Word64 => return Self::write_i64(loc, val),
+            AddendField::Hi16 => (16, (val + 0x8000) >> 16),
+            AddendField::Unsigned16 => (16, val),
             AddendField::Signed(bits, shift) => (bits, val >> shift),
         };
         write_field::<Self>(loc, bits as u64, width);
