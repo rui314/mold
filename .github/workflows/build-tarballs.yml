@@ -82,9 +82,19 @@ jobs:
         compression-level: 0
 
   build-windows:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64, msvc: x64,   os: windows-latest }
+          - { target: arm64,  msvc: arm64, os: windows-11-arm }
+
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    defaults:
+      run:
+        shell: pwsh -File .github/workflows/msvc.ps1 ${{ matrix.msvc }} "{0}"
 
     steps:
     - uses: actions/checkout@v7
@@ -93,7 +103,6 @@ jobs:
     - run: cargo build --release --locked --package mold
     - run: cargo test --release --locked --lib
     - run: cargo test --release --locked --test integration -- --timeout 180
-      shell: pwsh -File .github/workflows/msvc.ps1 x64 "{0}"
 
     - name: Create the Windows archive
       shell: pwsh
@@ -109,10 +118,10 @@ jobs:
         }
         Copy-Item docs/mold.1 t/share/man/man1/
         Copy-Item LICENSE, coff/README.md t/share/doc/mold/
-        Compress-Archive -Path t/* -DestinationPath "dist/mold-$version-x86_64-windows.zip" -Force
+        Compress-Archive -Path t/* -DestinationPath "dist/mold-$version-${{ matrix.target }}-windows.zip" -Force
 
     - uses: actions/upload-artifact@v7
       with:
-        name: win-x86_64
-        path: dist/mold-*.*
+        name: win-${{ matrix.target }}
+        path: dist/mold-*.zip
         compression-level: 0
