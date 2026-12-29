@@ -164,7 +164,13 @@ fn for_each_entry<E: Target>(ctx: &Context<E>, mut emit: impl FnMut(GotEntry)) {
 
         if sym.is_imported() {
             // If a symbol is imported, let the dynamic linker resolve it.
-            add(idx, 0, E::R_GLOB_DAT, Some(id));
+            if ctx.args.bind_by_offset
+                && let Some((base, offset)) = sym.offset_binding(ctx)
+            {
+                add(idx, offset as u64, E::R_DYN_ABS, Some(base));
+            } else {
+                add(idx, 0, E::R_GLOB_DAT, Some(id));
+            }
         } else if ctx.args.pic && sym.is_relative() {
             // We know the symbol's address, but it needs a base relocation.
             add(idx, sym.addr_with(ctx, AddrFlags::NO_PLT), E::R_RELATIVE, None);
