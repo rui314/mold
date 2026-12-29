@@ -31,7 +31,8 @@ use crate::chunks::note_property::NotePropertySection;
 use crate::chunks::output_section::OutputSection;
 use crate::chunks::verdef::VerdefSection;
 use crate::chunks::{
-    self, ChunkHeader, ChunkId, OutputPhdr, OutputSectionId, compressed, copyrel, dynsym, reloc,
+    self, ChunkHeader, ChunkId, OutputPhdr, OutputSectionId, compressed, copyrel, dynsym,
+    ppc64_save_restore, reloc,
 };
 use crate::cmdline::{
     BsymbolicKind, BuildId, DebugCompression, DefsymValue, ReportKind, ReportOutput, SectionOrder,
@@ -205,7 +206,7 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
         chunks.push(ChunkId::RiscvAttributes);
     }
     if E::IS_PPC64 {
-        ctx.ppc64_save_restore = Some(chunks::ppc64_save_restore::new_header());
+        ctx.ppc64_save_restore = Some(ppc64_save_restore::new());
         chunks.push(ChunkId::Ppc64SaveRestore);
     }
     if E::FAMILY == Family::Ppc64V1 {
@@ -1516,11 +1517,11 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    if E::IS_PPC64 {
-        for &(label, _) in chunks::ppc64_save_restore::SAVE_RESTORE_INSNS {
-            if !label.is_empty() {
-                s(ctx, label);
-            }
+    if E::IS_PPC64
+        && let Some(sec) = &ctx.ppc64_save_restore
+    {
+        for (name, _) in sec.labels() {
+            s(ctx, name);
         }
     }
 
@@ -4269,15 +4270,14 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
         }
     }
 
-    // PPC64's _{save,rest}gpr{0,1}_{14,15,16,...,31} symbols
-    if E::IS_PPC64 {
-        for (i, &(label, _)) in chunks::ppc64_save_restore::SAVE_RESTORE_INSNS.iter().enumerate() {
-            if label.is_empty() {
-                continue;
-            }
-            let sym = ctx.get_symbol(label.as_bytes());
+    // PPC64 register save and restore routines
+    if E::IS_PPC64
+        && let Some(sec) = &ctx.ppc64_save_restore
+    {
+        for (name, offset) in sec.labels() {
+            let sym = ctx.get_symbol(name.as_bytes());
             if ctx.symbols[sym].file() == ctx.internal_obj.map(FileId::Obj) {
-                start(ctx, Some(sym), Some(ChunkId::Ppc64SaveRestore), (i * 4) as i64);
+                start(ctx, Some(sym), Some(ChunkId::Ppc64SaveRestore), offset);
             }
         }
     }

@@ -95,10 +95,7 @@ macro_rules! chunk_header {
             ChunkId::MipsLa25 => &$($mutable)? $ctx.mips_la25.$borrow().expect("chunk does not exist").hdr,
             ChunkId::MipsReginfo => &$($mutable)? $ctx.mips_reginfo.$borrow().expect("chunk does not exist").hdr,
             ChunkId::MipsRldMap => $ctx.mips_rld_map.$borrow().expect("chunk does not exist"),
-            ChunkId::Ppc64SaveRestore => $ctx
-                .ppc64_save_restore
-                .$borrow()
-                .expect("chunk does not exist"),
+            ChunkId::Ppc64SaveRestore => &$($mutable)? $ctx.ppc64_save_restore.$borrow().expect("chunk does not exist").hdr,
             ChunkId::Ppc64Opd => &$($mutable)? $ctx.ppc64_opd.$borrow().expect("chunk does not exist").hdr,
             ChunkId::GdbIndex => $ctx.gdb_index.$borrow().expect("chunk does not exist"),
             ChunkId::RelroPadding => $ctx.relro_padding.$borrow().expect("chunk does not exist"),
@@ -263,7 +260,7 @@ pub struct Context<E: Target> {
     pub mips_la25: Option<crate::chunks::mips_la25::MipsLa25Section<E>>,
     pub mips_reginfo: Option<crate::chunks::mips_reginfo::MipsReginfoSection<E>>,
     pub mips_rld_map: Option<ChunkHeader<E>>,
-    pub ppc64_save_restore: Option<ChunkHeader<E>>,
+    pub ppc64_save_restore: Option<crate::chunks::ppc64_save_restore::Ppc64SaveRestoreSection<E>>,
     pub ppc64_opd: Option<crate::chunks::opd::Ppc64OpdSection<E>>,
     /// Whether any input uses Power10 PC-relative calls, which decides
     /// how thunks address their targets.
