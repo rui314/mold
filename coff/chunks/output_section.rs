@@ -455,7 +455,9 @@ pub fn create_output_sections<E: Target>(ctx: &mut Context<E>) -> Vec<OutputSect
         add(C::CtorsEnd, b".ctors", word, word, RDATA);
         add(C::Dtors, b".dtors", word, word, RDATA);
         add(C::DtorsEnd, b".dtors", word, word, RDATA);
-        if !ctx.pseudo_relocs.is_empty() {
+        // The ARM64 CRT uses ADRP to address the list. An absolute
+        // zero for an empty list would be out of range.
+        if E::MACHINE == IMAGE_FILE_MACHINE_ARM64 || !ctx.pseudo_relocs.is_empty() {
             let size = 12 * (1 + ctx.pseudo_relocs.len() as u32);
             add(C::PseudoRelocs, b".rdata", size, 4, RDATA);
         }

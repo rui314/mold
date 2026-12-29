@@ -46,7 +46,7 @@ a `.def` file still contain the index.
 
 ## MinGW-w64
 
-The experimental GNU linker frontend supports x86-64 MinGW-w64.
+The experimental GNU linker frontend supports x86-64 and ARM64 MinGW-w64.
 Build mold in Developer PowerShell as above. In the MSYS2 UCRT64
 shell, put a copy named `ld.mold.exe` on your search path. This also works
 when libtool drops the compiler's `-B` option.
@@ -63,6 +63,11 @@ The same option works with `g++`. You can link against GNU or Microsoft
 import libraries or use a DLL directly. If `-lfoo` finds no library,
 it tries `libfoo.dll` and `foo.dll`. Pass `--dll-search-prefix=prefix-`
 to try `prefix-foo.dll` first. `-Bstatic` disables DLL lookup.
+
+On ARM64, pass `-Wl,-m,arm64pe` if the compiler driver omits the PE
+emulation. Declare data imported from a DLL with `__declspec(dllimport)`.
+The MinGW runtime cannot fix up direct ARM64 instruction references
+to imported data.
 
 When building a DLL, pass `-Wl,--out-implib,libfoo.dll.a` to write an
 import library. Use `--exclude-symbols`, `--exclude-libs` or

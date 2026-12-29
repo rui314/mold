@@ -272,8 +272,8 @@ fn parse_headers(
     // destinations for its symbol IDs.
     let headers = jobs.flat_map_iter(|(input, whole)| {
         if args.mingw && input.archive.is_none() && input.data.starts_with(b"MZ") {
-            let imports =
-                crate::mingw::read_dll(input).unwrap_or_else(|err| fatal!("{input}: {err}"));
+            let imports = crate::mingw::read_dll(input, args.machine)
+                .unwrap_or_else(|err| fatal!("{input}: {err}"));
             return rayon::iter::Either::Left(imports.into_iter());
         }
         let file = InputFile::parse_headers(input, whole, has_gcc_plugin)

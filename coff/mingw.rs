@@ -30,9 +30,10 @@ use crate::symbol::{Origin, SymbolId, SymbolTable};
 
 const HELP: &str = "mold MinGW linker
 
-Usage: ld -m i386pep [options] file...
+Usage: ld -m EMULATION [options] file...
 
 Input and output
+  -m EMULATION                   Select i386pep, arm64pe or aarch64pe
   -o FILE                        Write the image to FILE
   -e SYMBOL                      Set the entry point
   -u SYMBOL                      Require SYMBOL
@@ -92,7 +93,7 @@ PE image
   --[disable-]no-bind            Prevent binding the image
   --[disable-]wdmdriver          Mark the image as a WDM driver
   --[disable-]tsaware            Mark the image as Terminal Server aware
-  --support-old-code             Accepted for ARM compatibility, ignored on x64
+  --support-old-code             Accepted for ARM compatibility, ignored
 
 Debug information and diagnostics
   -s, -S, --strip-debug          Omit DWARF debug information
@@ -166,6 +167,7 @@ fn build_id(style: &str) -> Result<Option<BuildId>, String> {
 pub fn mingw_linker(name: &[u8]) -> Option<u16> {
     match name.strip_suffix(b".mold").unwrap_or(name) {
         b"mingw" | b"x86_64-w64-mingw32-ld" => Some(IMAGE_FILE_MACHINE_AMD64),
+        b"aarch64-w64-mingw32-ld" => Some(IMAGE_FILE_MACHINE_ARM64),
         _ => None,
     }
 }
@@ -173,6 +175,7 @@ pub fn mingw_linker(name: &[u8]) -> Option<u16> {
 fn machine(emulation: &[u8]) -> Option<u16> {
     match emulation {
         b"i386pep" => Some(IMAGE_FILE_MACHINE_AMD64),
+        b"arm64pe" | b"aarch64pe" => Some(IMAGE_FILE_MACHINE_ARM64),
         _ => None,
     }
 }
@@ -367,7 +370,7 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--no-insert-timestamp" => args.timestamp = 0,
             "-Map" | "--Map" => args.map = Some(take()?.into()),
             "--verbose" | "-t" | "--trace" => args.verbose = true,
-            // ARM interworking has no effect on x86-64.
+            // ARM interworking has no effect on the supported targets.
             "--support-old-code" => (),
             "-plugin" | "--plugin" => args.plugin = take()?.into(),
             "-plugin-opt" | "--plugin-opt" => args.plugin_opt.push(take()?.as_bytes().to_vec()),
@@ -449,16 +452,14 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
 
 // A DLL on the command line acts like a lazy import library. Its
 // named exports supply the same import records as short COFF imports.
-pub fn read_dll(input: Input) -> Result<Vec<InputFile>, String> {
+pub fn read_dll(input: Input, machine: u16) -> Result<Vec<InputFile>, String> {
     let data = input.data;
     let offset = read_ul32(data.get(60..64).ok_or("truncated DOS header")?) as usize;
     let pe =
         data.get(offset..).and_then(|s| s.strip_prefix(b"PE\0\0")).ok_or("invalid PE signature")?;
     let (file, rest) = header::<FileHeader>(pe).ok_or("truncated PE header")?;
-    if file.characteristics.get() & IMAGE_FILE_DLL == 0
-        || file.machine.get() != IMAGE_FILE_MACHINE_AMD64
-    {
-        return Err("expected an x86-64 DLL".into());
+    if file.characteristics.get() & IMAGE_FILE_DLL == 0 || file.machine.get() != machine {
+        return Err("expected a DLL for the selected target".into());
     }
     let (optional, sections) = rest
         .split_at_checked(file.optional_header_size.get() as usize)
@@ -517,7 +518,7 @@ pub fn read_dll(input: Input) -> Result<Vec<InputFile>, String> {
         let code = addr.wrapping_sub(rva) < size
             || section(addr)?.characteristics.get() & IMAGE_SCN_MEM_EXECUTE != 0;
         let imp = ImportObject {
-            machine: file.machine.get(),
+            machine,
             name: import_name,
             dll,
             import_name,
@@ -845,6 +846,19 @@ pub struct PseudoReloc {
     bits: u32,
 }
 
+// The CRT adds the difference between the imported address and the
+// IAT slot to an integer. It cannot patch ARM64 instruction fields.
+fn pseudo_reloc_bits(machine: u16, ty: u16) -> Option<u32> {
+    match (machine, ty) {
+        (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR64)
+        | (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR64) => Some(64),
+        (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32)
+        | (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5)
+        | (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32) => Some(32),
+        _ => None,
+    }
+}
+
 pub fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<PseudoReloc> {
     ctx.par_objects()
         .flat_map_iter(|(file_id, file)| {
@@ -868,13 +882,11 @@ pub fn collect_pseudo_relocs<E: Target>(ctx: &Context<E>) -> Vec<PseudoReloc> {
                             ctx.symbols[sym]
                         );
                     }
-                    let bits = match rel.ty.get() {
-                        IMAGE_REL_AMD64_ADDR64 => 64,
-                        IMAGE_REL_AMD64_ADDR32
-                        | IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5 => 32,
-                        _ => {
-                            fatal!("{}: unsupported relocation for auto-imported data", file.input)
-                        }
+                    let Some(bits) = pseudo_reloc_bits(E::MACHINE, rel.ty.get()) else {
+                        fatal!(
+                            "{}: cannot auto-import {} with relocation {:#x}, declare it with __declspec(dllimport)",
+                            file.input, ctx.symbols[sym], rel.ty.get()
+                        );
                     };
                     out.push(PseudoReloc {
                         iat,
@@ -953,6 +965,18 @@ mod tests {
     #[test]
     fn targets() {
         check_target("x86_64", "i386pep", IMAGE_FILE_MACHINE_AMD64);
+        check_target("aarch64", "arm64pe", IMAGE_FILE_MACHINE_ARM64);
+        check_target("aarch64", "aarch64pe", IMAGE_FILE_MACHINE_ARM64);
+    }
+
+    #[test]
+    fn arm64_pseudo_relocs() {
+        let bits = |ty| pseudo_reloc_bits(IMAGE_FILE_MACHINE_ARM64, ty);
+        assert_eq!(bits(IMAGE_REL_ARM64_ADDR64), Some(64));
+        // These overlap AMD64 REL32 relocations numerically.
+        assert_eq!(bits(IMAGE_REL_ARM64_PAGEBASE_REL21), None);
+        assert_eq!(bits(IMAGE_REL_ARM64_PAGEOFFSET_12A), None);
+        assert_eq!(bits(IMAGE_REL_ARM64_PAGEOFFSET_12L), None);
     }
 
     #[test]
