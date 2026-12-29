@@ -18,7 +18,7 @@ pub fn set_demangle(enabled: bool) {
     DEMANGLE.store(enabled, Ordering::Relaxed);
 }
 
-pub fn demangle_enabled() -> bool {
+pub fn should_demangle() -> bool {
     DEMANGLE.load(Ordering::Relaxed)
 }
 

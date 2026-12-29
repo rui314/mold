@@ -197,7 +197,7 @@ impl Symbol {
 impl fmt::Display for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = self.name.strip_prefix(b"__imp_").unwrap_or(self.name);
-        if error::demangle_enabled()
+        if error::should_demangle()
             && let Some(s) = demangle(name)
         {
             if name != self.name {

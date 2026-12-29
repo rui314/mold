@@ -22,7 +22,7 @@ use crate::input_files::parse_attributes;
 
 // The architecture codes increase with the ISA level, except that MIPS32
 // branches off at MIPS II and Release 6 breaks backwards compatibility.
-fn compatible_isa(a: u32, b: u32) -> bool {
+fn is_compatible_isa(a: u32, b: u32) -> bool {
     let (lo, hi) = (a.min(b), a.max(b));
     if hi >= EF_MIPS_ARCH_32R6 {
         return lo >= EF_MIPS_ARCH_32R6;
@@ -72,7 +72,7 @@ pub fn eflags<E: Target>(ctx: &Context<E>) -> u32 {
         if (prev ^ flags) & EF_MIPS_FP64 != 0 {
             error!("{file}: incompatible floating-point ABI (EF_MIPS_FP64)");
         }
-        if !compatible_isa(prev & EF_MIPS_ARCH, arch) {
+        if !is_compatible_isa(prev & EF_MIPS_ARCH, arch) {
             error!("{file}: incompatible MIPS ISA");
         }
         if id.is_dso() {

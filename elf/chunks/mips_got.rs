@@ -89,7 +89,7 @@ impl GotKey {
 
     fn class<E: Target>(self, ctx: &Context<E>) -> Class {
         match self {
-            Self::Addr(id, a) if mips::dynamic(&ctx.symbols[id]) => {
+            Self::Addr(id, a) if mips::is_dynamic(&ctx.symbols[id]) => {
                 if a == 0 {
                     Class::Global
                 } else {
@@ -439,7 +439,7 @@ impl<E: Target> MipsGotSection<E> {
             return;
         }
         match key {
-            GotKey::Addr(id, _) if mips::dynamic(&ctx.symbols[id]) => {
+            GotKey::Addr(id, _) if mips::is_dynamic(&ctx.symbols[id]) => {
                 self.add_rel(i, E::R_DYN_ABS, Some(id));
             }
             GotKey::Addr(id, _) | GotKey::PageRef(id, _) => {
@@ -589,7 +589,7 @@ pub fn compute_section_size<E: Target>(ctx: &mut Context<E>) {
     for req in [&init, &fini].into_iter().chain(inputs.iter().map(|(_, r)| r)) {
         for &key in &req.keys {
             if let GotKey::Addr(id, _) = key
-                && mips::dynamic(&ctx.symbols[id])
+                && mips::is_dynamic(&ctx.symbols[id])
             {
                 got.globals.insert(id, false);
             }
@@ -722,7 +722,7 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
             }
             Slot::Entry(GotKey::Addr(id, a)) => {
                 let sym = &ctx.symbols[id];
-                if mips::dynamic(sym) { a as u64 } else { sym.addr(ctx).wrapping_add_signed(a) }
+                if mips::is_dynamic(sym) { a as u64 } else { sym.addr(ctx).wrapping_add_signed(a) }
             }
             Slot::Entry(GotKey::PageRef(id, a)) => {
                 pageref_value::<E>(ctx.symbols[id].addr(ctx).wrapping_add_signed(a))

@@ -49,7 +49,7 @@ fn exec_error(error: c_int) -> c_int {
     -1
 }
 
-fn debug() -> bool {
+fn is_debug_enabled() -> bool {
     unsafe { !libc::getenv(c"MOLD_WRAPPER_DEBUG".as_ptr()).is_null() }
 }
 
@@ -126,7 +126,7 @@ const SEALS: c_int = libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRIT
 
 impl Wrapper {
     /// Check that fd still refers to a sealed copy of this library.
-    fn valid(&self) -> bool {
+    fn is_valid(&self) -> bool {
         unsafe {
             let seals = libc::fcntl(self.fd, libc::F_GET_SEALS);
             if seals == -1 || seals & SEALS != SEALS || file_size(self.fd) != Some(self.size) {
@@ -173,7 +173,7 @@ impl Wrapper {
             if copy != -1 && copy != self.fd {
                 libc::close(copy);
             }
-            if debug() {
+            if is_debug_enabled() {
                 let fmt = if copy == self.fd {
                     c"mold-wrapper.so: restored descriptor %d\n"
                 } else {
@@ -212,7 +212,7 @@ fn filter_preload(value: &[u8], item: &[u8], buf: &mut [u8]) -> Option<usize> {
 unsafe fn with_env(envp: Vector, run: impl FnOnce(Vector) -> c_int) -> Option<c_int> {
     if let Some(wrapper) = unsafe { WRAPPER }
         && !envp.is_null()
-        && !wrapper.valid()
+        && !wrapper.is_valid()
         && !wrapper.restore()
     {
         // SAFETY: init wrote a NUL-terminated preload item. envp is the
@@ -261,7 +261,7 @@ type Execp = unsafe extern "C" fn(Str, Vector) -> c_int;
 
 unsafe fn exec(path: Str, argv: Vector, envp: Vector, search: bool) -> c_int {
     unsafe {
-        if debug() {
+        if is_debug_enabled() {
             let fmt = if search {
                 c"mold-wrapper.so: execvpe %s\n"
             } else {
@@ -378,7 +378,7 @@ unsafe fn spawn(
     envp: Vector,
 ) -> c_int {
     unsafe {
-        if debug() {
+        if is_debug_enabled() {
             dprintf(2, c"mold-wrapper.so: %s %s\n".as_ptr(), name.as_ptr(), path);
         }
         let path = redirect(path);

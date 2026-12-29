@@ -93,7 +93,7 @@ fn comdat_selection(groups: &[Vec<Comdat>], id: SectionId) -> u8 {
     selection
 }
 
-fn prefer_comdat(
+fn should_replace_comdat(
     files: &[InputFile],
     groups: &[Vec<Comdat>],
     old: SectionId,
@@ -426,7 +426,7 @@ fn eliminate_comdats<E: Target>(ctx: &mut Context<E>) {
     leaders().for_each(|(new, key)| {
         editor.with_symbol(key, |sym| {
             if let Origin::Comdat(old) = sym.origin
-                && !prefer_comdat(files, &groups, old, new)
+                && !should_replace_comdat(files, &groups, old, new)
             {
                 return;
             }

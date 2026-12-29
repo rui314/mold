@@ -352,7 +352,7 @@ fn copy_chunks<E: Target>(ctx: &Context<E>, buf: &mut [u8]) -> Result<(), String
     // belongs to no segment.
     let mut jobs = vec![(ChunkId::MachHeader, None)];
     for seg in &ctx.segments {
-        let fixup_seg = ctx.use_chained_fixups().then_some(seg);
+        let fixup_seg = ctx.uses_chained_fixups().then_some(seg);
         for &id in &seg.chunks {
             match id {
                 ChunkId::MachHeader | ChunkId::Symtab | ChunkId::Strtab => continue,

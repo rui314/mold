@@ -1860,7 +1860,7 @@ impl<E: Target> ObjectFile<E> {
                     }
 
                     if sh_type == SHT_GNU_ATTRIBUTES
-                        && crate::chunks::gnu_attributes::supported::<E>()
+                        && crate::chunks::gnu_attributes::is_supported::<E>()
                     {
                         self.gnu_attributes = Some(i as u32);
                         continue;
@@ -3628,8 +3628,8 @@ impl<'a, E: Target> SymbolResolver<'a, E> {
     }
 
     #[inline]
-    fn skip_dso(&self, id: SymbolId) -> bool {
-        self.editor.skip_dso(id)
+    fn should_skip_dso(&self, id: SymbolId) -> bool {
+        self.editor.should_skip_dso(id)
     }
 
     #[inline]
@@ -3661,7 +3661,7 @@ impl<E: Target> ObjectFile<E> {
         let in_archive = !self.base.is_reachable();
         for i in self.base.first_global..self.base.elf_syms.len() {
             let sym_id = self.base.symbols[i];
-            if resolver.skip_dso(sym_id) {
+            if resolver.should_skip_dso(sym_id) {
                 self.resolve_symbol(resolver, id, i, sym_id, in_archive);
             }
         }
@@ -3746,7 +3746,7 @@ impl<E: Target> SharedFile<E> {
             }
 
             let rank = symbol_resolution_rank(esym, true, false, self.base.priority);
-            if !resolver.skip_dso(sym_id) {
+            if !resolver.should_skip_dso(sym_id) {
                 resolver.with_symbol(sym_id, |sym| {
                     if rank < resolver.current_rank(sym) {
                         sym.set_file(FileId::Dso(id));
@@ -3768,7 +3768,10 @@ impl<E: Target> SharedFile<E> {
             // proxy for `foo`. It stays one even if `foo` is not ours; see
             // resolve_default_symver().
             let alias_id = self.symbols2[i];
-            if alias_id != SymbolId::NONE && alias_id != sym_id && !resolver.skip_dso(alias_id) {
+            if alias_id != SymbolId::NONE
+                && alias_id != sym_id
+                && !resolver.should_skip_dso(alias_id)
+            {
                 resolver.with_symbol(alias_id, |sym| {
                     if rank < resolver.current_rank(sym) {
                         sym.set_file(FileId::Dso(id));

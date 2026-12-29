@@ -111,7 +111,7 @@ impl NameType {
         self.hash_and_type as u8
     }
 
-    fn same_name(self, other: Self) -> bool {
+    fn matches(self, other: Self) -> bool {
         self.hash_and_type == other.hash_and_type
             // SAFETY: public names point into NUL-terminated debug sections
             // that remain live for the complete link.
@@ -1074,7 +1074,7 @@ fn dedup_names(names: &mut Vec<NameRecord>) {
         let mut duplicate = false;
 
         while buckets[idx] != u32::MAX {
-            if names[buckets[idx] as usize].nametype().same_name(nametype) {
+            if names[buckets[idx] as usize].nametype().matches(nametype) {
                 duplicate = true;
                 break;
             }

@@ -138,7 +138,7 @@ fn dtrace_site_insn(ctx: &Context<impl Target>, file: &ObjectFile, r: &Reloc) ->
 
 /// Whether `to` is in reach of an adr or a literal load at `from`:
 /// within 1 MiB either way.
-fn within_1mb(from: u64, to: u64) -> bool {
+fn is_within_1mib(from: u64, to: u64) -> bool {
     let delta = to.wrapping_sub(from) as i64;
     -(1 << 20) < delta && delta < 1 << 20
 }
@@ -400,7 +400,7 @@ fn loh_adrp_ldr(h: &mut Hint) {
         return;
     }
     let target = adrp_page(a, h.addr(0)) + ld.offset;
-    if ld.has_literal_form() && target.is_multiple_of(4) && within_1mb(h.addr(1), target) {
+    if ld.has_literal_form() && target.is_multiple_of(4) && is_within_1mib(h.addr(1), target) {
         h.set(0, NOP);
         h.set(1, ld.to_literal(target, h.addr(1)));
     }
@@ -414,7 +414,7 @@ fn loh_adrp_add(h: &mut Hint) {
         return;
     }
     let target = adrp_page(a, h.addr(0)) + add.imm;
-    if within_1mb(h.addr(0), target) {
+    if is_within_1mib(h.addr(0), target) {
         h.set(0, adr(add.rd, target, h.addr(0)));
         h.set(1, NOP);
     }
@@ -437,11 +437,11 @@ fn adrp_add_ldst(h: &Hint) -> Option<(u64, Add, LoadStore)> {
 fn loh_adrp_add_ldr(h: &mut Hint) {
     let Some((addr, add, ld)) = adrp_add_ldst(h) else { return };
     let target = addr + ld.offset;
-    if ld.has_literal_form() && target.is_multiple_of(4) && within_1mb(h.addr(2), target) {
+    if ld.has_literal_form() && target.is_multiple_of(4) && is_within_1mib(h.addr(2), target) {
         h.set(0, NOP);
         h.set(1, NOP);
         h.set(2, ld.to_literal(target, h.addr(2)));
-    } else if within_1mb(h.addr(0), target) {
+    } else if is_within_1mib(h.addr(0), target) {
         h.set(0, adr(ld.base, target, h.addr(0)));
         h.set(1, NOP);
         h.set(2, ld.with_base(ld.base, 0));
@@ -459,7 +459,7 @@ fn loh_adrp_add_str(h: &mut Hint) {
         return;
     }
     let target = addr + st.offset;
-    if within_1mb(h.addr(0), target) {
+    if is_within_1mib(h.addr(0), target) {
         h.set(0, adr(st.base, target, h.addr(0)));
         h.set(1, NOP);
         h.set(2, st.with_base(st.base, 0));
@@ -497,11 +497,11 @@ fn got_load(h: &Hint) -> Option<GotLoad> {
 /// computed by an adr.
 fn loh_adrp_ldr_got(h: &mut Hint) {
     match got_load(h) {
-        Some(GotLoad::Slot(slot, got)) if within_1mb(h.addr(1), slot) => {
+        Some(GotLoad::Slot(slot, got)) if is_within_1mib(h.addr(1), slot) => {
             h.set(0, NOP);
             h.set(1, got.to_literal(slot, h.addr(1)));
         }
-        Some(GotLoad::Relaxed(target, add)) if within_1mb(h.addr(0), target) => {
+        Some(GotLoad::Relaxed(target, add)) if is_within_1mib(h.addr(0), target) => {
             h.set(0, adr(add.rd, target, h.addr(0)));
             h.set(1, NOP);
         }
@@ -517,8 +517,8 @@ fn got_literal(h: &mut Hint, slot: u64, got: &LoadStore, ls: &LoadStore) {
     let end = slot + ls.offset;
     if ls.base == got.reg
         && end.is_multiple_of(4)
-        && within_1mb(h.addr(1), end)
-        && within_1mb(h.addr(1), slot)
+        && is_within_1mib(h.addr(1), end)
+        && is_within_1mib(h.addr(1), slot)
     {
         h.set(0, NOP);
         h.set(1, got.to_literal(slot, h.addr(1)));
@@ -537,12 +537,12 @@ fn loh_adrp_ldr_got_ldr(h: &mut Hint) {
         Some(GotLoad::Relaxed(target, add)) if add.rd == ld.base => {
             if ld.has_literal_form()
                 && target.is_multiple_of(4)
-                && within_1mb(h.addr(2), target + ld.offset)
+                && is_within_1mib(h.addr(2), target + ld.offset)
             {
                 h.set(0, NOP);
                 h.set(1, NOP);
                 h.set(2, ld.to_literal(target + ld.offset, h.addr(2)));
-            } else if within_1mb(h.addr(0), target) {
+            } else if is_within_1mib(h.addr(0), target) {
                 h.set(0, adr(ld.base, target, h.addr(0)));
                 h.set(1, NOP);
             } else if target.is_multiple_of(ld.size) && add.imm + ld.offset < 4096 {
@@ -562,7 +562,7 @@ fn loh_adrp_ldr_got_str(h: &mut Hint) {
     match got_load(h) {
         Some(GotLoad::Slot(slot, got)) => got_literal(h, slot, &got, &st),
         Some(GotLoad::Relaxed(target, add)) if add.rd == st.base => {
-            if within_1mb(h.addr(0), target) {
+            if is_within_1mib(h.addr(0), target) {
                 h.set(0, adr(st.base, target, h.addr(0)));
                 h.set(1, NOP);
             } else if target.is_multiple_of(st.size) && st.offset == 0 {

@@ -381,7 +381,7 @@ pub struct Args {
     /// -fixup_chains / -no_fixup_chains, resolved for the deployment
     /// target at the end of parsing (see resolve_fixup_chains). An
     /// x86-64 image still falls back to classic dyld info at an
-    /// unaligned pointer (see Context::use_chained_fixups).
+    /// unaligned pointer (see Context::uses_chained_fixups).
     pub fixup_chains: bool,
     /// -no_fixup_chains: requests classic rebase and bind opcodes,
     /// even for a static image. On arm64e a dynamic image gets the
@@ -957,14 +957,14 @@ impl Args {
     /// objects' __compact_unwind records instead, nor an image no dyld
     /// loads or one linked with -no_compact_unwind, which unwind by
     /// their __eh_frame alone and so keep every FDE.
-    pub fn unwind_info(&self) -> bool {
+    pub fn emits_unwind_info(&self) -> bool {
         !self.relocatable && !self.without_dyld() && !self.no_compact_unwind
     }
 
     /// Whether the deployment target is at or past the OS releases of
     /// `set` (see VersionSet), so the image may use what they brought.
     pub fn targets(&self, set: &VersionSet) -> bool {
-        set.reached_by(self.platform, self.platform_minos)
+        set.is_reached_by(self.platform, self.platform_minos)
     }
 
     /// Whether the deployment target is known to be older than the OS
@@ -1043,7 +1043,7 @@ impl VersionSet {
 
     /// Whether a deployment target is at or past this set: never for
     /// a -r or -preload output linked for no platform.
-    pub fn reached_by(&self, platform: u32, minos: u32) -> bool {
+    pub fn is_reached_by(&self, platform: u32, minos: u32) -> bool {
         match platform {
             PLATFORM_MACOS => minos >= self.macos,
             PLATFORM_IOS | PLATFORM_IOSSIMULATOR | PLATFORM_TVOS | PLATFORM_TVOSSIMULATOR => {
@@ -2930,7 +2930,7 @@ fn resolve_defaults(target: &TargetTraits, args: &mut Args, st: &ParseState) {
 
     // ld-prime picks the unwind and source version defaults from the
     // requested version, but the rest from the version it records.
-    args.keeps_all_fdes = !args.unwind_info() || args.predates(&VERSION_2013_FALL);
+    args.keeps_all_fdes = !args.emits_unwind_info() || args.predates(&VERSION_2013_FALL);
     resolve_deployment_target(target, args);
 
     // ld-prime signs the arm64 images a Mac runs - macOS's and the
@@ -3402,7 +3402,7 @@ fn resolve_shared_region(target: &TargetTraits, args: &mut Args) {
             || args.kernel
             || (args.is_kext() && target.is_arm64())
             || args.is_dylinker()
-            || (is_dylib && in_shared_cache_path(args.output_install_name(), args.platform)));
+            || (is_dylib && is_shared_cache_path(args.output_install_name(), args.platform)));
     if !args.shared_region {
         return;
     }
@@ -3428,7 +3428,7 @@ fn resolve_shared_region(target: &TargetTraits, args: &mut Args) {
 /// takes libraries from: /usr/lib, /System/Library or, on macOS alone
 /// (not for iOS, its simulator or firmware, as ld-prime has it), their
 /// counterparts under /Library/Apple.
-pub fn in_shared_cache_path(install_name: &[u8], platform: u32) -> bool {
+pub fn is_shared_cache_path(install_name: &[u8], platform: u32) -> bool {
     let dirs: &[&[u8]] = if platform == PLATFORM_MACOS {
         &[
             b"/usr/lib/",
@@ -3670,7 +3670,7 @@ fn resolve_kext(target: &TargetTraits, args: &mut Args) {
 /// In an image dyld loads, __DATA_CONST is one of the standard
 /// segments, and ld-prime puts it right before __DATA where
 /// -segment_order names that alone, with a warning. Only an image that
-/// may lay itself out orders its segments (see custom_layout).
+/// may lay itself out orders its segments (see allows_custom_layout).
 fn complete_segment_order(args: &mut Args) {
     let has = |name: &[u8]| args.segment_order.iter().position(|s| s == name);
     if !args.without_dyld()
@@ -3683,7 +3683,7 @@ fn complete_segment_order(args: &mut Args) {
         );
         args.segment_order.insert(i, b"__DATA_CONST".to_vec());
     }
-    if !args.segment_order.is_empty() && !custom_layout(args) {
+    if !args.segment_order.is_empty() && !allows_custom_layout(args) {
         fatal!(
             "-segment_order can only be used with -preload, -static, or with -platform_version \"firmware\"/\"sepOS\""
         );
@@ -3693,7 +3693,7 @@ fn complete_segment_order(args: &mut Args) {
 /// Whether the command line may lay out the image's segments and
 /// sections: an image no dyld loads (a -static or a -preload one) or
 /// firmware (ld-prime also allows sepOS, which mold has not).
-fn custom_layout(args: &Args) -> bool {
+fn allows_custom_layout(args: &Args) -> bool {
     args.static_link || args.platform == PLATFORM_FIRMWARE
 }
 
@@ -3962,7 +3962,7 @@ fn check_segaddrs(args: &Args) {
 
 /// dyld may order its sections too, though not its segments.
 fn check_section_order(args: &Args) {
-    if !args.section_order.is_empty() && !custom_layout(args) && !args.is_dylinker() {
+    if !args.section_order.is_empty() && !allows_custom_layout(args) && !args.is_dylinker() {
         fatal!(
             "-section_order can only be used with -preload, -dylinker, -static, or with -platform_version \"firmware\"/\"sepOS\""
         );

@@ -579,7 +579,7 @@ impl Symbol {
         // an arm64 kext. An arm64e kext uses weak lookup in its
         // chained fixups regardless of -not_for_dyld_shared_cache.
         if ctx.args.static_link
-            || (ctx.args.is_kext() && !ctx.args.shared_region && !ctx.use_chained_fixups())
+            || (ctx.args.is_kext() && !ctx.args.shared_region && !ctx.uses_chained_fixups())
         {
             return false;
         }
@@ -602,7 +602,7 @@ impl Symbol {
     pub fn binds_to_self<E: Target>(&self, ctx: &Context<E>) -> bool {
         ctx.args.shared_region
             && ctx.args.output_type == crate::macho::MH_DYLIB
-            && ctx.use_chained_fixups()
+            && ctx.uses_chained_fixups()
             && matches!(self.file(), Some(FileId::Obj(_)))
             && self.is_extern()
             && !self.is_private_extern()
@@ -797,7 +797,7 @@ pub fn display_name(name: &[u8]) -> DisplayName<'_> {
 
 impl std::fmt::Display for DisplayName<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if mold_common::error::demangle_enabled()
+        if mold_common::error::should_demangle()
             && let Some(demangled) =
                 self.0.strip_prefix(b"_").and_then(mold_common::demangle::demangle_cpp)
         {

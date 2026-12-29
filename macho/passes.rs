@@ -2512,7 +2512,7 @@ pub fn check_shared_cache_deps<E: Target>(ctx: &Context<E>) {
         .dylibs
         .iter()
         .filter(|d| !d.is_bundle_loader && !d.is_lazy)
-        .filter(|d| !crate::cmdline::in_shared_cache_path(&d.install_name, ctx.args.platform))
+        .filter(|d| !crate::cmdline::is_shared_cache_path(&d.install_name, ctx.args.platform))
         .min_by_key(|d| d.dylib_idx)
     {
         error!(
@@ -2957,7 +2957,7 @@ impl SectionMap {
             const_interpose: interpose_is_const(ctx),
             const_selrefs: ctx.args.const_selrefs,
             shared_region: ctx.args.shared_region,
-            auth_segments: ctx.use_auth_segments(),
+            auth_segments: ctx.uses_auth_segments(),
             has_auth_reloc: false,
             relative_methods: ctx.args.objc_relative_method_lists,
             text_exec: ctx.args.text_exec,
@@ -3478,7 +3478,7 @@ fn first_member_flags<E: Target>(
     let mut input = input_section_flags(seg, sect, hdr.flags.get());
     // A kext with classic relocations treats pointer slots as data.
     if ctx.args.is_kext()
-        && !ctx.use_chained_fixups()
+        && !ctx.uses_chained_fixups()
         && input & SECTION_TYPE == S_NON_LAZY_SYMBOL_POINTERS
     {
         input &= !SECTION_TYPE;
@@ -3929,7 +3929,7 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chain_starts.hdr.reserved1 = ctx.args.chain_starts_kind;
         ctx.chunks.push(ChunkId::ChainStarts);
     }
-    if ctx.args.unwind_info() && chunks::unwind_info::is_needed(ctx) {
+    if ctx.args.emits_unwind_info() && chunks::unwind_info::is_needed(ctx) {
         ctx.chunks.push(ChunkId::UnwindInfo);
     }
     chunks::eh_frame::construct(ctx);
@@ -3955,7 +3955,7 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chunks.push(ChunkId::WeakBindInfo);
         ctx.chunks.push(ChunkId::LazyBindInfo);
         ctx.chunks.push(ChunkId::ExportTrie);
-    } else if ctx.use_chained_fixups() {
+    } else if ctx.uses_chained_fixups() {
         if !ctx.args.fixup_chains_section {
             ctx.chunks.push(ChunkId::ChainedFixups);
         }
@@ -3981,7 +3981,7 @@ pub fn create_synthetic_sections<E: Target>(
         ctx.chunks.push(ChunkId::MergeableRecord);
     }
     ctx.chunks.push(ChunkId::Symtab);
-    if (ctx.args.is_kext() && !ctx.use_chained_fixups()) || ctx.args.legacy_linkedit {
+    if (ctx.args.is_kext() && !ctx.uses_chained_fixups()) || ctx.args.legacy_linkedit {
         ctx.chunks.push(ChunkId::ExternRelocs);
     }
     // (Sized once the sections are in order, see assign_indices.)
@@ -5429,7 +5429,7 @@ enum Fixups {
 /// every pointer suits them (see build_chained_fixups), else as the
 /// classic dyld opcodes.
 fn build_fixups<E: Target>(ctx: &Context<E>) -> Fixups {
-    if ctx.use_chained_fixups() {
+    if ctx.uses_chained_fixups() {
         let _t = ctx.timer("chained_fixups");
         if let Some(chained) = chunks::chained_fixups::build_chained_fixups(ctx) {
             return Fixups::Chained(chained);

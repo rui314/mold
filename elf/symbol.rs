@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 use bstr::BStr;
 use mold_common::demangle::{demangle_cpp, demangle_rust};
-use mold_common::error::demangle_enabled;
+use mold_common::error::should_demangle;
 use mold_common::mem::madvise_hugepage_for_vec;
 use mold_common::parallel::SyncUnsafeCell;
 use mold_common::symbol_map::{Bins, SymbolMap};
@@ -1224,7 +1224,7 @@ impl Symbol {
 
 impl fmt::Display for Symbol {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if demangle_enabled()
+        if should_demangle()
             && let Some(name) = self.demangled()
         {
             return f.write_str(&name);
@@ -1317,7 +1317,7 @@ pub(crate) struct SymbolEditor<'a> {
 
 impl SymbolEditor<'_> {
     #[inline]
-    pub(crate) fn skip_dso(&self, id: SymbolId) -> bool {
+    pub(crate) fn should_skip_dso(&self, id: SymbolId) -> bool {
         self.locks[id.index()].load(Ordering::Relaxed) & SYMBOL_SKIP_DSO != 0
     }
 
@@ -1569,7 +1569,7 @@ impl SymbolTable {
     }
 
     pub(crate) fn editor(&mut self) -> SymbolEditor<'_> {
-        // Preserve the skip_dso bits across resolution passes, even
+        // Preserve the SYMBOL_SKIP_DSO bits across resolution passes, even
         // when LTO has appended new symbols.
         self.locks.resize_with(self.symbols.len(), || AtomicU8::new(0));
         SymbolEditor { symbols: SyncUnsafeCell::from_mut(&mut self.symbols), locks: &self.locks }

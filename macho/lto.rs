@@ -941,7 +941,7 @@ unsafe fn create_lto_codegen<E: Target>(
 /// The symbols of the bitcode modules that must survive the LTO
 /// internalizer, as ld-prime picks them - the same set for ThinLTO and
 /// the merged module: the definitions the output exports (see
-/// exported_before_lto), the entry point, -u symbols, -alias bases
+/// is_exported_before_lto), the entry point, -u symbols, -alias bases
 /// (which the linker itself references), and those some code outside
 /// the module defining them references: live Mach-O code (see
 /// dead_strip::native_refs_before_lto), or a bitcode module that
@@ -997,7 +997,7 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
     let exported = |id: SymbolId| {
         let f = flags[id as usize].load(Ordering::Relaxed);
         let hidable = f & (WEAK | NOT_HIDABLE) == WEAK;
-        exported_before_lto(ctx, &ctx.symbols[id], hidable)
+        is_exported_before_lto(ctx, &ctx.symbols[id], hidable)
     };
     let mut native_refs = crate::dead_strip::native_refs_before_lto(ctx, exported);
     // The linker itself references these symbols. Mark them once
@@ -1050,7 +1050,7 @@ fn lto_roots<E: Target>(ctx: &Context<E>) -> Vec<&[u8]> {
 /// exports any (see dead_strip::keeps_export) - but not one every copy
 /// of which can be hidden, which the image auto-hides (see
 /// passes::auto_hide_weak_defs).
-fn exported_before_lto<E: Target>(ctx: &Context<E>, sym: &Symbol, hidable: bool) -> bool {
+fn is_exported_before_lto<E: Target>(ctx: &Context<E>, sym: &Symbol, hidable: bool) -> bool {
     if !sym.is_extern() || !matches!(sym.file(), Some(FileId::Obj(_))) {
         return false;
     }

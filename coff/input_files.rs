@@ -161,7 +161,7 @@ impl Input {
         members.into_par_iter().map(move |m| {
             if thin {
                 let name = Path::new(os_str(m.name));
-                let path = if repro::replaying() {
+                let path = if repro::is_replaying() {
                     repro::rooted(name).unwrap_or_else(|| {
                         mold_common::path::clean_path(&path.with_file_name(name))
                     })

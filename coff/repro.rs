@@ -94,7 +94,7 @@ pub fn rooted(path: &Path) -> Option<PathBuf> {
     archive_path(root, path)
 }
 
-pub fn replaying() -> bool {
+pub fn is_replaying() -> bool {
     ROOT.get().is_some()
 }
 

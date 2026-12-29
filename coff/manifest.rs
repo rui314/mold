@@ -192,7 +192,7 @@ impl Element {
 
     // mt.exe compares repeated entries in order, ignoring case in
     // attribute values and text. Keep the spelling of the first entry.
-    fn same_as(&self, other: &Self) -> bool {
+    fn is_equivalent_to(&self, other: &Self) -> bool {
         self.name == other.name
             && self.ns == other.ns
             && self.attrs.len() == other.attrs.len()
@@ -203,7 +203,7 @@ impl Element {
                 .all(|(a, b)| a.name == b.name && a.value.eq_ignore_ascii_case(&b.value))
             && self.children.len() == other.children.len()
             && self.children.iter().zip(&other.children).all(|(a, b)| match (a, b) {
-                (Node::Element(a), Node::Element(b)) => a.same_as(b),
+                (Node::Element(a), Node::Element(b)) => a.is_equivalent_to(b),
                 (Node::Text(a), Node::Text(b)) => a.eq_ignore_ascii_case(b),
                 _ => false,
             })
@@ -262,7 +262,7 @@ impl Element {
             if merge {
                 return old.merge(child);
             }
-            if old.same_as(&child) {
+            if old.is_equivalent_to(&child) {
                 return Ok(());
             }
         }

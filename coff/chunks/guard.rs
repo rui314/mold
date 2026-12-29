@@ -74,7 +74,7 @@ pub struct GuardTables {
 
 impl GuardTables {
     pub fn collect<E: Target>(ctx: &Context<E>) -> Self {
-        let safe_seh = ctx.syms.safe_seh.is_some() && enable_safe_seh(ctx);
+        let safe_seh = ctx.syms.safe_seh.is_some() && should_emit_safe_seh(ctx);
         let mut flags = 0;
         if ctx.args.guard_cf {
             flags = CF_INSTRUMENTED | CF_FUNCTION_TABLE_PRESENT;
@@ -275,7 +275,7 @@ impl GuardTables {
 // By default emit a SafeSEH table only if every object contributing
 // code was compiled with handler metadata. An explicit /safeseh makes
 // an incompatible object a link error.
-fn enable_safe_seh<E: Target>(ctx: &Context<E>) -> bool {
+fn should_emit_safe_seh<E: Target>(ctx: &Context<E>) -> bool {
     if ctx.args.safe_seh == Some(false) {
         return false;
     }

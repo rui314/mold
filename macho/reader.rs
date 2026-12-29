@@ -209,7 +209,7 @@ pub fn read_input_files<E: Target>(ctx: &mut Context<E>) {
     let count = opened.iter().flatten().map(|f| f.members.as_ref().map_or(1, Vec::len)).sum();
     let mut queue = Vec::with_capacity(count);
     for ((arg, path, mut rc), file) in jobs.into_iter().zip(opened) {
-        rc.sub_reexport = sub_reexport(ctx, arg, &path);
+        rc.sub_reexport = is_sub_reexport(ctx, arg, &path);
         match file {
             Ok(file) if file.original.size() == 0 => {
                 error!("file is empty in '{}'", path.display())
@@ -401,21 +401,21 @@ fn find_file<E: Target>(
 /// Whether the library an option names was `found` in the SDK, whose
 /// libraries ld-prime trusts to suit the deployment target: for an
 /// option naming the library's path, under a -syslibroot joined to it
-/// (see find_file); otherwise by a search (see searched_in_sdk).
-fn found_in_sdk(args: &Args, arg: &InputArg, found: &Path) -> bool {
+/// (see find_file); otherwise by a search (see is_under_sdk_root).
+fn was_found_in_sdk(args: &Args, arg: &InputArg, found: &Path) -> bool {
     use LibraryKind::*;
     match arg {
         InputArg::Library(Weak | Reexport | Needed | Upward | Lazy, LibraryName::Path(path)) => {
             found != path && found != path.with_extension("tbd")
         }
-        _ => searched_in_sdk(args, found),
+        _ => is_under_sdk_root(args, found),
     }
 }
 
 /// Whether a library search `found` a file in the SDK: in a directory
 /// under a -syslibroot as their paths spell them, the root joined to the
 /// directory or not (-L$SDK/usr/lib, say).
-fn searched_in_sdk(args: &Args, found: &Path) -> bool {
+fn is_under_sdk_root(args: &Args, found: &Path) -> bool {
     sdk_roots(args).iter().any(|root| path_bytes(found).starts_with(path_bytes(root)))
 }
 
@@ -760,7 +760,7 @@ struct ReaderContext {
     /// Named by an object's auto-link option, or only by -possible-l
     /// and the like: a hint.
     autolinked: bool,
-    /// Found in the SDK (see found_in_sdk).
+    /// Found in the SDK (see was_found_in_sdk).
     sdk: bool,
     /// -assert-weak-l, -assert_weak_library, -assert_weak_framework.
     assert_weak: bool,
@@ -768,7 +768,7 @@ struct ReaderContext {
     /// initializers run at the first use of one of its symbols.
     delay: bool,
     /// Matched by -sub_library or -sub_umbrella: re-exported, and not
-    /// weak whatever the naming says (see sub_reexport).
+    /// weak whatever the naming says (see is_sub_reexport).
     sub_reexport: bool,
 }
 
@@ -880,7 +880,7 @@ fn library_namings(
                         path.display()
                     );
                 }
-                *all = all.union(ReaderContext { sdk: found_in_sdk(args, arg, path), ..rc });
+                *all = all.union(ReaderContext { sdk: was_found_in_sdk(args, arg, path), ..rc });
                 check_naming(*all, framework, name);
                 Some(key)
             }
@@ -966,7 +966,7 @@ fn prefetch_stub<'s, E: Target>(
 /// library whose file is so named less its extension ("libfoo" for
 /// libfoo.dylib or libfoo.tbd, whatever its install name), a
 /// framework's included, which ld-prime deprecates.
-fn sub_reexport<E: Target>(ctx: &Context<E>, arg: &InputArg, path: &Path) -> bool {
+fn is_sub_reexport<E: Target>(ctx: &Context<E>, arg: &InputArg, path: &Path) -> bool {
     use LibraryKind::*;
     let (umbrellas, libraries) = (&ctx.args.sub_umbrellas, &ctx.args.sub_libraries);
     if umbrellas.is_empty() && libraries.is_empty() {
@@ -1616,7 +1616,7 @@ fn load_autolinked_libraries<E: Target>(ctx: &mut Context<E>) {
         match MappedFile::try_open(&path) {
             Ok(mf) if mf.size() == 0 => error!("file is empty in '{}'", path.display()),
             Ok(mf) => {
-                let sdk = searched_in_sdk(&ctx.args, &path);
+                let sdk = is_under_sdk_root(&ctx.args, &path);
                 let rc = ReaderContext { autolinked: true, sdk, ..Default::default() };
                 register_file(ctx, Input::read::<E>(&ctx.args, mf), rc, &mut queue);
             }
@@ -1747,7 +1747,7 @@ fn autolinked_input<E: Target>(
             if path.is_none() {
                 ctx.autolink_misses.push(missing_hint(false, autolinked_library(lib)));
             }
-            let sdk = path.is_some_and(|path| searched_in_sdk(&ctx.args, path));
+            let sdk = path.is_some_and(|path| is_under_sdk_root(&ctx.args, path));
             // -force_load_swift_libs loads a Swift library's archive
             // whole, by its file name.
             let is_swift = |path: &Path| {
@@ -1761,7 +1761,7 @@ fn autolinked_input<E: Target>(
             if path.is_none() {
                 ctx.autolink_misses.push(missing_hint(true, name));
             }
-            let sdk = path.is_some_and(|path| searched_in_sdk(&ctx.args, path));
+            let sdk = path.is_some_and(|path| is_under_sdk_root(&ctx.args, path));
             ReaderContext { sdk, ..rc }
         }
         [flag, _] if flag == b"-force_load" => ReaderContext { force_load: true, ..rc },

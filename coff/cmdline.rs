@@ -222,7 +222,7 @@ pub struct Args {
 
 type Result<T, E = String> = std::result::Result<T, E>;
 
-fn separator(c: u8) -> bool {
+fn is_separator(c: u8) -> bool {
     is_space(c) || c == 0
 }
 
@@ -231,7 +231,7 @@ fn separator(c: u8) -> bool {
 /// backslashes, so most filenames and directives need no copying.
 fn split_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
     std::iter::from_fn(move || {
-        let start = data.iter().position(|&c| !separator(c))?;
+        let start = data.iter().position(|&c| !is_separator(c))?;
         data = &data[start..];
         let mut quoted = false;
         let mut buf = Vec::new();
@@ -257,7 +257,7 @@ fn split_args(mut data: &[u8]) -> impl Iterator<Item = Cow<'_, [u8]>> {
                     quoted = !quoted;
                 }
                 begin = i + 1;
-            } else if !quoted && separator(c) {
+            } else if !quoted && is_separator(c) {
                 break;
             }
             i += 1;

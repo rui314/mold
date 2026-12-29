@@ -230,7 +230,7 @@ pub(crate) fn output_addend<E: Target>(
 // A copy relocation or a canonical PLT entry gives an imported symbol
 // an address in the executable. GOT references must use that address
 // too, so that pointers to the same symbol compare equal.
-pub(crate) fn dynamic(sym: &Symbol) -> bool {
+pub(crate) fn is_dynamic(sym: &Symbol) -> bool {
     sym.is_imported() && !sym.has_copyrel() && !sym.is_canonical()
 }
 
@@ -254,7 +254,7 @@ pub(crate) fn got_key<E: Target>(
         R_MIPS_GOT16 if is_local(file, rel) => (GotKey::PageRef(id(), addend()), true),
         // For a preemptible symbol we cannot round its address at link
         // time. Load its full address and leave the addend for GOT_OFST.
-        R_MIPS_GOT_PAGE if dynamic(&ctx.symbols[id()]) => (GotKey::Addr(id(), 0), true),
+        R_MIPS_GOT_PAGE if is_dynamic(&ctx.symbols[id()]) => (GotKey::Addr(id(), 0), true),
         R_MIPS_GOT_PAGE => (GotKey::PageRef(id(), addend()), true),
         R_MIPS_GOT16 | R_MIPS_GOT_DISP | R_MIPS_CALL16 => (GotKey::Addr(id(), addend()), true),
         R_MIPS_GOT_HI16 | R_MIPS_GOT_LO16 | R_MIPS_CALL_HI16 | R_MIPS_CALL_LO16 => {
@@ -668,7 +668,7 @@ where
                 // GOT_OFST supplies the low 16 bits of the address.
                 // For a preemptible symbol, got_key arranged for the
                 // GOT load to supply the full symbol address already.
-                R_MIPS_GOT_OFST if dynamic(sym) => {
+                R_MIPS_GOT_OFST if is_dynamic(sym) => {
                     check(a, 16);
                     a as u64
                 }

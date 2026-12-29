@@ -55,7 +55,7 @@ pub fn get_machine_type<E: Target>(
 }
 
 // An unmarked big-endian PPC64 object can be used with either ABI.
-fn compatible(emulation: &str, target: &str) -> bool {
+fn is_compatible(emulation: &str, target: &str) -> bool {
     match (emulation, target) {
         ("", _) => true,
         ("ppc64be", "ppc64v1be" | "ppc64v2be") | ("ppc64v1be" | "ppc64v2be", "ppc64be") => true,
@@ -67,7 +67,7 @@ pub(crate) fn check_machine_type<E: Target>(mf: &MappedFile, lto: bool) {
     let Some(target) = filetype::get_elf_target(mf.data()) else {
         fatal!("{}: unknown machine type", mf.name.display());
     };
-    if compatible(E::NAME, target) {
+    if is_compatible(E::NAME, target) {
         return;
     }
     if lto && E::NAME == "ppc64v1be" && target == "ppc64v2be" {
@@ -232,7 +232,7 @@ pub fn detect_machine_type<E: Target>(ctx: &mut Context<E>, jobs: &[ReaderJob]) 
                 filetype::get_machine_type(&ctx.args, mf, ty)
             };
             if let Some(t) = target
-                && compatible(ctx.args.emulation, t)
+                && is_compatible(ctx.args.emulation, t)
             {
                 ctx.args.emulation = t;
                 if t != "ppc64be" {
@@ -263,7 +263,7 @@ pub fn check_library<E: Target>(
     mf: &'static MappedFile,
 ) -> Option<&'static MappedFile> {
     if let Some(target) = get_machine_type(ctx, rctx, mf)
-        && !compatible(ctx.args.emulation, target)
+        && !is_compatible(ctx.args.emulation, target)
     {
         // Don't warn while we're still determining the target.
         if ctx.args.emulation == E::NAME {

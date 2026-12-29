@@ -376,12 +376,12 @@ impl<E: Target> Context<E> {
     /// classic dyld rebase/bind opcodes: it is laid out for them, and
     /// no unaligned pointer turned an x86-64 image's to classic dyld
     /// info.
-    pub fn use_chained_fixups(&self) -> bool {
+    pub fn uses_chained_fixups(&self) -> bool {
         self.args.fixup_chains && !self.chained_fixups.disabled
     }
 
     /// Only the dyld shared cache separates data that needs signing.
-    pub fn use_auth_segments(&self) -> bool {
+    pub fn uses_auth_segments(&self) -> bool {
         E::ARM64E && self.args.shared_region && !self.args.is_kernel_or_kext()
     }
 

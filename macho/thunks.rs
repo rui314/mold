@@ -123,7 +123,7 @@ pub fn create_range_extension_thunks<E: Target>(ctx: &mut Context<E>, id: Output
 
         // In most links the first batch places the entire section and
         // every possible target is in reach. Skip the relocation scan.
-        if b == 0 && d == n && all_in_range(ctx, id, offset) {
+        if b == 0 && d == n && can_reach_all_code(ctx, id, offset) {
             break;
         }
         let c = batch_end(ctx, members, b, d);
@@ -163,7 +163,7 @@ pub fn create_range_extension_thunks<E: Target>(ctx: &mut Context<E>, id: Output
 
 /// Can every branch in this section reach all code, including stubs?
 /// A later section has no address yet.
-fn all_in_range<E: Target>(ctx: &Context<E>, id: OutputSectionId, size: u64) -> bool {
+fn can_reach_all_code<E: Target>(ctx: &Context<E>, id: OutputSectionId, size: u64) -> bool {
     let from = &ctx.output_section(id).hdr;
     let distance = E::BRANCH_RANGE / 2;
     if size > distance {

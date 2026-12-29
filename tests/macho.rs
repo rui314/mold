@@ -63,7 +63,7 @@ fn native_arch() -> &'static str {
 }
 
 /// Whether x86_64 binaries run on this arm64 host.
-fn rosetta_available() -> bool {
+fn is_rosetta_available() -> bool {
     Command::new("arch")
         .args(["-x86_64", "/usr/bin/true"])
         .stdout(Stdio::null())
@@ -80,7 +80,7 @@ fn selected_targets(options: &Options, linker: &Path) -> (Vec<Config>, Vec<Strin
     let mut unavailable = Vec::new();
     match &options.mode {
         Mode::Native | Mode::Default | Mode::All => {
-            let rosetta = native == "arm64" && rosetta_available();
+            let rosetta = native == "arm64" && is_rosetta_available();
             if rosetta {
                 targets.push(host("x86_64", linker));
             }

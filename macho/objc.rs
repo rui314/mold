@@ -1038,7 +1038,7 @@ pub fn merge_objc_categories<E: Target>(ctx: &mut Context<E>) {
         let own = ListRefs::of_class(ctx, class);
         let cat_lists: Vec<ListRefs> =
             class.cats.iter().map(|&ci| ListRefs::of_category(ctx, cats[ci].isec)).collect();
-        if !ro_rewritable(ctx, class) {
+        if !can_rewrite_ro(ctx, class) {
             continue;
         }
         let Some(lists) = merge_lists(ctx, &own, &cat_lists, relative) else { continue };
@@ -1414,7 +1414,7 @@ fn points_into_image<E: Target>(ctx: &Context<E>, r: ObjcRef) -> bool {
 /// Whether a class's ro records can be replaced: the class's and the
 /// metaclass's data pointers must be rewritable, and both records as
 /// long as the fields through baseProperties.
-fn ro_rewritable<E: Target>(ctx: &Context<E>, class: &DefinedClass) -> bool {
+fn can_rewrite_ro<E: Target>(ctx: &Context<E>, class: &DefinedClass) -> bool {
     let long_enough = |(isec, off): (u32, u64)| ctx.isecs[isec as usize].size as u64 >= off + 72;
     objc_pointer_reloc(ctx, class.cls.0, class.cls.1 + 32).is_some()
         && objc_pointer_reloc(ctx, class.meta.0, class.meta.1 + 32).is_some()

@@ -31,14 +31,14 @@ pub(super) struct Reference {
 
 // DW_AT_location, string_length, return_addr, data_member_location,
 // frame_base, segment, static_link, use_location and vtable_elem_location.
-fn location(attr: u32) -> bool {
+fn is_location_attr(attr: u32) -> bool {
     matches!(attr, 0x02 | 0x19 | 0x2a | 0x38 | 0x40 | 0x46 | 0x48 | 0x4a | 0x4d)
 }
 
 // For DW_FORM_sec_offset, the attribute tells us whether the offset
 // points into a location list section.
 pub(super) fn is_list(attr: u32, form: u32) -> bool {
-    form == DW_FORM_loclistx || (form == DW_FORM_sec_offset && location(attr))
+    form == DW_FORM_loclistx || (form == DW_FORM_sec_offset && is_location_attr(attr))
 }
 
 pub(super) fn is_expr(attr: u32, form: u32) -> bool {
@@ -47,7 +47,7 @@ pub(super) fn is_expr(attr: u32, form: u32) -> bool {
         // Some producers use blocks for expressions. Other blocks, such as
         // DW_AT_const_value, contain arbitrary bytes.
         DW_FORM_block | DW_FORM_block1 | DW_FORM_block2 | DW_FORM_block4 => {
-            location(attr)
+            is_location_attr(attr)
                 || matches!(attr, 0x0b..=0x0d | 0x22 | 0x2e | 0x2f | 0x37 | 0x4e..=0x51 | 0x71)
                 || matches!(attr, 0x7e | 0x83..=0x86 | 0x2111..=0x2114)
         }

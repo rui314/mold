@@ -676,20 +676,20 @@ impl ExportFilter {
     }
 }
 
-fn auto_export_enabled(args: &Args) -> bool {
+fn should_auto_export(args: &Args) -> bool {
     args.export_all.unwrap_or(args.dll && args.directives.exports.is_empty())
 }
 
 pub fn prepare_exports<E: Target>(ctx: &mut Context<E>) {
     let filter = ExportFilter::new(&ctx.args);
-    if auto_export_enabled(&ctx.args) {
+    if should_auto_export(&ctx.args) {
         auto_export(ctx, &filter);
     }
 }
 
 // Export definitions from selected archive members as well as regular
 // objects. Omit the startup files and runtime libraries added by GCC.
-fn exclude_file(input: &Input, libs: &[String]) -> bool {
+fn is_excluded_file(input: &Input, libs: &[String]) -> bool {
     let path = input.archive.unwrap_or(input).name;
     let base = path.rsplit(|&c| c == b'/' || c == b'\\').next().unwrap();
     if input.archive.is_some()
@@ -729,7 +729,7 @@ pub fn prepare_lto_exports(
     symbols: &mut SymbolTable,
     preserve: &mut Vec<&'static [u8]>,
 ) {
-    if !auto_export_enabled(args) {
+    if !should_auto_export(args) {
         return;
     }
     let candidates: Vec<_> = files
@@ -737,7 +737,7 @@ pub fn prepare_lto_exports(
         .enumerate()
         .filter(|(_, file)| file.alive && file.is_lto_input())
         .flat_map_iter(|(i, file)| {
-            let excluded = exclude_file(&file.input, &args.exclude_libs);
+            let excluded = is_excluded_file(&file.input, &args.exclude_libs);
             // GCC already keeps potential exports via its plugin resolutions.
             let mut out = vec![];
             if excluded || !file.is_gcc_lto() {
@@ -767,7 +767,7 @@ fn auto_export<E: Target>(ctx: &mut Context<E>, filter: &ExportFilter) {
     let symbols = &ctx.symbols;
     let (exports, roots): (Vec<_>, Vec<_>) = ctx
         .par_objects()
-        .filter(|(_, file)| !exclude_file(&file.input, &ctx.args.exclude_libs))
+        .filter(|(_, file)| !is_excluded_file(&file.input, &ctx.args.exclude_libs))
         .flat_map_iter(|(file_id, file)| {
             file.global_symbols().filter_map(move |(id, _)| {
                 let sym = &symbols[id];

@@ -598,7 +598,7 @@ pub fn create_version_cmd<E: Target>(platform: u32, minos: u32, sdk: u32) -> Vec
     };
     let arm64_on_mac =
         E::CPUTYPE == CPU_TYPE_ARM64 && (platform == PLATFORM_MACOS || is_simulator(platform));
-    let old = !arm64_on_mac && !crate::cmdline::VERSION_2018_FALL.reached_by(platform, minos);
+    let old = !arm64_on_mac && !crate::cmdline::VERSION_2018_FALL.is_reached_by(platform, minos);
     if let Some(cmd) = legacy.filter(|_| old) {
         return to_vec(&VersionMinCommand {
             cmd: U32::new(cmd),
@@ -867,7 +867,7 @@ fn create_load_commands<E: Target>(ctx: &Context<E>) -> Vec<Vec<u8>> {
     // table after the segments, but ld-prime writes no command naming
     // the table: its loader must know where to find it. Under
     // -fixup_chains_section the starts are in __TEXT instead.)
-    if ctx.use_chained_fixups() {
+    if ctx.uses_chained_fixups() {
         if !ctx.args.preload && !ctx.args.fixup_chains_section {
             vec.push(create_linkedit_data_cmd(LC_DYLD_CHAINED_FIXUPS, &ctx.chained_fixups.hdr));
         }

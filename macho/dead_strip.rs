@@ -280,7 +280,7 @@ fn collect_root_set<E: Target>(
 /// one. So native code that only bitcode, a root or another such
 /// function reaches counts, and code nothing does (a hidden helper no
 /// one calls) doesn't. The export lists have hidden nothing yet; the
-/// roots go by them, as `exported` says (see lto::exported_before_lto).
+/// roots go by them, as `exported` says (see lto::is_exported_before_lto).
 pub fn native_refs_before_lto<E: Target>(
     ctx: &Context<E>,
     exported: impl Fn(SymbolId) -> bool + Sync,

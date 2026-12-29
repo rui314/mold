@@ -113,7 +113,7 @@ fn open(libpaths: &[PathBuf], path: &Path, default: bool) -> (Input, File) {
     if let Some(path) = repro::rooted(&path) {
         return find_file(libpaths, &path, true, Input::open);
     }
-    find_file(libpaths, &path, !repro::replaying(), Input::open)
+    find_file(libpaths, &path, !repro::is_replaying(), Input::open)
 }
 
 /// Keep library lookup separate from the parallel parsing pass. The

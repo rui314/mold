@@ -17,7 +17,7 @@ pub struct GnuAttributesSection<E: Target> {
     contents: Vec<u8>,
 }
 
-pub fn supported<E: Target>() -> bool {
+pub fn is_supported<E: Target>() -> bool {
     E::IS_PPC64
         || E::IS_MIPS
         || matches!(E::FAMILY, Family::Ppc32 | Family::S390x | Family::Sparc64 | Family::M68k)
@@ -56,7 +56,7 @@ fn merge<E: Target>(ctx: &Context<E>, file: FileId, tag: u64, a: u64, b: u64) ->
 }
 
 pub fn create<E: Target>(ctx: &mut Context<E>) {
-    if !supported::<E>()
+    if !is_supported::<E>()
         || ctx.args.oformat_binary
         || !ctx.objs.iter().any(|f| f.gnu_attributes.is_some())
     {

@@ -101,7 +101,7 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     // A kext without chains has plain data here (indexed into the indirect
     // symbol table all the same), and so are a -static image's, but for
     // a PIE's - one that has an indirect symbol table.
-    let plain = (ctx.args.is_kext() && !ctx.use_chained_fixups())
+    let plain = (ctx.args.is_kext() && !ctx.uses_chained_fixups())
         || (ctx.args.static_link && !ctx.args.pie);
     let flags = if plain { S_REGULAR } else { S_NON_LAZY_SYMBOL_POINTERS };
     for got in [&mut ctx.got, &mut ctx.auth_got] {
@@ -109,7 +109,7 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
         got.hdr.segname = seg;
         got.hdr.flags = flags;
     }
-    if ctx.use_auth_segments() {
+    if ctx.uses_auth_segments() {
         ctx.auth_got.hdr.segname = if ctx.args.data_const { b"__AUTH_CONST" } else { b"__AUTH" };
     }
     // The stand-ins for the __objc_classrefs slots that stay go at their
