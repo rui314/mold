@@ -29,3 +29,15 @@ $QEMU $t/exe | grep 42
 clang -c -o $t/d.o $t/a.ll
 clang -B. -o $t/exe -flto $t/a.bc $t/d.o $t/c.o
 $QEMU $t/exe | grep 42
+
+# The second IR copy alone defines this alias. The plugin must keep
+# it even when the first copy wins the COMDAT group.
+cat <<'EOF' >> $t/b.ll
+@foo_alias = weak_odr hidden alias i32, i32* @foo
+@ptr = global i32* @foo_alias
+EOF
+clang -flto -c -o $t/b.o $t/b.ll
+echo 'extern int *ptr; int main() { return *ptr != 42; }' |
+  clang -flto -c -o $t/main.o -xc -
+clang -B. -flto -o $t/exe $t/a.bc $t/b.o $t/main.o
+$QEMU $t/exe

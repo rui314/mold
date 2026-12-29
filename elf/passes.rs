@@ -41,8 +41,8 @@ use crate::cmdline::{
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::{
-    FileId, FileList, ObjId, ObjectFile, ObjectOrigin, SymbolResolver, resolved_symbol_rank,
-    symbol_resolution_rank,
+    FileId, FileList, LtoComdat, ObjId, ObjectFile, ObjectOrigin, SymbolResolver,
+    resolved_symbol_rank, symbol_resolution_rank,
 };
 use crate::input_sections::{InputSection, InputSectionId, SectionRef};
 use crate::linker_script::VersionPattern;
@@ -593,19 +593,18 @@ fn parse_input_sections<E: Target>(ctx: &mut Context<E>) {
             continue;
         }
         let priority = file.base.priority;
-        let mut discarded = Vec::with_capacity(file.lto_comdat_signatures.len());
-        for &sig in &file.lto_comdat_signatures {
-            let Some(sig) = sig else {
-                discarded.push(false);
-                continue;
-            };
-            if ctx.symbols[sig].sym_idx() == u32::MAX {
-                ctx.symbols[sig].set_sym_idx(priority);
-                ctx.symbols[sig].set_comdat_claimed_by_ir(true);
+        for (state, &sig) in file.lto_comdat.iter_mut().zip(&file.lto_comdat_signatures) {
+            let Some(sig) = sig else { continue };
+            let sym = &mut ctx.symbols[sig];
+            if sym.sym_idx() == u32::MAX {
+                sym.set_sym_idx(priority);
+                sym.set_comdat_claimed_by_ir(true);
+            } else if !sym.comdat_claimed_by_ir() {
+                *state = LtoComdat::PreemptedByNative;
+            } else if sym.sym_idx() != priority {
+                *state = LtoComdat::DuplicateIr;
             }
-            discarded.push(ctx.symbols[sig].sym_idx() != priority);
         }
-        file.lto_comdat_discarded = discarded;
     }
 
     // Restore sym_idx before the final symbol-resolution pass.
@@ -1963,9 +1962,8 @@ pub fn check_duplicate_symbols<E: Target>(ctx: &Context<E>) {
                     _ => continue,
                 }
             }
-            // Skip if the symbol is a deduplicated comdat symbol that is in
-            // an IR file.
-            if file.is_lto_input() && file.lto_comdat_discarded[i] {
+            // Only the winning copy of an IR COMDAT can cause a duplicate.
+            if file.is_lto_input() && file.lto_comdat[i] != LtoComdat::Live {
                 continue;
             }
             // An archive member extracted before LTO may no longer be

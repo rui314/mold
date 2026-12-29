@@ -699,6 +699,17 @@ impl<R: fmt::Debug> fmt::Debug for DecodedRelocations<R> {
     }
 }
 
+/// COMDAT selection for a symbol in an IR file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LtoComdat {
+    Live,
+    /// Another IR file owns the group. Still resolve symbols individually
+    /// so the plugin can keep aliases defined only in this copy.
+    DuplicateIr,
+    /// A regular object supplies the entire group.
+    PreemptedByNative,
+}
+
 /// Whether an object is native code, plugin input, or plugin output.
 #[derive(Clone, Copy, Debug)]
 pub enum ObjectOrigin {
@@ -778,7 +789,7 @@ pub struct ObjectFile<E: Target> {
     /// tracked per symbol.
     lto_comdat_keys: Vec<Option<&'static [u8]>>,
     pub lto_comdat_signatures: Vec<Option<SymbolId>>,
-    pub lto_comdat_discarded: Vec<bool>,
+    pub lto_comdat: Vec<LtoComdat>,
 
     // Target-specific members
     /// Section index of .gnu.attributes.
@@ -1176,7 +1187,7 @@ impl<E: Target> ObjectFile<E> {
             debug_pubtypes: None,
             lto_comdat_keys: Vec::new(),
             lto_comdat_signatures: Vec::new(),
-            lto_comdat_discarded: Vec::new(),
+            lto_comdat: Vec::new(),
             gnu_attributes: None,
             arm_vfp_args: None,
             riscv_attributes: RiscvAttributes::default(),
@@ -1215,7 +1226,7 @@ impl<E: Target> ObjectFile<E> {
         let mut file = Self::with_base(base, archive_name);
         file.origin = ObjectOrigin::LtoInput(input);
         file.lto_comdat_signatures = vec![None; comdat_keys.len()];
-        file.lto_comdat_discarded = vec![false; comdat_keys.len()];
+        file.lto_comdat = vec![LtoComdat::Live; comdat_keys.len()];
         file.lto_comdat_keys = comdat_keys;
         file
     }
@@ -3678,7 +3689,9 @@ impl<E: Target> ObjectFile<E> {
         in_archive: bool,
     ) {
         let esym = &self.base.elf_syms[i];
-        if esym.is_undef() || (self.is_lto_input() && self.lto_comdat_discarded[i]) {
+        if esym.is_undef()
+            || (self.is_lto_input() && self.lto_comdat[i] == LtoComdat::PreemptedByNative)
+        {
             return;
         }
 
