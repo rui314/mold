@@ -171,7 +171,6 @@ pub fn parse_args(argv: Vec<Cow<'_, OsStr>>) -> Args {
 fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
     let mut args = Args::new();
     let mut opts = Overrides::default();
-    args.machine = IMAGE_FILE_MACHINE_AMD64;
     args.mingw = true;
     args.dwarf = true;
     args.auto_import = true;
@@ -185,6 +184,9 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
     opts.ts_aware = Some(false);
     let mut dll_prefix = None;
     let mut low_image_base = false;
+    // The emulation selects the machine. Without -m it stays unknown
+    // and the driver infers it from the inputs.
+    let mut machine = IMAGE_FILE_MACHINE_UNKNOWN;
     let mut os_version = (4, 0);
     let mut subsystem_version = (5, 2);
     let mut whole = false;
@@ -384,10 +386,11 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
                     "-L" => args.libpaths.push(take()?.into()),
                     "-l" => inputs.push((take()?, Some(static_only), whole)),
                     "-m" => {
-                        let emulation = take()?;
-                        if emulation != "i386pep" {
-                            return Err(format!("unsupported emulation: {emulation}"));
-                        }
+                        machine = match take()? {
+                            "i386pep" => IMAGE_FILE_MACHINE_AMD64,
+                            "i386pe" => IMAGE_FILE_MACHINE_I386,
+                            emulation => return Err(format!("unsupported emulation: {emulation}")),
+                        };
                     }
                     _ => return Err(format!("unsupported MinGW option: {arg}")),
                 }
@@ -404,6 +407,7 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
         }
         args.inputs.push(path);
     }
+    args.machine = machine;
     args.os_version = Some(os_version);
     args.directives.subsystem_version = Some(subsystem_version);
     args.no_implib = args.implib.is_none();
@@ -918,6 +922,11 @@ mod tests {
     #[test]
     fn defaults() {
         let a = args(&["-mi386pep", "a.o"]).unwrap();
+        assert_eq!(a.machine, IMAGE_FILE_MACHINE_AMD64);
+        let a = args(&["-m", "i386pe", "a.o"]).unwrap();
+        assert_eq!(a.machine, IMAGE_FILE_MACHINE_I386);
+        let a = args(&["a.o"]).unwrap();
+        assert_eq!(a.machine, IMAGE_FILE_MACHINE_UNKNOWN);
         assert_eq!(a.output, Path::new("a.exe"));
         assert_eq!(a.entry.as_deref(), Some("mainCRTStartup"));
         assert_eq!(a.os_version, Some((4, 0)));
@@ -1047,7 +1056,7 @@ mod tests {
 
     #[test]
     fn diagnostics() {
-        assert!(args(&["-m", "i386pe", "a.o"]).unwrap_err().contains("unsupported emulation"));
+        assert!(args(&["-m", "bogus", "a.o"]).unwrap_err().contains("unsupported emulation"));
         assert!(args(&["-o"]).unwrap_err().contains("missing argument"));
         assert!(args(&["-lmissing"]).unwrap_err().contains("cannot find -lmissing"));
         assert!(args(&["--unknown"]).unwrap_err().contains("--unknown"));

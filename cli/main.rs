@@ -142,7 +142,7 @@ fn main() {
         _ => (),
     }
 
-    let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld");
+    let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld" | b"i686-w64-mingw32-ld");
 
     // Arguments after -run belong to the command being run.
     if !mingw && args.get(1).is_some_and(|s| s == "-run" || s == "--run") {
@@ -152,7 +152,11 @@ fn main() {
     // GCC may put even the emulation name in a response file.
     let args = mold_common::response_file::expand_response_files(args, false);
     let mut opts = args.windows(2).map(|w| (&*w[0], &*w[1])).take_while(|&(_, s)| s != "--");
-    if mingw || opts.any(|(prev, s)| s == "-mi386pep" || prev == "-m" && s == "i386pep") {
+    let has_pe_emulation = opts.any(|(prev, s)| {
+        matches!(s.as_encoded_bytes(), b"-mi386pep" | b"-mi386pe")
+            || prev == "-m" && matches!(s.as_encoded_bytes(), b"i386pep" | b"i386pe")
+    });
+    if mingw || has_pe_emulation {
         return mold_coff::driver::main_mingw(args, link_coff);
     }
 
