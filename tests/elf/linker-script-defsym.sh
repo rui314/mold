@@ -23,3 +23,8 @@ EOF
 
 $CC -B. -o $t/exe $t/c.o $t/b.so
 $QEMU $t/exe | grep 42
+
+# An alias pulls its target out of an archive and keeps it live under GC.
+ar rcs $t/a.a $t/a.o
+$CC -B. -Wl,--gc-sections -o $t/exe $t/c.o $t/script $t/a.a
+$QEMU $t/exe | grep 42

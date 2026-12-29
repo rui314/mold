@@ -2157,13 +2157,8 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
         a.detach = false;
     }
 
-    // Mark GC root symbols
+    // Keep the entry point alive.
     a.undefined.push(a.entry.clone());
-    for (_, value) in &a.defsyms {
-        if let DefsymValue::Symbol(sym) = value {
-            a.undefined.push(sym.clone());
-        }
-    }
 
     // --oformat=binary implies --strip-all because without a section
     // header, there's no way to identify the location of a symbol

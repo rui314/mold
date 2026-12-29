@@ -1345,9 +1345,13 @@ pub fn create_internal_file<E: Target>(ctx: &mut Context<E>) {
         obj.base.elf_syms.to_mut().push(esym);
     };
 
-    // Add --defsym'd symbols
-    for (name, _) in &ctx.args.defsyms {
+    // Aliases from --defsym and linker scripts must pull in their targets
+    // from archives and keep them alive under --gc-sections.
+    for (name, value) in &ctx.args.defsyms {
         add(&mut ctx.symbols, &mut obj, name);
+        if let DefsymValue::Symbol(target) = value {
+            ctx.args.undefined.push(target.clone());
+        }
     }
     // --section-order symbols get their values during address assignment.
     if !ctx.args.relocatable {
@@ -1599,11 +1603,7 @@ pub fn add_provided_symbols<E: Target>(ctx: &mut Context<E>) {
         })
         .collect();
 
-    let defsym_refs = ctx.args.defsyms.iter().filter_map(|(_, val)| match val {
-        DefsymValue::Symbol(target) => Some(target),
-        DefsymValue::Addr(_) => None,
-    });
-    for name in ctx.args.undefined.iter().chain(&ctx.args.require_defined).chain(defsym_refs) {
+    for name in ctx.args.undefined.iter().chain(&ctx.args.require_defined) {
         if let Some(id) = ctx.symbols.lookup(name) {
             referenced.insert(id);
         }
