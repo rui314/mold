@@ -1,9 +1,15 @@
 //! PowerPC64 register save and restore functions.
 
+use std::collections::HashSet;
+
+use hashbrown::HashMap;
+use rayon::prelude::*;
+
 use crate::arch::Target;
 use crate::chunks::ChunkHeader;
 use crate::context::Context;
 use crate::elf::*;
+use crate::input_files::FileId;
 
 type Insn = (Option<&'static str>, u32);
 
@@ -227,8 +233,50 @@ pub struct Ppc64SaveRestoreSection<E: Target> {
     routines: [&'static [Insn]; ROUTINES.len()],
 }
 
-pub fn new<E: Target>() -> Ppc64SaveRestoreSection<E> {
-    let routines = ROUTINES;
+pub fn new<E: Target>(ctx: &Context<E>) -> Option<Ppc64SaveRestoreSection<E>> {
+    let mut needed = HashSet::new();
+    let mut candidates = HashMap::new();
+    for &(label, _) in ROUTINES.into_iter().flatten() {
+        let Some(name) = label else { continue };
+        let Some(id) = ctx.symbols.lookup(name.as_bytes()) else { continue };
+        let sym = &ctx.symbols[id];
+        if matches!(sym.file(), Some(FileId::Obj(_))) {
+            continue;
+        }
+
+        // GC marks roots such as -u and references from live sections.
+        // A reference resolved to a DSO is marked as an import instead.
+        // These routines must be called directly, never through the PLT.
+        if sym.is_gc_marked() || sym.is_imported() {
+            needed.insert(name);
+        } else if !ctx.args.gc_sections && sym.file().is_none() {
+            candidates.insert(id, name);
+        }
+    }
+
+    // A name in the symbol table may come from an unextracted archive
+    // member. Scan the selected objects only if we have names to check.
+    if !candidates.is_empty() {
+        needed.par_extend(ctx.objs.par_iter().flat_map_iter(|file| {
+            (file.base.first_global..file.base.elf_syms.len()).filter_map(|i| {
+                if !file.base.elf_syms[i].is_undef() {
+                    return None;
+                }
+                candidates.get(&file.base.symbols[i]).copied()
+            })
+        }));
+    }
+
+    if needed.is_empty() {
+        return None;
+    }
+
+    // Keep each routine from its first referenced entry point onward.
+    let routines = ROUTINES.map(|routine| {
+        let first =
+            routine.iter().position(|&(label, _)| label.is_some_and(|name| needed.contains(name)));
+        &routine[first.unwrap_or(routine.len())..]
+    });
     let len: usize = routines.iter().map(|r| r.len()).sum();
     let mut hdr = ChunkHeader::<E>::new(
         ".save_restore_regs",
@@ -237,7 +285,7 @@ pub fn new<E: Target>() -> Ppc64SaveRestoreSection<E> {
     );
     hdr.shdr.sh_addralign.set(16);
     hdr.shdr.sh_size.set((len * 4) as u64);
-    Ppc64SaveRestoreSection { hdr, routines }
+    Some(Ppc64SaveRestoreSection { hdr, routines })
 }
 
 impl<E: Target> Ppc64SaveRestoreSection<E> {

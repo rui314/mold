@@ -205,8 +205,10 @@ pub fn create_synthetic_sections<E: Target>(ctx: &mut Context<E>) {
         ctx.riscv_attributes = Some(crate::chunks::riscv_attributes::RiscvAttributesSection::new());
         chunks.push(ChunkId::RiscvAttributes);
     }
-    if E::IS_PPC64 {
-        ctx.ppc64_save_restore = Some(ppc64_save_restore::new());
+    if E::IS_PPC64
+        && let Some(section) = ppc64_save_restore::new(ctx)
+    {
+        ctx.ppc64_save_restore = Some(section);
         chunks.push(ChunkId::Ppc64SaveRestore);
     }
     if E::FAMILY == Family::Ppc64V1 {
@@ -1521,7 +1523,11 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
         && let Some(sec) = &ctx.ppc64_save_restore
     {
         for (name, _) in sec.labels() {
-            s(ctx, name);
+            // A shared tail may contain an entry point defined by an input.
+            let id = ctx.get_symbol(name.as_bytes());
+            if !matches!(ctx.symbols[id].file(), Some(FileId::Obj(_))) {
+                s(ctx, name);
+            }
         }
     }
 
