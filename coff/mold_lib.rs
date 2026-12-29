@@ -171,7 +171,7 @@ fn write_import_library(args: &Args, path: &Path) -> Result<(), String> {
         args.output.clone()
     };
     if args.machine == IMAGE_FILE_MACHINE_I386 {
-        crate::i386::decorate_exports(&mut def.directives.exports);
+        crate::i386::decorate_exports(&mut def.directives.exports, false);
     }
     let exports = writer::exports(&def);
     match args.machine {

@@ -12,6 +12,7 @@ use mold_common::endian::{read_ul16, read_ul32, write_ul32};
 use mold_common::glob::{Glob, GlobBuilder};
 use mold_common::linker_script::{has_wildcard, read_version_body, tokenize};
 use mold_common::mapped_file::MappedFile;
+use mold_common::mem::leak_bytes;
 use mold_common::{fatal, out};
 use rayon::prelude::*;
 
@@ -26,7 +27,7 @@ use crate::coff::*;
 use crate::context::Context;
 use crate::input_files::{FileKind, Input, InputFile};
 use crate::input_sections::{Comdat, SectionId};
-use crate::symbol::{Origin, SymbolId, SymbolTable};
+use crate::symbol::{Origin, SymbolId, SymbolTable, c_name};
 
 const HELP: &str = "mold MinGW linker
 
@@ -469,12 +470,21 @@ pub fn read_dll(input: Input, machine: u16) -> Result<Vec<InputFile>, String> {
     let (optional, sections) = rest
         .split_at_checked(file.optional_header_size.get() as usize)
         .ok_or("truncated PE optional header")?;
-    let (hdr, _) = header::<OptionalHeader64>(optional).ok_or("truncated PE32+ header")?;
-    if hdr.magic.get() != 0x20b {
-        return Err("expected a PE32+ image".into());
-    }
-    let [rva, size] = hdr.directories[IMAGE_DIRECTORY_ENTRY_EXPORT].map(|v| v.get());
-    if hdr.num_directories.get() == 0 || rva == 0 {
+    let (count, dirs) = if machine == IMAGE_FILE_MACHINE_I386 {
+        let (hdr, _) = header::<OptionalHeader32>(optional).ok_or("truncated PE32 header")?;
+        if hdr.magic.get() != 0x10b {
+            return Err("expected a PE32 image".into());
+        }
+        (hdr.num_directories, &hdr.directories)
+    } else {
+        let (hdr, _) = header::<OptionalHeader64>(optional).ok_or("truncated PE32+ header")?;
+        if hdr.magic.get() != 0x20b {
+            return Err("expected a PE32+ image".into());
+        }
+        (hdr.num_directories, &hdr.directories)
+    };
+    let [rva, size] = dirs[IMAGE_DIRECTORY_ENTRY_EXPORT].map(|v| v.get());
+    if count.get() == 0 || rva == 0 {
         return Ok(Vec::new());
     }
 
@@ -522,9 +532,16 @@ pub fn read_dll(input: Input, machine: u16) -> Result<Vec<InputFile>, String> {
         // An address inside the export directory is a forwarder string.
         let code = addr.wrapping_sub(rva) < size
             || section(addr)?.characteristics.get() & IMAGE_SCN_MEM_EXECUTE != 0;
+        let name = if machine == IMAGE_FILE_MACHINE_I386
+            && !crate::i386::is_decorated(import_name, true)
+        {
+            leak_bytes([b"_", import_name].concat())
+        } else {
+            import_name
+        };
         let imp = ImportObject {
             machine,
-            name: import_name,
+            name,
             dll,
             import_name,
             ty: if code { IMPORT_CODE } else { IMPORT_DATA },
@@ -798,24 +815,30 @@ fn auto_export<E: Target>(ctx: &mut Context<E>, filter: &ExportFilter) {
             file.global_symbols().filter_map(move |(id, _)| {
                 let sym = &symbols[id];
                 let Origin::Section(sec, _) = sym.origin else { return None };
+                let public = c_name::<E>(sym.name);
                 if sec.file != file_id
                     || (file.lto_output && sym.lto_export_excluded)
                     || sym.name.starts_with(b".")
                     || sym.name.starts_with(b"__imp_")
-                    || matches!(sym.name, b"DllMain" | b"DllMainCRTStartup")
+                    || matches!(
+                        public,
+                        b"DllMain" | b"DllMainCRTStartup" | b"DllMain@12" | b"DllMainCRTStartup@12"
+                    )
                 {
                     return None;
                 }
                 // The TLS template does not hold the live value of a variable.
                 let section = &file.sections[sec.index as usize];
-                if name_without_suffix(section.name) == b".tls" || filter.is_local(sym.name) {
+                if name_without_suffix(section.name) == b".tls" || filter.is_local(public) {
                     return None;
                 }
-                let name = std::str::from_utf8(sym.name)
+                let target = std::str::from_utf8(sym.name)
                     .unwrap_or_else(|_| fatal!("{}: invalid UTF-8 in export name", file.input));
+                let name = std::str::from_utf8(public).unwrap();
                 let export = Export {
                     name: name.into(),
-                    target: name.into(),
+                    import_symbol: (name != target).then(|| target.into()),
+                    target: target.into(),
                     symbol: Some(id),
                     data: section.flags & IMAGE_SCN_CNT_CODE == 0,
                     ..Default::default()

@@ -105,7 +105,7 @@ fn run(mut args: Args, link_for_target: impl Fn(&str, LinkInput)) {
 pub fn link<E: Target>(input: LinkInput) {
     let LinkInput { mut args, files, reader, timers, all } = input;
     if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
-        crate::i386::decorate_exports(&mut args.directives.exports);
+        crate::i386::decorate_exports(&mut args.directives.exports, args.mingw);
     }
     let mut ctx = Context::<E>::from_inputs(args, files, timers);
     let args = &ctx.args;

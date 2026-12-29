@@ -507,7 +507,11 @@ fn process_directives<E: Target>(ctx: &mut Context<E>, first: usize) {
     for result in directives {
         let (mut d, errors) = result.unwrap_or_else(|err| fatal!("{err}"));
         if E::MACHINE == IMAGE_FILE_MACHINE_I386 {
-            crate::i386::undecorate_exports(&mut d.exports);
+            if ctx.args.mingw {
+                crate::i386::decorate_exports(&mut d.exports, true);
+            } else {
+                crate::i386::undecorate_exports(&mut d.exports);
+            }
         }
         for err in errors {
             error!("{err}");

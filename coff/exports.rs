@@ -192,9 +192,14 @@ impl Exports {
         for (e, ordinal) in self.entries.iter().zip(&self.ordinals) {
             out.write_all(b"    ")?;
             name(&mut out, &e.name)?;
-            if e.name != e.target {
+            let target = if E::MACHINE == IMAGE_FILE_MACHINE_I386 && e.forward_to.is_none() {
+                e.target.strip_prefix('_').unwrap_or(&e.target)
+            } else {
+                &e.target
+            };
+            if e.name != target {
                 out.write_all(b" = ")?;
-                name(&mut out, &e.target)?;
+                name(&mut out, target)?;
             }
             write!(out, " @{ordinal}")?;
             for (set, attr) in [

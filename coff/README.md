@@ -46,7 +46,7 @@ a `.def` file still contain the index.
 
 ## MinGW-w64
 
-The experimental GNU linker frontend supports x86-64 and ARM64 MinGW-w64.
+The experimental GNU linker frontend supports i386, x86-64 and ARM64 MinGW-w64.
 Build mold in Developer PowerShell as above. In the MSYS2 UCRT64
 shell, put a copy named `ld.mold.exe` on your search path. This also works
 when libtool drops the compiler's `-B` option.

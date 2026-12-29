@@ -11,32 +11,41 @@ use crate::context::Context;
 #[derive(Clone, Copy)]
 pub struct I386;
 
-fn is_decorated(name: &str) -> bool {
-    name.starts_with('?') || name.contains('@')
+// MinGW's .def and -export: use foo@4 for the COFF symbol _foo@4.
+// MSVC already includes the leading underscore on __stdcall names.
+pub fn is_decorated(name: &[u8], mingw: bool) -> bool {
+    if mingw {
+        matches!(name.first(), Some(b'?' | b'@')) || name.windows(2).any(|w| w == b"@@")
+    } else {
+        name.starts_with(b"?") || name.contains(&b'@')
+    }
 }
 
 // /export and .def use C names. Prefix both the implementation and
 // the import library symbol, leaving the DLL's public name unchanged.
-pub fn decorate_exports(exports: &mut [Export]) {
+pub fn decorate_exports(exports: &mut [Export], mingw: bool) {
     for e in exports {
         if e.forward_to.is_none() {
-            if is_decorated(&e.target) {
+            if is_decorated(e.target.as_bytes(), mingw) {
                 continue;
             }
             e.target.insert(0, '_');
         }
         let name = e.import_symbol.as_deref().unwrap_or(&e.name);
-        if !is_decorated(name) {
+        if !is_decorated(name.as_bytes(), mingw) {
             e.import_symbol = Some(format!("_{name}"));
         }
     }
 }
 
-// The compiler uses the actual COFF symbol in .drectve. Strip the
+// MSVC uses the actual COFF symbol in .drectve. Strip the
 // __cdecl prefix only from the DLL's public name.
 pub fn undecorate_exports(exports: &mut [Export]) {
     for e in exports {
-        if e.name.starts_with('_') && !is_decorated(&e.name) && e.import_symbol.is_none() {
+        if e.name.starts_with('_')
+            && !is_decorated(e.name.as_bytes(), false)
+            && e.import_symbol.is_none()
+        {
             e.import_symbol = Some(e.name.clone());
             e.name.remove(0);
         }
