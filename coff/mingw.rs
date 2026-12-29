@@ -591,7 +591,14 @@ pub fn read_imports(files: &mut [InputFile]) {
             let Ok(data) = obj.section_data(&obj.sections[index]) else {
                 fatal!("{}: invalid import slot", file.input)
             };
-            if data.len() != 8 || data[7] != 0x80 {
+            // The ordinal flag is the top bit of the import slot:
+            // byte 7 of a PE32+ slot, byte 3 of a PE32 slot.
+            let valid = if obj.machine == IMAGE_FILE_MACHINE_I386 {
+                data.len() == 4 && data[3] == 0x80
+            } else {
+                data.len() == 8 && data[7] == 0x80
+            };
+            if !valid {
                 fatal!("{}: invalid import by ordinal", file.input);
             }
             (read_ul16(data), &[][..], IMPORT_ORDINAL)
@@ -610,12 +617,17 @@ pub fn read_imports(files: &mut [InputFile]) {
 
 // libgcc and libmingw32 contain empty fallback lists. Define these
 // symbols before archive extraction so we don't pull those members in.
-pub fn define_crt_symbols(symbols: &mut SymbolTable, files: &[InputFile]) {
+// i386 objects use the decorated spelling with a leading underscore.
+pub fn define_crt_symbols<E: Target>(symbols: &mut SymbolTable, files: &[InputFile]) {
+    let prefix = if E::MACHINE == IMAGE_FILE_MACHINE_I386 { "_" } else { "" };
     for (name, origin) in [
-        ("__CTOR_LIST__", Origin::Chunk(ChunkId::Ctors)),
-        ("__DTOR_LIST__", Origin::Chunk(ChunkId::Dtors)),
-        ("__RUNTIME_PSEUDO_RELOC_LIST__", Origin::Chunk(ChunkId::PseudoRelocs)),
-        ("__RUNTIME_PSEUDO_RELOC_LIST_END__", Origin::ChunkEnd(ChunkId::PseudoRelocs)),
+        (format!("{prefix}__CTOR_LIST__"), Origin::Chunk(ChunkId::Ctors)),
+        (format!("{prefix}__DTOR_LIST__"), Origin::Chunk(ChunkId::Dtors)),
+        (format!("{prefix}__RUNTIME_PSEUDO_RELOC_LIST__"), Origin::Chunk(ChunkId::PseudoRelocs)),
+        (
+            format!("{prefix}__RUNTIME_PSEUDO_RELOC_LIST_END__"),
+            Origin::ChunkEnd(ChunkId::PseudoRelocs),
+        ),
     ] {
         if let Some(id) = symbols.lookup(name.as_bytes())
             && symbols[id].owner().is_none_or(|d| !files[d.file.index()].alive)

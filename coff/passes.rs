@@ -262,7 +262,7 @@ fn select_definitions<E: Target>(ctx: &mut Context<E>, scope: Scope<'_>) {
     }
 
     if ctx.args.mingw {
-        crate::mingw::define_crt_symbols(&mut ctx.symbols, files);
+        crate::mingw::define_crt_symbols::<E>(&mut ctx.symbols, files);
     }
 
     // Bind the weak references used by aliases before /entry, /export
