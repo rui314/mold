@@ -299,10 +299,17 @@ pub fn gather_symbols<E: Target>(ctx: &mut Context<E>, first: usize) {
         crate::gcc_lto::claim_files(&ctx.args, &mut ctx.files[first..]);
     }
     if ctx.args.mingw {
+        // On ARM64 the import stubs do not distinguish functions from
+        // data; classify by how the plain names are referenced.
+        let code_names = if E::MACHINE == crate::coff::IMAGE_FILE_MACHINE_ARM64 {
+            crate::mingw::branch_only_names(&ctx.files)
+        } else {
+            HashSet::new()
+        };
         ctx.files[first..]
             .par_chunk_by_mut(|a, b| a.input.archive_name() == b.input.archive_name())
             .filter(|files| files[0].input.archive.is_some())
-            .for_each(crate::mingw::read_imports);
+            .for_each(|files| crate::mingw::read_imports(files, &code_names));
     }
 
     // As in ELF, borrow each input slot until the name table fills it.

@@ -570,7 +570,41 @@ fn target(obj: CoffObject<'static>, sec: &SectionHeader, offset: u32) -> Option<
     obj.symbols.get(rel.symbol.get() as usize)?.name().ok()
 }
 
-pub fn read_imports(files: &mut [InputFile]) {
+/// Names of external symbols referenced only by ARM64 branch
+/// relocations. ARM64 dlltool import stubs have an empty .text for
+/// functions as well as for data, so the stub alone cannot tell them
+/// apart; the referencing relocations can.
+pub fn branch_only_names(files: &[InputFile]) -> hashbrown::HashSet<Vec<u8>> {
+    let mut branched: hashbrown::HashSet<Vec<u8>> = hashbrown::HashSet::new();
+    let mut addressed: hashbrown::HashSet<Vec<u8>> = hashbrown::HashSet::new();
+    for file in files {
+        let Some(obj) = file.object() else { continue };
+        for sec in obj.sections.iter() {
+            if sec.name.starts_with(b".debug") || sec.name.starts_with(b".zdebug") {
+                continue;
+            }
+            let Ok(relocs) = obj.relocations(sec) else { continue };
+            for rel in relocs {
+                let Some(sym) = obj.symbols.get(rel.symbol.get() as usize) else { continue };
+                if sym.storage_class() != IMAGE_SYM_CLASS_EXTERNAL {
+                    continue;
+                }
+                let Ok(name) = sym.name() else { continue };
+                if matches!(
+                    rel.ty.get(),
+                    IMAGE_REL_ARM64_BRANCH26 | IMAGE_REL_ARM64_BRANCH19 | IMAGE_REL_ARM64_BRANCH14
+                ) {
+                    branched.insert(name.to_vec());
+                } else {
+                    addressed.insert(name.to_vec());
+                }
+            }
+        }
+    }
+    branched.difference(&addressed).cloned().collect()
+}
+
+pub fn read_imports(files: &mut [InputFile], code_names: &hashbrown::HashSet<Vec<u8>>) {
     const NAME_OFFSET: u32 = std::mem::offset_of!(ImportDescriptor, name) as u32;
 
     let mut heads = HashMap::new();
@@ -615,7 +649,9 @@ pub fn read_imports(files: &mut [InputFile]) {
         let Some(name) = external(obj, index).and_then(|n| n.strip_prefix(b"__imp_")) else {
             fatal!("{}: missing import pointer", file.input)
         };
-        let ty = if find(b".text\0\0\0").is_some_and(|s| s.size.get() != 0) {
+        let ty = if find(b".text\0\0\0").is_some_and(|s| s.size.get() != 0)
+            || code_names.contains(name)
+        {
             IMPORT_CODE
         } else {
             IMPORT_DATA
@@ -887,6 +923,16 @@ fn pseudo_reloc_bits(machine: u16, ty: u16) -> Option<u32> {
         | (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_ADDR32)
         | (IMAGE_FILE_MACHINE_AMD64, IMAGE_REL_AMD64_REL32..=IMAGE_REL_AMD64_REL32_5)
         | (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_ADDR32) => Some(32),
+        // An ADRP+ADD pair gets one entry per instruction, with the
+        // instruction's immediate width as the size. The CRT rewrites
+        // the pair to load the imported address through the IAT slot.
+        (IMAGE_FILE_MACHINE_ARM64, IMAGE_REL_ARM64_PAGEBASE_REL21 | IMAGE_REL_ARM64_REL21) => {
+            Some(21)
+        }
+        (
+            IMAGE_FILE_MACHINE_ARM64,
+            IMAGE_REL_ARM64_PAGEOFFSET_12A | IMAGE_REL_ARM64_PAGEOFFSET_12L,
+        ) => Some(12),
         _ => None,
     }
 }
@@ -1029,10 +1075,13 @@ mod tests {
     fn arm64_pseudo_relocs() {
         let bits = |ty| pseudo_reloc_bits(IMAGE_FILE_MACHINE_ARM64, ty);
         assert_eq!(bits(IMAGE_REL_ARM64_ADDR64), Some(64));
-        // These overlap AMD64 REL32 relocations numerically.
-        assert_eq!(bits(IMAGE_REL_ARM64_PAGEBASE_REL21), None);
-        assert_eq!(bits(IMAGE_REL_ARM64_PAGEOFFSET_12A), None);
-        assert_eq!(bits(IMAGE_REL_ARM64_PAGEOFFSET_12L), None);
+        assert_eq!(bits(IMAGE_REL_ARM64_ADDR32), Some(32));
+        // One entry per instruction of an ADRP+ADD pair, as in BFD.
+        assert_eq!(bits(IMAGE_REL_ARM64_PAGEBASE_REL21), Some(21));
+        assert_eq!(bits(IMAGE_REL_ARM64_REL21), Some(21));
+        assert_eq!(bits(IMAGE_REL_ARM64_PAGEOFFSET_12A), Some(12));
+        assert_eq!(bits(IMAGE_REL_ARM64_PAGEOFFSET_12L), Some(12));
+        assert_eq!(bits(IMAGE_REL_ARM64_BRANCH26), None);
     }
 
     #[test]
