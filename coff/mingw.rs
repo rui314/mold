@@ -163,15 +163,36 @@ fn build_id(style: &str) -> Result<Option<BuildId>, String> {
     }
 }
 
-/// Parse the expanded MinGW command line, including argv[0].
-pub fn parse_args(argv: Vec<Cow<'_, OsStr>>) -> Args {
-    parse(&argv[1..]).unwrap_or_else(|e| fatal!("{e}"))
+pub fn mingw_linker(name: &[u8]) -> Option<u16> {
+    match name.strip_suffix(b".mold").unwrap_or(name) {
+        b"mingw" | b"x86_64-w64-mingw32-ld" => Some(IMAGE_FILE_MACHINE_AMD64),
+        _ => None,
+    }
 }
 
-fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
+fn machine(emulation: &[u8]) -> Option<u16> {
+    match emulation {
+        b"i386pep" => Some(IMAGE_FILE_MACHINE_AMD64),
+        _ => None,
+    }
+}
+
+pub fn mingw_emulation(argv: &[Cow<'_, OsStr>]) -> Option<u16> {
+    argv.windows(2).take_while(|w| &*w[1] != "--").find_map(|w| {
+        let s = w[1].as_encoded_bytes();
+        machine(if &*w[0] == "-m" { s } else { s.strip_prefix(b"-m")? })
+    })
+}
+
+/// Parse the expanded MinGW command line, including argv[0].
+pub fn parse_args(argv: Vec<Cow<'_, OsStr>>, machine: u16) -> Args {
+    parse(&argv[1..], machine).unwrap_or_else(|e| fatal!("{e}"))
+}
+
+fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> {
     let mut args = Args::new();
     let mut opts = Overrides::default();
-    args.machine = IMAGE_FILE_MACHINE_AMD64;
+    args.machine = default_machine;
     args.mingw = true;
     args.dwarf = true;
     args.auto_import = true;
@@ -385,9 +406,8 @@ fn parse(argv: &[Cow<'_, OsStr>]) -> Result<Args, String> {
                     "-l" => inputs.push((take()?, Some(static_only), whole)),
                     "-m" => {
                         let emulation = take()?;
-                        if emulation != "i386pep" {
-                            return Err(format!("unsupported emulation: {emulation}"));
-                        }
+                        args.machine = machine(emulation.as_bytes())
+                            .ok_or_else(|| format!("unsupported emulation: {emulation}"))?;
                     }
                     _ => return Err(format!("unsupported MinGW option: {arg}")),
                 }
@@ -912,7 +932,27 @@ mod tests {
 
     fn args(options: &[&str]) -> Result<Args, String> {
         let argv: Vec<_> = options.iter().map(|s| Cow::Borrowed(OsStr::new(s))).collect();
-        parse(&argv)
+        parse(&argv, IMAGE_FILE_MACHINE_AMD64)
+    }
+
+    fn check_target(triple: &str, emulation: &str, target: u16) {
+        let linker = format!("{triple}-w64-mingw32-ld");
+        assert_eq!(mingw_linker(linker.as_bytes()), Some(target));
+        assert_eq!(mingw_linker(format!("{linker}.mold").as_bytes()), Some(target));
+        let joined = format!("-m{emulation}");
+        let detect = |opts: &[&str]| {
+            let argv: Vec<_> = opts.iter().map(|s| Cow::Borrowed(OsStr::new(s))).collect();
+            mingw_emulation(&argv)
+        };
+        assert_eq!(detect(&["ld", "-m", emulation]), Some(target));
+        assert_eq!(detect(&["ld", &joined]), Some(target));
+        assert_eq!(detect(&["ld", "--", &joined]), None);
+        assert_eq!(args(&[&joined, "a.o"]).unwrap().machine, target);
+    }
+
+    #[test]
+    fn targets() {
+        check_target("x86_64", "i386pep", IMAGE_FILE_MACHINE_AMD64);
     }
 
     #[test]
@@ -1047,7 +1087,7 @@ mod tests {
 
     #[test]
     fn diagnostics() {
-        assert!(args(&["-m", "i386pe", "a.o"]).unwrap_err().contains("unsupported emulation"));
+        assert!(args(&["-m", "unknown", "a.o"]).unwrap_err().contains("unsupported emulation"));
         assert!(args(&["-o"]).unwrap_err().contains("missing argument"));
         assert!(args(&["-lmissing"]).unwrap_err().contains("cannot find -lmissing"));
         assert!(args(&["--unknown"]).unwrap_err().contains("--unknown"));

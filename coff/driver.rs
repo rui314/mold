@@ -54,8 +54,14 @@ pub fn main(argv: &[OsString], link_for_target: impl Fn(&str, LinkInput)) {
     run(cmdline::parse_args(argv), link_for_target);
 }
 
-pub fn main_mingw(argv: Vec<Cow<'_, OsStr>>, link_for_target: impl Fn(&str, LinkInput)) {
-    run(mingw::parse_args(argv), link_for_target);
+pub use crate::mingw::{mingw_emulation, mingw_linker};
+
+pub fn main_mingw(
+    argv: Vec<Cow<'_, OsStr>>,
+    machine: u16,
+    link_for_target: impl Fn(&str, LinkInput),
+) {
+    run(mingw::parse_args(argv, machine), link_for_target);
 }
 
 fn run(mut args: Args, link_for_target: impl Fn(&str, LinkInput)) {

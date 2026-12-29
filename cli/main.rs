@@ -142,18 +142,17 @@ fn main() {
         _ => (),
     }
 
-    let mingw = matches!(name, b"mingw" | b"x86_64-w64-mingw32-ld");
+    let mingw = mold_coff::driver::mingw_linker(name);
 
     // Arguments after -run belong to the command being run.
-    if !mingw && args.get(1).is_some_and(|s| s == "-run" || s == "--run") {
+    if mingw.is_none() && args.get(1).is_some_and(|s| s == "-run" || s == "--run") {
         mold_elf::run::process_run_subcommand(&args);
     }
 
     // GCC may put even the emulation name in a response file.
     let args = mold_common::response_file::expand_response_files(args, false);
-    let mut opts = args.windows(2).map(|w| (&*w[0], &*w[1])).take_while(|&(_, s)| s != "--");
-    if mingw || opts.any(|(prev, s)| s == "-mi386pep" || prev == "-m" && s == "i386pep") {
-        return mold_coff::driver::main_mingw(args, link_coff);
+    if let Some(machine) = mingw.or_else(|| mold_coff::driver::mingw_emulation(&args)) {
+        return mold_coff::driver::main_mingw(args, machine, link_coff);
     }
 
     let Some(&(initial_target, _)) = ELF_TARGETS.first() else {
