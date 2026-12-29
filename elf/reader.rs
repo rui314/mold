@@ -109,7 +109,7 @@ fn new_shared_file<E: Target>(
         fatal!("{}: attempted static link of a dynamic object", mf.name.display());
     }
     check_machine_type::<E>(mf, false);
-    let mut file = SharedFile::<E>::new(mf, &mut ctx.symbol_bin());
+    let mut file = SharedFile::<E>::new(mf, &ctx.args, &mut ctx.symbol_bin());
     file.base.as_needed = rctx.as_needed;
     file.base.set_reachable(!file.base.as_needed);
     file

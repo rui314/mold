@@ -3137,7 +3137,7 @@ fn sframe_fre_block_size<E: Target>(data: &[u8], offset: usize) -> usize {
 pub struct SharedFile<E: Target> {
     pub base: InputFile<E>,
     pub soname: &'static [u8],
-    /// The definition of .<SONAME> used by --bind-by-offset.
+    /// The definition of .<SONAME> or .<PATH> used by --bind-by-offset.
     pub base_symbol: Option<SymbolId>,
     pub version_strings: Vec<&'static [u8]>,
 
@@ -3168,7 +3168,7 @@ impl<E: Target> SharedFile<E> {
         DsoId(self.base.file_index)
     }
 
-    pub(crate) fn new(mf: &'static MappedFile, bins: &mut Bins<SymbolSlot>) -> Self {
+    pub(crate) fn new(mf: &'static MappedFile, args: &Args, bins: &mut Bins<SymbolSlot>) -> Self {
         let base =
             InputFile::<E>::parse(mf, &display_file(&mf.name.to_string_lossy(), Path::new("")));
         let mut file = Self {
@@ -3180,7 +3180,7 @@ impl<E: Target> SharedFile<E> {
             versyms: Vec::new(),
             sorted_syms: OnceLock::new(),
         };
-        file.parse(bins);
+        file.parse(args, bins);
         file
     }
 
@@ -3212,11 +3212,12 @@ impl<E: Target> SharedFile<E> {
         name.as_encoded_bytes()
     }
 
-    // Use the actual DT_SONAME here. The filename fallback used for
-    // DT_NEEDED doesn't identify a DSO built with --bind-by-offset.
+    // Require an explicit DT_SONAME even if the filename fallback happens
+    // to match a symbol. Offset-aware links may have replaced the name
+    // used for DT_NEEDED with the provider's install path.
     pub fn find_base_symbol(&self, symbols: &SymbolTable) -> Option<SymbolId> {
-        let soname = self.dynamic_strings(DT_SONAME as u64).next()?;
-        let id = symbols.lookup(&[b".", soname].concat())?;
+        self.dynamic_strings(DT_SONAME as u64).next()?;
+        let id = symbols.lookup(&[b".", self.soname].concat())?;
 
         // A filter's symbols may resolve to definitions in another DSO.
         if self.dynamic_strings(DT_FILTER as u64).next().is_some()
@@ -3243,7 +3244,7 @@ impl<E: Target> SharedFile<E> {
         features
     }
 
-    fn parse(&mut self, bins: &mut Bins<SymbolSlot>) {
+    fn parse(&mut self, args: &Args, bins: &mut Bins<SymbolSlot>) {
         let Some(symtab_idx) = self.base.find_section(SHT_DYNSYM) else {
             return;
         };
@@ -3251,6 +3252,15 @@ impl<E: Target> SharedFile<E> {
         self.base.symbol_strtab = self.base.section_contents(symtab_shdr.sh_link.get() as usize);
         self.soname = self.get_soname();
         self.version_strings = self.read_version_strings();
+
+        // A path-qualified base must be defined at the start of .dynamic.
+        // Imported bases describe dependencies, not the current DSO.
+        let dynamic =
+            if args.bind_by_offset && self.dynamic_strings(DT_SONAME as u64).next().is_some() {
+                self.base.find_section(SHT_DYNAMIC)
+            } else {
+                None
+            };
 
         // Read a symbol table.
         let esyms = records_from_bytes::<ElfSym<E>>(self.base.section_contents(symtab_idx));
@@ -3320,6 +3330,19 @@ impl<E: Target> SharedFile<E> {
             self.versyms.push(if esym.is_undef() { VER_NDX_GLOBAL as u16 } else { ver });
 
             let name = cstr_at(self.base.symbol_strtab, esym.st_name() as usize);
+
+            // Use the install path for deduplication and DT_NEEDED before
+            // the driver discards DSOs with duplicate public SONAMEs.
+            if let Some(idx) = dynamic
+                && esym.st_shndx() as usize == idx
+                && esym.st_type() == STT_NOTYPE
+                && esym.st_value() == self.base.shdrs[idx].sh_addr.get()
+                && let Some(path) = name.strip_prefix(b".")
+                && path.starts_with(b"/")
+            {
+                self.soname = path;
+            }
+
             let has_version = ver as u32 != VER_NDX_GLOBAL
                 && (ver as usize) < self.version_strings.len()
                 && !self.version_strings[ver as usize].is_empty();
