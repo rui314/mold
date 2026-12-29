@@ -1437,7 +1437,8 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     ctx.syms.preinit_array_end = Some(s(ctx, "__preinit_array_end"));
     ctx.syms.dynamic = Some(s(ctx, "_DYNAMIC"));
     if ctx.args.bind_by_offset && ctx.args.shared && !ctx.args.soname.is_empty() {
-        let name = [b".", ctx.args.soname.as_encoded_bytes()].concat();
+        let identity = ctx.args.bind_by_offset_path.as_ref().unwrap_or(&ctx.args.soname);
+        let name = [b".", identity.as_encoded_bytes()].concat();
         let id = add(ctx, &name, STT_NOTYPE);
         if ctx.symbols[id].file().is_some() {
             fatal!("--bind-by-offset: symbol {} is already defined", ctx.symbols[id]);

@@ -532,7 +532,7 @@ point symbol in a script.
   The `--no-as-needed` option restores the default behavior for subsequent
   files.
 
-* `--bind-by-offset`, `--no-bind-by-offset`:
+* `--bind-by-offset`[=`PATH`], `--no-bind-by-offset`:
   Bind imported functions and data by their offsets within shared libraries.
   This can reduce the number of symbol lookups at startup and the size of
   the dynamic symbol table. The option is disabled by default.
@@ -545,6 +545,17 @@ point symbol in a script.
   Libraries without a SONAME or the extra symbol and libraries with
   `DT_FILTER` or `DT_AUXILIARY` still use ordinary symbol lookup, as do
   thread-local variables and GNU indirect functions (IFUNCs).
+
+  Two libraries with the same SONAME export the same base symbol, even
+  when loaded from different absolute paths. The dynamic linker can then
+  apply an offset to the wrong library. To keep the builds separate,
+  pass `--bind-by-offset=PATH` when linking each shared library, where
+  `PATH` is the absolute path at which the library will be installed.
+  For example, a Nix build can pass
+  `-Wl,-soname,libfoo.so.1,--bind-by-offset="$out/lib/libfoo.so.1"`.
+  The library exports `.<PATH>` as its base symbol. Consumers linked with
+  `--bind-by-offset` use the path for both `DT_NEEDED` and the base symbol.
+  Other consumers continue to use the public SONAME.
 
   Use this option only if the runtime libraries are identical to the ones
   used at link time. Replacing a library with another build with the same

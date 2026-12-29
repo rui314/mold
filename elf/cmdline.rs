@@ -83,7 +83,7 @@ Options:
   --as-needed                 Only set DT_NEEDED if used
     --no-as-needed
   --audit LIBNAME             Set DT_AUDIT to the specified value
-  --bind-by-offset            Bind symbols by their offsets within shared libraries
+  --bind-by-offset[=PATH]     Bind by offset, optionally pinning the output DSO's install path
     --no-bind-by-offset
   --build-id [none,md5,sha1,sha256,fast,uuid,HEXSTRING]
                               Generate build ID
@@ -472,6 +472,7 @@ pub struct Args {
     pub allow_shlib_undefined: bool,
     pub apply_dynamic_relocs: bool,
     pub bind_by_offset: bool,
+    pub bind_by_offset_path: Option<OsString>,
     pub default_symver: bool,
     pub detach: bool,
     pub discard_all: bool,
@@ -623,6 +624,7 @@ impl Default for Args {
             allow_shlib_undefined: true,
             apply_dynamic_relocs: true,
             bind_by_offset: false,
+            bind_by_offset_path: None,
             default_symver: false,
             detach: true,
             discard_all: false,
@@ -1430,6 +1432,13 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
             a.apply_dynamic_relocs = value;
         } else if let Some(value) = cursor.read_switch("bind-by-offset", "no-bind-by-offset") {
             a.bind_by_offset = value;
+            a.bind_by_offset_path = None;
+        } else if read_eq!("bind-by-offset", true) {
+            if !raw_arg.as_encoded_bytes().starts_with(b"/") {
+                fatal!("--bind-by-offset requires an absolute path");
+            }
+            a.bind_by_offset = true;
+            a.bind_by_offset_path = Some(raw_arg.to_os_string());
         } else if cursor.read_flag("trace") || cursor.read_flag("t") {
             a.trace = true;
         } else if let Some(value) = cursor.read_switch("eh-frame-hdr", "no-eh-frame-hdr") {
@@ -2100,6 +2109,10 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
     a.z_relro = z_relro.unwrap_or(a.section_order.is_empty());
     if a.nmagic || a.omagic {
         a.z_relro = false;
+    }
+
+    if a.bind_by_offset_path.is_some() && (!a.shared || a.soname.is_empty()) {
+        fatal!("--bind-by-offset=PATH requires -shared and -soname");
     }
 
     if !a.shared {
