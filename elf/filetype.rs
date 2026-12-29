@@ -222,51 +222,40 @@ pub fn get_elf_target(data: &[u8]) -> Option<&'static str> {
     let e_machine = read_u16(18) as u32;
     // e_flags follows the three word-sized fields after e_version.
     let e_flags = read_u32(if is_64 { 48 } else { 36 });
+    let ppc64_abi = e_flags & EF_PPC64_ABI;
+    let mips_abi2 = e_flags & EF_MIPS_ABI2 != 0;
 
-    let name = match e_machine {
-        EM_386 => "i386",
-        EM_X86_64 => "x86_64",
-        EM_ARM if is_le => "arm32",
-        EM_ARM => "arm32be",
-        EM_AARCH64 if is_le => "arm64",
-        EM_AARCH64 => "arm64be",
-        EM_RISCV => match (is_le, is_64) {
-            (true, true) => "riscv64",
-            (true, false) => "riscv32",
-            (false, true) => "riscv64be",
-            (false, false) => "riscv32be",
-        },
-        EM_PPC => "ppc32",
-        EM_PPC64 => match (is_le, e_flags & EF_PPC64_ABI) {
-            (true, 0 | 2) => "ppc64v2le",
-            (false, 0) => infer_ppc64_abi(data),
-            (false, 1) => "ppc64v1be",
-            (false, 2) => "ppc64v2be",
-            _ => return None,
-        },
-        EM_S390X => "s390x",
-        EM_SPARC64 => "sparc64",
-        EM_68K => "m68k",
-        EM_MIPS if !is_64 && e_flags & EF_MIPS_ABI2 != 0 => {
-            if is_le {
-                "mipsn32el"
-            } else {
-                "mipsn32"
-            }
-        }
-        EM_MIPS => match (is_le, is_64) {
-            (true, true) => "mips64el",
-            (true, false) => "mipsel",
-            (false, true) => "mips64",
-            (false, false) => "mips",
-        },
-        EM_SH if is_le => "sh4",
-        EM_SH => "sh4be",
-        EM_LOONGARCH if is_64 => "loongarch64",
-        EM_LOONGARCH => "loongarch32",
+    Some(match (e_machine, is_le, is_64) {
+        (EM_386, _, _) => "i386",
+        (EM_X86_64, _, _) => "x86_64",
+        (EM_ARM, true, _) => "arm32",
+        (EM_ARM, false, _) => "arm32be",
+        (EM_AARCH64, true, _) => "arm64",
+        (EM_AARCH64, false, _) => "arm64be",
+        (EM_RISCV, true, true) => "riscv64",
+        (EM_RISCV, true, false) => "riscv32",
+        (EM_RISCV, false, true) => "riscv64be",
+        (EM_RISCV, false, false) => "riscv32be",
+        (EM_PPC, _, _) => "ppc32",
+        (EM_PPC64, true, _) if ppc64_abi == 0 || ppc64_abi == 2 => "ppc64v2le",
+        (EM_PPC64, false, _) if ppc64_abi == 0 => infer_ppc64_abi(data),
+        (EM_PPC64, false, _) if ppc64_abi == 1 => "ppc64v1be",
+        (EM_PPC64, false, _) if ppc64_abi == 2 => "ppc64v2be",
+        (EM_S390X, _, _) => "s390x",
+        (EM_SPARC64, _, _) => "sparc64",
+        (EM_68K, _, _) => "m68k",
+        (EM_MIPS, true, false) if mips_abi2 => "mipsn32el",
+        (EM_MIPS, false, false) if mips_abi2 => "mipsn32",
+        (EM_MIPS, true, true) => "mips64el",
+        (EM_MIPS, true, false) => "mipsel",
+        (EM_MIPS, false, true) => "mips64",
+        (EM_MIPS, false, false) => "mips",
+        (EM_SH, true, _) => "sh4",
+        (EM_SH, false, _) => "sh4be",
+        (EM_LOONGARCH, _, true) => "loongarch64",
+        (EM_LOONGARCH, _, false) => "loongarch32",
         _ => return None,
-    };
-    Some(name)
+    })
 }
 
 pub fn get_machine_type(
