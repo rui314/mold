@@ -907,7 +907,7 @@ pub fn create_merged_sections<E: Target>(ctx: &mut Context<E>) {
         &mut members,
         crate::chunks::merged::ResolveOptions {
             allocated_only: true,
-            gc_sections: ctx.args.gc_sections,
+            args: &ctx.args,
             comment: ctx.comment,
             cmdline_args: &ctx.cmdline_args,
             timers: &ctx.timers,
@@ -2566,7 +2566,7 @@ pub fn compute_section_sizes<E: Target>(ctx: &mut Context<E>) {
             &mut members,
             crate::chunks::merged::ResolveOptions {
                 allocated_only: false,
-                gc_sections: ctx.args.gc_sections,
+                args: &ctx.args,
                 comment: ctx.comment,
                 cmdline_args: &ctx.cmdline_args,
                 timers: &ctx.timers,

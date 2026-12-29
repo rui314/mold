@@ -2,9 +2,9 @@
 //! across all input files.
 //!
 //! Fragments are deduplicated through a concurrent hash table sized for
-//! 2/3 occupancy from an estimate of their number, and the output layout
-//! follows the table: shard by shard, in the deterministic bucket order
-//! of [`FrozenMap::sorted_entries`].
+//! 2/3 occupancy from an estimate of their number. Most sections follow
+//! the deterministic bucket order of [`FrozenMap::sorted_entries`]. For
+//! compressed debug sections we use lexicographic order.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -22,7 +22,7 @@ use rayon::prelude::*;
 
 use crate::arch::Target;
 use crate::chunks::ChunkHeader;
-use crate::cmdline::Args;
+use crate::cmdline::{Args, DebugCompression};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::display_file;
@@ -53,15 +53,6 @@ struct MergedSectionKey<'a> {
     entsize: u64,
 }
 
-/// The deterministically ordered fragments and the two output sizes of one
-/// hash-table shard.
-#[derive(Debug)]
-struct ShardLayout {
-    near_size: u64,
-    far_size: u64,
-    fragments: Vec<EntryId>,
-}
-
 // MergedSection represents an output section containing a constant pool such
 // as string literals or floating-point constants.
 #[derive(Debug)]
@@ -79,8 +70,8 @@ pub struct MergedSection<E: Target> {
     pub estimation: u64,
     pub resolved: bool,
 
-    /// The fragments in deterministic order within each hash-table shard.
-    shards: Vec<ShardLayout>,
+    /// Each output shard covers one hash-table shard or one range of strings.
+    shards: Vec<Vec<EntryId>>,
 
     /// The start offsets of the 32-bit and unrestricted halves of every
     /// shard, followed by the section size.
@@ -102,7 +93,7 @@ pub struct ResolveMember<'a> {
 #[derive(Clone, Copy)]
 pub struct ResolveOptions<'a> {
     pub allocated_only: bool,
-    pub gc_sections: bool,
+    pub args: &'a Args,
     pub comment: Option<MergedSectionId>,
     pub cmdline_args: &'a [Cow<'static, OsStr>],
     pub timers: &'a Timers,
@@ -247,6 +238,28 @@ impl<E: Target> MergedSection<E> {
         id
     }
 
+    fn finish_resolution(&mut self, args: &Args, p2align: u8) {
+        self.hdr.shdr.sh_addralign.set(1 << p2align);
+        self.fragments = std::mem::take(&mut self.map).freeze();
+        self.resolved = true;
+
+        // Wait until after GC to lay out allocated sections.
+        if self.is_alloc() {
+            return;
+        }
+
+        // Sort merged string sections to improve the compression ratio of
+        // debug info. Putting strings with common prefixes next to each
+        // other helps zlib and zstd find longer matches.
+        if args.compress_debug_sections != DebugCompression::None
+            && self.hdr.name.starts_with(b".debug_")
+            && self.hdr.shdr.sh_flags.get() & SHF_STRINGS as u64 != 0
+        {
+            self.shards = sort_by_contents(&self.fragments);
+        }
+        layout(self);
+    }
+
     pub fn is_alloc(&self) -> bool {
         self.hdr.shdr.sh_flags.get() & SHF_ALLOC as u64 != 0
     }
@@ -312,27 +325,19 @@ pub fn resolve<E: Target>(ctx: &mut Context<E>, id: MergedSectionId) {
     drop(t);
 
     if ctx.comment == Some(id) {
-        let msec = &ctx.merged_sections[id.index()];
-        add_comment_strings(msec, ctx.args.gc_sections, &ctx.cmdline_args);
+        add_comment_strings(msec, gc_sections, &ctx.cmdline_args);
     }
 
     // Compute section alignment
-    let msec = &ctx.merged_sections[id.index()];
     let p2align = msec
         .members
         .iter()
-        .filter_map(|m| ctx.objs[m.file.index()].merge_info(m.shndx as usize))
+        .filter_map(|m| objs[m.file.index()].merge_info(m.shndx as usize))
         .map(|m| m.p2align)
         .max()
         .unwrap_or(0);
 
-    let msec = &mut ctx.merged_sections[id.index()];
-    msec.hdr.shdr.sh_addralign.set(1 << p2align);
-    msec.fragments = std::mem::take(&mut msec.map).freeze();
-    msec.resolved = true;
-    if !msec.is_alloc() {
-        layout(msec);
-    }
+    msec.finish_resolution(args, p2align);
 }
 
 /// Resolves selected merged sections concurrently, as C++ mold does.
@@ -343,7 +348,8 @@ pub fn resolve_sections<E: Target>(
     members: &mut [Vec<ResolveMember<'_>>],
     options: ResolveOptions<'_>,
 ) {
-    let ResolveOptions { allocated_only, gc_sections, comment, cmdline_args, timers } = options;
+    let ResolveOptions { allocated_only, args, comment, cmdline_args, timers } = options;
+    let gc_sections = args.gc_sections;
     let t = timers.start("split_contents");
     let estimates: Vec<Option<HyperLogLog>> = sections
         .par_iter()
@@ -402,12 +408,7 @@ pub fn resolve_sections<E: Target>(
 
             // Compute section alignment
             let p2align = members.iter().map(|member| member.merge_info.p2align).max().unwrap_or(0);
-            section.hdr.shdr.sh_addralign.set(1 << p2align);
-            section.fragments = std::mem::take(&mut section.map).freeze();
-            section.resolved = true;
-            if !section.is_alloc() {
-                layout(section);
-            }
+            section.finish_resolution(args, p2align);
         });
 }
 
@@ -448,22 +449,66 @@ pub fn compute_section_size<E: Target>(ctx: &mut Context<E>, id: MergedSectionId
     }
 }
 
+// Sort fragments lexicographically across all shards.
+fn sort_by_contents(frags: &FrozenMap<SectionFragment>) -> Vec<Vec<EntryId>> {
+    let mut shards: Vec<_> =
+        (0..NUM_SHARDS).into_par_iter().map(|i| frags.sorted_entries(i)).collect();
+
+    // Parallel sample sort. Hashing scatters similar strings across shards,
+    // so we can sample just the first shard to divide the strings into
+    // roughly equal ranges in lexicographic order.
+    const SAMPLES_PER_RANGE: usize = 32;
+    let key = |&id: &EntryId| frags.key(id);
+    let mut sample: Vec<_> =
+        shards[0].iter().take(SAMPLES_PER_RANGE * NUM_SHARDS).map(key).collect();
+    sample.sort_unstable();
+    let splitters: Vec<_> = sample.into_iter().step_by(SAMPLES_PER_RANGE).skip(1).collect();
+
+    // Give each input shard its own bucket for each range to avoid locking.
+    let buckets: Vec<_> = shards
+        .par_iter()
+        .map(|shard| {
+            let mut buckets = vec![Vec::new(); NUM_SHARDS];
+            for &id in shard {
+                let s = frags.key(id);
+                buckets[splitters.partition_point(|&p| p <= s)].push(id);
+            }
+            buckets
+        })
+        .collect();
+
+    // Gather the i-th bucket from every input shard into output shard i.
+    // The ranges are already in order, so no merge is needed after sorting.
+    shards.par_iter_mut().enumerate().for_each(|(i, shard)| {
+        shard.clear();
+        for b in &buckets {
+            shard.extend_from_slice(&b[i]);
+        }
+        shard.sort_by_cached_key(key);
+    });
+    shards
+}
+
 /// Lays out one resolved merged section. Different merged sections have no
 /// shared mutable state, so callers can run this for all of them in parallel.
 pub fn layout<E: Target>(msec: &mut MergedSection<E>) {
     debug_assert!(msec.resolved);
     let frags = &msec.fragments;
 
+    let shards = &mut msec.shards;
+    if shards.is_empty() {
+        *shards = (0..NUM_SHARDS).into_par_iter().map(|i| frags.sorted_entries(i)).collect();
+    }
+
     // Within a shard, fragments that must be reachable with 32-bit
     // relocations come first; the 32-bit halves of all shards precede the
     // other halves.
-    let shards: Vec<ShardLayout> = (0..NUM_SHARDS)
-        .into_par_iter()
-        .map(|shard| {
-            let fragments = frags.sorted_entries(shard);
+    let (near, far): (Vec<_>, Vec<_>) = shards
+        .par_iter()
+        .map(|fragments| {
             let mut near_size = 0;
             let mut far_size = 0;
-            for &entry in &fragments {
+            for &entry in fragments {
                 let frag = frags.get(entry);
                 if !frag.is_alive() {
                     continue;
@@ -478,21 +523,19 @@ pub fn layout<E: Target>(msec: &mut MergedSection<E>) {
                     far_size += frags.key(entry).len() as u64;
                 }
             }
-            ShardLayout { near_size, far_size, fragments }
+            (near_size, far_size)
         })
-        .collect();
+        .unzip();
 
     let addralign = msec.hdr.shdr.sh_addralign.get();
     let mut shard_offsets = Vec::with_capacity(NUM_SHARDS * 2 + 1);
     shard_offsets.push(0);
-    for size in
-        shards.iter().map(|shard| shard.near_size).chain(shards.iter().map(|shard| shard.far_size))
-    {
+    for size in near.into_iter().chain(far) {
         shard_offsets.push(align_to(shard_offsets.last().copied().unwrap() + size, addralign));
     }
 
     shards.par_iter().enumerate().for_each(|(i, shard)| {
-        for &entry in &shard.fragments {
+        for &entry in shard {
             let frag = frags.get(entry);
             if frag.is_alive() {
                 let base =
@@ -504,7 +547,6 @@ pub fn layout<E: Target>(msec: &mut MergedSection<E>) {
 
     let size = shard_offsets.last().copied().unwrap();
     msec.hdr.shdr.sh_size.set(size);
-    msec.shards = shards;
     msec.shard_offsets = shard_offsets;
 }
 
@@ -527,7 +569,7 @@ pub fn write_to<E: Target>(ctx: &Context<E>, id: MergedSectionId, buf: &mut [u8]
             near.fill(0);
             far.fill(0);
         }
-        for &entry in &shard.fragments {
+        for &entry in shard {
             let frag = frags.get(entry);
             if frag.is_alive() {
                 let key = frags.key(entry);
