@@ -154,65 +154,55 @@ fn addend_field(ty: u32) -> AddendField {
     }
 }
 
-/// Decode the O32 addend of `rels[0]`. For a high half, also return the
-/// index of its low half in `rels`. When merging strings or constants,
-/// we redirect both halves to the same fragment.
+/// Like InputSection::rel_addend, but also read the matching low half
+/// when an O32 addend is split across two instructions.
 ///
 /// The low immediate is signed. For example, the assembler encodes an
 /// addend of 0x18000 as a high half of 2 and a low half of -0x8000.
 /// Adding the symbol value can carry into the high half, so we need
 /// the full addend even when applying just HI16.
-pub(crate) fn implicit_addend<E: Target>(
-    contents: &[u8],
-    rels: &[ElfRel<E>],
-    local: bool,
-) -> (i64, Option<usize>) {
-    let hi = &rels[0];
-    let a = E::get_addend(&contents[hi.r_offset() as usize..], hi);
-    let low_type = match hi.r_type() {
-        R_MIPS_HI16 => R_MIPS_LO16,
-        R_MIPS_GOT16 if local => R_MIPS_LO16,
-        // get_addend treats GOT16 as a high half. For a global symbol
-        // the same field holds the entire unsigned addend.
-        R_MIPS_GOT16 => return ((a >> 16) as u16 as i64, None),
-        R_MIPS_PCHI16 => R_MIPS_PCLO16,
-        R_MIPS_TLS_DTPREL_HI16 => R_MIPS_TLS_DTPREL_LO16,
-        R_MIPS_TLS_TPREL_HI16 => R_MIPS_TLS_TPREL_LO16,
-        _ => return (a, None),
-    };
-    // The assembler puts the matching LO16 after HI16 in the relocation
-    // table. Several HI16s may share the same LO16. Searching forward
-    // from each high half handles both cases without a pairing table.
-    for (i, lo) in rels.iter().enumerate().skip(1) {
-        if lo.r_type() == low_type && lo.r_sym() == hi.r_sym() {
-            let mut b = E::get_addend(&contents[lo.r_offset() as usize..], lo);
-            if low_type == R_MIPS_PCLO16 {
-                // Recover the low bits relative to the PC of the high half.
-                b = (b + hi.r_offset() as i64 - lo.r_offset() as i64) as i16 as i64;
-            }
-            return ((a + b) as i32 as i64, Some(i));
-        }
-    }
-    // GCC can leave an unpaired high half after dead code elimination.
-    (a, None)
-}
-
-// Like InputSection::rel_addend, but also read the matching low half
-// when the addend is split across two instructions.
-#[inline]
-fn full_addend<E: Target>(ctx: &Context<E>, isec: &InputSection<E>, rels: &[ElfRel<E>]) -> i64 {
+fn input_addend<E: Target>(ctx: &Context<E>, isec: &InputSection<E>, rels: &[ElfRel<E>]) -> i64 {
     let rel = &rels[0];
+    let a = isec.rel_addend(rel);
     if E::IS_RELA {
-        return rel.r_addend();
+        return a;
     }
-    let file = &ctx.objs[isec.file.index()];
-    let (a, _) = implicit_addend::<E>(isec.contents(), rels, is_local(file, rel));
+
     // A jump to a section uses an unsigned offset within that section.
+    let file = &ctx.objs[isec.file.index()];
     if rel.r_type() == R_MIPS_26
         && ctx.symbols[file.base.symbols[rel.r_sym() as usize]].st_type() == STT_SECTION
     {
         return a & 0x0fff_ffff;
     }
+
+    let low_type = match rel.r_type() {
+        R_MIPS_HI16 => R_MIPS_LO16,
+        R_MIPS_GOT16 if is_local(file, rel) => R_MIPS_LO16,
+        // get_addend treats GOT16 as a high half. For a global symbol
+        // the same field holds the entire unsigned addend.
+        R_MIPS_GOT16 => return (a >> 16) as u16 as i64,
+        R_MIPS_PCHI16 => R_MIPS_PCLO16,
+        R_MIPS_TLS_DTPREL_HI16 => R_MIPS_TLS_DTPREL_LO16,
+        R_MIPS_TLS_TPREL_HI16 => R_MIPS_TLS_TPREL_LO16,
+        _ => return a,
+    };
+
+    // The assembler puts the matching LO16 after HI16 in the relocation
+    // table. Several HI16s may share the same LO16. Searching forward
+    // from each high half handles both cases without a pairing table.
+    for lo in &rels[1..] {
+        if lo.r_type() == low_type && lo.r_sym() == rel.r_sym() {
+            let mut b = isec.rel_addend(lo);
+            if low_type == R_MIPS_PCLO16 {
+                // Recover the low bits relative to the PC of the high half.
+                b = (b + rel.r_offset() as i64 - lo.r_offset() as i64) as i16 as i64;
+            }
+            return (a + b) as i32 as i64;
+        }
+    }
+
+    // GCC can leave an unpaired high half after dead code elimination.
     a
 }
 
@@ -228,7 +218,7 @@ pub(crate) fn output_addend<E: Target>(
     if !is_local(&ctx.objs[isec.file.index()], rel) {
         return isec.rel_addend(rel);
     }
-    let a = full_addend(ctx, isec, rels);
+    let a = input_addend(ctx, isec, rels);
     if matches!(rel.r_type() & 0xff, R_MIPS_GPREL16 | R_MIPS_GPREL32 | R_MIPS_LITERAL) {
         let gp = if ctx.args.relocatable { 0 } else { mips_got::gp(ctx) };
         let gp0 = mips_reginfo::gp0(ctx, isec.file);
@@ -256,7 +246,7 @@ pub(crate) fn got_key<E: Target>(
     let file = &ctx.objs[isec.file.index()];
     let rel = &rels[0];
     let id = || file.base.symbols[rel.r_sym() as usize];
-    let addend = || full_addend(ctx, isec, rels);
+    let addend = || input_addend(ctx, isec, rels);
     Some(match rel.r_type() {
         // A local GOT16 is paired with LO16. The input binding determines
         // whether the assembler emitted this pair, even for a global
@@ -486,7 +476,7 @@ where
                         sym.add_flags(NEEDS_PLT);
                     } else if !ctx.args.pic
                         && file.base.e_flags & EF_MIPS_PIC == 0
-                        && calls_entry(ty, full_addend(ctx, isec, &rels[i..]))
+                        && calls_entry(ty, input_addend(ctx, isec, &rels[i..]))
                         && is_pic(ctx, sym)
                     {
                         sym.add_flags(NEEDS_LA25);
@@ -590,7 +580,7 @@ where
                 continue;
             }
 
-            let a = full_addend(ctx, isec, &rels[i..]);
+            let a = input_addend(ctx, isec, &rels[i..]);
             let p = addr + rel.r_offset();
             let sa = sym.addr(ctx).wrapping_add_signed(a);
             let gprel = || {
@@ -777,8 +767,11 @@ where
         }
     }
 
-    // Read a single field. implicit_addend combines the two halves of a
+    // Read a single field. input_addend combines the two halves of a
     // split addend when the rest of the relocation table is available.
+    // For split references to mergeable strings and constants, we rely
+    // on the assembler keeping the local symbol so merging doesn't need
+    // to reconstruct the offset from the two halves.
     fn get_addend(loc: &[u8], rel: &ElfRel<Self>) -> i64 {
         if Self::IS_RELA {
             return rel.r_addend();

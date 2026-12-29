@@ -30,22 +30,21 @@ for objs in "$t/a.o $t/b.o" "$t/c.o"; do
   grep 'addiu.*-32768' $t/log
 done
 
-# The two instructions that form each address need not be adjacent.
-# The assembler puts the matching HI16 and LO16 together in the
-# relocation table. Both must follow the string when it moves.
+# GNU as and LLVM keep local labels for split references to mergeable
+# strings. Both halves must follow the label when the string moves.
 cat <<'EOF' | $CC -o $t/d.o -c -xassembler - -fno-pic -fno-pie
   .section .rodata.str1.1,"aMS",@progbits,1
   .space 0x8000
-  .asciz "A"
-  .asciz "B"
+.La: .asciz "A"
+.Lb: .asciz "B"
   .text
   .set noreorder
   .globl main
 main:
-  lui $2, %hi(.rodata.str1.1+0x8000)
-  lui $3, %hi(.rodata.str1.1+0x8002)
-  lbu $3, %lo(.rodata.str1.1+0x8002)($3)
-  lbu $2, %lo(.rodata.str1.1+0x8000)($2)
+  lui $2, %hi(.La)
+  lui $3, %hi(.Lb)
+  lbu $3, %lo(.Lb)($3)
+  lbu $2, %lo(.La)($2)
   subu $2, $3, $2
   jr $31
   addiu $2, $2, -1

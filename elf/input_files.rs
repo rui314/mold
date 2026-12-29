@@ -2567,10 +2567,9 @@ impl<E: Target> ObjectFile<E> {
             // The section symbol, addend and dummy symbol of the last
             // relocation redirected to a fragment.
             let mut last_fragment_ref: Option<(u32, i64, u32)> = None;
-            let mut mips_lo: Option<(usize, usize)> = None;
 
-            for i in 0..rels.len() {
-                let record = rels[i];
+            for rel in rels.iter_mut() {
+                let record = *rel;
                 let r_sym = record.r_sym() as usize;
                 let esym = &self.base.elf_syms[r_sym];
                 if esym.st_type() != STT_SECTION {
@@ -2583,22 +2582,6 @@ impl<E: Target> ObjectFile<E> {
                     debug_assert!(merged[m.parent.index()].resolved);
                     let addend = if E::IS_RELA && E::FAMILY != Family::Sh4 {
                         record.r_addend()
-                    } else if E::IS_MIPS {
-                        // A HI16 and its LO16 refer to the same fragment.
-                        // The low half alone doesn't identify the fragment.
-                        if let Some((hi, lo)) = mips_lo
-                            && i == lo
-                        {
-                            let sym = rels[hi].r_sym();
-                            rels[i].set_r_sym(sym);
-                            continue;
-                        }
-                        let (a, lo) =
-                            crate::arch::mips::implicit_addend::<E>(contents, &rels[i..], true);
-                        if let Some(lo) = lo {
-                            mips_lo = Some((i, i + lo));
-                        }
-                        a
                     } else {
                         E::get_addend(&contents[record.r_offset() as usize..], &record)
                     };
@@ -2610,7 +2593,7 @@ impl<E: Target> ObjectFile<E> {
                         && sym == record.r_sym()
                         && last_addend == addend
                     {
-                        rels[i].set_r_sym(idx);
+                        rel.set_r_sym(idx);
                         continue;
                     }
                     last_fragment_ref = Some((record.r_sym(), addend, dummy_idx));
@@ -2626,7 +2609,7 @@ impl<E: Target> ObjectFile<E> {
                         value: (in_frag_offset - addend) as u64,
                         sym_idx: record.r_sym(),
                     });
-                    rels[i].set_r_sym(dummy_idx);
+                    rel.set_r_sym(dummy_idx);
                 } else if E::NEEDS_THUNK
                     && E::IS_RELA
                     && record.is_func_call::<E>()
@@ -2643,8 +2626,8 @@ impl<E: Target> ObjectFile<E> {
                         value: esym.st_value().wrapping_add(record.r_addend() as u64),
                         sym_idx: record.r_sym(),
                     });
-                    rels[i].set_r_sym(dummy_idx);
-                    rels[i].set_r_addend(0);
+                    rel.set_r_sym(dummy_idx);
+                    rel.set_r_addend(0);
                 }
             }
 
