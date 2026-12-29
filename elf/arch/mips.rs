@@ -95,11 +95,11 @@ impl MipsClass for Class<true> {
 // For example, %hi(%neg(%gp_rel(foo))) computes the offset of foo from
 // $gp, negates it and takes the high half. The prologue of foo combines
 // it with the low half and adds $25 (the address of foo) to obtain $gp.
-// In GP_64 and PC_64 the second operation selects a 64-bit result.
-const GP_HI: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_HI16 << 16);
-const GP_LO: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_LO16 << 16);
-const GP_64: u32 = R_MIPS_GPREL32 | (R_MIPS_64 << 8);
-const PC_64: u32 = R_MIPS_PC32 | (R_MIPS_64 << 8);
+// In R_GP_64 and R_PC_64 the second operation selects a 64-bit result.
+const R_GP_HI: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_HI16 << 16);
+const R_GP_LO: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_LO16 << 16);
+const R_GP_64: u32 = R_MIPS_GPREL32 | (R_MIPS_64 << 8);
+const R_PC_64: u32 = R_MIPS_PC32 | (R_MIPS_64 << 8);
 
 /// The binding in the input file determines the meaning of GOT16.
 /// A dummy symbol for a mergeable section replaces a local section symbol.
@@ -323,7 +323,7 @@ pub(crate) fn eh_reloc_type<E: Target>(ctx: &Context<E>, ty: u32) -> u32 {
     }
     match ty {
         R_MIPS_32 => R_MIPS_PC32,
-        R_MIPS_64 => PC_64,
+        R_MIPS_64 => R_PC_64,
         _ => ty,
     }
 }
@@ -433,7 +433,7 @@ where
                 }
                 Self::write_u32(loc, delta as u32);
             }
-            PC_64 => Self::write_u64(loc, val.wrapping_sub(p)),
+            R_PC_64 => Self::write_u64(loc, val.wrapping_sub(p)),
             _ => eh_frame::unsupported::<Self>(rel),
         }
     }
@@ -484,13 +484,13 @@ where
                 }
                 // Some versions of Clang emit a 64-bit relocation for
                 // .gpword on N64 but reserve only four bytes for it.
-                GP_64 if rel.r_offset().saturating_add(8) > isec.sh_size => error!(
+                R_GP_64 if rel.r_offset().saturating_add(8) > isec.sh_size => error!(
                     "{}: relocation {} extends past the end of the section",
                     isec.display(file),
                     rel.type_name::<Self>()
                 ),
-                R_MIPS_PC32 | PC_64 | R_MIPS_PC18_S3 | R_MIPS_PC19_S2 | R_MIPS_PCHI16
-                | R_MIPS_PCLO16 | R_MIPS_GPREL16 | R_MIPS_GPREL32 | GP_64 | R_MIPS_LITERAL => {
+                R_MIPS_PC32 | R_PC_64 | R_MIPS_PC18_S3 | R_MIPS_PC19_S2 | R_MIPS_PCHI16
+                | R_MIPS_PCLO16 | R_MIPS_GPREL16 | R_MIPS_GPREL32 | R_GP_64 | R_MIPS_LITERAL => {
                     scan_pcrel(ctx, isec, sym, rel)
                 }
                 R_MIPS_TLS_TPREL_HI16
@@ -519,8 +519,8 @@ where
                 | R_MIPS_TLS_DTPREL_LO16
                 | R_MIPS_TLS_DTPREL32
                 | R_MIPS_TLS_DTPREL64
-                | GP_HI
-                | GP_LO
+                | R_GP_HI
+                | R_GP_LO
                 | R_MIPS_JALR => {}
                 _ => error!(
                     "{}: unknown relocation: {}",
@@ -643,10 +643,10 @@ where
                 // account for a possible carry from each of them.
                 R_MIPS_HIGHER => sa.wrapping_add(0x8000_8000) >> 32,
                 R_MIPS_HIGHEST => sa.wrapping_add(0x8000_8000_8000) >> 48,
-                GP_HI | GP_LO => {
+                R_GP_HI | R_GP_LO => {
                     let val = gprel().wrapping_neg();
                     check_pair(val as i64);
-                    if ty == GP_HI { hi(val) } else { val }
+                    if ty == R_GP_HI { hi(val) } else { val }
                 }
                 R_MIPS_GPREL16 | R_MIPS_LITERAL => {
                     let val = gprel();
@@ -661,7 +661,7 @@ where
                     Self::write_u32(loc, val as u32);
                     continue;
                 }
-                GP_64 => {
+                R_GP_64 => {
                     Self::write_u64(loc, gprel());
                     continue;
                 }
@@ -713,7 +713,7 @@ where
                     Self::write_u32(loc, val as u32);
                     continue;
                 }
-                PC_64 => {
+                R_PC_64 => {
                     Self::write_u64(loc, sa.wrapping_sub(p));
                     continue;
                 }
