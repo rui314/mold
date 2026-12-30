@@ -139,6 +139,28 @@ point symbol in a script.
 
 ## MOLD-SPECIFIC OPTIONS
 
+* `--bind-by-offset`, `--no-bind-by-offset`:
+  Bind imported functions and data by their offsets within shared libraries.
+  This can shrink the dynamic symbol table and reduce symbol lookups at
+  startup from one per imported symbol to one per shared library.
+  Use this option only if you can guarantee that the shared libraries
+  loaded at runtime are identical to those used at link time (e.g. when
+  using Nix). The option is disabled by default.
+
+  To use this feature, pass `--bind-by-offset` when linking both a shared
+  library and its users. When creating a shared library with the SONAME
+  `libfoo.so.1`, `mold` exports a base symbol named `.libfoo.so.1.<ID>`,
+  where `<ID>` is derived from the library's build ID. When linking against
+  a shared library created this way, `mold` finds the base symbol by its
+  `.libfoo.so.1.` prefix and expresses imports as offsets from it.
+
+  Even with `--bind-by-offset`, `mold` leaves some symbols for the dynamic
+  linker to resolve by name. These include thread-local variables, GNU
+  indirect functions (IFUNCs) and symbols from libraries without a base
+  symbol. Libraries with `DT_FILTER` or `DT_AUXILIARY` are also excluded
+  from offset binding. References resolved by offset cannot be interposed
+  at load time, e.g. by `LD_PRELOAD`.
+
 * `--chroot`=_dir_:
   Treat _dir_ as the root directory. Absolute paths of input and output files
   are interpreted as paths under _dir_.
@@ -531,34 +553,6 @@ point symbol in a script.
 
   The `--no-as-needed` option restores the default behavior for subsequent
   files.
-
-* `--bind-by-offset`, `--no-bind-by-offset`:
-  Bind imported functions and data by their offsets within shared libraries.
-  This can reduce the number of symbol lookups at startup and the size of
-  the dynamic symbol table. The option is disabled by default.
-
-  Pass `--bind-by-offset` when linking both a shared library and its users.
-  A library with a SONAME of `libfoo.so.1`, for example, exports an extra
-  symbol named `.libfoo.so.1.<ID>`, where `<ID>` is derived from the
-  library's build ID. When linking against that library, `mold` treats
-  a symbol defined with the prefix `.libfoo.so.1.` as the base and
-  expresses references to the library's symbols as offsets from it.
-  The dynamic linker can then reuse the result of a single symbol lookup.
-  Libraries without a SONAME or the extra symbol and libraries with
-  `DT_FILTER` or `DT_AUXILIARY` still use ordinary symbol lookup, as do
-  thread-local variables and GNU indirect functions (IFUNCs).
-
-  Use this option only if the runtime libraries are identical to the ones
-  used at link time. If the dynamic linker loads a different build with
-  the same SONAME, it will normally report a missing symbol. If you supply
-  a build ID explicitly, use a unique value for each build. Reusing an ID
-  can silently invalidate the offsets. With `--no-build-id`, `mold` computes
-  an ID for the extra symbol without emitting a build ID note.
-
-  References bound by offset are resolved at load time and cannot be
-  interposed, e.g. by `LD_PRELOAD`.
-  Compile with `-fPIC` to avoid copy relocations and canonical PLT entries,
-  which are incompatible with binding by offset. MIPS is not supported.
 
 * `--build-id`=[ `md5` | `sha1` | `sha256` | `fast` | `uuid` | `0x`_hexstring_ | `none` ]:
   Create a `.note.gnu.build-id` section containing a byte string to uniquely
