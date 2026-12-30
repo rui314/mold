@@ -4182,6 +4182,11 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
         s.value = addr;
     }
 
+    // Put the base near the start of the DSO.
+    // glibc skips ordinary symbols with st_value == 0 during symbol lookup.
+    let base = sections.iter().copied().find(|&c| ctx.chunk_header(c).shdr.sh_addr.get() != 0);
+    start(ctx, ctx.syms.dso_base, base, 0);
+
     // __rel_iplt_start and __rel_iplt_end. These symbols need to be
     // defined in a statically-linked non-relocatable executable because
     // libc's startup code finds ifunc relocations by these symbols.
@@ -4236,9 +4241,6 @@ pub fn fix_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     // _DYNAMIC
     let dynamic = ctx.dynamic.as_ref().map(|_| ChunkId::Dynamic);
     start(ctx, ctx.syms.dynamic, dynamic, 0);
-    // Use a nonzero, section-relative value. glibc skips ordinary symbols
-    // with st_value == 0 during symbol lookup.
-    start(ctx, ctx.syms.dso_base, dynamic, 0);
 
     // _GLOBAL_OFFSET_TABLE_. I don't know why, but for the sake of
     // compatibility with existing code, it must be set to the beginning of

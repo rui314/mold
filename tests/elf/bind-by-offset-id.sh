@@ -18,6 +18,11 @@ anchor() {
   readelf -W --dyn-syms $t/libfoo.so | awk '$NF ~ /^\.libfoo\.so\./ {print $NF}'
 }
 
+# Without EHDR and PHDR, .dynsym starts at address zero. The base
+# should be in the next section, .dynstr.
+build $t/42.o -Wl,--section-order='.dynsym .dynstr RODATA TEXT DATA BSS'
+readelf -W --dyn-syms $t/libfoo.so | grep -E 'NOTYPE +GLOBAL +DEFAULT +2 +\.libfoo\.so\.'
+
 # Make sure either hash table can find the final name. Replacing the
 # provider with a different build must fail at load time.
 for style in gnu sysv both; do

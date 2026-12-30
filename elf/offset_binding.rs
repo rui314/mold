@@ -1,7 +1,8 @@
 //! With `--bind-by-offset`, a shared library exports a base symbol at
-//! the start of .dynamic. If foo is 0x120 bytes past the base, we can
-//! express a reference to foo as the base plus 0x120. The dynamic
-//! linker can then reuse one symbol lookup for many relocations.
+//! the start of the first allocated section with a nonzero address.
+//! If foo is 0x120 bytes past the base, we can express a reference to
+//! foo as the base plus 0x120. The dynamic linker can then reuse one
+//! symbol lookup for many relocations.
 //!
 //! Two builds of a library can have the same SONAME but place foo at
 //! different offsets. We name the base `.<SONAME>.<ID>`, where the ID
