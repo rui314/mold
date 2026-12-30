@@ -17,6 +17,7 @@ pub(crate) mod input_sections;
 pub(crate) mod linker_script;
 pub(crate) mod lto;
 pub(crate) mod mapfile;
+mod offset_binding;
 pub(crate) mod passes;
 pub(crate) mod reader;
 pub(crate) mod relocatable;

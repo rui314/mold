@@ -3254,12 +3254,12 @@ impl<E: Target> SharedFile<E> {
 
         // Only an explicit SONAME identifies a base symbol. Filters can
         // resolve symbols to definitions in another DSO.
-        let base_name = if args.bind_by_offset
+        let base_prefix = if args.bind_by_offset
             && let Some(name) = soname
             && self.dynamic_strings(DT_FILTER as u64).next().is_none()
             && self.dynamic_strings(DT_AUXILIARY as u64).next().is_none()
         {
-            Some([b".", name].concat())
+            Some([b".", name, b"."].concat())
         } else {
             None
         };
@@ -3332,6 +3332,12 @@ impl<E: Target> SharedFile<E> {
             self.versyms.push(if esym.is_undef() { VER_NDX_GLOBAL as u16 } else { ver });
 
             let name = cstr_at(self.base.symbol_strtab, esym.st_name() as usize);
+            if let Some(prefix) = &base_prefix
+                && !esym.is_undef()
+                && name.starts_with(prefix)
+            {
+                self.base_symbol_idx = Some(self.base.symbols.len());
+            }
 
             let has_version = ver as u32 != VER_NDX_GLOBAL
                 && (ver as usize) < self.version_strings.len()
@@ -3370,9 +3376,6 @@ impl<E: Target> SharedFile<E> {
                 // Versioned default symbol
                 (name, Some(versioned_key()))
             };
-            if !esym.is_undef() && base_name.as_deref() == Some(key) {
-                self.base_symbol_idx = Some(self.base.symbols.len());
-            }
             let slot = self.base.symbols.push_mut(SymbolId::DISCARDED_COMDAT);
             let second = self.symbols2.push_mut(SymbolId::NONE);
             bins.record(key, SymbolSlot::new(slot));

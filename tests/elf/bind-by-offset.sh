@@ -13,7 +13,7 @@ END
 # except the public API.
 echo 'VER { global: foo; bar; values; local: *; };' > $t/a.ver
 $CC -B. -shared -o $t/liba.so $t/a.o -Wl,--bind-by-offset,-soname,liba.so,--version-script=$t/a.ver
-readelf -W --dyn-syms $t/liba.so | grep -E 'NOTYPE +GLOBAL +DEFAULT +[0-9]+ +\.liba\.so$'
+readelf -W --dyn-syms $t/liba.so | grep -E 'NOTYPE +GLOBAL +DEFAULT +[0-9]+ +\.liba\.so\.[[:alnum:]]+$'
 
 # A DSO can import one base symbol while exporting its own.
 cat <<'END' | $CC -fPIC -c -o $t/b.o -xc -
@@ -23,8 +23,8 @@ END
 
 $CC -B. -shared -o $t/libb.so $t/b.o $t/liba.so -Wl,--bind-by-offset,-soname,libb.so,-rpath,"$PWD/$t"
 readelf -W --dyn-syms $t/libb.so > $t/log
-grep -E 'GLOBAL +DEFAULT +UND +\.liba\.so$' $t/log
-grep -E 'GLOBAL +DEFAULT +[0-9]+ +\.libb\.so$' $t/log
+grep -E 'GLOBAL +DEFAULT +UND +\.liba\.so\.[[:alnum:]]+$' $t/log
+grep -E 'GLOBAL +DEFAULT +[0-9]+ +\.libb\.so\.[[:alnum:]]+$' $t/log
 not grep ' foo' $t/log
 
 cat <<'END' | $CC -fPIC -c -o $t/main.o -xc -
@@ -41,8 +41,8 @@ END
 $CC -B. -o $t/exe $t/main.o $t/liba.so $t/libb.so \
   -Wl,--bind-by-offset,--gc-sections,-rpath,"$PWD/$t"
 readelf -W --dyn-syms $t/exe > $t/log
-grep -E 'GLOBAL +DEFAULT +UND +\.liba\.so$' $t/log
-grep -E 'GLOBAL +DEFAULT +UND +\.libb\.so$' $t/log
+grep -E 'GLOBAL +DEFAULT +UND +\.liba\.so\.[[:alnum:]]+$' $t/log
+grep -E 'GLOBAL +DEFAULT +UND +\.libb\.so\.[[:alnum:]]+$' $t/log
 not grep -E ' (foo|bar|baz|values)' $t/log
 readelf -Wr $t/exe | grep -F ' .liba.so'
 readelf -Wr $t/exe | grep -F ' .libb.so'

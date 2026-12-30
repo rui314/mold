@@ -79,8 +79,9 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     write::<E>(buf, 0, n as u32);
     write::<E>(buf, 1, n as u32);
 
+    // The base symbol gets its final name after computing the build ID.
     for (i, &id) in ctx.dynsym.symbols.iter().enumerate().skip(1) {
-        if id.is_some() {
+        if id != ctx.syms.dso_base {
             insert::<E>(buf, n, i, ctx.dynsym.dynstr_entries[i].name);
         }
     }

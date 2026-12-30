@@ -1466,7 +1466,7 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     ctx.syms.preinit_array_end = Some(s(ctx, "__preinit_array_end"));
     ctx.syms.dynamic = Some(s(ctx, "_DYNAMIC"));
     if ctx.args.bind_by_offset && ctx.args.shared && !ctx.args.soname.is_empty() {
-        let name = [b".", ctx.args.soname.as_encoded_bytes()].concat();
+        let name = crate::offset_binding::base_name(ctx.args.soname.as_encoded_bytes());
         let id = add(ctx, &name, STT_NOTYPE);
         if ctx.symbols[id].file().is_some() {
             fatal!("--bind-by-offset: symbol {} is already defined", ctx.symbols[id]);
@@ -4440,15 +4440,24 @@ fn compute_build_id(output: &mut OutputFile) -> [u8; 32] {
 }
 
 pub fn write_build_id<E: Target>(ctx: &mut Context<E>, output: &mut OutputFile) {
-    let Some(sec) = &mut ctx.buildid else { return };
+    if ctx.buildid.is_none() && ctx.syms.dso_base.is_none() {
+        return;
+    }
     let _t = ctx.timers.start("write_build_id");
-    sec.contents = match &ctx.args.build_id {
+    let id = match &ctx.args.build_id {
         BuildId::Hex(value) => value.clone(),
         BuildId::Hash(size) => compute_build_id(output)[..*size].to_vec(),
         BuildId::Uuid => uuid::Uuid::new_v4().into_bytes().to_vec(),
-        BuildId::None => unreachable!(),
+        // --no-build-id suppresses the note, but we still need an ID
+        // for the base symbol.
+        BuildId::None => compute_build_id(output).to_vec(),
     };
     let buf = output.buf();
+    if ctx.syms.dso_base.is_some() {
+        crate::offset_binding::finish(ctx, buf, &id);
+    }
+    let Some(sec) = &mut ctx.buildid else { return };
+    sec.contents = id;
     let hdr = sec.hdr.shdr;
     let start = hdr.sh_offset.get() as usize;
     let end = (hdr.sh_offset.get() + hdr.sh_size.get()) as usize;
@@ -4624,6 +4633,7 @@ pub fn write_separate_debug_file<E: Target>(ctx: &mut Context<E>) {
     // Write to a separate debug file
     output.resize(fileoff);
     crate::driver::copy_chunks(ctx, output.buf());
+    crate::offset_binding::update_strtab(ctx, output.buf());
 
     if ctx.gdb_index.is_some() {
         crate::gdb_index::build_tables_now(ctx);

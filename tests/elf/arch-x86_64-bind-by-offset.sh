@@ -20,7 +20,7 @@ END
 
   $CC -B. -o $t/exe $t/b.o $t/liba.so -Wl,--bind-by-offset,-rpath,"$PWD/$t"
   readelf -Wr $t/exe > $t/log
-  test "$(grep -c 'R_X86_64_64 .* \.liba\.so ' $t/log)" = 3
+  test "$(grep -c 'R_X86_64_64 .* \.liba\.so\.[[:alnum:]]* ' $t/log)" = 3
   grep 'R_X86_64_GLOB_DAT .* absvar ' $t/log
   not grep -E ' (foo|bar|var) ' $t/log
   $QEMU $t/exe
@@ -29,7 +29,7 @@ done
 # Non-PIE executables can use offset binding too.
 echo 'int foo(); int main() { return foo() != 42; }' | $CC -fno-PIC -c -o $t/c.o -xc -
 $CC -B. -no-pie -o $t/exe $t/c.o $t/liba.so -Wl,--bind-by-offset,-rpath,"$PWD/$t"
-readelf -Wr $t/exe | grep 'R_X86_64_64 .* \.liba\.so '
+readelf -Wr $t/exe | grep 'R_X86_64_64 .* \.liba\.so\.[[:alnum:]]* '
 $QEMU $t/exe
 
 # A direct PC-relative reference to data needs a copy relocation even in

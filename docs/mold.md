@@ -539,17 +539,24 @@ point symbol in a script.
 
   Pass `--bind-by-offset` when linking both a shared library and its users.
   A library with a SONAME of `libfoo.so.1`, for example, exports an extra
-  symbol named `.libfoo.so.1`. When linking against that library, `mold`
-  expresses references to its symbols as offsets from `.libfoo.so.1`.
+  symbol named `.libfoo.so.1.<ID>`, where `<ID>` is derived from the
+  library's build ID. When linking against that library, `mold` treats
+  a symbol defined with the prefix `.libfoo.so.1.` as the base and
+  expresses references to the library's symbols as offsets from it.
   The dynamic linker can then reuse the result of a single symbol lookup.
   Libraries without a SONAME or the extra symbol and libraries with
   `DT_FILTER` or `DT_AUXILIARY` still use ordinary symbol lookup, as do
   thread-local variables and GNU indirect functions (IFUNCs).
 
   Use this option only if the runtime libraries are identical to the ones
-  used at link time. Replacing a library with another build with the same
-  SONAME can silently invalidate the offsets. References bound by offset
-  are resolved at load time and cannot be interposed, e.g. by `LD_PRELOAD`.
+  used at link time. If the dynamic linker loads a different build with
+  the same SONAME, it will normally report a missing symbol. If you supply
+  a build ID explicitly, use a unique value for each build. Reusing an ID
+  can silently invalidate the offsets. With `--no-build-id`, `mold` computes
+  an ID for the extra symbol without emitting a build ID note.
+
+  References bound by offset are resolved at load time and cannot be
+  interposed, e.g. by `LD_PRELOAD`.
   Compile with `-fPIC` to avoid copy relocations and canonical PLT entries,
   which are incompatible with binding by offset. MIPS is not supported.
 
