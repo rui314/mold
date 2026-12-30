@@ -3639,11 +3639,6 @@ impl<'a, E: Target> SymbolResolver<'a, E> {
     }
 
     #[inline]
-    fn should_skip_dso(&self, id: SymbolId) -> bool {
-        self.editor.should_skip_dso(id)
-    }
-
-    #[inline]
     fn current_rank(&self, sym: &Symbol) -> u64 {
         let Some(file) = sym.file() else {
             return 7 << 32;
@@ -3657,23 +3652,17 @@ impl<'a, E: Target> SymbolResolver<'a, E> {
 }
 
 impl<E: Target> ObjectFile<E> {
-    pub fn resolve_symbols(&self, resolver: &SymbolResolver<'_, E>, id: ObjId) {
+    /// Filtering before resolve_symbol lets the visibility retry skip
+    /// decoding and locking all but the affected definitions.
+    pub fn resolve_symbols(
+        &self,
+        resolver: &SymbolResolver<'_, E>,
+        filter: impl Fn(SymbolId) -> bool,
+    ) {
         let in_archive = !self.base.is_reachable();
         for i in self.base.first_global..self.base.elf_syms.len() {
-            let sym_id = self.base.symbols[i];
-            self.resolve_symbol(resolver, id, i, sym_id, in_archive);
-        }
-    }
-
-    /// Resolves only symbols marked to ignore DSO definitions. This is the
-    /// rare hidden-symbol retry; filtering before `resolve_symbol` avoids
-    /// decoding and locking every other definition, as in C++.
-    pub fn resolve_skip_dso_symbols(&self, resolver: &SymbolResolver<'_, E>, id: ObjId) {
-        let in_archive = !self.base.is_reachable();
-        for i in self.base.first_global..self.base.elf_syms.len() {
-            let sym_id = self.base.symbols[i];
-            if resolver.should_skip_dso(sym_id) {
-                self.resolve_symbol(resolver, id, i, sym_id, in_archive);
+            if filter(self.base.symbols[i]) {
+                self.resolve_symbol(resolver, i, in_archive);
             }
         }
     }
@@ -3683,9 +3672,7 @@ impl<E: Target> ObjectFile<E> {
     pub(crate) fn resolve_symbol(
         &self,
         resolver: &SymbolResolver<'_, E>,
-        id: ObjId,
         i: usize,
-        sym_id: SymbolId,
         in_archive: bool,
     ) {
         let esym = &self.base.elf_syms[i];
@@ -3710,7 +3697,7 @@ impl<E: Target> ObjectFile<E> {
         }
 
         let rank = symbol_resolution_rank(esym, false, in_archive, self.base.priority);
-        resolver.with_symbol(sym_id, |sym| {
+        resolver.with_symbol(self.base.symbols[i], |sym| {
             let current = resolver.current_rank(sym);
             let mut wins = rank < current;
             let mut value = esym.st_value();
@@ -3730,7 +3717,7 @@ impl<E: Target> ObjectFile<E> {
             }
 
             if wins {
-                sym.set_file(FileId::Obj(id));
+                sym.set_file(FileId::Obj(self.id()));
                 match origin {
                     Some(section) => sym.set_input_section(section),
                     None => sym.clear_origin(),
@@ -3750,7 +3737,7 @@ impl<E: Target> ObjectFile<E> {
 impl<E: Target> SharedFile<E> {
     /// Resolves this shared library's definitions in place, including the
     /// forwarding aliases for default symbol versions.
-    pub fn resolve_symbols(&self, resolver: &SymbolResolver<'_, E>, id: DsoId) {
+    pub fn resolve_symbols(&self, resolver: &SymbolResolver<'_, E>) {
         for i in 0..self.base.elf_syms.len() {
             let esym = &self.base.elf_syms[i];
             let sym_id = self.base.symbols[i];
@@ -3759,21 +3746,22 @@ impl<E: Target> SharedFile<E> {
             }
 
             let rank = symbol_resolution_rank(esym, true, false, self.base.priority);
-            if !resolver.should_skip_dso(sym_id) {
-                resolver.with_symbol(sym_id, |sym| {
-                    if rank < resolver.current_rank(sym) {
-                        sym.set_file(FileId::Dso(id));
-                        sym.clear_origin();
-                        sym.value = esym.st_value();
-                        sym.set_sym_idx(i as u32);
-                        sym.set_esym(esym);
-                        sym.ver_idx = self.versyms[i];
-                        sym.set_weak(true);
-                        sym.set_versioned_default(false);
-                        sym.set_rust(false);
-                    }
-                });
-            }
+            // COMDAT selection may have removed a regular definition
+            // since the first pass. Check visibility even if this symbol
+            // has never previously resolved to a DSO.
+            resolver.with_symbol(sym_id, |sym| {
+                if sym.can_bind_to_dso() && rank < resolver.current_rank(sym) {
+                    sym.set_file(FileId::Dso(self.id()));
+                    sym.clear_origin();
+                    sym.value = esym.st_value();
+                    sym.set_sym_idx(i as u32);
+                    sym.set_esym(esym);
+                    sym.ver_idx = self.versyms[i];
+                    sym.set_weak(true);
+                    sym.set_versioned_default(false);
+                    sym.set_rust(false);
+                }
+            });
 
             // A symbol with the default version is a special case because,
             // unlike other symbols, the symbol can be referred to by two names,
@@ -3781,13 +3769,10 @@ impl<E: Target> SharedFile<E> {
             // proxy for `foo`. It stays one even if `foo` is not ours; see
             // resolve_default_symver().
             let alias_id = self.symbols2[i];
-            if alias_id != SymbolId::NONE
-                && alias_id != sym_id
-                && !resolver.should_skip_dso(alias_id)
-            {
+            if alias_id != SymbolId::NONE && alias_id != sym_id {
                 resolver.with_symbol(alias_id, |sym| {
-                    if rank < resolver.current_rank(sym) {
-                        sym.set_file(FileId::Dso(id));
+                    if sym.can_bind_to_dso() && rank < resolver.current_rank(sym) {
+                        sym.set_file(FileId::Dso(self.id()));
                         sym.set_symbol_origin(sym_id);
                         sym.set_sym_idx(i as u32);
                         sym.set_esym(esym);

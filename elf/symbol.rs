@@ -8,7 +8,7 @@ use std::fmt;
 use std::mem::MaybeUninit;
 use std::ops::{Index, IndexMut, Range};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 
 // Atomic accesses use relaxed ordering unless stronger synchronization is
 // required, matching C++ mold's default atomic wrapper.
@@ -289,12 +289,6 @@ pub struct Symbol {
 
 // It can be smaller on 32-bit hosts.
 const _: () = assert!(size_of::<Symbol>() <= 48);
-
-const SYMBOL_LOCKED: u8 = 1 << 0;
-
-// For symbol resolution. This flag is used rarely. See the comment in
-// resolve_symbols().
-const SYMBOL_SKIP_DSO: u8 = 1 << 1;
 
 const NO_AUX: u32 = u32::MAX;
 
@@ -586,6 +580,14 @@ impl Symbol {
     #[inline]
     pub fn visibility(&self) -> u32 {
         (self.visibility.load(Ordering::Relaxed) & VISIBILITY_MASK) as u32
+    }
+
+    /// References with non-default visibility must bind within this
+    /// output. Only regular objects contribute to the merged visibility.
+    /// A protected definition in a DSO is still visible to its users.
+    #[inline]
+    pub fn can_bind_to_dso(&self) -> bool {
+        self.visibility() == STV_DEFAULT
     }
 
     #[inline]
@@ -910,8 +912,7 @@ impl Symbol {
     pub fn unresolved_kind(&self, args: &Args) -> UnresolvedKind {
         if !self.is_undef() || self.st_bind() == STB_WEAK {
             UnresolvedKind::Ignore
-        } else if self.visibility() == STV_HIDDEN {
-            // Hidden symbols cannot be resolved at run time.
+        } else if !self.can_bind_to_dso() {
             UnresolvedKind::Error
         } else {
             args.unresolved_symbols
@@ -1315,7 +1316,7 @@ impl ParallelSymbolAllocator<'_> {
 #[derive(Debug)]
 pub struct SymbolTable {
     symbols: Vec<Symbol>,
-    locks: Vec<AtomicU8>,
+    locks: Vec<AtomicBool>,
     aux: Vec<SymbolAux>,
     /// Each shard keeps the ranges of named symbols it owns. The
     /// intervening slots are local symbols or unused block tails.
@@ -1326,46 +1327,29 @@ pub struct SymbolTable {
 /// lock even while a callback holds an exclusive borrow of a Symbol.
 pub(crate) struct SymbolEditor<'a> {
     symbols: &'a [SyncUnsafeCell<Symbol>],
-    locks: &'a [AtomicU8],
+    locks: &'a [AtomicBool],
 }
 
 impl SymbolEditor<'_> {
     #[inline]
-    pub(crate) fn should_skip_dso(&self, id: SymbolId) -> bool {
-        self.locks[id.index()].load(Ordering::Relaxed) & SYMBOL_SKIP_DSO != 0
-    }
-
-    #[inline]
     pub(crate) fn with_symbol<R>(&self, id: SymbolId, f: impl FnOnce(&mut Symbol) -> R) -> R {
         let lock = &self.locks[id.index()];
-        let mut unlocked = 0;
-        loop {
-            match lock.compare_exchange_weak(
-                unlocked,
-                unlocked | SYMBOL_LOCKED,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(mut actual) => {
-                    while actual & SYMBOL_LOCKED != 0 {
-                        std::hint::spin_loop();
-                        actual = lock.load(Ordering::Relaxed);
-                    }
-                    unlocked = actual;
-                }
+        while lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err()
+        {
+            while lock.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
             }
         }
 
-        struct Guard<'a>(&'a AtomicU8, u8);
+        struct Guard<'a>(&'a AtomicBool);
         impl Drop for Guard<'_> {
             #[inline]
             fn drop(&mut self) {
-                self.0.store(self.1, Ordering::Release);
+                self.0.store(false, Ordering::Release);
             }
         }
 
-        let _guard = Guard(lock, unlocked);
+        let _guard = Guard(lock);
         // SAFETY: the editor exclusively borrows the table and all
         // concurrent accesses to this slot take the same lock.
         unsafe { f(&mut *self.symbols[id.index()].get()) }
@@ -1583,15 +1567,8 @@ impl SymbolTable {
     }
 
     pub(crate) fn editor(&mut self) -> SymbolEditor<'_> {
-        // Preserve the SYMBOL_SKIP_DSO bits across resolution passes, even
-        // when LTO has appended new symbols.
-        self.locks.resize_with(self.symbols.len(), || AtomicU8::new(0));
+        self.locks.resize_with(self.symbols.len(), || AtomicBool::new(false));
         SymbolEditor { symbols: SyncUnsafeCell::from_mut(&mut self.symbols), locks: &self.locks }
-    }
-
-    // Called only after the first resolution pass.
-    pub(crate) fn set_skip_dso(&mut self, id: SymbolId) {
-        *self.locks[id.index()].get_mut() |= SYMBOL_SKIP_DSO;
     }
 
     /// The ids of all named (global) symbols.

@@ -42,6 +42,11 @@ echo 'int bar = 5;' | $CC -c -o $t/c.o -xc -
 $CC -B. -o $t/exe4 $t/ab.o $t/c.o
 $QEMU $t/exe4 | grep '^5$'
 
+# Losing a definition cannot make a hidden reference bind to a DSO.
+./mold -shared -o $t/provider.so $t/c.o
+./mold -shared -o $t/lib.so $t/a.o $t/b.o $t/provider.so
+readelf -W --dyn-syms $t/lib.so | not grep -w bar
+
 # PROVIDE sees the same reference even without a partial link.
 echo 'PROVIDE(bar = 0x42);' > $t/script.ld
 ./mold -shared -o $t/provided.so $t/a.o $t/b.o $t/script.ld

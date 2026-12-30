@@ -492,13 +492,13 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_
         FileId::Obj(id) => {
             let file = &objs[id.index()];
             if !only_reachable || file.base.is_reachable() {
-                file.resolve_symbols(&resolver, id);
+                file.resolve_symbols(&resolver, |_| true);
             }
         }
         FileId::Dso(id) => {
             let file = &dsos[id.index()];
             if !only_reachable || file.base.is_reachable() {
-                file.resolve_symbols(&resolver, id);
+                file.resolve_symbols(&resolver);
             }
         }
     });
@@ -508,22 +508,9 @@ fn resolve_symbols_pass<E: Target>(ctx: &mut Context<E>, files: &[FileId], only_
     // mark_live_objects will extract the member if it is still needed.
     if !only_reachable {
         for (id, i) in std::mem::take(ctx.lto_archive_defs.get_mut().unwrap()) {
-            let file = &objs[id.index()];
-            let i = i as usize;
-            file.resolve_symbol(&resolver, id, i, file.base.symbols[i], false);
+            objs[id.index()].resolve_symbol(&resolver, i as usize, false);
         }
     }
-}
-
-/// Runs the rare retry of symbol resolution for hidden symbols, ignoring DSO
-/// definitions.
-fn resolve_skip_dso_symbols_pass<E: Target>(ctx: &mut Context<E>) {
-    let _t = ctx.timer("resolve_symbols_pass");
-    let Context { objs, dsos, symbols, default_version, .. } = ctx;
-    let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
-    objs.par_iter().for_each(|file| {
-        file.resolve_skip_dso_symbols(&resolver, file.id());
-    });
 }
 
 // Select COMDAT groups and construct input sections. If LTO will run,
@@ -663,28 +650,36 @@ fn parse_input_sections<E: Target>(ctx: &mut Context<E>) {
     drop(t);
 }
 
-// A hidden symbol must be defined within the output file. If it resolved
-// to a DSO, resolve it again, skipping DSOs. Extracting an archive member
-// for its new definition can hide other symbols, so repeat until no
-// hidden symbol resolves to a DSO.
-fn resolve_hidden_symbols<E: Target>(ctx: &mut Context<E>) {
+// We merge visibility while marking reachable files, after the first
+// resolution pass. If a reference can no longer bind to a DSO, try
+// regular objects again. Extracting an archive member can constrain
+// other symbols' visibility, so repeat until no more retries are needed.
+fn resolve_non_default_visibility<E: Target>(ctx: &mut Context<E>) {
     loop {
-        let hidden = ctx.symbols.par_find_globals(|sym| {
+        let retry = ctx.symbols.par_find_globals(|sym| {
             matches!(sym.file(), Some(FileId::Dso(dso))
                 if ctx.dsos[dso.index()].base.is_reachable()
-                    && sym.visibility() == STV_HIDDEN)
+                    && !sym.can_bind_to_dso())
         });
-        if hidden.is_empty() {
+        if retry.is_empty() {
             break;
         }
-        for &id in &hidden {
-            ctx.symbols.set_skip_dso(id);
+        for &id in &retry {
             clear_symbol::<E>(&mut ctx.symbols[id]);
         }
-        resolve_skip_dso_symbols_pass(ctx);
+
+        {
+            let _t = ctx.timer("resolve_symbols_pass");
+            let wanted: hashbrown::HashSet<_> = retry.iter().copied().collect();
+            let Context { objs, dsos, symbols, default_version, .. } = ctx;
+            let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
+            objs.par_iter().for_each(|file| {
+                file.resolve_symbols(&resolver, |id| wanted.contains(&id));
+            });
+        }
 
         let mut roots = Vec::new();
-        for &id in &hidden {
+        for &id in &retry {
             if let Some(file) = ctx.symbols[id].file()
                 && !ctx.file(file).is_reachable()
             {
@@ -717,7 +712,7 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
 
     let has_live_dsos = ctx.dsos.iter().any(|file| file.base.is_reachable());
     if has_live_dsos {
-        resolve_hidden_symbols(ctx);
+        resolve_non_default_visibility(ctx);
     }
 
     // Now that we know the exact set of input files that are to be
@@ -2695,14 +2690,13 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
         // default. We may need a copy relocation for a data symbol, but
         // its size is unknown. GNU ld imports only symbols that don't
         // need copy relocations, so its behavior can depend on -fPIC.
-        let imported =
-            if sym.visibility() == STV_HIDDEN || (ctx.args.gc_sections && !sym.is_gc_marked()) {
-                false
-            } else if sym.is_undef_weak() {
-                ctx.args.z_dynamic_undefined_weak
-            } else {
-                ctx.args.shared && ctx.args.unresolved_symbols != UnresolvedKind::Error
-            };
+        let imported = if !sym.can_bind_to_dso() || (ctx.args.gc_sections && !sym.is_gc_marked()) {
+            false
+        } else if sym.is_undef_weak() {
+            ctx.args.z_dynamic_undefined_weak
+        } else {
+            ctx.args.shared && ctx.args.unresolved_symbols != UnresolvedKind::Error
+        };
         let sym = &mut ctx.symbols[id];
         sym.set_imported(imported);
         sym.ver_idx = if imported { VER_NDX_UNSPECIFIED as u16 } else { ctx.default_version };

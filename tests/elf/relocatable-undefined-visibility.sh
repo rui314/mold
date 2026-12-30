@@ -32,19 +32,29 @@ for order in 'a b' 'b a'; do
   grep -E 'WEAK +HIDDEN +UND +weak_ref$' $t/syms
 done
 
-# A hidden reference cannot be satisfied by a shared-library definition,
-# whether it is linked directly or through a relocatable intermediate.
-cat <<EOF | $CC -fPIC -c -o $t/private.o -xc -
-extern int private_helper(void) __attribute__((visibility("hidden")));
-int main(void) { return private_helper(); }
-EOF
-
+# Non-default visibility requires a local definition. A DSO cannot
+# provide it, even when we link through a relocatable intermediate.
 echo 'int private_helper(void) { return 0; }' |
   $CC -shared -fPIC -o $t/provider.so -xc -
 
-not $CC -B. -o $t/direct $t/private.o $t/provider.so |&
-  grep 'undefined symbol: private_helper'
+for vis in hidden protected; do
+  cat <<EOF | $CC -fPIC -c -o $t/private.o -xc -
+extern int private_helper(void) __attribute__((visibility("$vis")));
+int main(void) { return private_helper(); }
+EOF
 
-./mold -r -o $t/intermediate.o $t/private.o
-not $CC -B. -o $t/staged $t/intermediate.o $t/provider.so |&
-  grep 'undefined symbol: private_helper'
+  not $CC -B. -o $t/direct $t/private.o $t/provider.so |&
+    grep 'undefined symbol: private_helper'
+
+  ./mold -r -o $t/intermediate.o $t/private.o
+  not $CC -B. -o $t/staged $t/intermediate.o $t/provider.so |&
+    grep 'undefined symbol: private_helper'
+
+  # A weak reference with the same visibility resolves to zero.
+  cat <<EOF | $CC -fPIC -c -o $t/weak.o -xc -
+extern int var __attribute__((weak, visibility("$vis")));
+int *p = &var;
+EOF
+  ./mold -shared -o $t/weak.so $t/weak.o
+  readelf -W --dyn-syms $t/weak.so | not grep -w var
+done
