@@ -54,32 +54,34 @@ pub fn update_shdr<E: Target>(ctx: &mut Context<E>) {
     hash.shdr.sh_link.set(ctx.dynsym.hdr.shndx);
 }
 
+fn write<E: Target>(buf: &mut [u8], i: usize, v: u32) {
+    if entry_size::<E>() == 8 {
+        E::write_u64(&mut buf[i * 8..], v as u64);
+    } else {
+        E::write_u32(&mut buf[i * 4..], v);
+    }
+}
+
+pub fn insert<E: Target>(buf: &mut [u8], n: usize, i: usize, name: &[u8]) {
+    let bucket = 2 + elf_hash(name) as usize % n;
+    let head = if entry_size::<E>() == 8 {
+        E::read_u64(&buf[bucket * 8..]) as u32
+    } else {
+        E::read_u32(&buf[bucket * 4..])
+    };
+    write::<E>(buf, 2 + n + i, head);
+    write::<E>(buf, bucket, i as u32);
+}
+
 pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8]) {
     buf.fill(0);
-    let entry = entry_size::<E>();
-    let write = |buf: &mut [u8], i: usize, v: u32| {
-        if entry == 8 {
-            E::write_u64(&mut buf[i * 8..], v as u64);
-        } else {
-            E::write_u32(&mut buf[i * 4..], v);
-        }
-    };
-    let read = |buf: &[u8], i: usize| -> u32 {
-        if entry == 8 { E::read_u64(&buf[i * 8..]) as u32 } else { E::read_u32(&buf[i * 4..]) }
-    };
-
     let n = ctx.dynsym.symbols.len();
-    write(buf, 0, n as u32);
-    write(buf, 1, n as u32);
-    let buckets = 2;
-    let chains = 2 + n;
+    write::<E>(buf, 0, n as u32);
+    write::<E>(buf, 1, n as u32);
 
-    for &id in ctx.dynsym.symbols.iter().skip(1).flatten() {
-        let sym = &ctx.symbols[id];
-        let i = sym.dynsym_idx(&ctx.symbols).unwrap() as usize;
-        let h = elf_hash(sym.name()) as usize % n;
-        let head = read(buf, buckets + h);
-        write(buf, chains + i, head);
-        write(buf, buckets + h, i as u32);
+    for (i, &id) in ctx.dynsym.symbols.iter().enumerate().skip(1) {
+        if id.is_some() {
+            insert::<E>(buf, n, i, ctx.dynsym.dynstr_entries[i].name);
+        }
     }
 }

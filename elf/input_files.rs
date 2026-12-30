@@ -3148,8 +3148,8 @@ fn sframe_fre_block_size<E: Target>(data: &[u8], offset: usize) -> usize {
 pub struct SharedFile<E: Target> {
     pub base: InputFile<E>,
     pub soname: &'static [u8],
-    /// The definition of .<SONAME> used by --bind-by-offset.
-    pub base_symbol: Option<SymbolId>,
+    // Index in base.symbols of the definition used by --bind-by-offset.
+    base_symbol_idx: Option<usize>,
     pub version_strings: Vec<&'static [u8]>,
 
     /// Explicitly versioned symbols for default-version definitions and
@@ -3179,19 +3179,19 @@ impl<E: Target> SharedFile<E> {
         DsoId(self.base.file_index)
     }
 
-    pub(crate) fn new(mf: &'static MappedFile, bins: &mut Bins<SymbolSlot>) -> Self {
+    pub(crate) fn new(mf: &'static MappedFile, args: &Args, bins: &mut Bins<SymbolSlot>) -> Self {
         let base =
             InputFile::<E>::parse(mf, &display_file(&mf.name.to_string_lossy(), Path::new("")));
         let mut file = Self {
             base,
             soname: b"",
-            base_symbol: None,
+            base_symbol_idx: None,
             version_strings: Vec::new(),
             symbols2: Vec::new(),
             versyms: Vec::new(),
             sorted_syms: OnceLock::new(),
         };
-        file.parse(bins);
+        file.parse(args, bins);
         file
     }
 
@@ -3210,10 +3210,7 @@ impl<E: Target> SharedFile<E> {
         })
     }
 
-    fn get_soname(&self) -> &'static [u8] {
-        if let Some(soname) = self.dynamic_strings(DT_SONAME as u64).next() {
-            return soname;
-        }
+    fn default_soname(&self) -> &'static [u8] {
         let mf = self.base.mf.expect("a shared object is backed by an input mapping");
         let name = if mf.given_fullpath {
             mf.name.as_os_str()
@@ -3223,18 +3220,9 @@ impl<E: Target> SharedFile<E> {
         name.as_encoded_bytes()
     }
 
-    // Use the actual DT_SONAME here. The filename fallback used for
-    // DT_NEEDED doesn't identify a DSO built with --bind-by-offset.
-    pub fn find_base_symbol(&self, symbols: &SymbolTable) -> Option<SymbolId> {
-        let soname = self.dynamic_strings(DT_SONAME as u64).next()?;
-        let id = symbols.lookup(&[b".", soname].concat())?;
-
-        // A filter's symbols may resolve to definitions in another DSO.
-        if self.dynamic_strings(DT_FILTER as u64).next().is_some()
-            || self.dynamic_strings(DT_AUXILIARY as u64).next().is_some()
-        {
-            return None;
-        }
+    // Only use the base if its definition survived symbol resolution.
+    pub fn base_symbol(&self, symbols: &SymbolTable) -> Option<SymbolId> {
+        let id = self.base.symbols[self.base_symbol_idx?];
         (symbols[id].file() == Some(FileId::Dso(self.id()))).then_some(id)
     }
 
@@ -3254,14 +3242,27 @@ impl<E: Target> SharedFile<E> {
         features
     }
 
-    fn parse(&mut self, bins: &mut Bins<SymbolSlot>) {
+    fn parse(&mut self, args: &Args, bins: &mut Bins<SymbolSlot>) {
         let Some(symtab_idx) = self.base.find_section(SHT_DYNSYM) else {
             return;
         };
         let symtab_shdr = &self.base.shdrs[symtab_idx];
         self.base.symbol_strtab = self.base.section_contents(symtab_shdr.sh_link.get() as usize);
-        self.soname = self.get_soname();
+        let soname = self.dynamic_strings(DT_SONAME as u64).next();
+        self.soname = soname.unwrap_or_else(|| self.default_soname());
         self.version_strings = self.read_version_strings();
+
+        // Only an explicit SONAME identifies a base symbol. Filters can
+        // resolve symbols to definitions in another DSO.
+        let base_name = if args.bind_by_offset
+            && let Some(name) = soname
+            && self.dynamic_strings(DT_FILTER as u64).next().is_none()
+            && self.dynamic_strings(DT_AUXILIARY as u64).next().is_none()
+        {
+            Some([b".", name].concat())
+        } else {
+            None
+        };
 
         // Read a symbol table.
         let esyms = records_from_bytes::<ElfSym<E>>(self.base.section_contents(symtab_idx));
@@ -3331,6 +3332,7 @@ impl<E: Target> SharedFile<E> {
             self.versyms.push(if esym.is_undef() { VER_NDX_GLOBAL as u16 } else { ver });
 
             let name = cstr_at(self.base.symbol_strtab, esym.st_name() as usize);
+
             let has_version = ver as u32 != VER_NDX_GLOBAL
                 && (ver as usize) < self.version_strings.len()
                 && !self.version_strings[ver as usize].is_empty();
@@ -3368,6 +3370,9 @@ impl<E: Target> SharedFile<E> {
                 // Versioned default symbol
                 (name, Some(versioned_key()))
             };
+            if !esym.is_undef() && base_name.as_deref() == Some(key) {
+                self.base_symbol_idx = Some(self.base.symbols.len());
+            }
             let slot = self.base.symbols.push_mut(SymbolId::DISCARDED_COMDAT);
             let second = self.symbols2.push_mut(SymbolId::NONE);
             bins.record(key, SymbolSlot::new(slot));

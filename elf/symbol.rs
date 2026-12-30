@@ -951,7 +951,7 @@ impl Symbol {
             return None;
         }
         let FileId::Dso(file) = self.file()? else { return None };
-        let base = ctx.dsos[file.index()].base_symbol?;
+        let base = ctx.dsos[file.index()].base_symbol(&ctx.symbols)?;
         if !matches!(self.st_type(), STT_FUNC | STT_OBJECT)
             || self.st_bind() == STB_GNU_UNIQUE
             || self.esym(ctx).is_abs()

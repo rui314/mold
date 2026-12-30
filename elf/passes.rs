@@ -2756,12 +2756,6 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
 pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("scan_relocations");
 
-    if ctx.args.bind_by_offset {
-        for file in &mut ctx.dsos {
-            file.base_symbol = file.find_base_symbol(&ctx.symbols);
-        }
-    }
-
     // Scan relocations to find dynamic symbols.
     ctx.objs.par_iter().for_each(|file| file.scan_relocations(ctx));
     // Exit if there was a relocation that refers to an undefined symbol.
@@ -4418,45 +4412,43 @@ pub fn compress_debug_sections<E: Target>(ctx: &mut Context<E>) {
 
 // BLAKE3 is a cryptographic hash function just like SHA256.
 // We use it instead of SHA256 because it's faster.
+fn compute_build_id(output: &mut OutputFile) -> [u8; 32] {
+    let is_mmapped = output.is_mmapped();
+    let buf = output.buf();
+    const SHARD: usize = 4 * 1024 * 1024; // 4 MiB
+    let hashes: Vec<[u8; 32]> = buf
+        .par_chunks_mut(SHARD)
+        .enumerate()
+        .map(|(i, shard)| {
+            let hash = *blake3::hash(shard).as_bytes();
+            // Make the kernel page out the file contents we've just
+            // written so that a subsequent close(2) call is quicker.
+            if i > 0 && is_mmapped {
+                #[cfg(not(windows))]
+                // SAFETY: the shard is part of the output mapping,
+                // which is shared with the file, so the advice only
+                // drops the process's page table entries and loses no
+                // written bytes.
+                unsafe {
+                    libc::madvise(shard.as_mut_ptr().cast(), shard.len(), libc::MADV_DONTNEED)
+                };
+            }
+            hash
+        })
+        .collect();
+    *blake3::hash(hashes.as_flattened()).as_bytes()
+}
+
 pub fn write_build_id<E: Target>(ctx: &mut Context<E>, output: &mut OutputFile) {
     let Some(sec) = &mut ctx.buildid else { return };
     let _t = ctx.timers.start("write_build_id");
-    let is_mmapped = output.is_mmapped();
-    let buf = output.buf();
     sec.contents = match &ctx.args.build_id {
         BuildId::Hex(value) => value.clone(),
-        BuildId::Hash(size) => {
-            const SHARD: usize = 4 * 1024 * 1024; // 4 MiB
-            let hashes: Vec<[u8; 32]> = buf
-                .par_chunks_mut(SHARD)
-                .enumerate()
-                .map(|(i, shard)| {
-                    let hash = *blake3::hash(shard).as_bytes();
-                    // Make the kernel page out the file contents we've just
-                    // written so that a subsequent close(2) call is quicker.
-                    if i > 0 && is_mmapped {
-                        #[cfg(not(windows))]
-                        // SAFETY: the shard is part of the output mapping,
-                        // which is shared with the file, so the advice only
-                        // drops the process's page table entries and loses no
-                        // written bytes.
-                        unsafe {
-                            libc::madvise(
-                                shard.as_mut_ptr().cast(),
-                                shard.len(),
-                                libc::MADV_DONTNEED,
-                            )
-                        };
-                    }
-                    hash
-                })
-                .collect();
-            let digest = *blake3::hash(hashes.as_flattened()).as_bytes();
-            digest[..*size].to_vec()
-        }
+        BuildId::Hash(size) => compute_build_id(output)[..*size].to_vec(),
         BuildId::Uuid => uuid::Uuid::new_v4().into_bytes().to_vec(),
         BuildId::None => unreachable!(),
     };
+    let buf = output.buf();
     let hdr = sec.hdr.shdr;
     let start = hdr.sh_offset.get() as usize;
     let end = (hdr.sh_offset.get() + hdr.sh_size.get()) as usize;
