@@ -254,7 +254,9 @@ fn mark_live_file<E: Target>(ctx: &Context<E>, id: FileId) -> Vec<FileId> {
 
                 if let Some(target) = sym.file() {
                     let undef_ref = esym.is_undef() && (!esym.is_weak() || target.is_dso());
-                    let common_ref = esym.is_common() && !sym.is_common();
+                    let yields = matches!(target, FileId::Dso(dso)
+                        if ctx.dsos[dso.index()].yields_to_common(sym));
+                    let common_ref = esym.is_common() && !sym.is_common() && !yields;
                     if (undef_ref || common_ref) && ctx.file(target).mark_reachable() {
                         found.push(target);
                         if sym.is_traced() {
@@ -695,6 +697,56 @@ fn resolve_non_default_visibility<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
+// A DSO's definition has a higher rank than a common symbol, but if the
+// DSO's one is a weak or uninitialized variable, the common symbol has to
+// win. Both the program and the DSO will use the common symbol, so make it
+// large enough for both.
+fn prefer_common_symbols<E: Target>(ctx: &mut Context<E>) {
+    let _t = ctx.timer("prefer_common_symbols");
+    let Context { objs, dsos, symbols, .. } = &*ctx;
+    let found: Vec<(ObjId, usize, u64, u64)> = objs
+        .par_iter()
+        .filter(|file| file.base.is_reachable() && file.num_common_symbols > 0)
+        .flat_map_iter(|file| {
+            (file.base.first_global..file.base.elf_syms.len()).filter_map(|i| {
+                let sym = &symbols[file.base.symbols[i]];
+                match sym.file() {
+                    Some(FileId::Dso(dso))
+                        if file.base.elf_syms[i].is_common()
+                            && dsos[dso.index()].yields_to_common(sym) =>
+                    {
+                        let align = dsos[dso.index()].alignment(sym);
+                        Some((file.id(), i, sym.esym(ctx).st_size(), align))
+                    }
+                    _ => None,
+                }
+            })
+        })
+        .collect();
+
+    for &(file, i, ..) in &found {
+        let id = ctx.objs[file.index()].base.symbols[i];
+        clear_symbol::<E>(&mut ctx.symbols[id]);
+    }
+
+    let Context { objs, dsos, symbols, default_version, .. } = ctx;
+    let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
+    for &(file, i, ..) in &found {
+        objs[file.index()].resolve_symbol(&resolver, i, false);
+    }
+
+    for (file, i, size, align) in found {
+        let sym = &mut ctx.symbols[ctx.objs[file.index()].base.symbols[i]];
+        let Some(FileId::Obj(owner)) = sym.file() else { unreachable!() };
+        let esyms = &mut ctx.objs[owner.index()].base.elf_syms;
+        let idx = sym.sym_idx() as usize;
+        if esyms[idx].st_size() < size {
+            esyms.to_mut()[idx].set_st_size(size);
+        }
+        sym.value = sym.value.max(align);
+    }
+}
+
 // Print each input's definitions and references once, even if we had
 // to revisit the file while deciding which archive members to extract.
 fn trace_symbols<E: Target>(ctx: &Context<E>, files: &[FileId]) {
@@ -768,8 +820,10 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     // Redo symbol resolution
     resolve_symbols_pass(ctx, &files, true);
 
-    // Only DSOs create proxies for symbols with a default version.
     if has_live_dsos {
+        prefer_common_symbols(ctx);
+
+        // Only DSOs create proxies for symbols with a default version.
         let _t = ctx.timer("resolve_default_symver");
         resolve_default_symver(ctx);
     }

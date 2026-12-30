@@ -800,7 +800,7 @@ pub struct ObjectFile<E: Target> {
     pub got2: Option<u32>,
 
     symtab_shndx: &'static [[u8; 4]],
-    num_common_symbols: u32,
+    pub num_common_symbols: u32,
 }
 
 impl<E: Target> fmt::Display for ObjectFile<E> {
@@ -3488,12 +3488,25 @@ impl<E: Target> SharedFile<E> {
     // section's alignment requirement.
     pub fn alignment(&self, sym: &Symbol) -> u64 {
         let shndx = self.base.elf_syms[sym.sym_idx() as usize].st_shndx() as usize;
-        let shdr = &self.base.shdrs[shndx];
-        let mut align = shdr.sh_addralign.get().max(1);
+        // An absolute symbol doesn't belong to any section.
+        let shdr = self.base.shdrs.get(shndx);
+        let mut align = shdr.map_or(1, |shdr| shdr.sh_addralign.get().max(1));
         if sym.value != 0 {
             align = align.min(1 << sym.value.trailing_zeros());
         }
         align
+    }
+
+    /// Whether a common symbol in an object file takes precedence over a
+    /// symbol defined by this file. As in GNU ld, that's the case for a
+    /// variable that is weak or has no initial value.
+    pub fn yields_to_common(&self, sym: &Symbol) -> bool {
+        let esym = &self.base.elf_syms[sym.sym_idx() as usize];
+        let is_nobits = || {
+            let shdr = self.base.shdrs.get(esym.st_shndx() as usize);
+            shdr.is_some_and(|shdr| shdr.sh_type.get() == SHT_NOBITS)
+        };
+        esym.st_type() == STT_OBJECT && (esym.is_weak() || is_nobits())
     }
 
     /// Whether a symbol lives in a read-only segment.
