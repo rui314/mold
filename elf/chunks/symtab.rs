@@ -206,6 +206,11 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
     esym.set_st_size(sym.size(ctx));
     esym.set_type(sym.ty());
 
+    // The next link needs to know the visibility of every symbol.
+    if ctx.args.relocatable {
+        esym.set_visibility(sym.visibility());
+    }
+
     let file = sym.file().expect("symbol without a file in symbol table");
     esym.set_bind(if sym.is_local(ctx) {
         STB_LOCAL
@@ -264,9 +269,6 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
         // Undefined symbol, or symbol defined in a DSO
         esym.set_st_shndx(SHN_UNDEF);
         esym.set_st_size(0);
-        if ctx.args.relocatable {
-            esym.set_visibility(sym.visibility());
-        }
         if sym.is_canonical() {
             esym.set_st_value(sym.plt_addr(ctx));
         }
