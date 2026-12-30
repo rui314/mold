@@ -616,25 +616,10 @@ impl<E: Target> InputSection<E> {
         rel: &ElfRel<E>,
         cache: &mut FragmentLookup<'a>,
     ) -> Option<NonAllocReloc<'a>> {
-        if rel.r_type() == R_NONE {
+        if rel.r_type() == R_NONE || self.record_undef_error_with_file(ctx, file, rel) {
             return None;
         }
-
-        // GCC and Clang may put different symbols in the same COMDAT
-        // group. If a debug reference lost its definition, give it the
-        // same tombstone as a discarded local. Check this relocation's
-        // input symbol since another file may own the undefined symbol.
-        let i = rel.r_sym() as usize;
-        let mut sym = &ctx.symbols[file.base.symbols[i]];
-        if sym.is_undef()
-            && file.base.elf_syms.get(i).is_some_and(|esym| !esym.is_undef())
-            && self.name(file).starts_with(b".debug_")
-        {
-            sym = &ctx.symbols[SymbolId::DISCARDED_COMDAT];
-        } else if self.record_undef_error_with_file(ctx, file, rel) {
-            return None;
-        }
-
+        let sym = &ctx.symbols[file.base.symbols[rel.r_sym() as usize]];
         let frag = self.fragment_with_file(ctx, file, rel, cache);
         let (s, a) = match frag {
             Some((frag, addend)) => (ctx.fragment_addr(frag), addend as u64),
@@ -860,12 +845,14 @@ impl<E: Target> InputSection<E> {
             return None;
         }
 
+        // A discarded global and an ordinary undefined symbol are
+        // indistinguishable after -r. Neither has an address to put in
+        // debug info. For the null symbol the addend is the entire value.
         let isec = sym.input_section_ref(ctx);
-        let discarded = sym.file().is_none() && !sym.is_fragment_dummy();
-
-        // Setting a tombstone is a special feature for a dead debug section.
         match isec {
-            None if !discarded => return None,
+            None if !sym.is_undef() || sym.sym_idx() == 0 || sym.is_fragment_dummy() => {
+                return None;
+            }
             Some(isec) if isec.is_alive() => return None,
             _ => {}
         }
@@ -919,6 +906,11 @@ impl<E: Target> InputSection<E> {
         let sym_id = file.base.symbols[sym_idx];
         let kind = ctx.symbols[sym_id].unresolved_kind(&ctx.args);
         if kind == UnresolvedKind::Ignore {
+            return false;
+        }
+        // Debug info alone never requires a definition. Dead addresses
+        // get tombstones when we apply the relocations.
+        if !self.is_alloc() && self.name(file).starts_with(b".debug_") {
             return false;
         }
         self.record_undefined_reference(ctx, file, rel, sym_id);

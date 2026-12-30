@@ -73,8 +73,10 @@ pub fn output_symidx_addend<E: Target>(
             ctx.output_section(target.output_section?).hdr.shndx,
             addend() + target.offset() as i64 + sym.value as i64,
         ))
-    } else {
+    } else if sym.is_in_symtab(ctx) {
         Some((sym.output_sym_idx(ctx), addend()))
+    } else {
+        None
     }
 }
 
@@ -113,21 +115,27 @@ fn symidx_addend<'a, E: Target>(
         return (msec.hdr.shndx, msec.fragments.get(frag.entry).offset() as i64 + addend);
     }
 
-    if sym.st_type() == STT_SECTION {
-        if let OriginValue::Fragment(frag) = sym.origin() {
-            let msec = &ctx.merged_sections[frag.section.index()];
-            return (
-                msec.hdr.shndx,
-                msec.fragments.get(frag.entry).offset() as i64 + sym.value as i64 + addend(),
-            );
-        }
-    } else if !sym.is_in_symtab(ctx)
-        && !sym.input_section_ref(ctx).is_some_and(|isec| isec.is_icf_removed())
+    if sym.st_type() == STT_SECTION
+        && let OriginValue::Fragment(frag) = sym.origin()
     {
-        return (0, 0);
+        let msec = &ctx.merged_sections[frag.section.index()];
+        return (
+            msec.hdr.shndx,
+            msec.fragments.get(frag.entry).offset() as i64 + sym.value as i64 + addend(),
+        );
     }
-    // A dead debug section can refer to a COMDAT-eliminated section.
-    output_symidx_addend(ctx, sym, addend).unwrap_or((0, 0))
+
+    // A discarded local has no symbol in the output. Preserve its
+    // tombstone as the addend of a relocation against the null symbol.
+    output_symidx_addend(ctx, sym, addend).unwrap_or_else(|| {
+        if !isec.is_alloc()
+            && E::is_absrel(rel)
+            && let Some(value) = isec.tombstone_with_file(ctx, file, sym, None)
+        {
+            return (0, value as i64);
+        }
+        (0, 0)
+    })
 }
 
 /// Writes the relocations. With `-r` on a REL target, the addends are
