@@ -2665,7 +2665,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
         // An undefined symbol is weak only if every reference is weak.
         // Break ties in command line order.
         if let Some(owner) = sym.file() {
-            if (sym.st_type() == STT_TLS) != (esym.st_type() == STT_TLS) {
+            if ctx.args.relocatable && (sym.st_type() == STT_TLS) != (esym.st_type() == STT_TLS) {
                 error!(
                     "TLS attribute mismatch: {sym}\n>>> referenced in {} as {}\n>>> referenced in {file} as {}",
                     ctx.file_display(owner),
