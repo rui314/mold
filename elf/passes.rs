@@ -251,9 +251,6 @@ fn mark_live_file<E: Target>(ctx: &Context<E>, id: FileId) -> Vec<FileId> {
                 } else {
                     sym.merge_visibility(esym.st_visibility());
                 }
-                if sym.is_traced() {
-                    crate::input_files::print_trace_symbol(file, esym, sym);
-                }
 
                 if let Some(target) = sym.file() {
                     let undef_ref = esym.is_undef() && (!esym.is_weak() || target.is_dso());
@@ -275,9 +272,6 @@ fn mark_live_file<E: Target>(ctx: &Context<E>, id: FileId) -> Vec<FileId> {
             for i in 0..file.base.elf_syms.len() {
                 let esym = &file.base.elf_syms[i];
                 let sym = &ctx.symbols[file.base.symbols[i]];
-                if sym.is_traced() {
-                    crate::input_files::print_trace_symbol(file, esym, sym);
-                }
                 if !esym.is_undef() || esym.is_weak() {
                     continue;
                 }
@@ -307,14 +301,16 @@ fn mark_live_file<E: Target>(ctx: &Context<E>, id: FileId) -> Vec<FileId> {
     found
 }
 
-fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
+fn mark_live_objects<E: Target>(ctx: &mut Context<E>, mut roots: Vec<FileId>) {
     // Symbols named on the command line pull in their files, and keep
     // their sections under --gc-sections; so does the entry point.
     for name in ctx.args.undefined.iter().chain(&ctx.args.require_defined) {
         let id = ctx.symbols.get_or_intern(name);
         ctx.symbols[id].set_gc_marked(true);
-        if let Some(file) = ctx.symbols[id].file() {
-            ctx.file(file).set_reachable(true);
+        if let Some(file) = ctx.symbols[id].file()
+            && ctx.file(file).mark_reachable()
+        {
+            roots.push(file);
         }
     }
     // The ELF header and .dynamic refer to the entry point and the --init
@@ -324,7 +320,7 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
     }
 
     if !ctx.args.undefined_glob.is_empty() {
-        let roots: Vec<SymbolId> = {
+        let matches: Vec<SymbolId> = {
             let Context { objs, symbols, args, .. } = &*ctx;
             objs.par_iter()
                 .flat_map_iter(|file| {
@@ -336,24 +332,15 @@ fn mark_live_objects<E: Target>(ctx: &mut Context<E>) {
                 })
                 .collect()
         };
-        for id in roots {
+        for id in matches {
             let file = ctx.symbols[id].file().unwrap();
-            ctx.file(file).set_reachable(true);
+            if ctx.file(file).mark_reachable() {
+                roots.push(file);
+            }
             ctx.symbols[id].set_gc_marked(true);
         }
     }
 
-    let mut roots: Vec<FileId> = Vec::new();
-    for file in &ctx.objs {
-        if file.base.is_reachable() {
-            roots.push(FileId::Obj(file.id()));
-        }
-    }
-    for file in &ctx.dsos {
-        if file.base.is_reachable() {
-            roots.push(FileId::Dso(file.id()));
-        }
-    }
     mark_live_files(ctx, roots);
 }
 
@@ -673,26 +660,64 @@ fn resolve_non_default_visibility<E: Target>(ctx: &mut Context<E>) {
             clear_symbol::<E>(&mut ctx.symbols[id]);
         }
 
-        {
+        // Only files that refer to the affected names can have new
+        // dependencies. Collect them while we look up the definitions.
+        let wanted: hashbrown::HashSet<_> = retry.iter().copied().collect();
+        let mut roots: Vec<FileId> = {
             let _t = ctx.timer("resolve_symbols_pass");
-            let wanted: hashbrown::HashSet<_> = retry.iter().copied().collect();
             let Context { objs, dsos, symbols, default_version, .. } = ctx;
             let resolver = SymbolResolver::new(symbols, objs, dsos, *default_version);
-            objs.par_iter().for_each(|file| {
-                file.resolve_symbols(&resolver, |id| wanted.contains(&id));
-            });
-        }
+            objs.par_iter()
+                .filter_map(|file| {
+                    let matched = file.resolve_symbols(&resolver, |id| wanted.contains(&id));
+                    (matched && file.base.is_reachable()).then_some(FileId::Obj(file.id()))
+                })
+                .collect()
+        };
 
-        let mut roots = Vec::new();
-        for &id in &retry {
-            if let Some(file) = ctx.symbols[id].file()
-                && !ctx.file(file).is_reachable()
+        // A new candidate in an archive isn't necessarily needed. In
+        // particular, a weak reference alone never extracts a member.
+        // Use the same reachability rules as for the first search.
+        if !retry
+            .iter()
+            .any(|&id| ctx.symbols[id].file().is_some_and(|file| !ctx.file(file).is_reachable()))
+        {
+            break;
+        }
+        for file in &ctx.dsos {
+            if file.base.is_reachable()
+                && file.base.symbols.iter().chain(&file.symbols2).any(|id| wanted.contains(id))
             {
-                ctx.file(file).set_reachable(true);
-                roots.push(file);
+                roots.push(FileId::Dso(file.id()));
             }
         }
-        mark_live_files(ctx, roots);
+        mark_live_objects(ctx, roots);
+    }
+}
+
+// Print each input's definitions and references once, even if we had
+// to revisit the file while deciding which archive members to extract.
+fn trace_symbols<E: Target>(ctx: &Context<E>, files: &[FileId]) {
+    for &id in files {
+        let file = ctx.file(id);
+        if !file.is_reachable() {
+            continue;
+        }
+        for i in file.first_global..file.elf_syms.len() {
+            let sym = &ctx.symbols[file.symbols[i]];
+            if !sym.is_traced() {
+                continue;
+            }
+            let esym = &file.elf_syms[i];
+            let kind = if !esym.is_undef() {
+                "definition of"
+            } else if esym.is_weak() {
+                "weak reference to"
+            } else {
+                "reference to"
+            };
+            out!("trace-symbol: {}: {kind} {sym}", ctx.file_display(id));
+        }
     }
 }
 
@@ -712,12 +737,17 @@ pub fn resolve_symbols<E: Target>(ctx: &mut Context<E>) {
     // include in the output.
     resolve_symbols_pass(ctx, &files, false);
     let t = ctx.timer("mark_live_objects");
-    mark_live_objects(ctx);
+    let roots = files.iter().copied().filter(|&id| ctx.file(id).is_reachable()).collect();
+    mark_live_objects(ctx, roots);
     drop(t);
 
     let has_live_dsos = ctx.dsos.iter().any(|file| file.base.is_reachable());
     if has_live_dsos {
         resolve_non_default_visibility(ctx);
+    }
+
+    if !ctx.args.trace_symbol.is_empty() {
+        trace_symbols(ctx, &files);
     }
 
     // Now that we know the exact set of input files that are to be

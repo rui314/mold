@@ -22,7 +22,7 @@ use mold_common::parallel::SyncUnsafeCell;
 use mold_common::path::path_clean;
 use mold_common::perf::Counter;
 use mold_common::symbol_map::Bins;
-use mold_common::{error, fatal, out, warn};
+use mold_common::{error, fatal, warn};
 use rayon::prelude::*;
 
 use crate::arch::{Family, Target};
@@ -3652,19 +3652,22 @@ impl<'a, E: Target> SymbolResolver<'a, E> {
 }
 
 impl<E: Target> ObjectFile<E> {
-    /// Filtering before resolve_symbol lets the visibility retry skip
-    /// decoding and locking all but the affected definitions.
+    /// Resolve definitions matching the filter. Return whether the file
+    /// mentions any matching name, including in an undefined reference.
     pub fn resolve_symbols(
         &self,
         resolver: &SymbolResolver<'_, E>,
         filter: impl Fn(SymbolId) -> bool,
-    ) {
+    ) -> bool {
+        let mut matched = false;
         let in_archive = !self.base.is_reachable();
         for i in self.base.first_global..self.base.elf_syms.len() {
             if filter(self.base.symbols[i]) {
+                matched = true;
                 self.resolve_symbol(resolver, i, in_archive);
             }
         }
+        matched
     }
 
     // Makes this file's i'th symbol the definition of the global symbol it
@@ -3803,17 +3806,6 @@ impl<E: Target> SharedFile<E> {
         self.base.symbols.push(id);
         self.symbols2.push(SymbolId::NONE);
         self.symbols2[i] = SymbolId::NONE;
-    }
-}
-
-/// Prints a `--trace-symbol` line for a reference or definition.
-pub fn print_trace_symbol<R: SymbolRecord>(file: &dyn fmt::Display, esym: &R, sym: &Symbol) {
-    if !esym.is_undef() {
-        out!("trace-symbol: {file}: definition of {sym}");
-    } else if esym.is_weak() {
-        out!("trace-symbol: {file}: weak reference to {sym}");
-    } else {
-        out!("trace-symbol: {file}: reference to {sym}");
     }
 }
 
