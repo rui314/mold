@@ -376,9 +376,7 @@ impl Target for I386 {
                 R_386_TLS_LDO_32 => {
                     write_ul32(&mut buf[off..], s.wrapping_add(a).wrapping_sub(ctx.dtp_addr) as u32)
                 }
-                R_386_SIZE32 => {
-                    write_ul32(&mut buf[off..], sym.esym(ctx).st_size().wrapping_add(a) as u32)
-                }
+                R_386_SIZE32 => write_ul32(&mut buf[off..], sym.size(ctx).wrapping_add(a) as u32),
                 R_386_TLS_GOTDESC => {
                     // i386 TLSDESC uses the following code sequence to materialize
                     // a TP-relative address in %eax.
@@ -506,9 +504,7 @@ impl Target for I386 {
                         s.wrapping_add(a).wrapping_sub(ctx.dtp_addr) as u32,
                     ),
                 },
-                R_386_SIZE32 => {
-                    write_ul32(&mut buf[off..], sym.esym(ctx).st_size().wrapping_add(a) as u32)
-                }
+                R_386_SIZE32 => write_ul32(&mut buf[off..], sym.size(ctx).wrapping_add(a) as u32),
                 _ => fatal!(
                     "{}: invalid relocation for non-allocated sections: {}",
                     isec.display(file),

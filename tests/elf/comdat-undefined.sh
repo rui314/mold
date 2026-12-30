@@ -19,6 +19,7 @@ __asm__(".pushsection .data.foo,\"awG\",%progbits,foo,comdat\n"
         ".hidden bar\n"
         ".type bar, %object\n"
         "bar: .long 42\n"
+        ".size bar, .-bar\n"
         ".popsection\n");
 extern int bar;
 int *p = &bar;
@@ -57,3 +58,18 @@ echo 'extern int bar; int *q = &bar;' | $CC -c -o $t/d.o -xc -
 not $CC -B. -o $t/exe5 $t/a.o $t/b.o $t/d.o |& grep 'undefined symbol: bar'
 ./mold -r -o $t/abd.o $t/a.o $t/b.o $t/d.o
 readelf -Ws $t/abd.o | grep -E 'GLOBAL +HIDDEN +UND +bar$'
+
+# A discarded definition supplies neither an address nor a size.
+if [ $MACHINE = x86_64 -o $MACHINE = i686 ]; then
+  cat <<'EOF' | $CC -c -o $t/size.o -x assembler -
+.weak bar
+.section .sizes,"a"
+.long bar@SIZE + 1
+EOF
+  ./mold -shared -o $t/direct.so $t/a.o $t/b.o $t/size.o
+  ./mold -shared -o $t/staged.so $t/ab.o $t/size.o
+  ./mold -shared -o $t/live.so $t/b.o $t/a.o $t/size.o
+  readelf -x .sizes $t/direct.so | grep " 01000000 "
+  readelf -x .sizes $t/staged.so | grep " 01000000 "
+  readelf -x .sizes $t/live.so | grep " 05000000 "
+fi

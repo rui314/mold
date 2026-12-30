@@ -26,7 +26,7 @@ use crate::cmdline::{Args, UnresolvedKind};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::FileId;
-use crate::input_sections::{FragmentRef, InputSection, InputSectionId};
+use crate::input_sections::{FragmentRef, InputSection, InputSectionId, r_delta};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SymbolId(pub u32);
@@ -1009,6 +1009,29 @@ impl Symbol {
         // Returns true unless we are creating a dlopen'able DSO.
         debug_assert_eq!(self.ty(), STT_TLS);
         !(ctx.args.shared && ctx.args.z_dlopen)
+    }
+
+    /// The size of the resolved definition. An undefined symbol's
+    /// owner may still have a size in its input symbol table, for
+    /// example if its COMDAT group was discarded.
+    pub fn size<E: Target>(&self, ctx: &Context<E>) -> u64 {
+        if self.is_undef() {
+            return 0;
+        }
+
+        // RISC-V and LoongArch relaxation can shrink a function.
+        let esym = self.esym(ctx);
+        if (E::IS_RISCV || E::IS_LOONGARCH)
+            && esym.st_size() != 0
+            && let Some(isec) = self.input_section_ref(ctx)
+            && isec.sh_flags & SHF_EXECINSTR as u64 != 0
+        {
+            // Symbols in a section folded by ICF live in its leader.
+            let isec = isec.icf_leader().map_or(isec, |leader| ctx.section(leader));
+            let end = esym.st_value() + esym.st_size();
+            return (end as i64 - self.value as i64 - r_delta(isec, end)) as u64;
+        }
+        esym.st_size()
     }
 
     /// The symbol's address, taking PLT, copy relocations and section

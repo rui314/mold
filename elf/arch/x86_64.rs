@@ -516,10 +516,8 @@ impl Target for X86_64 {
                         buf[off + 1] = 0x90;
                     }
                 }
-                R_X86_64_SIZE32 => write32(buf, sym.esym(ctx).st_size().wrapping_add(a)),
-                R_X86_64_SIZE64 => {
-                    write_ul64(&mut buf[off..], sym.esym(ctx).st_size().wrapping_add(a))
-                }
+                R_X86_64_SIZE32 => write32(buf, sym.size(ctx).wrapping_add(a)),
+                R_X86_64_SIZE64 => write_ul64(&mut buf[off..], sym.size(ctx).wrapping_add(a)),
                 _ => unreachable!("unexpected relocation {}", rel.type_name::<Self>()),
             }
         }
@@ -593,10 +591,8 @@ impl Target for X86_64 {
                     // create this reloc for _GLOBAL_OFFSET_TABLE_.
                     write_ul64(&mut buf[off..], ctx.gotplt.shdr.sh_addr.get().wrapping_add(a))
                 }
-                R_X86_64_SIZE32 => write32(buf, sym.esym(ctx).st_size().wrapping_add(a)),
-                R_X86_64_SIZE64 => {
-                    write_ul64(&mut buf[off..], sym.esym(ctx).st_size().wrapping_add(a))
-                }
+                R_X86_64_SIZE32 => write32(buf, sym.size(ctx).wrapping_add(a)),
+                R_X86_64_SIZE64 => write_ul64(&mut buf[off..], sym.size(ctx).wrapping_add(a)),
                 _ => fatal!(
                     "{}: invalid relocation for non-allocated sections: {}",
                     isec.display(file),

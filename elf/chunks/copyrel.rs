@@ -55,7 +55,7 @@ pub fn add_symbol<E: Target>(ctx: &mut Context<E>, id: SymbolId) {
 
     let relro = ctx.args.z_relro && dso.is_readonly(sym);
     let alignment = dso.alignment(sym);
-    let size = sym.esym(ctx).st_size();
+    let size = sym.size(ctx);
     // We need to create dynamic symbols not only for this particular symbol
     // but also for its aliases (i.e. other symbols at the same address)
     // because otherwise the aliases are broken apart at runtime.

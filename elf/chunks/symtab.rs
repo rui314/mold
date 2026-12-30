@@ -7,7 +7,7 @@ use crate::chunks::{self, ChunkHeader, ChunkId, strtab};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::{SymtabBlock, SymtabEntries};
-use crate::input_sections::{InputSection, r_delta};
+use crate::input_sections::InputSection;
 use crate::symbol::{AddrFlags, OriginValue, Symbol};
 
 // .symtab contains non-dynamic symbols. The section is not needed at
@@ -197,33 +197,13 @@ fn carve<'a>(rest: &mut &'a mut [u8], pos: &mut usize, start: usize, len: usize)
     piece
 }
 
-// RISC-V and LoongArch have code-shrinking linker relaxation. If we
-// have removed instructions from a function, we need to update its
-// size as well.
-fn symbol_size<E: Target>(ctx: &Context<E>, sym: &Symbol) -> u64 {
-    let esym = &sym.esym(ctx);
-    if (E::IS_RISCV || E::IS_LOONGARCH)
-        && esym.st_size() != 0
-        && let Some(isec) = sym.input_section_ref(ctx)
-        && isec.sh_flags & SHF_EXECINSTR as u64 != 0
-    {
-        // Symbols in a section folded by ICF live in its leader.
-        let isec = isec.icf_leader().map_or(isec, |leader| ctx.section(leader));
-        let end = esym.st_value() + esym.st_size();
-        return (esym.st_size() as i64 + esym.st_value() as i64
-            - sym.value as i64
-            - r_delta(isec, end)) as u64;
-    }
-    esym.st_size()
-}
-
 /// Builds the output symbol table entry for a symbol. The returned index
 /// is nonzero if the section index doesn't fit in `st_shndx` and must go
 /// to `.symtab_shndx`.
 pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -> (ElfSym<E>, u32) {
     let mut esym = ElfSym::<E>::default();
     esym.set_st_name(st_name);
-    esym.set_st_size(symbol_size(ctx, sym));
+    esym.set_st_size(sym.size(ctx));
     esym.set_type(sym.ty());
 
     let file = sym.file().expect("symbol without a file in symbol table");
