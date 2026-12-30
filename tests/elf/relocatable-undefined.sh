@@ -12,6 +12,14 @@ for obj in $t/ab.o $t/ba.o; do
   readelf -sW $obj | grep -E 'GLOBAL +DEFAULT +UND +foo$'
 done
 
+# The binding must be the same with and without an intermediate -r link.
+./mold -shared -o $t/ab.so $t/a.o $t/b.o
+./mold -shared -o $t/ba.so $t/b.o $t/a.o
+for so in $t/ab.so $t/ba.so; do
+  readelf --dyn-syms -W $so | grep -E 'GLOBAL +DEFAULT +UND +foo$'
+done
+not ./mold -shared -z defs -o $t/c.so $t/b.o $t/a.o |& grep 'undefined symbol: foo'
+
 echo 'extern _Thread_local int foo; int get() { return foo; }' |
   $CC -c -o $t/c.o -xc -
 

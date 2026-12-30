@@ -2604,122 +2604,91 @@ pub fn compute_section_sizes<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-// Find all unresolved symbols and attach them to the most appropriate files.
-//
-// Note that even a symbol that will be reported as an undefined symbol
-// will get an owner file in this function. Such a symbol will be reported
-// by ObjectFile<E>::scan_relocations(). This is because we want to report
-// errors only on symbols that are actually referenced.
+// Choose an input file for each unresolved symbol. Even symbols that will
+// cause a link failure need an owner. We diagnose them when scanning
+// relocations so that unreferenced symbols don't cause errors.
 pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("claim_unresolved_symbols");
 
-    // Find the references to symbols that no file defines. Nearly all
-    // references are to defined symbols, which this pass leaves alone, so
-    // they are filtered out without taking the symbols' locks, which
-    // would otherwise be contended for every popular symbol.
+    // Most symbols have a definition. Filter them out in parallel before
+    // choosing among the remaining references.
     let candidates: Vec<(ObjId, usize)> = {
-        let ctx_ref: &Context<E> = ctx;
-        ctx_ref
-            .objs
+        let ctx: &Context<E> = ctx;
+        ctx.objs
             .par_iter()
+            .filter(|file| !ctx.is_internal(file.id()))
             .flat_map_iter(|file| {
-                let file_id = file.id();
-                let internal = ctx_ref.is_internal(file_id);
                 (file.base.first_global..file.base.elf_syms.len())
                     .filter(move |&i| {
-                        !internal
-                            && file.base.elf_syms[i].is_undef()
-                            && ctx_ref.symbols[file.base.symbols[i]].file().is_none()
+                        file.base.elf_syms[i].is_undef()
+                            && ctx.symbols[file.base.symbols[i]].file().is_none()
                     })
-                    .map(move |i| (file_id, i))
+                    .map(move |i| (file.id(), i))
             })
             .collect()
     };
 
     for (obj_id, i) in candidates {
         let file = &ctx.objs[obj_id.index()];
-        let esym = file.base.elf_syms[i];
+        let esym = &file.base.elf_syms[i];
         let id = file.base.symbols[i];
-        let priority = file.base.priority;
-        let file_id = FileId::Obj(obj_id);
+        let sym = &ctx.symbols[id];
 
-        {
-            let sym = &ctx.symbols[id];
-            if let Some(owner) = sym.file()
-                && (!sym.is_undef() || ctx.file(owner).priority <= priority)
-            {
+        // An undefined symbol is weak only if every reference is weak.
+        // Break ties in command line order.
+        if let Some(owner) = sym.file() {
+            if ctx.args.relocatable && (sym.st_type() == STT_TLS) != (esym.st_type() == STT_TLS) {
+                error!(
+                    "TLS attribute mismatch: {sym}\n>>> referenced in {} as {}\n>>> referenced in {file} as {}",
+                    ctx.file_display(owner),
+                    stt_to_string(sym.st_type()),
+                    stt_to_string(esym.st_type())
+                );
+            }
+            let rank = (sym.is_undef_weak(), ctx.file(owner).priority);
+            if rank <= (esym.is_weak(), file.base.priority) {
                 continue;
             }
         }
 
-        let claim = |ctx: &mut Context<E>, is_imported: bool| {
-            let sym = &ctx.symbols[id];
-            if sym.is_traced() {
-                out!(
-                    "trace-symbol: {}: unresolved{} symbol {sym}",
-                    ctx.objs[obj_id.index()],
-                    if esym.is_weak() { " weak" } else { "" }
-                );
-            }
-            let is_imported = is_imported && (!ctx.args.gc_sections || sym.is_gc_marked());
-            let default_version = ctx.default_version;
-            let is_rust = ctx.objs[obj_id.index()].is_rust_obj;
-            let sym = &mut ctx.symbols[id];
-            sym.set_file(file_id);
-            sym.clear_origin();
-            sym.value = 0;
-            sym.set_sym_idx(i as u32);
-            sym.set_esym(&esym);
-            sym.set_rust(is_rust);
-            sym.set_weak(false);
-            sym.set_imported(is_imported);
-            sym.set_exported(false);
-            sym.ver_idx = if is_imported { VER_NDX_UNSPECIFIED as u16 } else { default_version };
-        };
-
-        let visibility = ctx.symbols[id].visibility();
-        if esym.is_undef_weak() {
-            if ctx.args.z_dynamic_undefined_weak && visibility != STV_HIDDEN {
-                // Global weak undefined symbols are promoted to dynamic symbols
-                // by default only when linking a DSO. We generally cannot do that
-                // for executables because we may need to create a copy relocation
-                // for a data symbol, but the symbol size is not available for an
-                // unclaimed weak symbol.
-                //
-                // In contrast, GNU ld promotes weak symbols to dynamic ones
-                // even for an executable as long as they don't need copy
-                // relocations (i.e. they need only PLT entries). That may
-                // result in inconsistent behavior of a linked program depending
-                // on whether its object files were compiled with -fPIC or not.
-                // I think that's bad semantics, so we don't do that.
-                claim(ctx, true);
-            } else {
-                // Otherwise, weak undefs are converted to absolute symbols with value 0.
-                claim(ctx, false);
-            }
+        let sym = &mut ctx.symbols[id];
+        sym.set_file(FileId::Obj(obj_id));
+        sym.clear_origin();
+        sym.value = 0;
+        sym.set_sym_idx(i as u32);
+        sym.set_esym(esym);
+        if ctx.args.relocatable {
             continue;
         }
 
-        // Traditionally, remaining undefined symbols cause a link failure
-        // only when we are creating an executable. Undefined symbols in
-        // shared objects are promoted to dynamic symbols, so that they'll
-        // get another chance to be resolved at run-time. You can change the
-        // behavior by passing `-z defs` to the linker.
+        if sym.is_traced() {
+            out!(
+                "trace-symbol: {file}: unresolved{} symbol {sym}",
+                if esym.is_weak() { " weak" } else { "" }
+            );
+        }
+
+        // In a shared object, undefined symbols get another chance to be
+        // resolved at run time. Even with -z defs, this applies to weak
+        // symbols (e.g. Firefox uses this to export symbols from libxul.so).
         //
-        // Even if `-z defs` is given, weak undefined symbols are still
-        // promoted to dynamic symbols for compatibility with other linkers.
-        // Some major programs, notably Firefox, depend on the behavior
-        // (they use this loophole to export symbols from libxul.so).
-        if ctx.args.shared
-            && visibility != STV_HIDDEN
-            && ctx.args.unresolved_symbols != UnresolvedKind::Error
-        {
-            claim(ctx, true);
-            continue;
-        }
-
-        // Convert remaining undefined symbols to absolute symbols with value 0.
-        claim(ctx, false);
+        // For executables, we don't import undefined weak symbols by
+        // default. We may need a copy relocation for a data symbol, but
+        // its size is unknown. GNU ld imports only symbols that don't
+        // need copy relocations, so its behavior can depend on -fPIC.
+        let imported =
+            if sym.visibility() == STV_HIDDEN || (ctx.args.gc_sections && !sym.is_gc_marked()) {
+                false
+            } else if esym.is_weak() {
+                ctx.args.z_dynamic_undefined_weak
+            } else {
+                ctx.args.shared && ctx.args.unresolved_symbols != UnresolvedKind::Error
+            };
+        sym.set_rust(file.is_rust_obj);
+        sym.set_weak(false);
+        sym.set_imported(imported);
+        sym.set_exported(false);
+        sym.ver_idx = if imported { VER_NDX_UNSPECIFIED as u16 } else { ctx.default_version };
     }
 }
 

@@ -45,7 +45,6 @@ use crate::chunks::{self, ChunkId, OutputSectionId};
 use crate::cmdline::BuildId;
 use crate::context::Context;
 use crate::elf::*;
-use crate::input_files::FileId;
 use crate::input_sections::InputSectionId;
 use crate::passes;
 
@@ -184,47 +183,6 @@ fn create_comdat_group_sections<E: Target>(ctx: &mut Context<E>) {
     }
 }
 
-/// Pick an input file for each undefined symbol in the output. A symbol
-/// is weak only if all references to it are weak.
-fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
-    let _t = ctx.timer("r_claim_unresolved_symbols");
-    for file in &ctx.objs {
-        let priority = file.base.priority;
-        for i in file.base.first_global..file.base.elf_syms.len() {
-            let esym = &file.base.elf_syms[i];
-            if !esym.is_undef() {
-                continue;
-            }
-            let id = file.base.symbols[i];
-            let sym = &ctx.symbols[id];
-            if let Some(owner) = sym.file() {
-                if !sym.is_undef() {
-                    continue;
-                }
-                if (sym.st_type() == STT_TLS) != (esym.st_type() == STT_TLS) {
-                    error!(
-                        "TLS attribute mismatch: {sym}\n>>> referenced in {} as {}\n>>> referenced in {file} as {}",
-                        ctx.file_display(owner),
-                        stt_to_string(sym.st_type()),
-                        stt_to_string(esym.st_type())
-                    );
-                }
-                let rank = (sym.is_undef_weak(), ctx.file(owner).priority);
-                if rank <= (esym.is_weak(), priority) {
-                    continue;
-                }
-            }
-            let sym = &mut ctx.symbols[id];
-            sym.set_file(FileId::Obj(file.id()));
-            sym.clear_origin();
-            sym.value = 0;
-            sym.set_sym_idx(i as u32);
-            sym.set_esym(esym);
-        }
-    }
-    error::checkpoint();
-}
-
 /// Set output section in-file offsets. Output section memory addresses
 /// are left as zero.
 fn set_osec_offsets<E: Target>(ctx: &mut Context<E>) -> u64 {
@@ -248,7 +206,8 @@ pub fn combine_objects<E: Target>(ctx: &mut Context<E>) {
     passes::prepare_defsyms(ctx);
     error::checkpoint();
     passes::evaluate_defsyms(ctx);
-    claim_unresolved_symbols(ctx);
+    passes::claim_unresolved_symbols(ctx);
+    error::checkpoint();
     if ctx.note_property.is_some() {
         chunks::note_property::construct(ctx);
     }
