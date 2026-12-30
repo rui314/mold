@@ -25,10 +25,14 @@ EOF
 clang -B. -o $t/exe -flto $t/a.bc $t/b.bc $t/c.o
 $QEMU $t/exe | grep 42
 
-# A discarded IR definition must not preempt the native COMDAT.
-clang -c -o $t/d.o $t/a.ll
-clang -B. -o $t/exe -flto $t/a.bc $t/d.o $t/c.o
-$QEMU $t/exe | grep 42
+# Give the native copy a distinct value so we can tell which definition
+# won. The native COMDAT takes precedence in either order.
+sed 's/i32 42/i32 17/' $t/a.ll > $t/d.ll
+clang -c -o $t/d.o $t/d.ll
+for objs in "$t/a.bc $t/d.o" "$t/d.o $t/a.bc"; do
+  clang -B. -o $t/exe -flto $objs $t/c.o
+  $QEMU $t/exe | grep '^17$'
+done
 
 # The second IR copy alone defines this alias. The plugin must keep
 # it even when the first copy wins the COMDAT group.

@@ -575,6 +575,11 @@ fn parse_input_sections<E: Target>(ctx: &mut Context<E>) {
     // definitions, so a regular object extracted after LTO must not win the
     // group and resurrect a copy of them
     // (https://github.com/rui314/mold/issues/1637).
+    //
+    // All IR inputs go to the same plugin. If it owns the group, we
+    // still resolve its definitions by name across all IR copies. The
+    // first copy need not list every alias. Only an actual native group
+    // preempts the IR definitions before the plugin runs.
     for file in &mut ctx.objs {
         if !file.base.is_reachable() || file.lto_comdat_signatures.is_empty() {
             continue;
