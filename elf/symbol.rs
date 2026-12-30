@@ -919,12 +919,13 @@ impl Symbol {
         }
     }
 
-    /// The symbol type, treating an IFUNC defined in a DSO as a plain
-    /// function since the resolver runs inside that DSO.
+    /// Only an IFUNC definition in this output supplies a resolver.
+    /// References to undefined IFUNCs and IFUNCs defined in DSOs are
+    /// ordinary function references.
     #[inline]
     pub fn ty(&self) -> u32 {
         let ty = self.st_type();
-        if ty == STT_GNU_IFUNC && matches!(self.file(), Some(FileId::Dso(_))) {
+        if ty == STT_GNU_IFUNC && (self.is_undef() || matches!(self.file(), Some(FileId::Dso(_)))) {
             STT_FUNC
         } else {
             ty
