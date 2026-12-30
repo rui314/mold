@@ -47,3 +47,9 @@ test "$(readelf -wf $t/exe | grep -c 'FDE cie=')" = 1
 # Both the local label and the global symbol need tombstones.
 $OBJDUMP -s -j .debug_addr $t/exe | grep '0000 00000000 00000000 00000000 00000000'
 $OBJDUMP -s -j .debug_ranges $t/exe | grep '0000 01000000 00000000 01000000 00000000'
+
+# Even if a different file supplies the undefined symbol, b.o's debug
+# relocations still refer to its discarded definition of bar.
+echo '.globl bar' | $CC -c -o $t/d.o -x assembler -
+./mold -e _start -o $t/exe2 $t/a.o $t/d.o $t/b.o $t/c.o
+$OBJDUMP -s -j .debug_ranges $t/exe2 | grep '0000 01000000 00000000 01000000 00000000'

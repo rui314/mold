@@ -1603,15 +1603,14 @@ pub fn add_provided_symbols<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("add_provided_symbols");
 
     let candidates: HashSet<_> = ctx.provides.iter().map(|p| p.sym).collect();
+    // We've excluded all names with a surviving object definition. Any
+    // occurrence left in an object, including a discarded COMDAT
+    // definition, is a reference.
     let mut referenced: HashSet<_> = ctx
         .objs
         .par_iter()
-        .flat_map_iter(|file| {
-            (file.base.first_global..file.base.elf_syms.len()).filter_map(|i| {
-                let id = file.base.symbols[i];
-                (file.base.elf_syms[i].is_undef() && candidates.contains(&id)).then_some(id)
-            })
-        })
+        .flat_map_iter(|file| file.base.global_symbols().iter().copied())
+        .filter(|id| candidates.contains(id))
         .collect();
 
     for name in ctx.args.undefined.iter().chain(&ctx.args.require_defined) {
@@ -2610,8 +2609,9 @@ pub fn compute_section_sizes<E: Target>(ctx: &mut Context<E>) {
 pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     let _t = ctx.timer("claim_unresolved_symbols");
 
-    // Most symbols have a definition. Filter them out in parallel before
-    // choosing among the remaining references.
+    // A global symbol can lose its only definition when we discard a
+    // COMDAT group. Look for symbols with no surviving definition, even
+    // if none of their input symbol table entries were SHN_UNDEF.
     let candidates: Vec<(ObjId, usize)> = {
         let ctx: &Context<E> = ctx;
         ctx.objs
@@ -2619,10 +2619,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
             .filter(|file| !ctx.is_internal(file.id()))
             .flat_map_iter(|file| {
                 (file.base.first_global..file.base.elf_syms.len())
-                    .filter(move |&i| {
-                        file.base.elf_syms[i].is_undef()
-                            && ctx.symbols[file.base.symbols[i]].file().is_none()
-                    })
+                    .filter(move |&i| ctx.symbols[file.base.symbols[i]].file().is_none())
                     .map(move |i| (file.id(), i))
             })
             .collect()
@@ -2631,7 +2628,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
     let mut unresolved = Vec::new();
     for (obj_id, i) in candidates {
         let file = &ctx.objs[obj_id.index()];
-        let esym = &file.base.elf_syms[i];
+        let mut esym = file.base.elf_syms[i];
         let id = file.base.symbols[i];
         let sym = &ctx.symbols[id];
 
@@ -2654,12 +2651,15 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
             unresolved.push(id);
         }
 
+        // The gABI converts a discarded definition to SHN_UNDEF without
+        // changing its binding. Keep the original entry for diagnostics.
+        esym.set_st_shndx(SHN_UNDEF);
         let sym = &mut ctx.symbols[id];
         sym.set_file(FileId::Obj(obj_id));
         sym.clear_origin();
         sym.value = 0;
         sym.set_sym_idx(i as u32);
-        sym.set_esym(esym);
+        sym.set_esym(&esym);
         sym.set_rust(file.is_rust_obj);
     }
 
@@ -3292,13 +3292,13 @@ fn mark_dynamic_symbols<E: Target>(ctx: &mut Context<E>) {
                     sym.set_imported_shared();
                 }
 
-                // Shared symbols remain weak only if every undefined
-                // reference is weak. Fragment dummies have no ElfSym.
+                // A DSO won, so every entry for this name in a regular
+                // object is a reference. Fragment dummies have no ElfSym.
                 if file
                     .base
                     .elf_syms
                     .get(file.base.first_global + i)
-                    .is_some_and(|esym| esym.is_undef() && !esym.is_weak())
+                    .is_some_and(|esym| !esym.is_weak())
                 {
                     sym.clear_weak_shared();
                 }
