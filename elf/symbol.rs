@@ -22,6 +22,7 @@ use mold_common::symbol_map::{Bins, SymbolMap};
 use rayon::prelude::*;
 
 use crate::arch::Target;
+use crate::cmdline::{Args, UnresolvedKind};
 use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::FileId;
@@ -902,6 +903,19 @@ impl Symbol {
     #[inline]
     pub fn is_undef_weak(&self) -> bool {
         self.is_undef() && self.st_bind() == STB_WEAK
+    }
+
+    /// How to diagnose a reference to this symbol after resolution.
+    #[inline]
+    pub fn unresolved_kind(&self, args: &Args) -> UnresolvedKind {
+        if !self.is_undef() || self.st_bind() == STB_WEAK {
+            UnresolvedKind::Ignore
+        } else if self.visibility() == STV_HIDDEN {
+            // Hidden symbols cannot be resolved at run time.
+            UnresolvedKind::Error
+        } else {
+            args.unresolved_symbols
+        }
     }
 
     /// The symbol type, treating an IFUNC defined in a DSO as a plain

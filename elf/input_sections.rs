@@ -895,10 +895,10 @@ impl<E: Target> InputSection<E> {
         file: &ObjectFile<E>,
         rel: &ElfRel<E>,
     ) -> bool {
-        // If a relocation refers to a linker-synthesized symbol for a
-        // section fragment, it's always been resolved.
+        // Locals (including the null symbol) and linker-synthesized
+        // symbols for section fragments don't need global resolution.
         let sym_idx = rel.r_sym() as usize;
-        if sym_idx >= file.base.elf_syms.len() {
+        if sym_idx < file.base.first_global || sym_idx >= file.base.elf_syms.len() {
             return false;
         }
         let sym_id = file.base.symbols[sym_idx];
@@ -906,7 +906,7 @@ impl<E: Target> InputSection<E> {
 
         // A global symbol in a discarded COMDAT group normally resolves
         // to the corresponding symbol in the prevailing group.
-        if sym.file().is_none() && sym_id != SymbolId::DISCARDED_COMDAT {
+        if sym.file().is_none() {
             // GCC and Clang may put different symbols in the same COMDAT
             // group. If debug info refers to a symbol missing from the
             // prevailing group, write a tombstone as we do for locals.
@@ -917,35 +917,12 @@ impl<E: Target> InputSection<E> {
             return true;
         }
 
-        // A non-weak undefined symbol must be promoted to an imported symbol
-        // or resolved to a defined symbol. Otherwise, we need to report an
-        // error or warn on it.
-        //
-        // Every ELF file has an absolute local symbol as its first symbol.
-        // Referring to that symbol is always valid.
-        let esym = &file.base.elf_syms[sym_idx];
-        let st_bind = esym.st_bind();
-        let is_undef = esym.st_shndx() == SHN_UNDEF && st_bind != STB_WEAK && sym.sym_idx() != 0;
-
-        if is_undef && sym.is_undef() {
-            // A hidden symbol cannot be resolved at runtime, so it must be
-            // defined even where other undefined symbols are allowed.
-            let kind = if sym.visibility() == STV_HIDDEN {
-                UnresolvedKind::Error
-            } else {
-                ctx.args.unresolved_symbols
-            };
-
-            match kind {
-                UnresolvedKind::Error if !sym.is_imported() => {
-                    self.record_undefined_reference(ctx, file, rel, sym_id);
-                    return !mold_common::error::noinhibit_exec();
-                }
-                UnresolvedKind::Warn => self.record_undefined_reference(ctx, file, rel, sym_id),
-                _ => {}
-            }
+        let kind = sym.unresolved_kind(&ctx.args);
+        if kind == UnresolvedKind::Ignore {
+            return false;
         }
-        false
+        self.record_undefined_reference(ctx, file, rel, sym_id);
+        kind == UnresolvedKind::Error && !mold_common::error::noinhibit_exec()
     }
 
     #[cold]

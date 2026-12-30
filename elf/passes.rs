@@ -2628,6 +2628,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
             .collect()
     };
 
+    let mut unresolved = Vec::new();
     for (obj_id, i) in candidates {
         let file = &ctx.objs[obj_id.index()];
         let esym = &file.base.elf_syms[i];
@@ -2637,7 +2638,7 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
         // An undefined symbol is weak only if every reference is weak.
         // Break ties in command line order.
         if let Some(owner) = sym.file() {
-            if ctx.args.relocatable && (sym.st_type() == STT_TLS) != (esym.st_type() == STT_TLS) {
+            if (sym.st_type() == STT_TLS) != (esym.st_type() == STT_TLS) {
                 error!(
                     "TLS attribute mismatch: {sym}\n>>> referenced in {} as {}\n>>> referenced in {file} as {}",
                     ctx.file_display(owner),
@@ -2649,6 +2650,8 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
             if rank <= (esym.is_weak(), file.base.priority) {
                 continue;
             }
+        } else {
+            unresolved.push(id);
         }
 
         let sym = &mut ctx.symbols[id];
@@ -2657,14 +2660,30 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
         sym.value = 0;
         sym.set_sym_idx(i as u32);
         sym.set_esym(esym);
-        if ctx.args.relocatable {
-            continue;
-        }
+        sym.set_rust(file.is_rust_obj);
+    }
 
+    // --require-defined requires a definition even if all references are
+    // weak or the symbol could be imported at run time.
+    for name in &ctx.args.require_defined {
+        let id = ctx.symbols.get_or_intern(name);
+        if ctx.symbols[id].is_undef() {
+            error!("--require-defined: undefined symbol: {}", ctx.symbols[id]);
+        }
+    }
+
+    if ctx.args.relocatable {
+        return;
+    }
+
+    // Decide whether to import each symbol once, after merging all references.
+    for id in unresolved {
+        let sym = &ctx.symbols[id];
         if sym.is_traced() {
             out!(
-                "trace-symbol: {file}: unresolved{} symbol {sym}",
-                if esym.is_weak() { " weak" } else { "" }
+                "trace-symbol: {}: unresolved{} symbol {sym}",
+                ctx.file_display(sym.file().unwrap()),
+                if sym.is_undef_weak() { " weak" } else { "" }
             );
         }
 
@@ -2679,25 +2698,14 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
         let imported =
             if sym.visibility() == STV_HIDDEN || (ctx.args.gc_sections && !sym.is_gc_marked()) {
                 false
-            } else if esym.is_weak() {
+            } else if sym.is_undef_weak() {
                 ctx.args.z_dynamic_undefined_weak
             } else {
                 ctx.args.shared && ctx.args.unresolved_symbols != UnresolvedKind::Error
             };
-        sym.set_rust(file.is_rust_obj);
-        sym.set_weak(false);
+        let sym = &mut ctx.symbols[id];
         sym.set_imported(imported);
-        sym.set_exported(false);
         sym.ver_idx = if imported { VER_NDX_UNSPECIFIED as u16 } else { ctx.default_version };
-    }
-
-    // --require-defined requires a definition even if all references are
-    // weak or the symbol could be imported at run time.
-    for name in &ctx.args.require_defined {
-        let id = ctx.symbols.get_or_intern(name);
-        if ctx.symbols[id].is_undef() {
-            error!("--require-defined: undefined symbol: {}", ctx.symbols[id]);
-        }
     }
 }
 
@@ -2867,7 +2875,7 @@ pub fn report_undef_errors<E: Target>(ctx: &Context<E>) {
         }
         // Remove the trailing '\n' because Error/Warn adds it automatically
         msg.pop();
-        if ctx.args.unresolved_symbols == UnresolvedKind::Error || sym.visibility() == STV_HIDDEN {
+        if sym.unresolved_kind(&ctx.args) == UnresolvedKind::Error {
             error!("{msg}");
         } else {
             warn!("{msg}");

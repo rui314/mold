@@ -20,8 +20,17 @@ for so in $t/ab.so $t/ba.so; do
 done
 not ./mold -shared -z defs -o $t/c.so $t/b.o $t/a.o |& grep 'undefined symbol: foo'
 
+# The only relocation is in the file with the weak reference. It still
+# refers to the merged symbol, which has global binding.
+echo '.globl foo' | $CC -c -o $t/d.o -x assembler -
+./mold -r -o $t/bd.o $t/b.o $t/d.o
+not ./mold -shared -z defs -o $t/bd.so $t/b.o $t/d.o |& grep 'undefined symbol: foo'
+not ./mold -shared -z defs -o $t/bd.so $t/bd.o |& grep 'undefined symbol: foo'
+
 echo 'extern _Thread_local int foo; int get() { return foo; }' |
   $CC -c -o $t/c.o -xc -
 
-not ./mold -r -o $t/ac.o $t/a.o $t/c.o |& grep 'TLS attribute mismatch: foo'
-not ./mold -r -o $t/ca.o $t/c.o $t/a.o |& grep 'TLS attribute mismatch: foo'
+for mode in -r -shared; do
+  not ./mold $mode -o $t/ac.o $t/a.o $t/c.o |& grep 'TLS attribute mismatch: foo'
+  not ./mold $mode -o $t/ca.o $t/c.o $t/a.o |& grep 'TLS attribute mismatch: foo'
+done
