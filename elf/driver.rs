@@ -348,13 +348,7 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         chunks::note_property::construct(&mut ctx);
     }
 
-    // If we are linking a .so file, remaining undefined symbols do
-    // not cause a linker error. Instead, they are treated as if they
-    // were imported symbols.
-    //
-    // If we are linking an executable, weak undefs are converted to
-    // weakly imported symbols so that they'll have another chance to be
-    // resolved.
+    // Choose owners for undefined symbols and decide which ones to import.
     passes::claim_unresolved_symbols(&mut ctx);
 
     // Beyond this point, no new symbols will be added to the result.
@@ -362,13 +356,6 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
     // Handle --print-dependencies
     if ctx.args.print_dependencies {
         passes::print_dependencies(&ctx);
-    }
-    // Handle --require-defined
-    for name in &ctx.args.require_defined {
-        let id = ctx.symbols.get_or_intern(name);
-        if ctx.symbols[id].file().is_none() {
-            error!("--require-defined: undefined symbol: {}", ctx.symbols[id]);
-        }
     }
 
     // .init_array and .fini_array contents have to be sorted by

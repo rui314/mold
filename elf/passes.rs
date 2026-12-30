@@ -2690,6 +2690,15 @@ pub fn claim_unresolved_symbols<E: Target>(ctx: &mut Context<E>) {
         sym.set_exported(false);
         sym.ver_idx = if imported { VER_NDX_UNSPECIFIED as u16 } else { ctx.default_version };
     }
+
+    // --require-defined requires a definition even if all references are
+    // weak or the symbol could be imported at run time.
+    for name in &ctx.args.require_defined {
+        let id = ctx.symbols.get_or_intern(name);
+        if ctx.symbols[id].is_undef() {
+            error!("--require-defined: undefined symbol: {}", ctx.symbols[id]);
+        }
+    }
 }
 
 pub fn scan_relocations<E: Target>(ctx: &mut Context<E>) {
