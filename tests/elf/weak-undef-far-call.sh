@@ -20,3 +20,11 @@ EOF
 
 $CC -B. -o $t/exe $t/a.o -pie -Wl,-Ttext-segment=0x100000000
 $QEMU $t/exe | grep 'Hello world'
+
+# In a position-dependent executable, the address of foo is a link-time
+# constant, but we still have to load it from the GOT because it's too far
+# to compute relative to the PC. We pass -no-pie only to the linker because
+# non-PIC startup files can't be linked at this address.
+$CC -B. -o $t/exe2 $t/a.o -pie -Wl,-no-pie,-Ttext-segment=0x200000000
+readelf -hW $t/exe2 | grep 'Type:.*EXEC'
+$QEMU $t/exe2 | grep 'Hello world'

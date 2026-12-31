@@ -343,7 +343,11 @@ impl<const LE: bool> Target for Arm64Target<LE> {
                     // symbol's address from GOT. If the GOT value is a link-time
                     // constant, we may be able to replace the ADRP+LDR instruction pair
                     // with an ADRP+ADD, eliminating a GOT memory load.
+                    //
+                    // We don't do that for absolute symbols, including unresolved
+                    // weak ones at address 0, because they may be out of ADRP's reach.
                     let relaxable = ctx.args.relax
+                        && sym.is_relative()
                         && sym.is_pcrel_linktime_const(ctx)
                         && rels.get(i).is_some_and(|rel2| {
                             // ADRP+LDR must be consecutive and use the same register to relax.
