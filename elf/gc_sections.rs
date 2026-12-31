@@ -120,12 +120,17 @@ fn collect_root_set<'a, E: Target>(ctx: &'a Context<E>) -> Vec<&'a InputSection<
             // reduce the amount of non-memory-mapped segments, you should
             // use the `strip` command, compile without debug info or use
             // the --strip-all linker option.
+            //
+            // MIPS .pdr (procedure descriptors) is an exception. Nothing
+            // refers to it, and GNU ld discards it too.
             for isec in file.input_sections() {
                 if !isec.is_alive() {
                     continue;
                 }
                 if !isec.is_alloc() {
-                    isec.set_visited();
+                    if !E::IS_MIPS || isec.name(file) != b".pdr" {
+                        isec.set_visited();
+                    }
                     continue;
                 }
                 if should_keep::<E>(file, isec) && mark_section(isec) {
