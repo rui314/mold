@@ -392,8 +392,10 @@ where
     fn scan_relocations(ctx: &Context<Self>, isec: &InputSection<Self>) {
         debug_assert!(isec.is_alloc());
         let file = &ctx.objs[isec.file.index()];
+        let rels = isec.rels(file);
+
         // Scan relocations
-        for rel in isec.rels(file) {
+        for (i, rel) in rels.iter().enumerate() {
             if is_marker(rel.r_type()) || isec.record_undef_error(ctx, rel) {
                 continue;
             }
@@ -413,7 +415,17 @@ where
                         sym.add_flags(NEEDS_PLT);
                     }
                 }
-                R_LARCH_GOT_HI20 | R_LARCH_GOT_PC_HI20 => sym.add_flags(NEEDS_GOT),
+                R_LARCH_GOT_HI20 => sym.add_flags(NEEDS_GOT),
+                R_LARCH_GOT_PC_HI20 => {
+                    // If we rewrite the GOT load to compute the symbol's address
+                    // directly, the symbol doesn't need a GOT entry.
+                    //
+                    // Absolute symbols, including unresolved weak ones at address 0,
+                    // need one because they may be out of PCALAU12I's reach.
+                    if !sym.is_relative() || !is_relaxable_got_load(ctx, isec, rels, i) {
+                        sym.add_flags(NEEDS_GOT);
+                    }
+                }
                 R_LARCH_TLS_IE_HI20 | R_LARCH_TLS_IE_PC_HI20 => sym.add_flags(NEEDS_GOTTP),
                 R_LARCH_TLS_GD_PC_HI20
                 | R_LARCH_TLS_LD_PC_HI20
@@ -613,9 +625,14 @@ where
                         //
                         // pcalau12i $t0, 0
                         // addi.d    $t0, $t0, 0
-                        if is_relaxable_got_load(ctx, isec, rels, rel_idx)
-                            && is_int(compute_distance(ctx, sym, isec, &rel), 32)
+                        //
+                        // If the symbol has no GOT entry, scan_relocations() has already
+                        // decided to rewrite all GOT loads of it.
+                        if !sym.has_got(&ctx.symbols)
+                            || (is_relaxable_got_load(ctx, isec, rels, rel_idx)
+                                && is_int(compute_distance(ctx, sym, isec, &rel), 32))
                         {
+                            check(pcrel as i64, -(1 << 31), 1 << 31);
                             let reg = rd(read_ul32(loc));
                             write_ul32(&mut loc[4..], 0x02c0_0000 | (reg << 5) | reg); // addi.d
                             write_j20(loc, hi20(sa, p));

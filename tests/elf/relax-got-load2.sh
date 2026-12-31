@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 case $MACHINE in
-aarch64 | riscv64) ;;
+aarch64 | riscv64 | loongarch64) ;;
 *) skip ;;
 esac
 
@@ -36,3 +36,12 @@ $CC -B. -shared -o $t/c.so $t/b.o
 $CC -B. -o $t/exe3 $t/a.o $t/c.so
 $QEMU $t/exe3 | grep '^42$'
 readelf -sW $t/exe3 | grep -F 'foo$got'
+
+# There's no GOT entry to fall back on if a symbol is out of reach.
+cat <<EOF | $CC -o $t/d.o -c -fPIC -xc -
+__attribute__((section(".far"))) int foo = 42;
+void print(int x) {}
+EOF
+
+not $CC -B. -o $t/exe4 $t/a.o $t/d.o -Wl,--section-start=.far=0x1000000000 |&
+  grep 'against foo out of range'
