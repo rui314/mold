@@ -595,7 +595,16 @@ where
                 R_RISCV_TLS_GD_HI20 => {
                     utype(loc, sym.tlsgd_addr(ctx).wrapping_add(a).wrapping_sub(p))
                 }
-                R_RISCV_PCREL_HI20 => utype(loc, pcrel),
+                R_RISCV_PCREL_HI20 => {
+                    if sym.is_remaining_undef_weak() {
+                        // An unresolved weak symbol is at address 0, which AUIPC can't
+                        // reach if the program is linked at a high address. Replace AUIPC
+                        // with `lui <rd>, 0`.
+                        write_ul32(loc, 0b0110111 | (rd(orig) << 7));
+                    } else {
+                        utype(loc, pcrel);
+                    }
+                }
                 R_RISCV_PCREL_LO12_I | R_RISCV_PCREL_LO12_S => {
                     let j = find_paired_reloc(ctx, isec, rels, sym, rel_idx);
                     let rel2 = rels[j];
@@ -618,7 +627,11 @@ where
                             write(loc, sym2.tlsgd_addr(ctx).wrapping_add(a2).wrapping_sub(p2))
                         }
                         R_RISCV_PCREL_HI20 => {
-                            write(loc, sym2.addr(ctx).wrapping_add(a2).wrapping_sub(p2))
+                            if sym2.is_remaining_undef_weak() {
+                                write(loc, 0);
+                            } else {
+                                write(loc, sym2.addr(ctx).wrapping_add(a2).wrapping_sub(p2));
+                            }
                         }
                         _ => {}
                     }
