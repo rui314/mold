@@ -3274,6 +3274,15 @@ impl<E: Target> SharedFile<E> {
                 E::read_u16(&vers[i]) & !(VERSYM_HIDDEN as u16)
             };
 
+            // Old GNU ld exported its own _gp_disp from O32 DSOs, often with
+            // version index 0. It is meaningless outside of the DSO.
+            if E::IS_MIPS
+                && esym.is_abs()
+                && cstr_at(self.base.symbol_strtab, esym.st_name() as usize) == b"_gp_disp"
+            {
+                continue;
+            }
+
             // A version index of 0 (VER_NDX_LOCAL) is valid only for unversioned
             // undefined symbols. A symbol that's actually local to a DSO doesn't
             // appear in .dynsym in the first place, so index 0 on a defined
