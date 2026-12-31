@@ -47,6 +47,7 @@ Input and output
   --push-state                   Save the current input file options
   --pop-state                    Restore the saved input file options
   --[no-]gc-sections             Discard unreferenced COMDAT sections
+  --icf=all|none                 Fold identical COMDATs
   -plugin FILE                   Use the GCC linker plugin for LTO
   -plugin-opt ARG                Pass ARG to the linker plugin
   -Map FILE                      Write a link map
@@ -333,6 +334,14 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--file-alignment" => args.file_align = alignment(take()?)?,
             "--section-alignment" => args.section_align = alignment(take()?)?,
             "--gc-sections" | "--no-gc-sections" => opts.gc = Some(key == "--gc-sections"),
+            "--icf" | "-icf" => {
+                let mode = take()?;
+                match mode {
+                    "all" => opts.icf = Some(true),
+                    "none" => opts.icf = Some(false),
+                    _ => return Err(format!("unsupported ICF mode: {mode}")),
+                }
+            }
             // High-entropy ASLR requires dynamic base, which in turn
             // requires relocations. Apply the implications in option order.
             "--enable-reloc-section" | "-enable-reloc-section" => args.fixed = false,
@@ -1047,6 +1056,22 @@ mod tests {
         let a = args(&["--subsystem=windows:6.1", "a.o"]).unwrap();
         assert_eq!(a.entry.as_deref(), Some("WinMainCRTStartup"));
         assert_eq!(a.subsystem_version, Some((6, 1)));
+    }
+
+    #[test]
+    fn icf_options() {
+        let a = args(&["--icf=all", "a.o"]).unwrap();
+        assert!(a.icf);
+        let a = args(&["--icf=none", "a.o"]).unwrap();
+        assert!(!a.icf);
+        let a = args(&["--icf=all", "--icf=none", "a.o"]).unwrap();
+        assert!(!a.icf);
+        let a = args(&["-icf=all", "a.o"]).unwrap();
+        assert!(a.icf);
+        let a = args(&["--icf", "all", "a.o"]).unwrap();
+        assert!(a.icf);
+        assert!(args(&["--icf=safe", "a.o"]).is_err());
+        assert!(args(&["--icf=all", "--icf=safe", "a.o"]).is_err());
     }
 
     #[test]
