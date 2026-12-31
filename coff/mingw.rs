@@ -262,6 +262,14 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--pop-state" | "-pop-state" => {
                 (whole, static_only) = states.pop().ok_or("no state pushed before popping")?;
             }
+            "--gc-sections" | "--no-gc-sections" => opts.gc = Some(key == "--gc-sections"),
+            "--icf" | "-icf" => {
+                opts.icf = Some(match take()? {
+                    "all" => true,
+                    "none" => false,
+                    mode => return Err(format!("unsupported ICF mode: {mode}")),
+                });
+            }
             "--entry" | "-entry" => args.directives.entry = Some(take()?.into()),
             "--undefined" | "-undefined" => args.directives.includes.push(take()?.into()),
             "-shared" | "--shared" | "--dll" => args.dll = true,
@@ -333,15 +341,6 @@ fn parse(argv: &[Cow<'_, OsStr>], default_machine: u16) -> Result<Args, String> 
             "--heap" => args.heap = sizes(take()?)?,
             "--file-alignment" => args.file_align = alignment(take()?)?,
             "--section-alignment" => args.section_align = alignment(take()?)?,
-            "--gc-sections" | "--no-gc-sections" => opts.gc = Some(key == "--gc-sections"),
-            "--icf" | "-icf" => {
-                let mode = take()?;
-                match mode {
-                    "all" => opts.icf = Some(true),
-                    "none" => opts.icf = Some(false),
-                    _ => return Err(format!("unsupported ICF mode: {mode}")),
-                }
-            }
             // High-entropy ASLR requires dynamic base, which in turn
             // requires relocations. Apply the implications in option order.
             "--enable-reloc-section" | "-enable-reloc-section" => args.fixed = false,
@@ -1059,22 +1058,6 @@ mod tests {
     }
 
     #[test]
-    fn icf_options() {
-        let a = args(&["--icf=all", "a.o"]).unwrap();
-        assert!(a.icf);
-        let a = args(&["--icf=none", "a.o"]).unwrap();
-        assert!(!a.icf);
-        let a = args(&["--icf=all", "--icf=none", "a.o"]).unwrap();
-        assert!(!a.icf);
-        let a = args(&["-icf=all", "a.o"]).unwrap();
-        assert!(a.icf);
-        let a = args(&["--icf", "all", "a.o"]).unwrap();
-        assert!(a.icf);
-        assert!(args(&["--icf=safe", "a.o"]).is_err());
-        assert!(args(&["--icf=all", "--icf=safe", "a.o"]).is_err());
-    }
-
-    #[test]
     fn pe_options() {
         let a = args(&[
             "--minor-subsystem-version=3",
@@ -1131,6 +1114,7 @@ mod tests {
             "-entry=start",
             "-undefined",
             "foo",
+            "-icf=all",
             "-out-implib=foo.a",
             "--disable-auto-import",
             "-enable-auto-import",
@@ -1141,6 +1125,7 @@ mod tests {
         .unwrap();
         assert_eq!(a.entry.as_deref(), Some("start"));
         assert_eq!(a.directives.includes, ["foo"]);
+        assert!(a.icf);
         assert!(a.auto_import);
         assert_eq!(a.implib.as_deref(), Some(Path::new("foo.a")));
         assert_eq!(a.inputs, [Path::new("a.o")]);
@@ -1169,6 +1154,17 @@ mod tests {
         .unwrap();
         assert_eq!(a.whole_archive_files, [Path::new("a.a"), Path::new("c.a")]);
         assert!(args(&["--pop-state", "a.o"]).unwrap_err().contains("no state pushed"));
+    }
+
+    #[test]
+    fn icf_options() {
+        assert!(args(&["--icf=all", "a.o"]).unwrap().icf);
+        assert!(!args(&["--icf=none", "a.o"]).unwrap().icf);
+        assert!(args(&["--icf", "all", "a.o"]).unwrap().icf);
+        assert!(!args(&["--icf=all", "--icf=none", "a.o"]).unwrap().icf);
+        assert!(args(&["--icf=none", "--icf=all", "a.o"]).unwrap().icf);
+        assert!(args(&["--icf=safe", "a.o"]).is_err());
+        assert!(args(&["--icf=all", "--icf=safe", "a.o"]).is_err());
     }
 
     #[test]
