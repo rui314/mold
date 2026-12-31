@@ -22,7 +22,7 @@ EOF
 
 # In the small code model, all symbols must be within 2 GiB. bar isn't
 # because it comes after foo.
-flags="-c -fPIC -Wa,-mrelax-relocations=yes"
+flags="-c -fPIC -fno-common -Wa,-mrelax-relocations=yes"
 $CC -o $t/a.o $flags $t/a.c
 $CC -o $t/b.o $flags $t/b.c
 $CC -o $t/c.o $flags $t/c.c

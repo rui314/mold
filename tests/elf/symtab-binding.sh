@@ -11,7 +11,8 @@ void global_fn() {}
 int main() {}
 EOF
 
-$CC -B. -o $t/exe1 $t/a.o
+# Link without startup files because musl's Scrt1.o marks _DYNAMIC hidden.
+./mold -pie -e main -o $t/exe1 $t/a.o
 readelf -sW $t/exe1 > $t/log1
 
 grep -E 'FUNC    GLOBAL DEFAULT .* main( |$)' $t/log1
