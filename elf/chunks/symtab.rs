@@ -205,6 +205,7 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
     esym.set_st_name(st_name);
     esym.set_st_size(sym.size(ctx));
     esym.set_type(sym.ty());
+    esym.set_visibility(sym.visibility());
 
     let file = sym.file().expect("symbol without a file in symbol table");
     esym.set_bind(if sym.is_local(ctx) {
@@ -264,9 +265,6 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
         // Undefined symbol, or symbol defined in a DSO
         esym.set_st_shndx(SHN_UNDEF);
         esym.set_st_size(0);
-        if ctx.args.relocatable {
-            esym.set_visibility(sym.visibility());
-        }
         if sym.is_canonical() {
             esym.set_st_value(sym.plt_addr(ctx));
         }
@@ -306,7 +304,6 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
                     // IFUNC symbol in PDE that uses two GOT slots
                     shndx = Some(st_shndx_of(sym, isec));
                     esym.set_type(STT_FUNC);
-                    esym.set_visibility(sym.visibility());
                     esym.set_st_value(sym.plt_addr(ctx));
                 } else if let Some(m) = ctx.objs[isec.file.index()].merge_info(isec.shndx as usize)
                 {
@@ -316,7 +313,6 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
                     let (frag, addend) = m.fragment(sym.esym(ctx).st_value()).expect("fragment");
                     let msec = &ctx.merged_sections[m.parent.index()];
                     shndx = Some(msec.hdr.shndx);
-                    esym.set_visibility(sym.visibility());
                     esym.set_st_value(
                         (msec.hdr.shdr.sh_addr.get() + msec.fragments.get(frag).offset())
                             .wrapping_add(addend as u64),
@@ -324,7 +320,6 @@ pub fn to_output_esym<E: Target>(ctx: &Context<E>, sym: &Symbol, st_name: u32) -
                 } else {
                     // Symbol in a regular section
                     shndx = Some(st_shndx_of(sym, isec));
-                    esym.set_visibility(sym.visibility());
                     esym.set_st_value(sym.addr_with(ctx, AddrFlags::NO_PLT));
                 }
             }
