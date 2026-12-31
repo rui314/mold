@@ -2248,8 +2248,11 @@ pub fn check_symbol_types<E: Target>(ctx: &Context<E>) {
     ctx.objs.par_iter().for_each(|file| {
         let id = FileId::Obj(file.id());
         for i in file.base.first_global..file.base.elf_syms.len() {
-            let st_type = file.base.elf_syms[i].st_type();
-            if st_type == STT_NOTYPE {
+            let esym = &file.base.elf_syms[i];
+            let st_type = esym.st_type();
+            // Old GCC for MIPS declares the library functions it calls,
+            // such as __gxx_personality_v0, as STT_OBJECT.
+            if st_type == STT_NOTYPE || (E::IS_MIPS && esym.is_undef()) {
                 continue;
             }
             let sym = &ctx.symbols[file.base.symbols[i]];
