@@ -139,6 +139,9 @@ point symbol in a script.
 
 ## MOLD-SPECIFIC OPTIONS
 
+* `-C` _dir_, `--directory`=_dir_:
+  Change to _dir_ before linking.
+
 * `--chroot`=_dir_:
   Treat _dir_ as the root directory. Absolute paths of input and output files
   are interpreted as paths under _dir_.
@@ -153,6 +156,26 @@ point symbol in a script.
 
 * `--no-color-diagnostics`:
   Synonym for `--color-diagnostics=never`.
+
+* `--compact-debug`:
+  Reduce the size of DWARF 4 and 5 debug information at the cost of
+  extra link time. `mold` uses shorter encodings and removes debug records
+  for discarded code. It shares identical macro definitions and coalesces
+  adjacent ranges in DWARF 4 range lists.
+  For DWARF 5, `mold` also shares a string offset table across compilation
+  units and folds duplicate addresses and identical location and range lists.
+
+  With `--separate-debug-file`, `mold` performs compaction when writing
+  the separate file. The result is standard DWARF and can be compressed with
+  `--compress-debug-sections`. This option treats address zero as a marker
+  for discarded code. Use it only if your program has no code at address zero.
+
+  Compaction supports DWARF32 and DWARF64 compilation units smaller
+  than 4 GiB. Each unit retains its DWARF version and offset width.
+  `mold` can leave some or all of the debug information unchanged if it
+  encounters unsupported input or if compaction would increase its size.
+  If `mold` skips an object file, references from that file to debug
+  information moved in other object files can become invalid.
 
 * `--detach`, `--no-detach`:
   Create a separate debug info file (see `--separate-debug-file`) in a
@@ -224,7 +247,7 @@ point symbol in a script.
   bytes for the preload entries including their names and terminating NULs.
   Exceeding these limits causes the call to fail with `E2BIG`.
 
-* `--separate-debug-file`, `--separate-debug-file`=_file_:
+* `--separate-debug-file`, `--separate-debug-file`=_file_, `--no-separate-debug-file`:
   Bundle debug info sections into a separate file instead of embedding them in
   an output executable or a shared library. `mold` creates a debug info file
   in the background by default, so that you can start running your executable
@@ -242,6 +265,8 @@ point symbol in a script.
 
   If you don't want to create a debug info file in the background, pass the
   `--no-detach` option.
+
+  `--no-separate-debug-file` cancels an earlier `--separate-debug-file` option.
 
 * `--shuffle-sections`, `--shuffle-sections`=_number_:
   Randomize the output by shuffling the order of input sections before
@@ -275,7 +300,7 @@ point symbol in a script.
   Print statistics about the input, such as the numbers of defined and
   undefined symbols, relocations, and comdat groups.
 
-* `--thread-count`=_count_:
+* `--thread-count`=_count_, `--threads`=_count_:
   Use _count_ threads.
 
 * `--threads`, `--no-threads`:
@@ -305,6 +330,10 @@ point symbol in a script.
   filled with zeros. With `--zero-to-bss`, the linker will recognize it as
   empty data and convert it to a `SHT_NOBITS` section, reducing the output
   file size without changing runtime semantics.
+
+* `-z execstack-if-needed`:
+  Make the stack executable if an input object file explicitly requests
+  an executable stack.
 
 * `-z rewrite-endbr`, `-z norewrite-endbr`:
   As a security measure, some CPU instruction sets have recently gained a
@@ -542,30 +571,10 @@ point symbol in a script.
   _hexstring_. `fast` is a synonym for `sha256`.
 
 * `--build-id`:
-  Synonym for `--build-id=sha256`.
+  Synonym for `--build-id=sha1`.
 
 * `--no-build-id`:
   Synonym for `--build-id=none`.
-
-* `--compact-debug`:
-  Reduce the size of DWARF 4 and 5 debug information at the cost of
-  extra link time. mold uses shorter encodings and removes debug records
-  for discarded code. It shares identical macro definitions and coalesces
-  adjacent ranges in DWARF 4 range lists.
-  For DWARF 5, mold also shares a string offset table
-  across compilation units and folds duplicate addresses and identical
-  location and range lists.
-  With `--separate-debug-file`, mold performs compaction when writing
-  the separate file. The result is standard DWARF and can be compressed with
-  `--compress-debug-sections`. This option treats address zero as a marker
-  for discarded code. Use it only if your program has no code at address zero.
-
-  Compaction supports DWARF32 and DWARF64 compilation units smaller
-  than 4 GiB. Each unit retains its DWARF version and offset width.
-  mold can leave some or all of the debug information unchanged if it
-  encounters unsupported input or if compaction would increase its size.
-  If mold skips an object file, references from that file to debug
-  information moved in other object files can become invalid.
 
 * `--compress-debug-sections`=[ `zlib` | `zlib-gabi` | `zlib:`_N_ | `zstd` | `zstd:`_N_ | `none` ]:
   Compress DWARF debug info (`.debug_*` sections) using the zlib or zstd
