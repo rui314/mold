@@ -15,6 +15,7 @@
 use mold_common::{error, fatal};
 
 use crate::arch::Target;
+use crate::arch::mips::is_n32;
 use crate::chunks::{ChunkHeader, ChunkId};
 use crate::context::Context;
 use crate::elf::*;
@@ -49,10 +50,10 @@ pub fn eflags<E: Target>(ctx: &Context<E>) -> u32 {
         let file = ctx.file_display(id);
         let abi = flags & EF_MIPS_ABI;
         let arch = flags & EF_MIPS_ARCH;
-        if flags & EF_MIPS_ABI2 != 0 {
-            fatal!("{file}: MIPS N32 ABI is not supported");
+        if (flags & EF_MIPS_ABI2 != 0) != is_n32::<E>() {
+            fatal!("{file}: incompatible MIPS ABI");
         }
-        if abi != 0 && (E::IS_64 || abi != EF_MIPS_ABI_O32) {
+        if abi != 0 && (E::IS_RELA || abi != EF_MIPS_ABI_O32) {
             fatal!("{file}: unsupported MIPS ABI: 0x{abi:x}");
         }
         if flags & EF_MIPS_ARCH_ASE_M16 != 0 {
@@ -95,7 +96,7 @@ pub fn eflags<E: Target>(ctx: &Context<E>) -> u32 {
         }
         out = Some(merged);
     }
-    out.unwrap_or(0)
+    out.unwrap_or(if is_n32::<E>() { EF_MIPS_ABI2 } else { 0 })
 }
 
 #[repr(C)]

@@ -3,7 +3,7 @@
 
 # Each object needs just over half of the GOT reachable from one GP.
 case $MACHINE in
-mips | mipsel) n=8200 ;;
+mips | mipsel | mipsn32 | mipsn32el) n=8200 ;;
 mips64 | mips64el) n=4100 ;;
 *) skip ;;
 esac

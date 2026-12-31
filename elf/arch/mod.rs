@@ -27,7 +27,7 @@ pub use arm64::{Arm64, Arm64Be};
 pub use i386::I386;
 pub use loongarch::{LoongArch32, LoongArch64};
 pub use m68k::M68k;
-pub use mips::{Mips, Mips64, Mips64el, Mipsel};
+pub use mips::{Mips, Mips64, Mips64el, MipsN32, MipsN32el, Mipsel};
 pub use ppc32::Ppc32;
 pub use ppc64v1::Ppc64V1;
 pub use ppc64v2::{Ppc64V2, Ppc64V2Be};

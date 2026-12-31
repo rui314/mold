@@ -1,4 +1,4 @@
-//! MIPS O32 and N64.
+//! MIPS O32, N32 and N64.
 //!
 //! The MIPS psABIs are in a sad state due to a lack of ownership. The
 //! last major Unix vendor in the MIPS market was Silicon Graphics, whose
@@ -46,7 +46,10 @@
 //! O32 uses REL relocations. The addend of a HI16 relocation is split
 //! between two instructions, which may be far apart and even appear in
 //! reverse order in the instruction stream. The order that matters is the
-//! order of the relocation records. N64 has explicit addends.
+//! order of the relocation records. N32 and N64 have explicit addends.
+//!
+//! N32 is an ELF32 ABI for 64-bit processors. It uses the same relocation
+//! operators as N64 and otherwise links like O32.
 
 use mold_common::bits::sign_extend;
 use mold_common::{error, fatal};
@@ -63,26 +66,33 @@ use crate::input_sections::{
 use crate::symbol::{NEEDS_LA25, NEEDS_PLT, Symbol};
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MipsTarget<const LE: bool, const IS_64: bool>;
+pub struct MipsTarget<const LE: bool, const IS_64: bool, const N32: bool>;
 
-pub type Mips = MipsTarget<false, false>;
-pub type Mipsel = MipsTarget<true, false>;
-pub type Mips64 = MipsTarget<false, true>;
-pub type Mips64el = MipsTarget<true, true>;
+pub type Mips = MipsTarget<false, false, false>;
+pub type Mipsel = MipsTarget<true, false, false>;
+pub type MipsN32 = MipsTarget<false, false, true>;
+pub type MipsN32el = MipsTarget<true, false, true>;
+pub type Mips64 = MipsTarget<false, true, false>;
+pub type Mips64el = MipsTarget<true, true, false>;
 
-// O32 uses standard ELF32 REL records. N64 uses its own packing of
-// r_info, with an explicit addend only in relocatable object files.
-pub trait MipsClass: ElfClass {
+// O32 uses standard ELF32 REL records. N32 has explicit addends in
+// relocatable object files. So does N64, with its own packing of r_info.
+pub trait MipsClass<const N32: bool>: ElfClass {
     type Rel<E: Target>: RelRecord;
     type DynRel<E: Target>: RelRecord;
 }
 
-impl MipsClass for Class<false> {
+impl MipsClass<false> for Class<false> {
     type Rel<E: Target> = ElfRelNoAddend<E>;
     type DynRel<E: Target> = ElfRelNoAddend<E>;
 }
 
-impl MipsClass for Class<true> {
+impl MipsClass<true> for Class<false> {
+    type Rel<E: Target> = ElfRela<E>;
+    type DynRel<E: Target> = ElfRelNoAddend<E>;
+}
+
+impl MipsClass<false> for Class<true> {
     type Rel<E: Target> = Elf64MipsRela<E>;
     type DynRel<E: Target> = Elf64MipsRel<E>;
 }
@@ -100,6 +110,35 @@ const R_GP_HI: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_HI16 << 16);
 const R_GP_LO: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_LO16 << 16);
 const R_GP_64: u32 = R_MIPS_GPREL32 | (R_MIPS_64 << 8);
 const R_PC_64: u32 = R_MIPS_PC32 | (R_MIPS_64 << 8);
+
+/// N32 is the only MIPS ABI that combines ELF32 with explicit addends.
+pub(crate) const fn is_n32<E: Target>() -> bool {
+    E::IS_MIPS && !E::IS_64 && E::IS_RELA
+}
+
+// An ELF32 record has room for only one operation, so N32 composes
+// operations using consecutive records for the same location. Only the
+// first record has a symbol.
+fn is_continuation<E: Target>(prev: &ElfRel<E>, rel: &ElfRel<E>) -> bool {
+    is_n32::<E>() && rel.r_offset() == prev.r_offset() && rel.r_sym() == 0
+}
+
+/// The type of the relocation starting at rels[i], in the form of an N64
+/// relocation if it is a composed one. Returns R_NONE for the rest of the
+/// records of a composed relocation.
+fn composed_type<E: Target>(rels: &[ElfRel<E>], i: usize) -> u32 {
+    if i > 0 && is_continuation::<E>(&rels[i - 1], &rels[i]) {
+        return R_NONE;
+    }
+    let mut ty = rels[i].r_type();
+    for (rel, shift) in rels[i + 1..].iter().zip([8, 16]) {
+        if !is_continuation::<E>(&rels[i], rel) {
+            break;
+        }
+        ty |= rel.r_type() << shift;
+    }
+    ty
+}
 
 /// The binding in the input file determines the meaning of GOT16.
 /// A dummy symbol for a mergeable section replaces a local section symbol.
@@ -328,25 +367,27 @@ pub(crate) fn eh_reloc_type<E: Target>(ctx: &Context<E>, ty: u32) -> u32 {
     }
 }
 
-impl<const LE: bool, const IS_64: bool> Target for MipsTarget<LE, IS_64>
+impl<const LE: bool, const IS_64: bool, const N32: bool> Target for MipsTarget<LE, IS_64, N32>
 where
-    Class<IS_64>: MipsClass,
+    Class<IS_64>: MipsClass<N32>,
 {
     const IS_LITTLE: bool = LE;
     type Word = <Class<IS_64> as ElfClass>::Word<Self>;
     type Sym = <Class<IS_64> as ElfClass>::Sym<Self>;
     type Phdr = <Class<IS_64> as ElfClass>::Phdr<Self>;
     type Chdr = <Class<IS_64> as ElfClass>::Chdr<Self>;
-    type Rel = <Class<IS_64> as MipsClass>::Rel<Self>;
-    type DynRel = <Class<IS_64> as MipsClass>::DynRel<Self>;
+    type Rel = <Class<IS_64> as MipsClass<N32>>::Rel<Self>;
+    type DynRel = <Class<IS_64> as MipsClass<N32>>::DynRel<Self>;
 
     type InputSectionExtra = ();
 
-    const NAME: &'static str = match (IS_64, LE) {
-        (false, false) => "mips",
-        (false, true) => "mipsel",
-        (true, false) => "mips64",
-        (true, true) => "mips64el",
+    const NAME: &'static str = match (IS_64, N32, LE) {
+        (false, false, false) => "mips",
+        (false, false, true) => "mipsel",
+        (false, true, false) => "mipsn32",
+        (false, true, true) => "mipsn32el",
+        (true, _, false) => "mips64",
+        (true, _, true) => "mips64el",
     };
     const FAMILY: Family = Family::Mips;
     const PAGE_SIZE: u64 = 65536;
@@ -446,7 +487,7 @@ where
         let file = &ctx.objs[isec.file.index()];
         let rels = isec.rels(file);
         for (i, rel) in rels.iter().enumerate() {
-            let ty = rel.r_type();
+            let ty = composed_type::<Self>(rels, i);
             if ty == R_NONE || isec.record_undef_error_with_file(ctx, file, rel) {
                 continue;
             }
@@ -525,7 +566,7 @@ where
                 _ => error!(
                     "{}: unknown relocation: {}",
                     isec.display(file),
-                    rel.type_name::<Self>()
+                    Self::rel_to_string(ty)
                 ),
             }
         }
@@ -543,7 +584,7 @@ where
         let gp = got.gp(ctx);
 
         for (i, rel) in rels.iter().enumerate() {
-            let ty = rel.r_type();
+            let ty = composed_type::<Self>(rels, i);
             // JALR is a hint that an indirect call could be relaxed
             // to a direct branch. We leave the original call in place.
             if matches!(ty, R_NONE | R_MIPS_JALR) || Self::is_absrel(rel) {

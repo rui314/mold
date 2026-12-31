@@ -33,6 +33,8 @@ if [ -z "$TRIPLE" ]; then
   QEMU=
 else
   MACHINE=$(canonical_name $(echo $TRIPLE | sed 's/-.*//'))
+  # MIPS N32 shares the CPU name with N64.
+  [[ $TRIPLE = *-gnuabin32 ]] && MACHINE=${MACHINE/64/n32}
   TESTDIR=out/test/$MACHINE
   CC="${TEST_CC:-$TRIPLE-gcc}"
   CXX="${TEST_CXX:-$TRIPLE-g++}"

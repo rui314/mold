@@ -3,6 +3,7 @@
 
 case $MACHINE in
 mips | mipsel) isa=mips32 reginfo=.reginfo ;;
+mipsn32 | mipsn32el) isa=mips64 reginfo=.reginfo ;;
 mips64 | mips64el) isa=mips64 reginfo=.MIPS.options ;;
 *) skip ;;
 esac
@@ -26,6 +27,9 @@ done
 
 readelf -Wl $t/out | grep ABIFLAGS
 
-# N32 also uses ELFCLASS32, but it is incompatible with O32.
-echo nop | $CC -c -mips64r2 -mabi=n32 -o $t/n32.o -xassembler -
-not ./mold -r -o $t/bad $t/n32.o |& grep 'N32 ABI is not supported'
+# N32 and O32 both use ELFCLASS32, but they are incompatible.
+case $MACHINE in
+mipsn32*) echo nop | $CC -c -mips32r2 -mabi=32 -o $t/d.o -xassembler - ;;
+*) echo nop | $CC -c -mips64r2 -mabi=n32 -o $t/d.o -xassembler - ;;
+esac
+not ./mold -r -o $t/bad $t/a.o $t/d.o |& grep 'incompatible'

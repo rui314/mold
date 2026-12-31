@@ -87,10 +87,6 @@ pub fn link<E: Target>(cmdline: Cmdline) -> Option<&'static str> {
         crate::reader::detect_machine_type(&mut ctx, &jobs);
     }
 
-    if matches!(ctx.args.emulation, "mipsn32" | "mipsn32el") {
-        fatal!("MIPS N32 ABI is not supported");
-    }
-
     // Redo if -m does not match our speculation.
     if ctx.args.emulation != E::NAME {
         return Some(ctx.args.emulation);

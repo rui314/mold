@@ -5,6 +5,12 @@
 # to use a different slot. On O32 the assembler puts the GOT16 for
 # x+8 after the one for x in the relocation table.
 cat <<'EOF' | $CC -fPIC -c -o $t/a.o -xassembler-with-cpp -
+#if __SIZEOF_POINTER__ == 8
+#define LOAD ld
+#else
+#define LOAD lw
+#endif
+
 .section .foo,"a"
 x: .word 2, 3, 5
 
@@ -13,17 +19,17 @@ x: .word 2, 3, 5
 .globl sum
 .ent sum
 sum:
-#if __SIZEOF_POINTER__ == 8
+#if _MIPS_SIM != _ABIO32
   .cpsetup $25, $8, sum
-  ld $6, %got_page(x)($28)
-  ld $7, %got_page(x+8)($28)
+  LOAD $6, %got_page(x)($28)
+  LOAD $7, %got_page(x+8)($28)
   lw $2, %got_ofst(x)($6)
   lw $3, %got_ofst(x+4)($6)
   lw $4, %got_ofst(x+8)($7)
 
   /* fixed and x have the same link-time value. Only x is rebased. */
   .hidden fixed
-  ld $5, %got_page(fixed)($28)
+  LOAD $5, %got_page(fixed)($28)
   lui $9, 0x10
   tne $5, $9
   .cpreturn

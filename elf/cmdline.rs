@@ -244,8 +244,8 @@ Options:
     -z notext
     -z textoff
 
-mold: supported targets: elf32-i386 elf64-x86-64 elf32-littlearm elf64-littleaarch64 elf64-bigaarch64 elf32-littleriscv elf32-bigriscv elf64-littleriscv elf64-bigriscv elf32-powerpc elf64-powerpc elf64-powerpc elf64-powerpcle elf64-s390 elf64-sparc elf32-m68k elf32-tradbigmips elf32-tradlittlemips elf64-tradbigmips elf64-tradlittlemips elf32-sh-linux elf64-loongarch elf32-loongarch
-mold: supported emulations: elf_i386 elf_x86_64 armelf_linux_eabi aarch64elf aarch64linux aarch64elfb aarch64linuxb elf32lriscv elf32briscv elf64lriscv elf64briscv elf32ppc elf32ppclinux elf64ppc elf64lppc ppc64v2be elf64_s390 elf64_sparc m68kelf elf32btsmip elf32ltsmip elf64btsmip elf64ltsmip shlelf_linux shelf_linux elf64loongarch elf32loongarch";
+mold: supported targets: elf32-i386 elf64-x86-64 elf32-littlearm elf64-littleaarch64 elf64-bigaarch64 elf32-littleriscv elf32-bigriscv elf64-littleriscv elf64-bigriscv elf32-powerpc elf64-powerpc elf64-powerpc elf64-powerpcle elf64-s390 elf64-sparc elf32-m68k elf32-tradbigmips elf32-tradlittlemips elf32-ntradbigmips elf32-ntradlittlemips elf64-tradbigmips elf64-tradlittlemips elf32-sh-linux elf64-loongarch elf32-loongarch
+mold: supported emulations: elf_i386 elf_x86_64 armelf_linux_eabi aarch64elf aarch64linux aarch64elfb aarch64linuxb elf32lriscv elf32briscv elf64lriscv elf64briscv elf32ppc elf32ppclinux elf64ppc elf64lppc ppc64v2be elf64_s390 elf64_sparc m68kelf elf32btsmip elf32ltsmip elf32btsmipn32 elf32ltsmipn32 elf64btsmip elf64ltsmip shlelf_linux shelf_linux elf64loongarch elf32loongarch";
 
 pub static VERSION: LazyLock<String> = LazyLock::new(|| {
     let version = env!("CARGO_PKG_VERSION");
@@ -1271,7 +1271,7 @@ pub fn parse_args(target: &TargetTraits, raw_cmdline: &[Cow<'_, OsStr>]) -> Pars
                  aarch64linux\n   aarch64elfb\n   aarch64linuxb\n   armelf_linux_eabi\n   elf64lriscv\n   \
                  elf64briscv\n   elf32lriscv\n   elf32briscv\n   elf32ppc\n   elf64ppc\n   elf64lppc\n   ppc64v2be\n   \
                  elf64_s390\n   elf64_sparc\n   m68kelf\n   elf32btsmip\n   elf32ltsmip\n   \
-                 elf64btsmip\n   elf64ltsmip\n   shlelf_linux\n   shelf_linux\n   \
+                 elf32btsmipn32\n   elf32ltsmipn32\n   elf64btsmip\n   elf64ltsmip\n   shlelf_linux\n   shelf_linux\n   \
                  elf64loongarch\n   elf32loongarch",
                 *VERSION
             );

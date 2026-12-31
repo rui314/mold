@@ -5,16 +5,24 @@
 # slot for GOT_PAGE references. The long reference to wide can go
 # beyond GP+32767.
 cat <<'EOF' > $t/a.S
+#if __SIZEOF_POINTER__ == 8
+#define LOAD ld
+#define ADD daddu
+#else
+#define LOAD lw
+#define ADD addu
+#endif
+
 #ifdef LARGE
   lui $2, %got_hi(wide)
-#if __SIZEOF_POINTER__ == 8
-  daddu $2, $2, $28
-  ld $2, %got_lo(wide)($2)
+#if _MIPS_SIM != _ABIO32
+  ADD $2, $2, $28
+  LOAD $2, %got_lo(wide)($2)
 .macro ref
-  ld $2, %got_disp(v\@)($28)
+  LOAD $2, %got_disp(v\@)($28)
 .endm
-  ld $2, %got_page(x)($28)
-  ld $2, %got_page(x+4)($28)
+  LOAD $2, %got_page(x)($28)
+  LOAD $2, %got_page(x+4)($28)
 #else
   addu $2, $2, $28
   lw $2, %got_lo(wide)($2)
@@ -66,7 +74,7 @@ $OBJDUMP -d -j .text $t/b.so | grep 'lui.*v0,0x1$'
   $t/i.o $t/a.o --section-start=.foo=0x1000000
 $OBJCOPY -O binary -j .table $t/icf.so $t/table
 case $MACHINE in
-mips | mipsel) word=4 ;;
+mips | mipsel | mipsn32 | mipsn32el) word=4 ;;
 mips64 | mips64el) word=8 ;;
 esac
 [ "$(wc -c < $t/table)" -eq $((2 * word)) ]
