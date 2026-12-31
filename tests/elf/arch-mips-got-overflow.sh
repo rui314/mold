@@ -9,15 +9,19 @@ cat <<'EOF' > $t/a.S
   lui $2, %got_hi(wide)
 #if __SIZEOF_POINTER__ == 8
   daddu $2, $2, $28
-  ld $2, %got_lo(wide)($2)
-.macro ref
-  ld $2, %got_disp(v\@)($28)
-.endm
-  ld $2, %got_page(x)($28)
-  ld $2, %got_page(x+4)($28)
+# define PTR_L ld
 #else
   addu $2, $2, $28
-  lw $2, %got_lo(wide)($2)
+# define PTR_L lw
+#endif
+  PTR_L $2, %got_lo(wide)($2)
+#if _MIPS_SIM != _ABIO32
+.macro ref
+  PTR_L $2, %got_disp(v\@)($28)
+.endm
+  PTR_L $2, %got_page(x)($28)
+  PTR_L $2, %got_page(x+4)($28)
+#else
 .macro ref
   lw $2, %got(v\@)($28)
 .endm
@@ -66,7 +70,7 @@ $OBJDUMP -d -j .text $t/b.so | grep 'lui.*v0,0x1$'
   $t/i.o $t/a.o --section-start=.foo=0x1000000
 $OBJCOPY -O binary -j .table $t/icf.so $t/table
 case $MACHINE in
-mips | mipsel) word=4 ;;
+mips | mipsel | mipsn32*) word=4 ;;
 mips64 | mips64el) word=8 ;;
 esac
 [ "$(wc -c < $t/table)" -eq $((2 * word)) ]

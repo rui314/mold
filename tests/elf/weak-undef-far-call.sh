@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 case $MACHINE in
-i686|arm*|ppc|mips|mipsel|riscv32*|sh4*|m68k) skip ;;
+i686|arm*|ppc|mips|mipsel|mipsn32*|riscv32*|sh4*|m68k) skip ;;
 esac
 
 # An unresolved weak function resolves to address 0. If a program is linked

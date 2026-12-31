@@ -13,17 +13,22 @@ x: .word 2, 3, 5
 .globl sum
 .ent sum
 sum:
-#if __SIZEOF_POINTER__ == 8
+#if _MIPS_SIM != _ABIO32
+#if __SIZEOF_POINTER__ == 4
+# define PTR_L lw
+#else
+# define PTR_L ld
+#endif
   .cpsetup $25, $8, sum
-  ld $6, %got_page(x)($28)
-  ld $7, %got_page(x+8)($28)
+  PTR_L $6, %got_page(x)($28)
+  PTR_L $7, %got_page(x+8)($28)
   lw $2, %got_ofst(x)($6)
   lw $3, %got_ofst(x+4)($6)
   lw $4, %got_ofst(x+8)($7)
 
   /* fixed and x have the same link-time value. Only x is rebased. */
   .hidden fixed
-  ld $5, %got_page(fixed)($28)
+  PTR_L $5, %got_page(fixed)($28)
   lui $9, 0x10
   tne $5, $9
   .cpreturn

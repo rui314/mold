@@ -17,7 +17,7 @@ is the default linker of many large open-source projects and is used
 internally by many companies.
 
 mold supports x86-64, i386, ARM 32/64, RISC-V 32/64, PowerPC 32/64, s390x,
-LoongArch 32/64, MIPS O32/N64, SPARC64, m68k, and SH-4.
+LoongArch 32/64, MIPS O32/N32/N64, SPARC64, m68k, and SH-4.
 
 mold can also link programs for macOS and [Windows](coff/README.md). These two
 are still in beta.

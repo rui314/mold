@@ -38,6 +38,8 @@ const TARGETS: &[TargetSpec] = &[
     TargetSpec { machine: "m68k", triple: "m68k-linux-gnu", qemu: "qemu-m68k" },
     TargetSpec { machine: "mips", triple: "mips-linux-gnu", qemu: "qemu-mips" },
     TargetSpec { machine: "mipsel", triple: "mipsel-linux-gnu", qemu: "qemu-mipsel" },
+    TargetSpec { machine: "mipsn32", triple: "mips64-linux-gnuabin32", qemu: "qemu-mipsn32" },
+    TargetSpec { machine: "mipsn32el", triple: "mips64el-linux-gnuabin32", qemu: "qemu-mipsn32el" },
     TargetSpec { machine: "mips64", triple: "mips64-linux-gnuabi64", qemu: "qemu-mips64" },
     TargetSpec { machine: "mips64el", triple: "mips64el-linux-gnuabi64", qemu: "qemu-mips64el" },
     TargetSpec {
@@ -54,7 +56,7 @@ fn target(machine: &str, triple: Option<&str>, cpu: Option<&str>) -> Target {
         Some(cpu) => format!("{machine}-{cpu}"),
         None => machine.to_owned(),
     };
-    // The MIPS tests exercise both ABIs in both byte orders.
+    // The MIPS tests exercise all three ABIs in both byte orders.
     let arch = if machine.starts_with("mips") { "mips" } else { machine };
     Target {
         label,
@@ -90,6 +92,10 @@ fn canonical_machine(machine: &str) -> String {
 }
 
 fn machine_from_triple(triple: &str) -> String {
+    // N32 and N64 have the same CPU component in their triples.
+    if let Some(spec) = TARGETS.iter().find(|spec| spec.triple == triple.trim()) {
+        return spec.machine.to_owned();
+    }
     canonical_machine(triple.split('-').next().unwrap_or(triple))
 }
 
@@ -118,6 +124,21 @@ fn command_exists(command: &str) -> bool {
         .is_some_and(|paths| env::split_paths(&paths).any(|dir| dir.join(command).is_file()))
 }
 
+fn has_compiler(triple: &str) -> bool {
+    if command_exists(&format!("{triple}-gcc")) {
+        return true;
+    }
+    // Ubuntu provides N32 as a multilib of the N64 cross compiler.
+    // Check that the libraries are installed as well as the compiler.
+    let Some(prefix) = triple.strip_suffix("abin32") else { return false };
+    Command::new(format!("{prefix}abi64-g++"))
+        .args(["-mabi=n32", "-shared", "-xc++", "/dev/null", "-o", "/dev/null"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn supports_power10() -> bool {
     if !command_exists("powerpc64le-linux-gnu-gcc") || !command_exists("qemu-ppc64le") {
         return false;
@@ -144,7 +165,7 @@ fn all_targets(native: &str) -> (Vec<Target>, Vec<String>) {
     for spec in TARGETS {
         if spec.machine == native {
             targets.push(target(native, None, None));
-        } else if command_exists(spec.qemu) && command_exists(&format!("{}-gcc", spec.triple)) {
+        } else if command_exists(spec.qemu) && has_compiler(spec.triple) {
             targets.push(target(spec.machine, Some(spec.triple), None));
         } else {
             unavailable.push(spec.machine.to_owned());
@@ -204,5 +225,8 @@ mod tests {
         assert_eq!(canonical_machine("armv7l"), "arm");
         assert_eq!(canonical_machine("aarch64"), "aarch64");
         assert_eq!(canonical_machine("powerpc64le"), "ppc64le");
+        assert_eq!(machine_from_triple("mips64-linux-gnuabin32"), "mipsn32");
+        assert_eq!(machine_from_triple("mips64el-linux-gnuabin32"), "mipsn32el");
+        assert_eq!(machine_from_triple("mips64-linux-gnuabi64"), "mips64");
     }
 }

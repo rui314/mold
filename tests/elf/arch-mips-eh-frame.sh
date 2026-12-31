@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 case $MACHINE in
-mips | mipsel) bits=32 ;;
+mips | mipsel | mipsn32*) bits=32 ;;
 mips64 | mips64el) bits=64 ;;
 *) skip ;;
 esac

@@ -47,6 +47,8 @@ mold-elf-sparc64 = { workspace = true, optional = true }
 mold-elf-m68k = { workspace = true, optional = true }
 mold-elf-mips = { workspace = true, optional = true }
 mold-elf-mipsel = { workspace = true, optional = true }
+mold-elf-mipsn32 = { workspace = true, optional = true }
+mold-elf-mipsn32el = { workspace = true, optional = true }
 mold-elf-mips64 = { workspace = true, optional = true }
 mold-elf-mips64el = { workspace = true, optional = true }
 mold-elf-sh4 = { workspace = true, optional = true }
@@ -67,7 +69,8 @@ mold-tests = { path = "../tests" }
 default = [
     "x86_64", "i386", "arm32", "arm32be", "arm64", "arm64be", "riscv64", "riscv64be", "riscv32", "riscv32be",
     "ppc32", "ppc64v1", "ppc64v2", "ppc64v2be", "s390x", "sparc64", "m68k",
-    "mips", "mipsel", "mips64", "mips64el", "sh4", "sh4be", "loongarch64", "loongarch32",
+    "mips", "mipsel", "mipsn32", "mipsn32el", "mips64", "mips64el",
+    "sh4", "sh4be", "loongarch64", "loongarch32",
     "macho-arm64", "macho-arm64e", "macho-x86_64",
     "coff-arm64", "coff-i386", "coff-x86_64",
 ]
@@ -91,6 +94,8 @@ sparc64 = ["dep:mold-elf-sparc64"]
 m68k = ["dep:mold-elf-m68k"]
 mips = ["dep:mold-elf-mips"]
 mipsel = ["dep:mold-elf-mipsel"]
+mipsn32 = ["dep:mold-elf-mipsn32"]
+mipsn32el = ["dep:mold-elf-mipsn32el"]
 mips64 = ["dep:mold-elf-mips64"]
 mips64el = ["dep:mold-elf-mips64el"]
 sh4 = ["dep:mold-elf-sh4"]

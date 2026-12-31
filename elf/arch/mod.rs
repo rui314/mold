@@ -27,7 +27,7 @@ pub use arm64::{Arm64, Arm64Be};
 pub use i386::I386;
 pub use loongarch::{LoongArch32, LoongArch64};
 pub use m68k::M68k;
-pub use mips::{Mips, Mips64, Mips64el, Mipsel};
+pub use mips::{Mips, Mips64, Mips64el, MipsN32, MipsN32el, Mipsel};
 pub use ppc32::Ppc32;
 pub use ppc64v1::Ppc64V1;
 pub use ppc64v2::{Ppc64V2, Ppc64V2Be};
@@ -240,6 +240,12 @@ pub trait Target: Copy + Default + fmt::Debug + Send + Sync + 'static {
     /// promoted to dynamic relocations.
     fn is_absrel(rel: &ElfRel<Self>) -> bool {
         rel.r_type() == Self::R_ABS
+    }
+
+    /// An absolute relocation can also be part of a larger expression
+    /// on MIPS N32. Only standalone ones can become dynamic relocations.
+    fn abs_relocations(rels: &[ElfRel<Self>]) -> impl Iterator<Item = &ElfRel<Self>> {
+        rels.iter().filter(|r| Self::is_absrel(r))
     }
 
     /// Applies relocations to a copy of an allocated section's contents.

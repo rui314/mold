@@ -308,6 +308,8 @@ dependencies = [
  "mold-elf-mips64",
  "mold-elf-mips64el",
  "mold-elf-mipsel",
+ "mold-elf-mipsn32",
+ "mold-elf-mipsn32el",
  "mold-elf-ppc32",
  "mold-elf-ppc64v1",
  "mold-elf-ppc64v2",
@@ -485,6 +487,20 @@ dependencies = [
 
 [[package]]
 name = "mold-elf-mipsel"
+version = "3.1.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-mipsn32"
+version = "3.1.0"
+dependencies = [
+ "mold-elf",
+]
+
+[[package]]
+name = "mold-elf-mipsn32el"
 version = "3.1.0"
 dependencies = [
  "mold-elf",

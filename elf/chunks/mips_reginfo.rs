@@ -1,4 +1,4 @@
-//! `.reginfo` (O32) and `.MIPS.options` (N64), MIPS register information.
+//! `.reginfo` (O32 and N32) and `.MIPS.options` (N64), MIPS register information.
 //!
 //! The assembler records which general-purpose and coprocessor registers
 //! a file uses. We OR the masks together to get the register usage of the

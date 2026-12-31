@@ -37,7 +37,7 @@ fn is_compatible_isa(a: u32, b: u32) -> bool {
 // Check the ABI of every input, including shared libraries. Only the
 // object files contribute code to this output, so only their flags
 // contribute to its ISA level and PIC requirements.
-pub fn eflags<E: Target>(ctx: &Context<E>) -> u32 {
+pub fn eflags<E: Target>(ctx: &Context<E>, expected: u32) -> u32 {
     let mut out = None;
     let objs = ctx
         .objs
@@ -47,12 +47,10 @@ pub fn eflags<E: Target>(ctx: &Context<E>) -> u32 {
     let dsos = ctx.dsos.iter().map(|f| (f.id().into(), f.base.e_flags));
     for (id, flags) in objs.chain(dsos) {
         let file = ctx.file_display(id);
-        let abi = flags & EF_MIPS_ABI;
+        let abi = flags & (EF_MIPS_ABI | EF_MIPS_ABI2);
         let arch = flags & EF_MIPS_ARCH;
-        if flags & EF_MIPS_ABI2 != 0 {
-            fatal!("{file}: MIPS N32 ABI is not supported");
-        }
-        if abi != 0 && (E::IS_64 || abi != EF_MIPS_ABI_O32) {
+        // O32 predates the ABI field and may leave it unset.
+        if abi != expected && !(expected == EF_MIPS_ABI_O32 && abi == 0) {
             fatal!("{file}: unsupported MIPS ABI: 0x{abi:x}");
         }
         if flags & EF_MIPS_ARCH_ASE_M16 != 0 {
@@ -95,7 +93,7 @@ pub fn eflags<E: Target>(ctx: &Context<E>) -> u32 {
         }
         out = Some(merged);
     }
-    out.unwrap_or(0)
+    out.unwrap_or(expected)
 }
 
 #[repr(C)]

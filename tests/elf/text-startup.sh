@@ -16,7 +16,8 @@ void bar() { printf("bar\n"); }
 void baz() { printf("baz "); }
 EOF
 
-cat <<EOF | $CC -o $t/b.o -c -xc -
+# Keep both sides of the call PIC to avoid a .text.la25 stub on MIPS.
+cat <<EOF | $CC -o $t/b.o -c -xc -fPIC -
 void baz();
 int main() { baz(); }
 EOF

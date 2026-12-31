@@ -402,7 +402,7 @@ pub fn collect_abs_relocations<E: Target>(ctx: &Context<E>, id: OutputSectionId)
         .flat_map_iter(|(i, &m)| {
             let isec = ctx.input_section(m);
             let file = &ctx.objs[isec.file.index()];
-            isec.rels(file).iter().filter(|r| E::is_absrel(r)).map(move |r| AbsRel {
+            E::abs_relocations(isec.rels(file)).map(move |r| AbsRel {
                 member: i as u32,
                 offset: r.r_offset(),
                 sym: file.base.symbols[r.r_sym() as usize],

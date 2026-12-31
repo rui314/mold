@@ -1,4 +1,4 @@
-//! MIPS O32 and N64.
+//! MIPS O32, N32 and N64.
 //!
 //! The MIPS psABIs are in a sad state due to a lack of ownership. The
 //! last major Unix vendor in the MIPS market was Silicon Graphics, whose
@@ -46,7 +46,13 @@
 //! O32 uses REL relocations. The addend of a HI16 relocation is split
 //! between two instructions, which may be far apart and even appear in
 //! reverse order in the instruction stream. The order that matters is the
-//! order of the relocation records. N64 has explicit addends.
+//! order of the relocation records.
+//!
+//! N32 and N64 have explicit addends in object files and implicit
+//! addends in dynamic relocations. N32 uses 64-bit registers but 32-bit
+//! pointers, so it shares the ELF32 record layouts with O32.
+
+use std::borrow::Borrow;
 
 use mold_common::bits::sign_extend;
 use mold_common::{error, fatal};
@@ -63,26 +69,56 @@ use crate::input_sections::{
 use crate::symbol::{NEEDS_LA25, NEEDS_PLT, Symbol};
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MipsTarget<const LE: bool, const IS_64: bool>;
+pub struct MipsTarget<A, const LE: bool>(A);
 
-pub type Mips = MipsTarget<false, false>;
-pub type Mipsel = MipsTarget<true, false>;
-pub type Mips64 = MipsTarget<false, true>;
-pub type Mips64el = MipsTarget<true, true>;
+pub type Mips = MipsTarget<O32, false>;
+pub type Mipsel = MipsTarget<O32, true>;
+pub type MipsN32 = MipsTarget<N32, false>;
+pub type MipsN32el = MipsTarget<N32, true>;
+pub type Mips64 = MipsTarget<N64, false>;
+pub type Mips64el = MipsTarget<N64, true>;
 
-// O32 uses standard ELF32 REL records. N64 uses its own packing of
-// r_info, with an explicit addend only in relocatable object files.
-pub trait MipsClass: ElfTypes {
+pub trait MipsAbi: Copy + Default + std::fmt::Debug + Send + Sync + 'static {
+    const NAME_BE: &'static str;
+    const NAME_LE: &'static str;
+    const FLAGS: u32;
+    type Class: ElfTypes;
     type Rel<E: Target>: RelRecord;
     type DynRel<E: Target>: RelRecord;
 }
 
-impl MipsClass for ElfClass<false> {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct O32;
+
+impl MipsAbi for O32 {
+    const NAME_BE: &'static str = "mips";
+    const NAME_LE: &'static str = "mipsel";
+    const FLAGS: u32 = EF_MIPS_ABI_O32;
+    type Class = ElfClass<false>;
     type Rel<E: Target> = ElfRelNoAddend<E>;
     type DynRel<E: Target> = ElfRelNoAddend<E>;
 }
 
-impl MipsClass for ElfClass<true> {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct N32;
+
+impl MipsAbi for N32 {
+    const NAME_BE: &'static str = "mipsn32";
+    const NAME_LE: &'static str = "mipsn32el";
+    const FLAGS: u32 = EF_MIPS_ABI2;
+    type Class = ElfClass<false>;
+    type Rel<E: Target> = ElfRela<E>;
+    type DynRel<E: Target> = ElfRelNoAddend<E>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct N64;
+
+impl MipsAbi for N64 {
+    const NAME_BE: &'static str = "mips64";
+    const NAME_LE: &'static str = "mips64el";
+    const FLAGS: u32 = 0;
+    type Class = ElfClass<true>;
     type Rel<E: Target> = Elf64MipsRela<E>;
     type DynRel<E: Target> = Elf64MipsRel<E>;
 }
@@ -100,6 +136,44 @@ const R_GP_HI: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_HI16 << 16);
 const R_GP_LO: u32 = R_MIPS_GPREL16 | (R_MIPS_SUB << 8) | (R_MIPS_LO16 << 16);
 const R_GP_64: u32 = R_MIPS_GPREL32 | (R_MIPS_64 << 8);
 const R_PC_64: u32 = R_MIPS_PC32 | (R_MIPS_64 << 8);
+const R_NEG_32: u32 = R_MIPS_32 | (R_MIPS_SUB << 8) | (R_MIPS_32 << 16);
+const R_ABS_64: u32 = R_MIPS_32 | (R_MIPS_64 << 8);
+
+impl<A: MipsAbi, const LE: bool> MipsTarget<A, LE> {
+    // N32 represents a compound relocation by consecutive ELF32 records
+    // at the same offset. Read them as one operation using N64's encoding.
+    // Leave the input intact for -r and --emit-relocs. Keep the index
+    // of the first record so O32 can look ahead for a matching LO16.
+    fn relocations<R: Borrow<ElfRel<Self>>>(
+        rels: impl Iterator<Item = R>,
+    ) -> impl Iterator<Item = (usize, R, u32)> {
+        let mut rels = rels.enumerate().peekable();
+        std::iter::from_fn(move || {
+            let (i, first) = rels.next()?;
+            let rel = first.borrow();
+            let mut ty = rel.r_type();
+            if A::FLAGS == EF_MIPS_ABI2 && ty != R_NONE {
+                let mut shift = 8;
+                while let Some((_, next)) = rels.peek() {
+                    let next = next.borrow();
+                    if next.r_offset() != rel.r_offset() || next.r_type() == R_NONE {
+                        break;
+                    }
+                    if shift == 24 || next.r_sym() != 0 {
+                        fatal!(
+                            "unsupported compound MIPS relocation at offset {:#x}",
+                            rel.r_offset()
+                        );
+                    }
+                    ty |= next.r_type() << shift;
+                    shift += 8;
+                    rels.next();
+                }
+            }
+            Some((i, first, ty))
+        })
+    }
+}
 
 /// The binding in the input file determines the meaning of GOT16.
 /// A dummy symbol for a mergeable section replaces a local section symbol.
@@ -328,26 +402,18 @@ pub(crate) fn eh_reloc_type<E: Target>(ctx: &Context<E>, ty: u32) -> u32 {
     }
 }
 
-impl<const LE: bool, const IS_64: bool> Target for MipsTarget<LE, IS_64>
-where
-    ElfClass<IS_64>: MipsClass,
-{
+impl<A: MipsAbi, const LE: bool> Target for MipsTarget<A, LE> {
     const IS_LITTLE: bool = LE;
-    type Word = <ElfClass<IS_64> as ElfTypes>::Word<Self>;
-    type Sym = <ElfClass<IS_64> as ElfTypes>::Sym<Self>;
-    type Phdr = <ElfClass<IS_64> as ElfTypes>::Phdr<Self>;
-    type Chdr = <ElfClass<IS_64> as ElfTypes>::Chdr<Self>;
-    type Rel = <ElfClass<IS_64> as MipsClass>::Rel<Self>;
-    type DynRel = <ElfClass<IS_64> as MipsClass>::DynRel<Self>;
+    type Word = <A::Class as ElfTypes>::Word<Self>;
+    type Sym = <A::Class as ElfTypes>::Sym<Self>;
+    type Phdr = <A::Class as ElfTypes>::Phdr<Self>;
+    type Chdr = <A::Class as ElfTypes>::Chdr<Self>;
+    type Rel = A::Rel<Self>;
+    type DynRel = A::DynRel<Self>;
 
     type InputSectionExtra = ();
 
-    const NAME: &'static str = match (IS_64, LE) {
-        (false, false) => "mips",
-        (false, true) => "mipsel",
-        (true, false) => "mips64",
-        (true, true) => "mips64el",
-    };
+    const NAME: &'static str = if LE { A::NAME_LE } else { A::NAME_BE };
     const FAMILY: Family = Family::Mips;
     const PAGE_SIZE: u64 = 65536;
     const E_MACHINE: u32 = EM_MIPS;
@@ -358,15 +424,16 @@ where
     const R_COPY: u32 = R_MIPS_COPY;
     const R_GLOB_DAT: u32 = R_MIPS_GLOB_DAT;
     const R_JUMP_SLOT: u32 = R_MIPS_JUMP_SLOT;
-    const R_ABS: u32 = if IS_64 { R_MIPS_64 } else { R_MIPS_32 };
+    const R_ABS: u32 = if Self::IS_64 { R_MIPS_64 } else { R_MIPS_32 };
     // We use REL32 with symbol index zero to add the load bias and
     // with a global symbol index to add the resolved symbol address.
     // In both cases the loader reads the addend from the relocated word.
-    const R_RELATIVE: u32 = if IS_64 { R_MIPS_REL32 | (R_MIPS_64 << 8) } else { R_MIPS_REL32 };
+    const R_RELATIVE: u32 =
+        if Self::IS_64 { R_MIPS_REL32 | (R_MIPS_64 << 8) } else { R_MIPS_REL32 };
     const R_DYN_ABS: u32 = Self::R_RELATIVE;
-    const R_DTPOFF: u32 = if IS_64 { R_MIPS_TLS_DTPREL64 } else { R_MIPS_TLS_DTPREL32 };
-    const R_TPOFF: u32 = if IS_64 { R_MIPS_TLS_TPREL64 } else { R_MIPS_TLS_TPREL32 };
-    const R_DTPMOD: u32 = if IS_64 { R_MIPS_TLS_DTPMOD64 } else { R_MIPS_TLS_DTPMOD32 };
+    const R_DTPOFF: u32 = if Self::IS_64 { R_MIPS_TLS_DTPREL64 } else { R_MIPS_TLS_DTPREL32 };
+    const R_TPOFF: u32 = if Self::IS_64 { R_MIPS_TLS_TPREL64 } else { R_MIPS_TLS_TPREL32 };
+    const R_DTPMOD: u32 = if Self::IS_64 { R_MIPS_TLS_DTPMOD64 } else { R_MIPS_TLS_DTPMOD32 };
     const R_FUNCALL: &'static [u32] = &[
         R_MIPS_26,
         R_MIPS_PC16,
@@ -392,7 +459,7 @@ where
     }
 
     fn eflags(ctx: &Context<Self>) -> u32 {
-        mips_abiflags::eflags(ctx)
+        mips_abiflags::eflags(ctx, A::FLAGS)
     }
 
     // PLT entries are used for direct calls from position-dependent code.
@@ -428,7 +495,7 @@ where
             R_MIPS_64 => Self::write_u64(loc, val),
             R_MIPS_PC32 => {
                 let delta = val.wrapping_sub(p);
-                if IS_64 {
+                if Self::IS_64 {
                     eh_frame::check_range(ctx, isec, rel, delta as i64, -(1 << 31), 1 << 31);
                 }
                 Self::write_u32(loc, delta as u32);
@@ -438,6 +505,10 @@ where
         }
     }
 
+    fn abs_relocations(rels: &[ElfRel<Self>]) -> impl Iterator<Item = &ElfRel<Self>> {
+        Self::relocations(rels.iter()).filter_map(|(_, rel, ty)| (ty == Self::R_ABS).then_some(rel))
+    }
+
     // Decide which references require a PLT entry, a copy relocation
     // or an LA25 stub. These decisions can turn a reference to an
     // imported symbol into a local GOT entry. The GOT allocator scans
@@ -445,8 +516,7 @@ where
     fn scan_relocations(ctx: &Context<Self>, isec: &InputSection<Self>) {
         let file = &ctx.objs[isec.file.index()];
         let rels = isec.rels(file);
-        for (i, rel) in rels.iter().enumerate() {
-            let ty = rel.r_type();
+        for (i, rel, ty) in Self::relocations(rels.iter()) {
             if ty == R_NONE || isec.record_undef_error_with_file(ctx, file, rel) {
                 continue;
             }
@@ -459,12 +529,12 @@ where
             match ty {
                 // Word-size absolute relocations are handled by the
                 // output section. The other widths must be resolved now.
-                _ if Self::is_absrel(rel) => {}
+                _ if ty == Self::R_ABS => {}
                 R_MIPS_HI16 | R_MIPS_LO16 if Some(id) == ctx.syms.gp_disp => {}
                 // A local LO16 may be paired with GOT16 in PIC code.
                 R_MIPS_LO16 if is_local(file, rel) => {}
-                R_MIPS_16 | R_MIPS_32 | R_MIPS_64 | R_MIPS_HI16 | R_MIPS_LO16 | R_MIPS_HIGHER
-                | R_MIPS_HIGHEST => scan_absrel(ctx, isec, sym, rel),
+                R_MIPS_16 | R_MIPS_32 | R_MIPS_64 | R_NEG_32 | R_ABS_64 | R_MIPS_HI16
+                | R_MIPS_LO16 | R_MIPS_HIGHER | R_MIPS_HIGHEST => scan_absrel(ctx, isec, sym, rel),
                 R_MIPS_26 | R_MIPS_PC16 | R_MIPS_GNU_REL16_S2 | R_MIPS_PC21_S2 | R_MIPS_PC26_S2 => {
                     if ctx.args.pic && (ty == R_MIPS_26 || sym.is_imported()) {
                         error!(
@@ -482,13 +552,6 @@ where
                         sym.add_flags(NEEDS_LA25);
                     }
                 }
-                // Some versions of Clang emit a 64-bit relocation for
-                // .gpword on N64 but reserve only four bytes for it.
-                R_GP_64 if rel.r_offset().saturating_add(8) > isec.sh_size => error!(
-                    "{}: relocation {} extends past the end of the section",
-                    isec.display(file),
-                    rel.type_name::<Self>()
-                ),
                 R_MIPS_PC32 | R_PC_64 | R_MIPS_PC18_S3 | R_MIPS_PC19_S2 | R_MIPS_PCHI16
                 | R_MIPS_PCLO16 | R_MIPS_GPREL16 | R_MIPS_GPREL32 | R_GP_64 | R_MIPS_LITERAL => {
                     scan_pcrel(ctx, isec, sym, rel)
@@ -525,7 +588,7 @@ where
                 _ => error!(
                     "{}: unknown relocation: {}",
                     isec.display(file),
-                    rel.type_name::<Self>()
+                    Self::rel_to_string(ty)
                 ),
             }
         }
@@ -542,11 +605,10 @@ where
         let got = ctx.mips_got.as_ref().unwrap().for_section(ctx, isec);
         let gp = got.gp(ctx);
 
-        for (i, rel) in rels.iter().enumerate() {
-            let ty = rel.r_type();
+        for (i, rel, ty) in Self::relocations(rels.iter()) {
             // JALR is a hint that an indirect call could be relaxed
             // to a direct branch. We leave the original call in place.
-            if matches!(ty, R_NONE | R_MIPS_JALR) || Self::is_absrel(rel) {
+            if matches!(ty, R_NONE | R_MIPS_JALR) || ty == Self::R_ABS {
                 continue;
             }
             let id = file.base.symbols[rel.r_sym() as usize];
@@ -559,7 +621,7 @@ where
             // On N64, LUI sign-extends the high half too. The signed
             // low half shifts the representable interval down by 0x8000.
             let check_pair = |val: i64| {
-                if IS_64 {
+                if Self::IS_64 {
                     isec.check_range(ctx, rel, val, -0x8000_8000, 0x7fff_8000);
                 }
             };
@@ -621,7 +683,11 @@ where
                     Self::write_u32(loc, sa as u32);
                     continue;
                 }
-                R_MIPS_64 => {
+                R_NEG_32 => {
+                    Self::write_u32(loc, sa.wrapping_neg() as u32);
+                    continue;
+                }
+                R_MIPS_64 | R_ABS_64 => {
                     Self::write_u64(loc, sa);
                     continue;
                 }
@@ -655,7 +721,7 @@ where
                 }
                 R_MIPS_GPREL32 => {
                     let val = gprel();
-                    if IS_64 {
+                    if Self::IS_64 {
                         check(val as i64, 32);
                     }
                     Self::write_u32(loc, val as u32);
@@ -677,7 +743,7 @@ where
                     let target = branch_target();
                     // J and JAL replace the low 28 bits of PC+4. Even
                     // adjacent instructions can straddle this boundary.
-                    let mask = if IS_64 { u64::MAX } else { u32::MAX as u64 };
+                    let mask = if Self::IS_64 { u64::MAX } else { u32::MAX as u64 };
                     if ((target ^ p.wrapping_add(4)) & mask) >> 28 != 0 {
                         error!(
                             "{}: relocation R_MIPS_26 against {sym} out of range: {target:#x} is outside the 256 MiB region of PC+4 ({:#x})",
@@ -707,7 +773,7 @@ where
                 R_MIPS_PCLO16 => sa.wrapping_sub(p),
                 R_MIPS_PC32 => {
                     let val = sa.wrapping_sub(p);
-                    if IS_64 {
+                    if Self::IS_64 {
                         check(val as i64, 32);
                     }
                     Self::write_u32(loc, val as u32);
@@ -740,7 +806,7 @@ where
     fn apply_reloc_nonalloc(ctx: &Context<Self>, isec: &InputSection<Self>, buf: &mut [u8]) {
         let file = &ctx.objs[isec.file.index()];
         let mut cache = crate::input_sections::FragmentLookup::default();
-        for rel in isec.relocations(ctx) {
+        for (_, rel, ty) in Self::relocations(isec.relocations(ctx)) {
             let Some(NonAllocReloc { sym, s, a, frag }) =
                 isec.resolve_nonalloc(ctx, file, &rel, &mut cache)
             else {
@@ -749,9 +815,10 @@ where
             let val = s.wrapping_add(a);
             let tombstone = isec.tombstone(ctx, sym, frag);
             let loc = &mut buf[rel.r_offset() as usize..];
-            match rel.r_type() {
+            match ty {
                 R_MIPS_32 => Self::write_u32(loc, tombstone.unwrap_or(val) as u32),
-                R_MIPS_64 => Self::write_u64(loc, tombstone.unwrap_or(val)),
+                R_NEG_32 => Self::write_u32(loc, tombstone.unwrap_or(val.wrapping_neg()) as u32),
+                R_MIPS_64 | R_ABS_64 => Self::write_u64(loc, tombstone.unwrap_or(val)),
                 R_MIPS_TLS_DTPREL32 => {
                     Self::write_u32(loc, tombstone.unwrap_or(val.wrapping_sub(ctx.dtp_addr)) as u32)
                 }
@@ -761,7 +828,7 @@ where
                 _ => fatal!(
                     "{}: invalid relocation for non-allocated sections: {}",
                     isec.display(file),
-                    rel.type_name::<Self>()
+                    Self::rel_to_string(ty)
                 ),
             }
         }

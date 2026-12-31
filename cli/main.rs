@@ -73,6 +73,10 @@ const ELF_TARGETS: &[(&str, LinkFn)] = &[
     ("mips", mold_elf_mips::link),
     #[cfg(feature = "mipsel")]
     ("mipsel", mold_elf_mipsel::link),
+    #[cfg(feature = "mipsn32")]
+    ("mipsn32", mold_elf_mipsn32::link),
+    #[cfg(feature = "mipsn32el")]
+    ("mipsn32el", mold_elf_mipsn32el::link),
     #[cfg(feature = "mips64")]
     ("mips64", mold_elf_mips64::link),
     #[cfg(feature = "mips64el")]

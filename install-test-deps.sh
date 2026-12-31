@@ -29,8 +29,7 @@ ubuntu | pop | linuxmint | debian | raspbian | neon | zorin)
     apt-get install -y \
       gcc-mips-linux-gnu g++-mips-linux-gnu \
       gcc-mipsel-linux-gnu g++-mipsel-linux-gnu \
-      gcc-mips64-linux-gnuabi64 g++-mips64-linux-gnuabi64 \
-      gcc-mips64el-linux-gnuabi64 g++-mips64el-linux-gnuabi64
+      g++-multilib-mips64-linux-gnuabi64 g++-multilib-mips64el-linux-gnuabi64
   fi
   ;;
 fedora | fedora-* | amzn | rhel | centos)

@@ -423,10 +423,11 @@ point symbol in a script.
   files are LLVM bitcode.
 
   On MIPS, `elf32btsmip` and `elf32ltsmip` select the O32 ABI in big-endian
-  and little-endian byte order, respectively. The corresponding N64
-  emulations are `elf64btsmip` and `elf64ltsmip`. Use `-G0` when compiling
-  to disable small data. If the GOT entries needed by a single object file
-  exceed the range of a 16-bit offset, try recompiling it with `-mxgot`.
+  and little-endian byte order, respectively. The corresponding N32
+  emulations are `elf32btsmipn32` and `elf32ltsmipn32`. For N64, use
+  `elf64btsmip` and `elf64ltsmip`. Use `-G0` when compiling to disable small
+  data. If the GOT entries needed by a single object file exceed the range
+  of a 16-bit offset, try recompiling it with `-mxgot`.
 
 * `-n`, `--nmagic`, `--no-nmagic`:
   Do not align sections to page boundaries.

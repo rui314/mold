@@ -32,20 +32,30 @@ if [ -z "$TRIPLE" ]; then
   STRIP=strip
   QEMU=
 else
-  MACHINE=$(canonical_name $(echo $TRIPLE | sed 's/-.*//'))
+  MACHINE=$(canonical_name ${TRIPLE%%-*})
+  # Keep TRIPLE intact for Clang even when using GCC's N64 multilib.
+  tools=$TRIPLE
+  abi=
+  if [[ $TRIPLE = mips64*-linux-gnuabin32 ]]; then
+    MACHINE=mipsn32${MACHINE#mips64}
+    if ! command -v "$TRIPLE-gcc" > /dev/null; then
+      tools=${TRIPLE%abin32}abi64
+      abi=" -mabi=n32"
+    fi
+  fi
   TESTDIR=out/test/$MACHINE
-  CC="${TEST_CC:-$TRIPLE-gcc}"
-  CXX="${TEST_CXX:-$TRIPLE-g++}"
-  GCC="${TEST_GCC:-$TRIPLE-gcc}"
-  GXX="${TEST_GXX:-$TRIPLE-g++}"
-  OBJDUMP="$TRIPLE-objdump"
-  OBJCOPY="$TRIPLE-objcopy"
-  STRIP="$TRIPLE-strip"
+  CC="${TEST_CC:-$tools-gcc$abi}"
+  CXX="${TEST_CXX:-$tools-g++$abi}"
+  GCC="${TEST_GCC:-$tools-gcc$abi}"
+  GXX="${TEST_GXX:-$tools-g++$abi}"
+  OBJDUMP="$tools-objdump"
+  OBJCOPY="$tools-objcopy"
+  STRIP="$tools-strip"
 
   case $MACHINE in
   i686)   QEMU="qemu-i386 -L /usr/$TRIPLE" ;;
   sh4aeb) QEMU="qemu-sh4eb -L /usr/$TRIPLE" ;;
-  *)      QEMU="qemu-$MACHINE -L /usr/$TRIPLE" ;;
+  *)      QEMU="qemu-$MACHINE -L /usr/$tools" ;;
   esac
 fi
 
