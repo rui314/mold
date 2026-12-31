@@ -79,24 +79,24 @@ pub struct ThunkLayout {
 /// The ELF32 or ELF64 forms of the word and of the records that differ
 /// between the two classes, keyed by a const parameter. A target that is
 /// generic over its word size cannot choose these types by the parameter's
-/// value directly, so it takes them from `Class<IS_64>`.
-pub struct Class<const IS_64: bool>;
+/// value directly, so it takes them from `ElfClass<IS_64>`.
+pub struct ElfClass<const IS_64: bool>;
 
-pub trait ElfClass {
+pub trait ElfTypes {
     type Word<E: Target>: ElfWord;
     type Sym<E: Target>: SymbolRecord;
     type Phdr<E: Target>: PhdrRecord;
     type Chdr<E: Target>: ChdrRecord;
 }
 
-impl ElfClass for Class<false> {
+impl ElfTypes for ElfClass<false> {
     type Word<E: Target> = U32<E>;
     type Sym<E: Target> = Elf32Sym<E>;
     type Phdr<E: Target> = Elf32Phdr<E>;
     type Chdr<E: Target> = Elf32Chdr<E>;
 }
 
-impl ElfClass for Class<true> {
+impl ElfTypes for ElfClass<true> {
     type Word<E: Target> = U64<E>;
     type Sym<E: Target> = Elf64Sym<E>;
     type Phdr<E: Target> = Elf64Phdr<E>;

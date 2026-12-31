@@ -51,7 +51,7 @@
 use mold_common::bits::sign_extend;
 use mold_common::{error, fatal};
 
-use crate::arch::{Class, ElfClass, Family, Target};
+use crate::arch::{ElfClass, ElfTypes, Family, Target};
 use crate::chunks::mips_got::GotKey;
 use crate::chunks::{eh_frame, mips_abiflags, mips_got, mips_la25, mips_reginfo};
 use crate::context::Context;
@@ -72,17 +72,17 @@ pub type Mips64el = MipsTarget<true, true>;
 
 // O32 uses standard ELF32 REL records. N64 uses its own packing of
 // r_info, with an explicit addend only in relocatable object files.
-pub trait MipsClass: ElfClass {
+pub trait MipsClass: ElfTypes {
     type Rel<E: Target>: RelRecord;
     type DynRel<E: Target>: RelRecord;
 }
 
-impl MipsClass for Class<false> {
+impl MipsClass for ElfClass<false> {
     type Rel<E: Target> = ElfRelNoAddend<E>;
     type DynRel<E: Target> = ElfRelNoAddend<E>;
 }
 
-impl MipsClass for Class<true> {
+impl MipsClass for ElfClass<true> {
     type Rel<E: Target> = Elf64MipsRela<E>;
     type DynRel<E: Target> = Elf64MipsRel<E>;
 }
@@ -330,15 +330,15 @@ pub(crate) fn eh_reloc_type<E: Target>(ctx: &Context<E>, ty: u32) -> u32 {
 
 impl<const LE: bool, const IS_64: bool> Target for MipsTarget<LE, IS_64>
 where
-    Class<IS_64>: MipsClass,
+    ElfClass<IS_64>: MipsClass,
 {
     const IS_LITTLE: bool = LE;
-    type Word = <Class<IS_64> as ElfClass>::Word<Self>;
-    type Sym = <Class<IS_64> as ElfClass>::Sym<Self>;
-    type Phdr = <Class<IS_64> as ElfClass>::Phdr<Self>;
-    type Chdr = <Class<IS_64> as ElfClass>::Chdr<Self>;
-    type Rel = <Class<IS_64> as MipsClass>::Rel<Self>;
-    type DynRel = <Class<IS_64> as MipsClass>::DynRel<Self>;
+    type Word = <ElfClass<IS_64> as ElfTypes>::Word<Self>;
+    type Sym = <ElfClass<IS_64> as ElfTypes>::Sym<Self>;
+    type Phdr = <ElfClass<IS_64> as ElfTypes>::Phdr<Self>;
+    type Chdr = <ElfClass<IS_64> as ElfTypes>::Chdr<Self>;
+    type Rel = <ElfClass<IS_64> as MipsClass>::Rel<Self>;
+    type DynRel = <ElfClass<IS_64> as MipsClass>::DynRel<Self>;
 
     type InputSectionExtra = ();
 

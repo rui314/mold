@@ -29,7 +29,7 @@ use mold_common::endian::{read_ul16, read_ul32, read_ul64, write_ul16, write_ul3
 use mold_common::leb128::{overwrite_uleb, read_uleb};
 use mold_common::{error, fatal};
 
-use crate::arch::{Class, ElfClass, Family, Target};
+use crate::arch::{ElfClass, ElfTypes, Family, Target};
 use crate::chunks::eh_frame;
 use crate::context::Context;
 use crate::elf::*;
@@ -253,13 +253,13 @@ impl<const IS_64: bool> LoongArchTarget<IS_64> {
 
 impl<const IS_64: bool> Target for LoongArchTarget<IS_64>
 where
-    Class<IS_64>: ElfClass,
+    ElfClass<IS_64>: ElfTypes,
 {
     const IS_LITTLE: bool = true;
-    type Word = <Class<IS_64> as ElfClass>::Word<Self>;
-    type Sym = <Class<IS_64> as ElfClass>::Sym<Self>;
-    type Phdr = <Class<IS_64> as ElfClass>::Phdr<Self>;
-    type Chdr = <Class<IS_64> as ElfClass>::Chdr<Self>;
+    type Word = <ElfClass<IS_64> as ElfTypes>::Word<Self>;
+    type Sym = <ElfClass<IS_64> as ElfTypes>::Sym<Self>;
+    type Phdr = <ElfClass<IS_64> as ElfTypes>::Phdr<Self>;
+    type Chdr = <ElfClass<IS_64> as ElfTypes>::Chdr<Self>;
     type Rel = ElfRela<Self>;
     type DynRel = ElfRela<Self>;
 
