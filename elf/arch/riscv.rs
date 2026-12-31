@@ -366,10 +366,11 @@ where
     fn scan_relocations(ctx: &Context<Self>, isec: &InputSection<Self>) {
         debug_assert!(isec.is_alloc());
         let file = &ctx.objs[isec.file.index()];
+        let rels = isec.rels(file);
 
         // Scan relocations
-        for rel in isec.relocations(ctx) {
-            if rel.r_type() == R_NONE || isec.record_undef_error(ctx, &rel) {
+        for (i, rel) in rels.iter().enumerate() {
+            if rel.r_type() == R_NONE || isec.record_undef_error(ctx, rel) {
                 continue;
             }
             let sym = &ctx.symbols[file.base.symbols[rel.r_sym() as usize]];
@@ -379,23 +380,38 @@ where
 
             match rel.r_type() {
                 R_RISCV_32 | R_RISCV_64 => {
-                    if !Self::is_absrel(&rel) {
-                        scan_absrel(ctx, isec, sym, &rel);
+                    if !Self::is_absrel(rel) {
+                        scan_absrel(ctx, isec, sym, rel);
                     }
                 }
-                R_RISCV_HI20 => scan_absrel(ctx, isec, sym, &rel),
+                R_RISCV_HI20 => scan_absrel(ctx, isec, sym, rel),
                 R_RISCV_CALL | R_RISCV_CALL_PLT | R_RISCV_PLT32 => {
                     if sym.is_imported() {
                         sym.add_flags(NEEDS_PLT);
                     }
                 }
-                R_RISCV_GOT_HI20 | R_RISCV_GOT32_PCREL => sym.add_flags(NEEDS_GOT),
+                R_RISCV_GOT_HI20 => {
+                    // If the symbol's address is a link-time constant, we rewrite the
+                    // GOT load to compute the address directly, so the symbol doesn't
+                    // need a GOT entry.
+                    //
+                    // Absolute symbols, including unresolved weak ones at address 0,
+                    // need one because they may be out of AUIPC's reach.
+                    let relaxable = ctx.args.relax
+                        && sym.is_relative()
+                        && sym.is_pcrel_linktime_const(ctx)
+                        && is_got_load_pair(ctx, isec, rels, i);
+                    if !relaxable {
+                        sym.add_flags(NEEDS_GOT);
+                    }
+                }
+                R_RISCV_GOT32_PCREL => sym.add_flags(NEEDS_GOT),
                 R_RISCV_TLS_GOT_HI20 => sym.add_flags(NEEDS_GOTTP),
                 R_RISCV_TLS_GD_HI20 => sym.add_flags(NEEDS_TLSGD),
                 R_RISCV_TLSDESC_HI20 => scan_tlsdesc(ctx, sym),
-                R_RISCV_32_PCREL | R_RISCV_PCREL_HI20 => scan_pcrel(ctx, isec, sym, &rel),
+                R_RISCV_32_PCREL | R_RISCV_PCREL_HI20 => scan_pcrel(ctx, isec, sym, rel),
                 R_RISCV_TPREL_HI20 | R_RISCV_TPREL_LO12_I | R_RISCV_TPREL_LO12_S
-                | R_RISCV_TPREL_ADD => check_tlsle(ctx, isec, sym, &rel),
+                | R_RISCV_TPREL_ADD => check_tlsle(ctx, isec, sym, rel),
                 R_RISCV_BRANCH
                 | R_RISCV_JAL
                 | R_RISCV_PCREL_LO12_I
@@ -552,10 +568,14 @@ where
                         i += 3;
                     } else {
                         debug_assert_eq!(removed, 0);
-                        if ctx.args.relax
-                            && sym.is_pcrel_linktime_const(ctx)
-                            && is_got_load_pair(ctx, isec, rels, rel_idx)
-                            && is_int(pcrel as i64, 32)
+
+                        // If the symbol has no GOT entry, scan_relocations() has already
+                        // decided to rewrite all GOT loads of it.
+                        if !sym.has_got(&ctx.symbols)
+                            || (ctx.args.relax
+                                && sym.is_pcrel_linktime_const(ctx)
+                                && is_got_load_pair(ctx, isec, rels, rel_idx)
+                                && is_int(pcrel as i64, 32))
                         {
                             // auipc <rd>, %hi20(val)
                             utype(loc, pcrel);
