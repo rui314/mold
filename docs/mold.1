@@ -216,7 +216,7 @@ Link for \fItarget\fR, which is an emulation name such as \fBelf_x86_64\fR or \f
 .IP
 On big\-endian PowerPC64, \fB\-m elf64ppc\fR selects ELFv1 or ELFv2 based on the input files\. If the ABI cannot be determined, \fBmold\fR defaults to ELFv1\. Use \fB\-m ppc64v2be\fR to select ELFv2 in that case, for example when all input files are LLVM bitcode\.
 .IP
-On MIPS, \fBelf32btsmip\fR and \fBelf32ltsmip\fR select the O32 ABI in big\-endian and little\-endian byte order, respectively\. The corresponding N64 emulations are \fBelf64btsmip\fR and \fBelf64ltsmip\fR\. Use \fB\-G0\fR when compiling to disable small data\. If the GOT entries needed by a single object file exceed the range of a 16\-bit offset, try recompiling it with \fB\-mxgot\fR\.
+On MIPS, \fBelf32btsmip\fR and \fBelf32ltsmip\fR select the O32 ABI in big\-endian and little\-endian byte order, respectively\. The corresponding N32 emulations are \fBelf32btsmipn32\fR and \fBelf32ltsmipn32\fR\. For N64, use \fBelf64btsmip\fR and \fBelf64ltsmip\fR\. Use \fB\-G0\fR when compiling to disable small data\. If the GOT entries needed by a single object file exceed the range of a 16\-bit offset, try recompiling it with \fB\-mxgot\fR\.
 .TP
 \fB\-n\fR, \fB\-\-nmagic\fR, \fB\-\-no\-nmagic\fR
 Do not align sections to page boundaries\.
