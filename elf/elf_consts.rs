@@ -71,6 +71,7 @@ pub const SHF_COMPRESSED: u32 = 0x800;
 pub const SHF_GNU_RETAIN: u32 = 0x200000;
 pub const SHF_MIPS_NOSTRIP: u32 = 0x08000000;
 pub const SHF_MIPS_GPREL: u32 = 0x10000000;
+pub const SHF_X86_64_LARGE: u32 = 0x10000000;
 pub const SHF_EXCLUDE: u32 = 0x80000000;
 
 pub const GRP_COMDAT: u32 = 1;

@@ -237,13 +237,20 @@ impl Target for X86_64 {
                 }
                 R_X86_64_PC8 | R_X86_64_PC16 | R_X86_64_PC32 | R_X86_64_PC64
                 | R_X86_64_GOTOFF64 => scan_pcrel(ctx, isec, sym, rel),
-                R_X86_64_GOT32
-                | R_X86_64_GOT64
-                | R_X86_64_GOTPCREL
-                | R_X86_64_GOTPCREL64
-                | R_X86_64_GOTPCRELX
-                | R_X86_64_REX_GOTPCRELX
-                | R_X86_64_CODE_4_GOTPCRELX => sym.add_flags(NEEDS_GOT),
+                R_X86_64_GOT32 | R_X86_64_GOT64 | R_X86_64_GOTPCREL | R_X86_64_GOTPCREL64 => {
+                    sym.add_flags(NEEDS_GOT)
+                }
+                R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX | R_X86_64_CODE_4_GOTPCRELX => {
+                    // A relaxed load doesn't read the GOT. With --no-relax, we
+                    // still create an entry in case the symbol turns out to be
+                    // out of reach.
+                    if !ctx.args.relax
+                        || !is_near(ctx, sym)
+                        || relax_gotpcrelx(loc_before(isec, rel), rel) == 0
+                    {
+                        sym.add_flags(NEEDS_GOT);
+                    }
+                }
                 R_X86_64_PLT32 | R_X86_64_PLTOFF64 => {
                     if sym.is_imported() {
                         sym.add_flags(NEEDS_PLT);
@@ -392,7 +399,16 @@ impl Target for X86_64 {
                     // was given because some static PIE runtime code depends on these
                     // relaxations.
                     let v = s.wrapping_add(a).wrapping_sub(p);
-                    if sym.is_pcrel_linktime_const(ctx) && is_int(v as i64, 32) {
+                    let in_reach = is_int(v as i64, 32);
+                    if !in_reach && !sym.has_got(&ctx.symbols) {
+                        error!(
+                            "{}: relocation {} against `{sym}' is out of range; recompile with -mcmodel=medium or relink with --no-relax",
+                            isec.display(file),
+                            rel.type_name::<Self>()
+                        );
+                        continue;
+                    }
+                    if in_reach && sym.is_pcrel_linktime_const(ctx) {
                         let insn = relax_gotpcrelx(&buf[..off], &rel);
                         if insn != 0 {
                             buf[off - 2] = (insn >> 8) as u8;
@@ -601,6 +617,26 @@ impl Target for X86_64 {
             }
         }
     }
+}
+
+/// Whether code that refers to a symbol with GOTPCRELX can assume that the
+/// symbol is within ±2 GiB.
+///
+/// The small code model guarantees that for everything in the output. The
+/// medium code model excludes large data, which is in sections marked with
+/// SHF_X86_64_LARGE. The large code model doesn't use GOTPCRELX.
+///
+/// Absolute symbols can be anywhere. So can linker-defined ones, since
+/// some of them become absolute after the layout is fixed.
+fn is_near(ctx: &Context<X86_64>, sym: &Symbol) -> bool {
+    let sh_flags = if let Some(isec) = sym.input_section_ref(ctx) {
+        isec.sh_flags
+    } else if let Some(frag) = sym.fragment() {
+        ctx.merged_sections[frag.section.index()].hdr.shdr.sh_flags.get()
+    } else {
+        return false;
+    };
+    sym.is_pcrel_linktime_const(ctx) && sh_flags & SHF_X86_64_LARGE as u64 == 0
 }
 
 /// The bytes of a section preceding a relocated location.
