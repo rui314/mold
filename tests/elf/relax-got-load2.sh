@@ -2,7 +2,7 @@
 . $(dirname $0)/common.inc
 
 case $MACHINE in
-aarch64 | riscv64 | loongarch64) ;;
+aarch64 | riscv64 | loongarch64 | s390x) ;;
 *) skip ;;
 esac
 

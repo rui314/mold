@@ -62,8 +62,9 @@ fn write_mid20(loc: &mut [u8], val: u64) {
 }
 
 /// Whether the GOT-loading LGRL relocated by `rel` (opcode 0xc4?8 followed
-/// by the relocated operand) can become an address-materializing LARL.
-fn relaxes_gotent(
+/// by the relocated operand) can become an address-materializing LARL,
+/// provided that the symbol is at an even address within LARL's reach.
+fn is_relaxable_gotent(
     ctx: &Context<S390x>,
     isec: &InputSection<S390x>,
     rel: &ElfRel<S390x>,
@@ -73,11 +74,14 @@ fn relaxes_gotent(
         return false;
     }
     let op = read_ub16(&isec.contents()[rel.r_offset() as usize - 2..]);
-    let val = sym
-        .addr(ctx)
-        .wrapping_add(rel.r_addend() as u64)
-        .wrapping_sub(isec.addr(ctx).wrapping_add(rel.r_offset())) as i64;
-    op & 0xff0f == 0xc408 && rel.r_addend() == 2 && val & 1 == 0 && is_int(val, 33)
+    op & 0xff0f == 0xc408 && rel.r_addend() == 2
+}
+
+/// Whether the symbol is known to be at an even address before we fix the
+/// layout. Compilers align variables and functions to 2 so that LARL can
+/// compute their addresses, but a variable can be explicitly unaligned.
+fn is_even(ctx: &Context<S390x>, sym: &Symbol) -> bool {
+    sym.input_section_ref(ctx).is_some_and(|isec| isec.p2align() > 0 && sym.value & 1 == 0)
 }
 
 impl Target for S390x {
@@ -218,7 +222,14 @@ impl Target for S390x {
                 }
                 R_390_GOT12 | R_390_GOT16 | R_390_GOT20 | R_390_GOT32 | R_390_GOT64
                 | R_390_GOTPLT12 | R_390_GOTPLT16 | R_390_GOTPLT20 | R_390_GOTPLT32
-                | R_390_GOTPLT64 | R_390_GOTENT => sym.add_flags(NEEDS_GOT),
+                | R_390_GOTPLT64 => sym.add_flags(NEEDS_GOT),
+                R_390_GOTENT => {
+                    // If we rewrite the GOT load to compute the symbol's address
+                    // directly, the symbol doesn't need a GOT entry.
+                    if !is_relaxable_gotent(ctx, isec, rel, sym) || !is_even(ctx, sym) {
+                        sym.add_flags(NEEDS_GOT);
+                    }
+                }
                 R_390_PLT12DBL | R_390_PLT16DBL | R_390_PLT24DBL | R_390_PLT32 | R_390_PLT32DBL
                 | R_390_PLT64 | R_390_PLTOFF16 | R_390_PLTOFF32 | R_390_PLTOFF64 => {
                     if sym.is_imported() {
@@ -389,7 +400,15 @@ impl Target for S390x {
                     // If we can relax a GOT-loading LGRL to an address-materializing
                     // LARL, do that. The format of LGRL is 0xc 0x4 <reg> 0x8 followed
                     // by a 32-bit offset. LARL is 0xc 0x0 <reg> 0x0.
-                    if relaxes_gotent(ctx, isec, &rel, sym) {
+                    //
+                    // If the symbol has no GOT entry, scan_relocations() has already
+                    // decided to rewrite all GOT loads of it.
+                    if !sym.has_got(&ctx.symbols)
+                        || (is_relaxable_gotent(ctx, isec, &rel, sym)
+                            && pcrel & 1 == 0
+                            && is_int(pcrel as i64, 33))
+                    {
+                        check_dbl(pcrel as i64, -(1 << 32), 1 << 32);
                         let op = read_ub16(&buf[off - 2..]);
                         write_ub16(&mut buf[off - 2..], 0xc000 | (op & 0x00f0));
                         write_ub32(&mut buf[off..], (pcrel >> 1) as u32);
