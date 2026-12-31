@@ -2681,7 +2681,12 @@ impl<E: Target> ObjectFile<E> {
                     // calls indirectly. In a position-dependent executable, the
                     // routine's address is then that of its canonical PLT entry,
                     // which starts with a landing pad for IBT and BTI.
-                    sym.add_flags(if ctx.args.pic { NEEDS_PLT } else { NEEDS_CANONICAL });
+                    //
+                    // MIPS reads the address from the GOT instead.
+                    // See mips::personality_got_key.
+                    if !E::IS_MIPS {
+                        sym.add_flags(if ctx.args.pic { NEEDS_PLT } else { NEEDS_CANONICAL });
+                    }
                 }
             }
         }

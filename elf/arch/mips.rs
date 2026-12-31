@@ -367,15 +367,44 @@ pub(crate) fn is_pic<E: Target>(ctx: &Context<E>, sym: &Symbol) -> bool {
     })
 }
 
+/// Return the GOT entry for a CIE's reference to an imported personality
+/// routine. Old compilers refer to it directly in non-PIC code. A PLT
+/// entry would do, but dynamic loaders before glibc 2.9 don't support
+/// R_MIPS_JUMP_SLOT. Like GNU ld, make the unwinder load the address from
+/// the GOT.
+pub(crate) fn personality_got_key<E: Target>(
+    ctx: &Context<E>,
+    file: &ObjectFile<E>,
+    rel: &ElfRel<E>,
+) -> Option<GotKey> {
+    let id = file.base.symbols[rel.r_sym() as usize];
+    is_dynamic(&ctx.symbols[id]).then_some(GotKey::Addr(id, 0))
+}
+
 // MIPS assemblers use absolute pointers even in position-independent
 // .eh_frame. Keep the width of each pointer and make it PC-relative, so
 // the loader needn't relocate the read-only unwind tables. The actual
 // pointers are written by apply_eh_reloc.
-pub(crate) fn rewrite_cie<E: Target>(file: &ObjectFile<E>, cie: &CieRecord, dst: &mut [u8]) {
+pub(crate) fn rewrite_cie<E: Target>(
+    ctx: &Context<E>,
+    file: &ObjectFile<E>,
+    cie: &CieRecord,
+    dst: &mut [u8],
+) {
     let isec = file.section_at(cie.section);
+    let indirect = cie.rels(file).iter().any(|r| personality_got_key(ctx, file, r).is_some());
+    if !ctx.args.pic && !indirect {
+        return;
+    }
     let mut has_fde_encoding = false;
     for (c, i) in cie_encodings(file, isec, cie.contents::<E>()) {
         has_fde_encoding |= c == b'R';
+        if c == b'P' && indirect {
+            dst[i] |= 0x80; // DW_EH_PE_indirect
+        }
+        if !ctx.args.pic {
+            continue;
+        }
         let enc = dst[i];
         if enc & 0x70 == 0 {
             let size = cie_ptr_size(file, isec, enc);
@@ -384,7 +413,7 @@ pub(crate) fn rewrite_cie<E: Target>(file: &ObjectFile<E>, cie: &CieRecord, dst:
             dst[i] = (enc & 0x80) | (DW_EH_PE_pcrel | fmt) as u8;
         }
     }
-    if !has_fde_encoding {
+    if ctx.args.pic && !has_fde_encoding {
         fatal!("{}: no FDE pointer encoding for position-independent output", isec.display(file));
     }
 }

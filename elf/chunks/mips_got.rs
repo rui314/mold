@@ -322,6 +322,10 @@ impl GotGroup {
         gp(ctx) + (self.start * E::WORD_SIZE) as u64
     }
 
+    pub fn entry_addr<E: Target>(&self, ctx: &Context<E>, key: GotKey) -> u64 {
+        self.gp(ctx).wrapping_add_signed(self.disp(ctx, key))
+    }
+
     pub fn disp<E: Target>(&self, ctx: &Context<E>, key: GotKey) -> i64 {
         let idx = if let GotKey::PageRef(id, a) = key {
             // Absolute symbols must not share a slot subject to a base
@@ -576,6 +580,11 @@ pub fn compute_section_size<E: Target>(ctx: &mut Context<E>) {
                     && !matches!(section_name(ctx, isec), b".init" | b".fini")
                 {
                     req.scan(ctx, isec);
+                }
+            }
+            for rel in file.cies.iter().flat_map(|cie| cie.rels(file)) {
+                if let Some(key) = mips::personality_got_key(ctx, file, rel) {
+                    req.add(key.canonical(ctx), false);
                 }
             }
             (file.id(), req)

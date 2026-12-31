@@ -193,14 +193,20 @@ pub fn copy_buf<E: Target>(ctx: &Context<E>, buf: &mut [u8], hdr_buf: Option<&mu
         if ctx.args.relocatable {
             return;
         }
-        if E::IS_MIPS && ctx.args.pic {
-            crate::arch::mips::rewrite_cie(file, cie, dst);
+        if E::IS_MIPS {
+            crate::arch::mips::rewrite_cie(ctx, file, cie, dst);
         }
         for rel in cie.rels(file) {
             let sym = &ctx.symbols[file.base.symbols[rel.r_sym() as usize]];
             let loc = (rel.r_offset() - cie.input_offset as u64) as usize;
-            let val =
+            let mut val =
                 sym.addr(ctx).wrapping_add(file.section_at(cie.section).rel_addend(rel) as u64);
+            if E::IS_MIPS
+                && let Some(key) = crate::arch::mips::personality_got_key(ctx, file, rel)
+            {
+                let got = ctx.mips_got.as_ref().unwrap();
+                val = got.for_section(ctx, file.section_at(cie.section)).entry_addr(ctx, key);
+            }
             let p = sh_addr + cie.output_offset as u64 + loc as u64;
             E::apply_eh_reloc(ctx, file.section_at(cie.section), rel, &mut dst[loc..], p, val);
         }
