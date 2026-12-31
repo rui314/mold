@@ -30,7 +30,7 @@ bar:
 ptr: .quad bar
 EOF
 
-cat <<'EOF' | $CC -c -xc -o $t/c.o -
+cat <<'EOF' | $CC -fPIE -c -xc -o $t/c.o -
 #include <stdio.h>
 extern int (*ptr)(void);
 int main() { printf("%d\n", ptr ? ptr() : -1); }
