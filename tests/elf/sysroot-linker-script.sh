@@ -3,6 +3,7 @@
 
 [ $MACHINE = armeb ] && skip
 [[ $MACHINE = loongarch* ]] && skip
+[[ $MACHINE = mipsn32* ]] && skip
 
 cat <<EOF | $CC -o $t/a.o -c -xc -
 void foo() {}

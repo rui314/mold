@@ -78,6 +78,25 @@ for i in objdump objcopy strip; do
   ln -sf /sh4aeb/bin/sh4aeb-linux-$i /usr/bin/sh4aeb-linux-gnu-$i
 done
 
+# Install MIPS N32 toolchains. Buildroot's compiler wrappers don't add
+# PIE flags consistently, so use the real compilers.
+for arch in mips64 mips64el; do
+  dir=/$arch-n32
+  triple=$arch-linux-gnuabin32
+  install_bootlin_toolchain $dir $arch-n32
+
+  cp -r $dir/$arch-buildroot-linux-gnu/lib32/*.so* $dir/$arch-buildroot-linux-gnu/sysroot/lib32
+  ln -sf $dir/$arch-buildroot-linux-gnu/sysroot /usr/$triple
+
+  for i in gcc g++; do
+    ln -sf $dir/bin/$arch-linux-$i.br_real /usr/bin/$triple-$i
+  done
+
+  for i in objdump objcopy strip; do
+    ln -sf $dir/bin/$arch-linux-$i /usr/bin/$triple-$i
+  done
+done
+
 # Install Intel SDE CPU emulator for CET-related tests
 mkdir /sde
 wget -O- --progress=dot:mega https://downloadmirror.intel.com/850782/sde-external-9.53.0-2025-03-16-lin.tar.xz | tar -C /sde --strip-components=1 --xz -xf -

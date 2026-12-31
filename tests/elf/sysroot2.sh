@@ -3,6 +3,7 @@
 
 [ $MACHINE = armeb ] && skip
 [[ $MACHINE = loongarch* ]] && skip
+[[ $MACHINE = mipsn32* ]] && skip
 
 mkdir -p $t/bin $t/sysroot/foo
 
