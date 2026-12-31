@@ -34,6 +34,30 @@ fn is_compatible_isa(a: u32, b: u32) -> bool {
     )
 }
 
+// Merge processor-specific extensions, where zero means none. Each
+// Octeon generation can run the code for the previous ones, so choose
+// the latest. Other processors must match exactly.
+fn merge_extensions(a: u32, b: u32, octeons: &[u32]) -> Option<u32> {
+    if a == b || b == 0 {
+        return Some(a);
+    }
+    if a == 0 {
+        return Some(b);
+    }
+    let rank = |x| octeons.iter().position(|&y| x == y);
+    Some(if rank(a)? < rank(b)? { b } else { a })
+}
+
+// Both list the Octeon processors from the oldest to the latest.
+// e_flags doesn't distinguish Octeon+ from Octeon.
+const OCTEON_MACHS: &[u32] = &[EF_MIPS_MACH_OCTEON, EF_MIPS_MACH_OCTEON2, EF_MIPS_MACH_OCTEON3];
+const OCTEON_ISA_EXTS: &[u32] = &[
+    5,  // AFL_EXT_OCTEON
+    3,  // AFL_EXT_OCTEONP
+    2,  // AFL_EXT_OCTEON2
+    19, // AFL_EXT_OCTEON3
+];
+
 // Check the ABI of every input, including shared libraries. Only the
 // object files contribute code to this output, so only their flags
 // contribute to its ISA level and PIC requirements.
@@ -76,16 +100,16 @@ pub fn eflags<E: Target>(ctx: &Context<E>, expected: u32) -> u32 {
         if id.is_dso() {
             continue;
         }
-        if prev & EF_MIPS_MACH != 0
-            && flags & EF_MIPS_MACH != 0
-            && (prev ^ flags) & EF_MIPS_MACH != 0
-        {
-            error!("{file}: incompatible MIPS processor extensions");
-        }
+        let mach = merge_extensions(prev & EF_MIPS_MACH, flags & EF_MIPS_MACH, OCTEON_MACHS)
+            .unwrap_or_else(|| {
+                error!("{file}: incompatible MIPS processor extensions");
+                0
+            });
 
         // PIC requires every input to be PIC. CPIC denotes the ABI calling
         // convention, which is needed if any input uses it.
-        let mut merged = (prev | flags) & !(EF_MIPS_ARCH | EF_MIPS_PIC);
+        let mut merged = (prev | flags) & !(EF_MIPS_ARCH | EF_MIPS_MACH | EF_MIPS_PIC);
+        merged |= mach;
         merged |= (prev & EF_MIPS_ARCH).max(arch);
         merged |= prev & flags & EF_MIPS_PIC;
         if (prev | flags) & EF_MIPS_PIC != 0 {
@@ -188,12 +212,11 @@ pub fn create<E: Target>(ctx: &mut Context<E>) {
                 error!("{file}: inconsistent MIPS ISA revision in .MIPS.abiflags and e_flags");
             }
             // Files specifying a processor extension in isa_ext must
-            // agree on it. The ases bit mask can represent the union
+            // have compatible ones. The ases bit mask can represent the union
             // of all instruction set extensions used by the inputs.
-            if flags.isa_ext.get() == 0 {
-                flags.isa_ext = f.isa_ext;
-            } else if f.isa_ext.get() != 0 && f.isa_ext != flags.isa_ext {
-                error!("{file}: incompatible MIPS ISA extensions");
+            match merge_extensions(flags.isa_ext.get(), f.isa_ext.get(), OCTEON_ISA_EXTS) {
+                Some(ext) => flags.isa_ext.set(ext),
+                None => error!("{file}: incompatible MIPS ISA extensions"),
             }
             flags.isa_rev = flags.isa_rev.max(f.isa_rev);
             flags.gpr_size = flags.gpr_size.max(f.gpr_size);
