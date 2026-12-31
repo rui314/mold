@@ -356,7 +356,10 @@ where
             R_RISCV_SET16 => Self::write_u16(loc, val as u16),
             R_RISCV_SET32 => Self::write_u32(loc, val as u32),
             R_RISCV_32_PCREL => {
-                check(val.wrapping_sub(p) as i64, -(1 << 31), 1 << 31);
+                // Any distance fits in 32 bits on RV32.
+                if IS_64 {
+                    check(val.wrapping_sub(p) as i64, -(1 << 31), 1 << 31);
+                }
                 Self::write_u32(loc, val.wrapping_sub(p) as u32);
             }
             _ => eh_frame::unsupported::<Self>(rel),
@@ -488,8 +491,15 @@ where
             let pcrel = sa.wrapping_sub(p);
 
             let check = |val: i64, lo: i64, hi: i64| isec.check_range(ctx, &rel, val, lo, hi);
+            // On RV32, a 32-bit value can represent any address or any distance
+            // between two addresses because addresses wrap around at 4 GiB.
+            let check32 = |val: u64, lo: i64, hi: i64| {
+                if IS_64 {
+                    check(val as i64, lo, hi);
+                }
+            };
             let utype = |loc: &mut [u8], val: u64| {
-                check(val as i64, -(1i64 << 31) - 0x800, (1i64 << 31) - 0x800);
+                check32(val, -(1i64 << 31) - 0x800, (1i64 << 31) - 0x800);
                 write_utype(loc, val);
             };
             let loc = &mut buf[r_offset as usize..];
@@ -533,7 +543,7 @@ where
                     } else {
                         debug_assert_eq!(removed, 0);
                         if !sym.is_remaining_undef_weak() {
-                            check(pcrel as i64, -(1i64 << 31) - 0x800, (1i64 << 31) - 0x800);
+                            check32(pcrel, -(1i64 << 31) - 0x800, (1i64 << 31) - 0x800);
                         }
                         write_utype(loc, pcrel);
                         write_itype(&mut loc[4..], pcrel);
@@ -850,12 +860,12 @@ where
                 R_RISCV_SET16 => Self::write_u16(loc, sa as u16),
                 R_RISCV_SET32 => Self::write_u32(loc, sa as u32),
                 R_RISCV_PLT32 | R_RISCV_32_PCREL => {
-                    check(pcrel as i64, -(1 << 31), 1 << 31);
+                    check32(pcrel, -(1 << 31), 1 << 31);
                     Self::write_u32(loc, pcrel as u32);
                 }
                 R_RISCV_GOT32_PCREL => {
                     let val = g().wrapping_add(got).wrapping_add(a).wrapping_sub(p);
-                    check(val as i64, -(1 << 31), 1 << 31);
+                    check32(val, -(1 << 31), 1 << 31);
                     Self::write_u32(loc, val as u32);
                 }
                 R_RISCV_SET_ULEB128 => overwrite_uleb(loc, sa),
