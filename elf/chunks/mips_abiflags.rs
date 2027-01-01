@@ -20,32 +20,75 @@ use crate::context::Context;
 use crate::elf::*;
 use crate::input_files::parse_attributes;
 
-// The architecture codes increase with the ISA level, except that MIPS32
-// branches off at MIPS II and Release 6 breaks backwards compatibility.
-fn is_compatible_isa(a: u32, b: u32) -> bool {
-    let (lo, hi) = (a.min(b), a.max(b));
-    if hi >= EF_MIPS_ARCH_32R6 {
-        return lo >= EF_MIPS_ARCH_32R6;
+// Each processor can run code for all processors to its left in the
+// same row. VR5400 and VR5500 are separate branches because VR5500
+// lacks VR5400's multimedia instructions.
+//
+// Each pair is the EF_MIPS_MACH byte in e_flags and the isa_ext field
+// in .MIPS.abiflags. Only the latter distinguishes Octeon+ from Octeon.
+// Zero means unspecified.
+const PROCESSORS: &[&[(u32, u32)]] = &[
+    &[(0x8b, 5), (0x8b, 3), (0x8d, 2), (0x8e, 19)], // Octeon, Octeon+, II, III
+    &[(0xa2, 0), (0xa3, 0), (0xa4, 0)],             // GS464, GS464E, GS264E
+    &[(0x83, 9), (0x88, 13)],                       // VR4100, VR4111
+    &[(0x83, 9), (0x87, 14)],                       // VR4100, VR4120
+];
+
+fn merge_extension(a: u32, b: u32, field: impl Fn((u32, u32)) -> u32) -> Option<u32> {
+    if a == 0 || b == 0 || a == b {
+        return Some(a.max(b));
     }
-    !matches!(
-        (lo, hi),
-        (EF_MIPS_ARCH_3..=EF_MIPS_ARCH_5, EF_MIPS_ARCH_32 | EF_MIPS_ARCH_32R2)
-            | (EF_MIPS_ARCH_64, EF_MIPS_ARCH_32R2)
-    )
+    for row in PROCESSORS {
+        let index = |x| row.iter().position(|&cpu| field(cpu) == x);
+        if let (Some(i), Some(j)) = (index(a), index(b)) {
+            return Some(field(row[i.max(j)]));
+        }
+    }
+    None
+}
+
+const ISA_MASK: u32 = EF_MIPS_ARCH | EF_MIPS_MACH;
+
+// Select one of the two input ISAs. A processor branches off the base
+// ISA encoded in its own e_flags. For example, XLR and MIPS64r2 both
+// extend MIPS64, but MIPS64r2 doesn't include the XLR instructions.
+fn merge_isa(a: u32, b: u32) -> Option<u32> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    let arch = hi & EF_MIPS_ARCH;
+    if lo & EF_MIPS_ARCH == arch {
+        let mach = merge_extension(lo & EF_MIPS_MACH, hi & EF_MIPS_MACH, |cpu| cpu.0 << 16)?;
+        return Some(arch | mach);
+    }
+    if lo & EF_MIPS_MACH != 0 {
+        return None;
+    }
+
+    // MIPS32 branches off at MIPS II. Release 6 starts a new family.
+    match arch {
+        EF_MIPS_ARCH_32 => (lo <= EF_MIPS_ARCH_2).then_some(hi),
+        EF_MIPS_ARCH_32R2 => (lo <= EF_MIPS_ARCH_2 || lo == EF_MIPS_ARCH_32).then_some(hi),
+        EF_MIPS_ARCH_32R6 | EF_MIPS_ARCH_64R6 => (lo == EF_MIPS_ARCH_32R6).then_some(hi),
+        _ => Some(hi),
+    }
 }
 
 // Check the ABI of every input, including shared libraries. Only the
 // object files contribute code to this output, so only their flags
 // contribute to its ISA level and PIC requirements.
 pub fn eflags<E: Target>(ctx: &Context<E>, expected: u32) -> u32 {
-    let mut out = None;
-    let objs = ctx
-        .objs
-        .iter()
-        .filter(|f| !f.base.shdrs.is_empty())
-        .map(|f| (f.id().into(), f.base.e_flags));
+    let objs = || {
+        ctx.objs
+            .iter()
+            .filter(|f| !f.base.shdrs.is_empty())
+            .map(|f| (f.id().into(), f.base.e_flags))
+    };
     let dsos = ctx.dsos.iter().map(|f| (f.id().into(), f.base.e_flags));
-    for (id, flags) in objs.chain(dsos) {
+
+    // Start with the highest base ISA so the result is independent of
+    // input order. MIPS IV and MIPS32 are incomparable, but a MIPS64
+    // input lets us link all three.
+    let mut out = objs().map(|(_, flags)| flags).max_by_key(|f| f & EF_MIPS_ARCH);
+    for (id, flags) in objs().chain(dsos) {
         let file = ctx.file_display(id);
         let abi = flags & (EF_MIPS_ABI | EF_MIPS_ABI2);
         let arch = flags & EF_MIPS_ARCH;
@@ -70,23 +113,19 @@ pub fn eflags<E: Target>(ctx: &Context<E>, expected: u32) -> u32 {
         if (prev ^ flags) & EF_MIPS_FP64 != 0 {
             error!("{file}: incompatible floating-point ABI (EF_MIPS_FP64)");
         }
-        if !is_compatible_isa(prev & EF_MIPS_ARCH, arch) {
+        let mask = if id.is_dso() { EF_MIPS_ARCH } else { ISA_MASK };
+        let Some(isa) = merge_isa(prev & mask, flags & mask) else {
             error!("{file}: incompatible MIPS ISA");
-        }
+            continue;
+        };
         if id.is_dso() {
             continue;
-        }
-        if prev & EF_MIPS_MACH != 0
-            && flags & EF_MIPS_MACH != 0
-            && (prev ^ flags) & EF_MIPS_MACH != 0
-        {
-            error!("{file}: incompatible MIPS processor extensions");
         }
 
         // PIC requires every input to be PIC. CPIC denotes the ABI calling
         // convention, which is needed if any input uses it.
-        let mut merged = (prev | flags) & !(EF_MIPS_ARCH | EF_MIPS_PIC);
-        merged |= (prev & EF_MIPS_ARCH).max(arch);
+        let mut merged = (prev | flags) & !(ISA_MASK | EF_MIPS_PIC);
+        merged |= isa;
         merged |= prev & flags & EF_MIPS_PIC;
         if (prev | flags) & EF_MIPS_PIC != 0 {
             merged |= EF_MIPS_CPIC;
@@ -167,6 +206,13 @@ pub fn create<E: Target>(ctx: &mut Context<E>) {
         _ => unreachable!(),
     };
     let mut flags = AbiFlags::<E> { isa_level, isa_rev, ..Default::default() };
+
+    // The most demanding input may predate .MIPS.abiflags.
+    let mach = (ctx.e_flags & EF_MIPS_MACH) >> 16;
+    if let Some(&(_, ext)) = PROCESSORS.iter().flat_map(|&row| row).find(|&&(m, _)| m == mach) {
+        flags.isa_ext.set(ext);
+    }
+
     let mut found = false;
     for file in &ctx.objs {
         let mut fp = 0;
@@ -187,13 +233,9 @@ pub fn create<E: Target>(ctx: &mut Context<E>) {
             if (f.isa_rev == 6) != (file.base.e_flags & EF_MIPS_ARCH >= EF_MIPS_ARCH_32R6) {
                 error!("{file}: inconsistent MIPS ISA revision in .MIPS.abiflags and e_flags");
             }
-            // Files specifying a processor extension in isa_ext must
-            // agree on it. The ases bit mask can represent the union
-            // of all instruction set extensions used by the inputs.
-            if flags.isa_ext.get() == 0 {
-                flags.isa_ext = f.isa_ext;
-            } else if f.isa_ext.get() != 0 && f.isa_ext != flags.isa_ext {
-                error!("{file}: incompatible MIPS ISA extensions");
+            match merge_extension(flags.isa_ext.get(), f.isa_ext.get(), |cpu| cpu.1) {
+                Some(ext) => flags.isa_ext.set(ext),
+                None => error!("{file}: incompatible MIPS ISA extensions"),
             }
             flags.isa_rev = flags.isa_rev.max(f.isa_rev);
             flags.gpr_size = flags.gpr_size.max(f.gpr_size);
