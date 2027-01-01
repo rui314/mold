@@ -1,6 +1,6 @@
 .\" generated with Ronn-NG/v0.10.1
 .\" http://github.com/apjanke/ronn-ng/tree/0.10.1
-.TH "MOLD" "1" "December 2026" ""
+.TH "MOLD" "1" "January 2027" ""
 .SH "NAME"
 \fBmold\fR \- a modern linker
 .SH "SYNOPSIS"
@@ -53,6 +53,9 @@ This can cause unexpected behavior when constructing command\-line options in a 
 To avoid such ambiguities, we recommend always using two dashes for long options and separating a single\-letter option from its argument with a space\. For example, use \fB\-e $foo\fR or \fB\-\-entry=$foo\fR to specify the entry point symbol in a script\.
 .SH "MOLD\-SPECIFIC OPTIONS"
 .TP
+\fB\-C\fR \fIdir\fR, \fB\-\-directory\fR=\fIdir\fR
+Change to \fIdir\fR before linking\.
+.TP
 \fB\-\-chroot\fR=\fIdir\fR
 Treat \fIdir\fR as the root directory\. Absolute paths of input and output files are interpreted as paths under \fIdir\fR\.
 .TP
@@ -64,6 +67,13 @@ Synonym for \fB\-\-color\-diagnostics=auto\fR\.
 .TP
 \fB\-\-no\-color\-diagnostics\fR
 Synonym for \fB\-\-color\-diagnostics=never\fR\.
+.TP
+\fB\-\-compact\-debug\fR
+Reduce the size of DWARF 4 and 5 debug information at the cost of extra link time\. \fBmold\fR uses shorter encodings and removes debug records for discarded code\. It shares identical macro definitions and coalesces adjacent ranges in DWARF 4 range lists\. For DWARF 5, \fBmold\fR also shares a string offset table across compilation units and folds duplicate addresses and identical location and range lists\.
+.IP
+With \fB\-\-separate\-debug\-file\fR, \fBmold\fR performs compaction when writing the separate file\. The result is standard DWARF and can be compressed with \fB\-\-compress\-debug\-sections\fR\. This option treats address zero as a marker for discarded code\. Use it only if your program has no code at address zero\.
+.IP
+Compaction supports DWARF32 and DWARF64 compilation units smaller than 4 GiB\. Each unit retains its DWARF version and offset width\. \fBmold\fR can leave some or all of the debug information unchanged if it encounters unsupported input or if compaction would increase its size\. If \fBmold\fR skips an object file, references from that file to debug information moved in other object files can become invalid\.
 .TP
 \fB\-\-detach\fR, \fB\-\-no\-detach\fR
 Create a separate debug info file (see \fB\-\-separate\-debug\-file\fR) in a background process, or do not\. The default is \fB\-\-detach\fR\.
@@ -104,7 +114,7 @@ Run \fIcommand\fR with \fBmold\fR as the linker\. A preloaded library intercepts
 .IP
 The library accepts up to 4095 arguments including \fBargv[0]\fR for \fBexecl\fR, \fBexeclp\fR and \fBexecle\fR\. This limit does not apply to functions that take an argument array\. If a program reuses the library's file descriptor, the library must remove itself from the child's environment\. The resulting environment can have up to 4095 entries, with up to 8192 bytes for the preload entries including their names and terminating NULs\. Exceeding these limits causes the call to fail with \fBE2BIG\fR\.
 .TP
-\fB\-\-separate\-debug\-file\fR, \fB\-\-separate\-debug\-file\fR=\fIfile\fR
+\fB\-\-separate\-debug\-file\fR, \fB\-\-separate\-debug\-file\fR=\fIfile\fR, \fB\-\-no\-separate\-debug\-file\fR
 Bundle debug info sections into a separate file instead of embedding them in an output executable or a shared library\. \fBmold\fR creates a debug info file in the background by default, so that you can start running your executable as soon as possible\.
 .IP
 By default, the debug info file is created in the same directory as the output file, with the \fB\.dbg\fR file extension\. That filename is embedded into the output file so that \fBgdb\fR can automatically find the debug info file for the output file\. For more information about gdb features related to separate debug files, see \fIhttps://sourceware\.org/gdb/current/onlinedocs/gdb\.html/Separate\-Debug\-Files\.html\fR\.
@@ -112,6 +122,8 @@ By default, the debug info file is created in the same directory as the output f
 \fBmold\fR holds a file lock with flock(2) while creating a debug info file in the background\.
 .IP
 If you don't want to create a debug info file in the background, pass the \fB\-\-no\-detach\fR option\.
+.IP
+\fB\-\-no\-separate\-debug\-file\fR cancels an earlier \fB\-\-separate\-debug\-file\fR option\.
 .TP
 \fB\-\-shuffle\-sections\fR, \fB\-\-shuffle\-sections\fR=\fInumber\fR
 Randomize the output by shuffling the order of input sections before assigning them offsets in the output file\. If a \fInumber\fR is given, it's used as a seed for the random number generator, so that the linker produces the same output for the same seed\. If no seed is given, a random number is used as a seed\.
@@ -128,7 +140,7 @@ Note that ELF requires all \fBPT_LOAD\fR segments to be sorted by \fBp_vaddr\fR\
 \fB\-\-stats\fR
 Print statistics about the input, such as the numbers of defined and undefined symbols, relocations, and comdat groups\.
 .TP
-\fB\-\-thread\-count\fR=\fIcount\fR
+\fB\-\-thread\-count\fR=\fIcount\fR, \fB\-\-threads\fR=\fIcount\fR
 Use \fIcount\fR threads\.
 .TP
 \fB\-\-threads\fR, \fB\-\-no\-threads\fR
@@ -144,6 +156,9 @@ This behavior is especially useful for user\-defined sections created with \fB__
 For example, consider \fB__attribute__((section("\.sectname"))) int vec[256];\fR\.
 .IP
 By default, this results in a \fB\.sectname\fR section of type \fBSHT_PROGBITS\fR filled with zeros\. With \fB\-\-zero\-to\-bss\fR, the linker will recognize it as empty data and convert it to a \fBSHT_NOBITS\fR section, reducing the output file size without changing runtime semantics\.
+.TP
+\fB\-z execstack\-if\-needed\fR
+Make the stack executable if an input object file explicitly requests an executable stack\.
 .TP
 \fB\-z rewrite\-endbr\fR, \fB\-z norewrite\-endbr\fR
 As a security measure, some CPU instruction sets have recently gained a feature to protect control flow integrity by disallowing indirect branches by default\. If the feature is enabled, the instruction that is executed immediately after an indirect branch must be a branch target marker instruction, or the CPU raises a fault\. The marker instruction is also known as a "landing pad" instruction, at which indirect branches can land\. This feature makes ROP attacks harder to conduct\.
@@ -294,15 +309,10 @@ The \fB\-\-no\-as\-needed\fR option restores the default behavior for subsequent
 Create a \fB\.note\.gnu\.build\-id\fR section containing a byte string to uniquely identify an output file\. \fBsha256\fR computes a 256\-bit cryptographic hash of the output file and uses it as the build ID\. \fBmd5\fR and \fBsha1\fR compute the same hash but truncate it to 128 and 160 bits, respectively, before using it as the build ID\. \fBuuid\fR uses a random 128\-bit UUID\. \fB0x\fR\fIhexstring\fR uses \fIhexstring\fR\. \fBfast\fR is a synonym for \fBsha256\fR\.
 .TP
 \fB\-\-build\-id\fR
-Synonym for \fB\-\-build\-id=sha256\fR\.
+Synonym for \fB\-\-build\-id=sha1\fR\.
 .TP
 \fB\-\-no\-build\-id\fR
 Synonym for \fB\-\-build\-id=none\fR\.
-.TP
-\fB\-\-compact\-debug\fR
-Reduce the size of DWARF 4 and 5 debug information at the cost of extra link time\. mold uses shorter encodings and removes debug records for discarded code\. It shares identical macro definitions and coalesces adjacent ranges in DWARF 4 range lists\. For DWARF 5, mold also shares a string offset table across compilation units and folds duplicate addresses and identical location and range lists\. With \fB\-\-separate\-debug\-file\fR, mold performs compaction when writing the separate file\. The result is standard DWARF and can be compressed with \fB\-\-compress\-debug\-sections\fR\. This option treats address zero as a marker for discarded code\. Use it only if your program has no code at address zero\.
-.IP
-Compaction supports DWARF32 and DWARF64 compilation units smaller than 4 GiB\. Each unit retains its DWARF version and offset width\. mold can leave some or all of the debug information unchanged if it encounters unsupported input or if compaction would increase its size\. If mold skips an object file, references from that file to debug information moved in other object files can become invalid\.
 .TP
 \fB\-\-compress\-debug\-sections\fR=[ \fBzlib\fR | \fBzlib\-gabi\fR | \fBzlib:\fR\fIN\fR | \fBzstd\fR | \fBzstd:\fR\fIN\fR | \fBnone\fR ]
 Compress DWARF debug info (\fB\.debug_*\fR sections) using the zlib or zstd compression algorithm\. \fBzlib\-gabi\fR is an alias for \fBzlib\fR\. \fBzlib:\fR\fIN\fR selects the zlib compression level, where \fIN\fR is between 0 and 9 (0 means no compression), and \fBzstd:\fR\fIN\fR selects the zstd compression level, where \fIN\fR is between 1 and 22\. Higher levels achieve better compression ratios but are slower\. \fBzlib\fR is equivalent to \fBzlib:1\fR and \fBzstd\fR is equivalent to \fBzstd:3\fR\.
