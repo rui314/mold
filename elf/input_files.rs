@@ -3461,6 +3461,7 @@ impl<E: Target> SharedFile<E> {
     }
 
     /// The symbols this file defines at the same address as `sym`.
+    /// Absolute symbols don't move with the DSO, so they can't alias its data.
     pub fn symbols_at(&self, ctx: &Context<E>, sym: &Symbol, id: DsoId) -> &[SymbolId] {
         let sorted = self.sorted_syms.get_or_init(|| {
             let mut syms: Vec<SymbolId> = self
@@ -3468,7 +3469,10 @@ impl<E: Target> SharedFile<E> {
                 .symbols
                 .iter()
                 .copied()
-                .filter(|&s| ctx.symbols[s].file() == Some(FileId::Dso(id)))
+                .filter(|&s| {
+                    let sym = &ctx.symbols[s];
+                    sym.file() == Some(FileId::Dso(id)) && !sym.esym(ctx).is_abs()
+                })
                 .collect();
             syms.sort_unstable_by_key(|&s| (ctx.symbols[s].esym(ctx).st_value(), s));
             syms

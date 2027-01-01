@@ -40,6 +40,12 @@ pub fn add_symbol<E: Target>(ctx: &mut Context<E>, id: SymbolId) {
         return;
     };
     let dso = &ctx.dsos[dso_id.index()];
+    if sym.esym(ctx).is_abs() {
+        error!(
+            "{dso}: cannot create a copy relocation for absolute symbol '{sym}'; recompile with -fPIC"
+        );
+        return;
+    }
     if sym.esym(ctx).st_visibility() == STV_PROTECTED {
         error!(
             "{dso}: cannot create a copy relocation for protected symbol '{sym}'; recompile with -fPIC"
