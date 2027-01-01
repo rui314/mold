@@ -3268,6 +3268,15 @@ impl<E: Target> SharedFile<E> {
 
         for i in first..esyms.len() {
             let esym = esyms[i];
+            let name = cstr_at(self.base.symbol_strtab, esym.st_name() as usize);
+
+            // GNU ld before 2.31 exported _gp_disp from O32 DSOs, sometimes
+            // with version index 0. The linker computes the offset to $gp
+            // at each use, so a DSO's definition is never needed.
+            if E::IS_MIPS_O32 && esym.is_abs() && name == b"_gp_disp" {
+                continue;
+            }
+
             let mut ver = if vers.is_empty() {
                 VER_NDX_GLOBAL as u16
             } else {
@@ -3284,10 +3293,7 @@ impl<E: Target> SharedFile<E> {
             // like lld.
             if ver as u32 == VER_NDX_LOCAL {
                 if !esym.is_undef() {
-                    fatal!(
-                        "{self}: invalid version index 0 for defined symbol {}",
-                        display(cstr_at(self.base.symbol_strtab, esym.st_name() as usize))
-                    );
+                    fatal!("{self}: invalid version index 0 for defined symbol {}", display(name));
                 }
                 ver = VER_NDX_GLOBAL as u16;
             }
@@ -3312,7 +3318,6 @@ impl<E: Target> SharedFile<E> {
             // for undefined entries.
             self.versyms.push(if esym.is_undef() { VER_NDX_GLOBAL as u16 } else { ver });
 
-            let name = cstr_at(self.base.symbol_strtab, esym.st_name() as usize);
             let has_version = ver as u32 != VER_NDX_GLOBAL
                 && (ver as usize) < self.version_strings.len()
                 && !self.version_strings[ver as usize].is_empty();

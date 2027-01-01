@@ -1503,7 +1503,7 @@ pub fn add_synthetic_symbols<E: Target>(ctx: &mut Context<E>) {
     if E::IS_MIPS {
         ctx.syms.global_pointer = Some(s(ctx, "_gp"));
         ctx.syms.gnu_local_gp = Some(s(ctx, "__gnu_local_gp"));
-        if !E::IS_64 {
+        if E::IS_MIPS_O32 {
             ctx.syms.gp_disp = Some(s(ctx, "_gp_disp"));
         }
     }

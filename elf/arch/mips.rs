@@ -415,6 +415,7 @@ impl<A: MipsAbi, const LE: bool> Target for MipsTarget<A, LE> {
 
     const NAME: &'static str = if LE { A::NAME_LE } else { A::NAME_BE };
     const FAMILY: Family = Family::Mips;
+    const IS_MIPS_O32: bool = A::FLAGS == EF_MIPS_ABI_O32;
     const PAGE_SIZE: u64 = 65536;
     const E_MACHINE: u32 = EM_MIPS;
     const PLTGOT_SIZE: u64 = 0;
