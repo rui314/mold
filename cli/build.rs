@@ -19,16 +19,21 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=-latomic");
     }
 
+    let is_msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+
+    // With all targets enabled, mold's debug PDB exceeds the 4 GiB limit
+    // for 4 KiB pages. Use 8 KiB pages to raise the limit to 8 GiB.
+    if is_msvc {
+        println!("cargo:rustc-link-arg-bins=/PDBPAGESIZE:8192");
+    }
+
     // The linker is instantiated for each target, and many functions compile
     // to the same machine code for several targets. Identical Code Folding
     // merges them, which roughly halves the text of a release build. GNU ld
     // doesn't support it, so we pass the option only if the linker takes it.
-    // MSVC uses /OPT:ICF. link.exe merely warns about a -Wl option,
-    // so probing it with link_succeeds would give a false positive.
-    if env::var("PROFILE").unwrap() == "release"
-        && env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default() != "msvc"
-        && link_succeeds("-Wl,--icf=all")
-    {
+    // Skip this check on MSVC because link.exe ignores -Wl options
+    // and still exits successfully.
+    if !is_msvc && env::var("PROFILE").unwrap() == "release" && link_succeeds("-Wl,--icf=all") {
         println!("cargo:rustc-link-arg-bins=-Wl,--icf=all");
     }
 }

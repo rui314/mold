@@ -89,14 +89,11 @@ jobs:
   test-coff:
     runs-on: windows-latest
     timeout-minutes: 60
-    env:
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: mold-link.exe
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
       with:
         targets: i686-pc-windows-msvc
-    - uses: rui314/setup-mold@staging
     - run: cargo test --locked --lib
     - name: test COFF with MSVC (x64)
       shell: pwsh -File .github/workflows/msvc.ps1 x64 "{0}"
