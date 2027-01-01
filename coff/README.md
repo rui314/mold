@@ -4,11 +4,16 @@ mold supports x86, x86-64 and ARM64 Windows programs. `mold-link.exe`
 replaces Microsoft's `link.exe`. Use `mold-lib.exe` to create static
 libraries for `mold-link.exe`.
 
-To install mold, open a Developer PowerShell at the root of the mold
-repository and run the following commands.
+To install mold, extract the Windows ZIP from the
+[GitHub release](https://github.com/rui314/mold/releases) and add its
+`bin` directory to your `PATH`.
+
+To build from source, open a Developer PowerShell at the root of the
+mold repository and run the following commands.
 
 ```powershell
 cargo build --release
+Copy-Item target\release\mold.exe ~\.cargo\bin\ld.mold.exe
 Copy-Item target\release\mold.exe ~\.cargo\bin\mold-link.exe
 Copy-Item target\release\mold.exe ~\.cargo\bin\mold-lib.exe
 ```
@@ -47,14 +52,10 @@ a `.def` file still contain the index.
 ## MinGW-w64
 
 The experimental GNU linker frontend supports i386, x86-64 and ARM64 MinGW-w64.
-Build mold in Developer PowerShell as above. In the MSYS2 UCRT64
-shell, put a copy named `ld.mold.exe` on your search path. This also works
-when libtool drops the compiler's `-B` option.
+In the MSYS2 UCRT64 shell, make sure the directory containing `ld.mold.exe`
+is on your `PATH` and pass `-fuse-ld=mold` to GCC.
 
 ```sh
-mkdir -p target/mingw
-cp target/release/mold.exe target/mingw/ld.mold.exe
-export PATH="$PWD/target/mingw:$PATH"
 gcc -fuse-ld=mold hello.c -o hello.exe
 ./hello.exe
 ```

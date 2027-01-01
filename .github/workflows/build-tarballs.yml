@@ -117,8 +117,8 @@ jobs:
         $version = ($metadata.packages | Where-Object name -eq 'mold').version
 
         New-Item -ItemType Directory -Force t/bin, t/share/man/man1, t/share/doc/mold, dist | Out-Null
-        # The executable name selects the ELF linker, COFF linker or librarian.
-        foreach ($name in 'mold', 'mold-link', 'mold-lib') {
+        # MinGW GCC looks for ld.mold.exe when given -fuse-ld=mold.
+        foreach ($name in 'mold', 'ld.mold', 'mold-link', 'mold-lib') {
             Copy-Item target/release/mold.exe "t/bin/$name.exe"
         }
         Copy-Item docs/mold.1 t/share/man/man1/
