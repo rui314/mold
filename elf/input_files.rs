@@ -3247,13 +3247,13 @@ impl<E: Target> SharedFile<E> {
 
         // Read a symbol table.
         let esyms = records_from_bytes::<ElfSym<E>>(self.base.section_contents(symtab_idx));
-        let first = symtab_shdr.sh_info.get() as usize;
-        if esyms.len() < first {
+        let first_global = symtab_shdr.sh_info.get() as usize;
+        if esyms.len() < first_global {
             fatal!("{self}: invalid symbol table");
         }
         // Only the symbols this file exports are kept, so the table is
         // rebuilt rather than read in place.
-        let num_syms = esyms.len() - first;
+        let num_syms = esyms.len() - first_global;
         self.base.elf_syms = Cow::Owned(Vec::with_capacity(num_syms));
         self.versyms.reserve(num_syms);
         // Reserve both arrays before recording the first slot. Appending
@@ -3266,7 +3266,7 @@ impl<E: Target> SharedFile<E> {
             None => &[],
         };
 
-        for i in first..esyms.len() {
+        for i in first_global..esyms.len() {
             let esym = esyms[i];
             let name = cstr_at(self.base.symbol_strtab, esym.st_name() as usize);
 
