@@ -50,7 +50,7 @@ jobs:
     - name: Upload artifact
       uses: actions/upload-artifact@v7
       with:
-        name: ${{ matrix.target }}
+        name: linux-${{ matrix.target }}
         path: dist/mold-*.tar.gz
         compression-level: 0
 
@@ -77,7 +77,7 @@ jobs:
 
     - uses: actions/upload-artifact@v7
       with:
-        name: macos
+        name: macos-arm64
         path: dist/mold-*.tar.gz
         compression-level: 0
 
@@ -127,6 +127,6 @@ jobs:
 
     - uses: actions/upload-artifact@v7
       with:
-        name: win-${{ matrix.target }}
+        name: windows-${{ matrix.target }}
         path: dist/mold-*.zip
         compression-level: 0
