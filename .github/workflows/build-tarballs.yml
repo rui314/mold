@@ -92,6 +92,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
+    env:
+      # mold's ICF roughly halves the size of the Windows x64 executable.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: mold-link.exe
     defaults:
       run:
         shell: pwsh -File .github/workflows/msvc.ps1 ${{ matrix.msvc }} "{0}"
@@ -99,6 +102,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
+    - uses: rui314/setup-mold@v1
+      if: matrix.target == 'x86_64'
 
     - run: cargo build --release --locked --package mold
     - run: cargo test --release --locked --lib
