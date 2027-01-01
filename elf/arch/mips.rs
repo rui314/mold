@@ -642,9 +642,11 @@ impl<A: MipsAbi, const LE: bool> Target for MipsTarget<A, LE> {
                 continue;
             }
 
+            // All pieces of a split address must use the same GOT group's GP.
+            let s = if ctx.syms.gnu_local_gp == Some(id) { gp } else { sym.addr(ctx) };
             let a = input_addend(ctx, isec, &rels[i..]);
             let p = addr + rel.r_offset();
-            let sa = sym.addr(ctx).wrapping_add_signed(a);
+            let sa = s.wrapping_add_signed(a);
             let gprel = || {
                 let mut val = sa.wrapping_sub(gp);
                 if is_local(file, rel) {
@@ -697,8 +699,6 @@ impl<A: MipsAbi, const LE: bool> Target for MipsTarget<A, LE> {
                     let val = if Some(id) == ctx.syms.gp_disp {
                         let bias = if ty == R_MIPS_LO16 { 4 } else { 0 };
                         gp.wrapping_sub(p).wrapping_add_signed(a).wrapping_add(bias)
-                    } else if Some(id) == ctx.syms.gnu_local_gp {
-                        gp.wrapping_add_signed(a)
                     } else {
                         sa
                     };
