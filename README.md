@@ -19,8 +19,10 @@ internally by many companies.
 mold supports x86-64, i386, ARM 32/64, RISC-V 32/64, PowerPC 32/64, s390x,
 LoongArch 32/64, MIPS O32/N32/N64, SPARC64, m68k, and SH-4.
 
-mold can also link programs for macOS and [Windows](coff/README.md). These two
-are still in beta.
+mold also includes a Mach-O linker for macOS and a
+[COFF linker for Windows](coff/README.md). Both are still in beta. In our
+tests, mold linked Chromium 1.7x faster than Apple's `ld` on macOS and
+4 to 5x faster than LLVM's `lld-link` on Windows.
 
 ## Build and install
 
