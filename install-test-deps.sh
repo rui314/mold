@@ -28,8 +28,14 @@ ubuntu | pop | linuxmint | debian | raspbian | neon | zorin)
   if apt-cache show gcc-mips-linux-gnu 2>/dev/null | grep -q '^Package:'; then
     apt-get install -y \
       gcc-mips-linux-gnu g++-mips-linux-gnu \
-      gcc-mipsel-linux-gnu g++-mipsel-linux-gnu \
-      g++-multilib-mips64-linux-gnuabi64 g++-multilib-mips64el-linux-gnuabi64
+      gcc-mipsel-linux-gnu g++-mipsel-linux-gnu
+    # On Ubuntu 22.04 the multilib packages needed for N32 pull in
+    # O32 and N64 libc packages that both install lib/ld.so.1.
+    if [ "$UBUNTU_CODENAME" = jammy ]; then
+      apt-get install -y g++-mips64-linux-gnuabi64 g++-mips64el-linux-gnuabi64
+    else
+      apt-get install -y g++-multilib-mips64-linux-gnuabi64 g++-multilib-mips64el-linux-gnuabi64
+    fi
   fi
   ;;
 fedora | fedora-* | amzn | rhel | centos)
