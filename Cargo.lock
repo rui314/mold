@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "mold"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mimalloc",
  "mold-coff",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "mold-coff"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "blake3",
  "bstr",
@@ -350,28 +350,28 @@ dependencies = [
 
 [[package]]
 name = "mold-coff-arm64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-coff",
 ]
 
 [[package]]
 name = "mold-coff-i386"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-coff",
 ]
 
 [[package]]
 name = "mold-coff-x86_64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-coff",
 ]
 
 [[package]]
 name = "mold-common"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "bstr",
  "cpp_demangle",
@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "mold-elf"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "blake3",
  "bstr",
@@ -410,196 +410,196 @@ dependencies = [
 
 [[package]]
 name = "mold-elf-arm32"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm32be"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-arm64be"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-i386"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-loongarch32"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-loongarch64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-m68k"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-mips"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-mips64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-mips64el"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-mipsel"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-mipsn32"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-mipsn32el"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc32"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc64v1"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc64v2"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-ppc64v2be"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv32"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv32be"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-riscv64be"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-s390x"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sh4"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sh4be"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-sparc64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-elf-x86_64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-elf",
 ]
 
 [[package]]
 name = "mold-macho"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "hashbrown",
  "libc",
@@ -616,28 +616,28 @@ dependencies = [
 
 [[package]]
 name = "mold-macho-arm64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-macho",
 ]
 
 [[package]]
 name = "mold-macho-arm64e"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-macho",
 ]
 
 [[package]]
 name = "mold-macho-x86_64"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "mold-macho",
 ]
 
 [[package]]
 name = "mold-tests"
-version = "3.1.0"
+version = "3.2.0"
 dependencies = [
  "libc",
  "serde_json",
