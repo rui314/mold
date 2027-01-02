@@ -4,10 +4,10 @@
 # arch/, and the executable in cli/ dispatches to them.
 [workspace]
 resolver = "3"
-members = ["cli", "common", "coff", "elf", "macho", "arch/*", "tests"]
+members = ["cli", "cli/launcher", "common", "coff", "elf", "macho", "arch/*", "tests"]
 # The CLI builds the arch/* crates as dependencies. They have no tests
 # of their own, so avoid linking a test executable for each of them.
-default-members = ["cli", "common", "coff", "elf", "macho", "tests"]
+default-members = ["cli", "cli/launcher", "common", "coff", "elf", "macho", "tests"]
 
 [workspace.package]
 version = "3.2.0"

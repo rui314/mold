@@ -1,0 +1,23 @@
+[package]
+name = "mold-launcher"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "mold-launcher"
+path = "main.rs"
+# Build this binary only on Windows.
+required-features = ["windows-sys/Win32_System_Threading"]
+test = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_Threading",
+] }

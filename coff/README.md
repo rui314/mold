@@ -13,9 +13,10 @@ mold repository and run the following commands.
 
 ```powershell
 cargo build --release
-Copy-Item target\release\mold.exe ~\.cargo\bin\ld.mold.exe
 Copy-Item target\release\mold.exe ~\.cargo\bin\mold-link.exe
-Copy-Item target\release\mold.exe ~\.cargo\bin\mold-lib.exe
+Copy-Item target\release\mold-launcher.exe ~\.cargo\bin\mold.exe
+Copy-Item target\release\mold-launcher.exe ~\.cargo\bin\ld.mold.exe
+Copy-Item target\release\mold-launcher.exe ~\.cargo\bin\mold-lib.exe
 ```
 
 To compile and link `hello.c` with debug information, run

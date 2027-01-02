@@ -271,7 +271,7 @@ fn replace_file_link(source: &Path, destination: &Path) -> io::Result<()> {
 /// with ./mold and the compiler's -B. option (upstream LLVM defaults to
 /// ld.lld on FreeBSD, so overriding only ld is not enough), and
 /// ld64.mold, the name under which mold acts as the Mach-O linker.
-/// Windows tests use mold-link.exe with MSVC and ld.mold.exe with GCC.
+/// Windows tests use the same executables as the release ZIP.
 fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
     let mold = mold.canonicalize()?;
     let profile_dir = mold.parent().ok_or_else(|| {
@@ -283,11 +283,18 @@ fn prepare_work_dir(mold: &Path) -> io::Result<PathBuf> {
     let work_dir = profile_dir.join("mold-test");
     fs::create_dir_all(&work_dir)?;
     #[cfg(unix)]
-    let names = ["mold", "ld", "ld.lld", "ld64.mold"];
-    #[cfg(not(unix))]
-    let names = ["mold-link.exe", "ld.mold.exe"];
-    for name in names {
+    for name in ["mold", "ld", "ld.lld", "ld64.mold"] {
         replace_file_link(&mold, &work_dir.join(name))?;
+    }
+    #[cfg(windows)]
+    {
+        replace_file_link(&mold, &work_dir.join("mold-link.exe"))?;
+        // A standalone cargo test --test integration only builds the mold package.
+        let launcher = profile_dir.join("mold-launcher.exe");
+        let launcher = if launcher.is_file() { &launcher } else { &mold };
+        for name in ["mold.exe", "ld.mold.exe", "mold-lib.exe"] {
+            replace_file_link(launcher, &work_dir.join(name))?;
+        }
     }
     Ok(work_dir)
 }

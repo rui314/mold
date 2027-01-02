@@ -20,9 +20,8 @@ cc -Wl,@objects.rsp -o rsp.exe
 ./rsp.exe | grep hello
 
 # Invoke mold under its own name so only the response file selects MinGW.
-ln ../../../../ld.mold.exe mold.exe
 echo '"-m" "i386pep" --help' > options.rsp
-./mold.exe @options.rsp | grep 'MinGW linker'
+../../../../mold.exe @options.rsp | grep 'MinGW linker'
 
 cc -mwindows -o gui.exe hello.c
 objdump -p gui.exe | grep 'Windows GUI'

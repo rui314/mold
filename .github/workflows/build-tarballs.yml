@@ -105,7 +105,7 @@ jobs:
     - uses: rui314/setup-mold@v1
       if: matrix.target == 'x86_64'
 
-    - run: cargo build --release --locked --package mold
+    - run: cargo build --release --locked --package mold --package mold-launcher
     - run: cargo test --release --locked --lib
     - run: cargo test --release --locked --test integration -- --timeout 180
 
@@ -117,10 +117,11 @@ jobs:
         $version = ($metadata.packages | Where-Object name -eq 'mold').version
 
         New-Item -ItemType Directory -Force t/bin, t/share/man/man1, t/share/doc/mold, dist | Out-Null
-        # MinGW GCC looks for ld.mold.exe when given -fuse-ld=mold.
-        foreach ($name in 'mold', 'ld.mold', 'mold-link', 'mold-lib') {
-            Copy-Item target/release/mold.exe "t/bin/$name.exe"
-        }
+        # Use the real binary for mold-link.exe to avoid an extra process in MSVC builds.
+        Copy-Item target/release/mold.exe t/bin/mold-link.exe
+        Copy-Item target/release/mold-launcher.exe t/bin/mold.exe
+        Copy-Item target/release/mold-launcher.exe t/bin/ld.mold.exe
+        Copy-Item target/release/mold-launcher.exe t/bin/mold-lib.exe
         Copy-Item docs/mold.1 t/share/man/man1/
         Copy-Item LICENSE, coff/README.md t/share/doc/mold/
         Compress-Archive -Path t/* -DestinationPath "dist/mold-$version-${{ matrix.target }}-windows.zip" -Force

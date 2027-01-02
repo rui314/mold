@@ -94,6 +94,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@stable
       with:
         targets: i686-pc-windows-msvc
+    - run: cargo build --locked --package mold-launcher
     - run: cargo test --locked --lib
     - name: test COFF with MSVC (x64)
       shell: pwsh -File .github/workflows/msvc.ps1 x64 "{0}"
@@ -125,6 +126,7 @@ jobs:
     steps:
     - uses: actions/checkout@v7
     - uses: dtolnay/rust-toolchain@stable
+    - run: cargo build --locked --package mold-launcher
     - run: cargo test --locked --lib
     - run: cargo test --locked --test integration -- --timeout 180
     - name: archive COFF test results
